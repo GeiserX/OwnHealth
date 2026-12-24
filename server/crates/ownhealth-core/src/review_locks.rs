@@ -917,8 +917,9 @@ pub struct LockedDecision {
 }
 
 /// What a decision on `item` takes besides a move of its document: the document's owner (`owner`, read
-/// once by the caller) and row, the item's profile, a family approval's profile, its imaging upload, its
-/// candidate row and the item.
+/// once by the caller) and row, the item's profile, a family approval's profile, the documents of the
+/// result an accepted amended report replaces (its new version cites them, as a correction's does), its
+/// imaging upload, its candidate row and the item.
 async fn add_decision(
     conn: &mut PgConnection,
     set: &mut LockSet,
@@ -942,6 +943,9 @@ async fn add_decision(
     if let Some(profile) = destination {
         set.profile(profile, RowMode::Share);
     }
+    if let Some(old) = amended_result(item, decision) {
+        add_correction_documents(&mut *conn, set, old).await?;
+    }
     if let Some(id) = upload_id(item)
         && let Some(row) = imaging_import(conn, id).await?
     {
@@ -953,6 +957,14 @@ async fn add_decision(
     }
     set.review_item(item.id);
     Ok(())
+}
+
+/// The result an accepted amended report replaces.
+fn amended_result(item: &ReviewItem, decision: Decision<'_>) -> Option<Uuid> {
+    if item.kind != "amended_report" || !matches!(decision, Decision::Accept(_)) {
+        return None;
+    }
+    Uuid::parse_str(item.payload["old_observation_id"].as_str()?).ok()
 }
 
 /// Whether a profile the decision on `item` needs is gone under the locks.
@@ -1674,18 +1686,24 @@ pub async fn lock_mcp_change_documents(
 /// of the document, which in turn waits for the result to withdraw it. So a correction takes them before
 /// the result's row (step 3 before step 9); one that waited then reads the row as the move left it.
 pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
+    let mut set = LockSet::new();
+    add_correction_documents(&mut *conn, &mut set, observation).await?;
+    set.acquire(conn).await?;
+    Ok(())
+}
+
+/// The documents of [`lock_correction_documents`], for a plan that takes them with its other locks.
+async fn add_correction_documents(conn: &mut PgConnection, set: &mut LockSet, observation: Uuid) -> Result<()> {
     let documents: Vec<Uuid> = sqlx::query_scalar(
         "select document_id from observation where id = $1 and document_id is not null \
          union select document_id from observation_link where observation_id = $1 and document_id is not null",
     )
     .bind(observation)
-    .fetch_all(&mut *conn)
+    .fetch_all(conn)
     .await?;
-    let mut set = LockSet::new();
     for document in documents {
         set.document(document, RowMode::KeyShare);
     }
-    set.acquire(conn).await?;
     Ok(())
 }
 

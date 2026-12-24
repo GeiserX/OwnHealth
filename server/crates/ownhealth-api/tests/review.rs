@@ -4537,15 +4537,15 @@ async fn i592_move_of_the_replaced_file_waits_for_a_fhir_accept() -> R {
 /// profile in share mode as the accept does, and waits for no result of another file.
 #[tokio::test]
 async fn i592_fhir_accept_and_move_of_a_cited_document() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
     for reviewed in [false, true] {
         let a = app().await?;
         let (_, old, item) = changed_export(&a, reviewed).await?;
         let mut c = a.conn().await?;
         let cited = second_document(&mut c, &a, "LN-CITED").await?;
-        let src: String = sqlx::query_scalar("select src_id from observation where id = $1")
-            .bind(old)
-            .fetch_one(&mut *c)
-            .await?;
+        // a source of its own: the result's own source already cites its file
+        let src = SrcRef::New(SrcIn::manual(None));
+        let src = ensure_src(&mut c, &src, Some(a.family.profile("alex"))).await?;
         ownhealth_core::dedup::link_observation(&mut c, old, &src, Some(cited)).await?;
         drop(c);
         let met = accept_meets_document_change(&a, item, old, cited, false).await?;
@@ -4553,6 +4553,15 @@ async fn i592_fhir_accept_and_move_of_a_cited_document() -> R {
         let (status, body) = &met.accepted;
         assert_eq!(*status, StatusCode::OK, "reviewed {reviewed}: {body}");
         assert_eq!(owner_of(&a, cited).await?, a.family.profile("lucia"));
+        let carried: i64 = sqlx::query_scalar(
+            "select count(*) from observation_link l join observation o on o.id = l.observation_id
+             where o.supersedes = $1 and l.document_id = $2",
+        )
+        .bind(old)
+        .bind(cited)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(carried, 1, "reviewed {reviewed}");
     }
     Ok(())
 }

@@ -103,7 +103,8 @@
 //! saves a version of a record it locked (a correction) takes the writer lock of its table first, so
 //! it never waits for that lock while it holds a row an archive batch waits for. A correction of a result
 //! takes the documents its new version names before that row too
-//! (`review_locks::lock_correction_documents`): a move of one holds it and waits for the row. A
+//! (`review_locks::lock_correction_documents`): a move of one holds it and waits for the row. An accepted
+//! amended report takes those of the result it replaces with its item (`review_locks::lock_decision`). A
 //! re-derivation does the same for every result it reads, after their profiles
 //! (`review_locks::lock_rederived_documents`).
 
