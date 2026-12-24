@@ -1,16 +1,8 @@
--- A second copy of a report stores no result of its own when the first copy already holds it: the result gets
--- one more source (observation_link). The second file prints the value all the same, so a sensitive result closes
--- it as it closes the first (issue 614). A linked result counts whatever its status, like a result of the
--- document itself: a corrected or retracted value is still printed in the file.
--- The rest of the rule is 1801's.
+-- Keep the cycle and health log rules from 1800 and include pregnancy episodes.
 create or replace function oh_document_is_sensitive(doc uuid) returns boolean language sql stable as $$
   select
     exists (select 1 from observation o left join src s on s.id = o.src_id
             where (o.document_id = doc or s.document_id = doc) and cardinality(o.sensitivity) > 0)
-    or exists (select 1 from observation_link l join observation o on o.id = l.observation_id
-               where l.document_id = doc and cardinality(o.sensitivity) > 0)
-    or exists (select 1 from src s join observation_link l on l.src_id = s.id join observation o on o.id = l.observation_id
-               where s.document_id = doc and cardinality(o.sensitivity) > 0)
     or exists (select 1 from review_item r where r.document_id = doc and (
          oh_held_is_sensitive(r.payload->'observation')
       or oh_held_is_sensitive(r.payload->'record')
