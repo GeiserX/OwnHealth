@@ -248,7 +248,7 @@ async fn item_out(
             .profile_id
             .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
         let opens = match perm {
-            Some(perm) => ownhealth_core::documents::file_opens(conn, perm, file).await?,
+            Some(perm) => ownhealth_core::documents::file_opens_anywhere(conn, perm, file).await?,
             None => false,
         };
         if !opens {

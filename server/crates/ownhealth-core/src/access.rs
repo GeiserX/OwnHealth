@@ -19,6 +19,7 @@
 use sqlx::AssertSqlSafe;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
@@ -228,6 +229,9 @@ pub fn is_minor(birth_date: Option<NaiveDate>, on: NaiveDate, age_of_majority: i
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Permission {
+    /// Who asked, with the profiles and scopes of their token: a file can have moved to another profile they reach
+    /// ([`crate::documents::file_opens_anywhere`]).
+    pub(crate) principal: Arc<Principal>,
     pub(crate) principal_kind: PrincipalKind,
     /// The person the permission is for: a review check that resolves a shared relative reads the
     /// household through this person's own grants.
@@ -514,6 +518,7 @@ fn combine(
         scopes.extend(e.added.iter().cloned());
     }
     Some(Permission {
+        principal: Arc::new(principal.clone()),
         principal_kind: principal.kind,
         user_id,
         profile,

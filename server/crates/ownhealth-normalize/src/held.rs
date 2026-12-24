@@ -26,6 +26,11 @@ pub trait ResultReader: Sized + Send + Sync {
     /// The same for its sensitive data.
     fn reads_sensitive(&self, scope: &str) -> bool;
 
+    /// Whether they open a file that moved to another profile. A reader of this profile alone does not.
+    fn opens_moved_file(&self, _conn: &mut PgConnection, _file: Uuid) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
+
     /// The same reader without the emergency access they have. None when they have none.
     fn without_emergency(&self) -> Option<Self> {
         None
@@ -50,6 +55,10 @@ impl ResultReader for Permission {
 
     fn reads_sensitive(&self, scope: &str) -> bool {
         self.may_read_sensitive(scope)
+    }
+
+    async fn opens_moved_file(&self, conn: &mut PgConnection, file: Uuid) -> Result<bool> {
+        ownhealth_core::documents::file_opens_anywhere(conn, self, file).await
     }
 
     fn without_emergency(&self) -> Option<Self> {
