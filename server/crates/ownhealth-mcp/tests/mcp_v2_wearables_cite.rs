@@ -1315,6 +1315,12 @@ async fn the_newest_wearable_day_is_one_that_has_begun_at_the_cutoff() -> R {
             day(-1),
         ),
         (
+            "east, the clocks change on the day after",
+            180,
+            vec![(steps, (-1, 12), None), (steps, (-2, 8), None), (steps, (-3, 2), None)],
+            day(-1),
+        ),
+        (
             "Greenwich, the next day comes later",
             0,
             vec![(steps, (-1, 12), None), (steps, (-2, 8), None)],
@@ -1353,8 +1359,12 @@ async fn the_newest_wearable_day_is_one_that_has_begun_at_the_cutoff() -> R {
             let end = end.map(|(ago, hour)| at(day(ago), hour)).transpose()?;
             sample(&w, sid, metric, at(day(start.0), start.1)?, end, 400.0, Some(doc)).await?;
         }
-        w.exec(&format!("update wearable_sample set tz_offset_min = {offset}"))
-            .await?;
+        // the clocks go forward an hour on the second day after the cutoff
+        w.exec(&format!(
+            "update wearable_sample set tz_offset_min = {offset} + case when t >= '{}T00:00:00Z' then 60 else 0 end",
+            day(-3)
+        ))
+        .await?;
         ownhealth_ingest_structured::wearables::recompute_rollups(&mut *w.conn().await?, pid, None, None).await?;
         sqlx::query(
             "insert into stamp_floor (backend, newest) values (pg_backend_pid(), $1) \
