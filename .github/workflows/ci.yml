@@ -36,7 +36,7 @@ jobs:
           - part: checks
             run: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings
           - part: new
-            run: cargo test -p ownhealth-core -p ownhealth-api -p ownhealth-ops --lib --test linked_sensitive --test speed614 --test export_sensitive --test backup --locked --no-fail-fast -- i614_ the_sql_rule speed614 --nocapture
+            run: cargo test -p ownhealth-core -p ownhealth-api -p ownhealth-ops --lib --test linked_sensitive --test speed614 --test export_sensitive --test backup --test upgrade_links --locked --no-fail-fast -- i614_ the_sql_rule speed614 --nocapture
           - part: crates
             run: cargo test -p ownhealth-core -p ownhealth-normalize -p ownhealth-ingest-pdf --locked --no-fail-fast
           - part: mcp

@@ -105,3 +105,125 @@ async fn speed614() -> R {
     }
     Ok(())
 }
+
+/// What migration 1910 reads and holds on a large installation: 250,000 results, 50,000 of them corrections, and a
+/// link on each of 200,000 first versions.
+#[tokio::test]
+async fn speed614_large() -> R {
+    let a = app().await?;
+    let mut c = a.conn().await?;
+    let carmen = a.family.profile("carmen");
+    let o = lane_i::obs(carmen, "97", serde_json::json!({}));
+    let src = ownhealth_core::provenance::SrcRef::New(lane_i::manual_src());
+    let seed = ownhealth_core::observations::commit_observation(
+        &mut c,
+        &o,
+        &src,
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "select quote_ident(column_name) from information_schema.columns \
+         where table_schema = 'public' and table_name = 'observation' and is_generated = 'NEVER'",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let columns = names.join(", ");
+    let picked = |id: &str, supersedes: &str| -> String {
+        names
+            .iter()
+            .map(|n| match n.as_str() {
+                "id" => id.to_string(),
+                "supersedes" => supersedes.to_string(),
+                n => format!("t.{n}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    sqlx::query("set session_replication_role = replica")
+        .execute(&mut *c)
+        .await?;
+    let id = |n: &str| format!("md5('r' || ({n}))::uuid");
+    let t = Instant::now();
+    for (range, own, earlier) in [
+        ("generate_series(1, 200000)", id("n"), "null::uuid".to_string()),
+        // 40,000 corrected once, and 10,000 of those a second time
+        ("generate_series(1, 40000)", id("n + 1000000"), id("n")),
+        ("generate_series(1, 10000)", id("n + 2000000"), id("n + 1000000")),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into observation ({columns}) select {} from observation t, {range} n where t.id = $1",
+            picked(&own, &earlier)
+        )))
+        .bind(seed.id)
+        .execute(&mut *c)
+        .await?;
+    }
+    sqlx::query(
+        "insert into observation_link (observation_id, src_id) select md5('r' || n)::uuid, $1 from generate_series(1, 200000) n",
+    ).bind(&seed.src_id).execute(&mut *c).await?;
+    sqlx::query("set session_replication_role = origin")
+        .execute(&mut *c)
+        .await?;
+    sqlx::query("analyze").execute(&mut *c).await?;
+    println!("SPEED large: seeded in {:?}", t.elapsed());
+    let sql = include_str!("../../../../migrations/1910_document_sensitive_linked.sql");
+    let backfill = &sql[sql.find("with recursive").expect("the backfill")..];
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("explain (analyze, buffers) {backfill}")))
+        .fetch_all(&mut *tx)
+        .await?;
+    println!("SPEED large plan\n{}", plan.join("\n"));
+    tx.rollback().await?;
+    let mut tx = sqlx::Connection::begin(&mut *c).await?;
+    let t = Instant::now();
+    sqlx::raw_sql(sql).execute(&mut *tx).await?;
+    println!("SPEED large: the whole migration took {:?}", t.elapsed());
+    let locks: Vec<String> = sqlx::query_scalar(
+        "select distinct coalesce(relation::regclass::text, locktype) || ' ' || mode from pg_locks \
+         where pid = pg_backend_pid() and mode not in ('AccessShareLock') order by 1",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    println!("SPEED large locks but AccessShareLock: {locks:?}");
+    // another connection while the migration's transaction is open
+    let mut other = a.conn().await?;
+    sqlx::query("set lock_timeout = '2s'").execute(&mut *other).await?;
+    for (what, write) in [
+        (
+            "read a result",
+            "select count(*) from observation where id = md5('r1')::uuid".to_string(),
+        ),
+        (
+            "replace a linked result",
+            "update observation set status = 'superseded', superseded_at = now() where id = md5('r150000')::uuid"
+                .to_string(),
+        ),
+        (
+            "replace a result that got a link",
+            "update observation set status = 'superseded', superseded_at = now() where id = md5('r2000001')::uuid"
+                .to_string(),
+        ),
+        (
+            "add a link",
+            format!(
+                "insert into observation_link (observation_id, src_id) select '{}', id from src where id = '{}'",
+                seed.id, seed.src_id
+            ),
+        ),
+    ] {
+        let t = Instant::now();
+        let r = sqlx::query(sqlx::AssertSqlSafe(write)).execute(&mut *other).await;
+        println!(
+            "SPEED large, transaction open, {what}: {:?} in {:?}",
+            r.map(|r| r.rows_affected()).map_err(|e| e.to_string()),
+            t.elapsed()
+        );
+    }
+    tx.commit().await?;
+    let n: i64 = sqlx::query_scalar("select count(*) from observation_link")
+        .fetch_one(&mut *c)
+        .await?;
+    println!("SPEED large: links after {n}");
+    Ok(())
+}
