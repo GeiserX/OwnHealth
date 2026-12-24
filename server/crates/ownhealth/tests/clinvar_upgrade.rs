@@ -149,6 +149,8 @@ async fn a_030_database_migrates_diffs_clinvar_and_deletes_a_profile_with_every_
 
 /// The migration that lets a finding that shows be compared without one that is kept back (#600).
 const APART: i32 = 1906;
+/// The migration from which each change names its finding.
+const NAMES_FINDING: i32 = 1897;
 /// The newest migration of the last release.
 const LAST_RELEASE: i32 = 1802;
 
@@ -236,6 +238,15 @@ async fn next_release_after(
             .bind(day)
             .execute(&mut *c)
             .await?;
+    }
+    if old.iter().any(|m| m.version == NAMES_FINDING) {
+        for (fact, carrier) in [(&shown, false), (&other, true)] {
+            sqlx::query("update genome_event set fact_id = $1 where carrier = $2")
+                .bind(fact["id"].as_str())
+                .bind(carrier)
+                .execute(&mut *c)
+                .await?;
+        }
     }
     if sites {
         // the app of migration 1899 and later stored the place of each record

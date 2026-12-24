@@ -3326,6 +3326,8 @@ enum Step {
     Delivered,
     /// Every alert so far is dismissed.
     Dismissed,
+    /// The reader dismisses the alerts that they have now.
+    DismissShown,
     /// A finding is withdrawn or restored.
     Away(&'static str),
     Back(&'static str),
@@ -3344,10 +3346,12 @@ enum Step {
     OldApp {
         places: bool,
     },
+    /// The same for the last release: from before migration 1897, it stored neither the finding of a change nor a place.
+    LastRelease,
 }
 use Step::{
-    Away, Back, Child, Delivered, Dismissed, Grown, HiddenChangeOfA, Majority, OldApp, OldAppAway, Release, Rows,
-    Start, Undelivered, Without,
+    Away, Back, Child, Delivered, DismissShown, Dismissed, Grown, HiddenChangeOfA, LastRelease, Majority, OldApp,
+    OldAppAway, Release, Rows, Start, Undelivered, Without,
 };
 
 /// A variant: chromosome, position and both alleles.
@@ -3436,7 +3440,10 @@ async fn live(names: &[&'static str], steps: &[Step]) -> anyhow::Result<Vec<Read
 
 /// Live through `steps`, and read after each one. Every release is compared a second time, which must change nothing.
 async fn live_in(w: World, names: &[&'static str], steps: &[Step]) -> anyhow::Result<Vec<Read>> {
-    let e = env().await?;
+    live_on(&env().await?, w, names, steps).await
+}
+
+async fn live_on(e: &Env, w: World, names: &[&'static str], steps: &[Step]) -> anyhow::Result<Vec<Read>> {
     let mut c = e.conn().await?;
     let lucia = e.profile("lucia");
     let facts = cast(names, w);
@@ -3559,6 +3566,32 @@ async fn live_in(w: World, names: &[&'static str], steps: &[Step]) -> anyhow::Re
                 }
             }
             OldApp { places } => old_app(&mut c, places).await?,
+            LastRelease => {
+                old_app(&mut c, false).await?;
+                sqlx::query(
+                    "update genome_event set fact_id = null, created_at = \
+                     (select applied_at from schema_migrations where version = 1897) - interval '1 day'",
+                )
+                .execute(&mut *c)
+                .await?;
+            }
+            DismissShown => {
+                let profile = ownhealth_core::access::get_profile(&mut c, lucia).await?;
+                let profile = profile.ok_or_else(|| anyhow::anyhow!("no such person"))?;
+                let open = "select id from review_item where kind = 'genome_reinterpretation' and status = 'open'";
+                let items: Vec<Uuid> = sqlx::query_scalar(open).fetch_all(&mut *c).await?;
+                for id in items {
+                    let Some(item) = ownhealth_core::review::get_item(&mut c, id).await? else {
+                        continue;
+                    };
+                    if clinvar::alert_shown(&mut c, &item, &profile).await?.is_some() {
+                        sqlx::query("update review_item set status = 'dismissed' where id = $1")
+                            .bind(id)
+                            .execute(&mut *c)
+                            .await?;
+                    }
+                }
+            }
             Undelivered => {
                 sqlx::raw_sql(
                     "delete from review_item where kind = 'genome_reinterpretation'; \
@@ -3659,6 +3692,7 @@ async fn read(c: &mut PgConnection, person: Uuid) -> anyhow::Result<Read> {
         if let Some(shown) = clinvar::alert_shown(&mut *c, &item, &profile).await? {
             let mut payload = shown.payload;
             payload["to"] = payload["release_to"].clone();
+            payload["status"] = json!(item.status);
             let event = payload.as_object_mut().and_then(|p| p.shift_remove("event_id"));
             let event: Uuid = serde_json::from_value(event.unwrap_or_default())?;
             // the change it names is never one this reader does not have
@@ -3698,6 +3732,16 @@ fn in_short(read: &Read) -> Vec<(String, String, bool)> {
 fn short(list: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
     let own = |(to, kind, alert): &(&str, &str, bool)| (to.to_string(), kind.to_string(), *alert);
     list.iter().map(own).collect()
+}
+
+/// Each change with the state of its alert, if it has one.
+fn states(read: &Read) -> Vec<(String, String, Option<String>)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let entry = |e: &Value| {
+        let alert = read.alerts.iter().find(|a| a["to"] == e["to"]);
+        (text(&e["to"]), text(&e["kind"]), alert.map(|a| text(&a["status"])))
+    };
+    read.entries.iter().map(entry).collect()
 }
 
 /// What a person who was always of age reads (`adult`, which has one step more at its start), without the alerts that
@@ -4508,6 +4552,401 @@ async fn a_change_told_of_another_variant_is_not_the_one_of_a_finding() -> R {
             short(&[up("2026-10-03")]),
             "{n}: {read:#?}"
         );
+    }
+    Ok(())
+}
+
+/// What is on file, without what differs by chance: the ids and the time.
+async fn on_file(e: &Env) -> anyhow::Result<Vec<Value>> {
+    let mut c = e.conn().await?;
+    let mut out = Vec::new();
+    for table in [
+        "genome_event",
+        "clinvar_carried",
+        "clinvar_withdrawn_baseline",
+        "review_item",
+    ] {
+        let sql = format!(
+            "select (to_jsonb(t) - array['id', 'dataset_id', 'profile_id', 'household_id', 'document_id', 'ref_id', \
+             'created_at']) #- '{{payload,event_id}}' from {table} t"
+        );
+        let mut rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(&mut *c).await?;
+        rows.sort_by_key(Value::to_string);
+        out.push(json!({table: rows}));
+    }
+    Ok(out)
+}
+
+/// A record stands at the hidden variant, then at the one that shows. An older app stored no place, and only the person
+/// without the hidden finding was told of it, as a change that names no finding. Such a change is not one of the finding
+/// that shows: its own change is told by the first comparison, once and on the same day for both (#600).
+#[tokio::test]
+async fn a_record_that_moved_before_an_upgrade_without_places_is_told_on_the_same_day() -> R {
+    let w = World {
+        vcf: true,
+        gene: Some("SYNTH3"),
+        unlisted: true,
+        ..World::default()
+    };
+    let later = [Release(ONE, PLP), Release(ONE, PLP), Release(ONE, VUS)];
+    // an app that names the finding of each change, and the last release, which names one beside an earlier class
+    let named: (&[Step], Step) = (&[Release(TWO, PLP)], OldApp { places: false });
+    let earlier: (&[Step], Step) = (&[Release(TWO, BLB), Release(TWO, PLP)], LastRelease);
+    for (before, old) in [named, earlier] {
+        let steps = [before, &[Release(ONE, PLP), old], &later].concat();
+        let (n, day) = (before.len() + 2, format!("2026-10-{:02}", before.len() + 2));
+        let down = format!("2026-10-{:02}", before.len() + 4);
+        let told = [
+            (day.as_str(), "upgraded_to_plp", true),
+            (down.as_str(), "downgraded_from_plp", true),
+        ];
+        let (with, alone) = (
+            live_in(w, &["A", "B"], &steps).await?,
+            live_in(w, &["A"], &steps).await?,
+        );
+        for (at, told) in [(n, &told[..1]), (n + 1, &told[..1]), (n + 2, &told[..])] {
+            for (who, read) in [("with", &with[at]), ("without", &alone[at])] {
+                assert_eq!(
+                    in_short(&since(read, &day)),
+                    short(told),
+                    "{old:?}, step {at}, {who} the hidden finding"
+                );
+            }
+            assert_eq!(since(&with[at], &day), since(&alone[at], &day), "{old:?}, step {at}");
+        }
+    }
+    Ok(())
+}
+
+/// The limit of the test before this one. The last release told a new record without saying of which variant. What it
+/// left on file is the same whether the record moved or not, so nothing can tell the two apart. The change counts as
+/// told, because else every change that the last release told would be told again.
+#[tokio::test]
+async fn the_last_release_does_not_say_whether_a_new_record_moved() -> R {
+    let w = World {
+        vcf: true,
+        gene: Some("SYNTH3"),
+        unlisted: true,
+        ..World::default()
+    };
+    let (moved, stayed) = (
+        [Release(TWO, PLP), Release(ONE, PLP), LastRelease],
+        [Release(ONE, PLP), Release(ONE, PLP), LastRelease],
+    );
+    let mut files = Vec::new();
+    for steps in [&moved, &stayed] {
+        let e = env().await?;
+        live_on(&e, w, &["A"], steps).await?;
+        files.push(on_file(&e).await?);
+    }
+    assert!(files[0][0]["genome_event"][0].is_object(), "{files:?}");
+    assert_eq!(files[0], files[1]);
+    let up = |day| (day, "upgraded_to_plp", true);
+    for (names, steps, told) in [
+        (&["A"][..], &moved, up("2026-10-01")),
+        (&["A"][..], &stayed, up("2026-10-01")),
+        (&["A", "B"][..], &stayed, up("2026-10-01")),
+        (&["A", "B"][..], &moved, up("2026-10-03")),
+    ] {
+        let steps = [&steps[..], &[Release(ONE, PLP), Release(ONE, PLP)]].concat();
+        let read = live_in(w, names, &steps).await?;
+        for read in &read[3..] {
+            assert_eq!(in_short(read), short(&[told]), "{names:?}, {steps:?}");
+        }
+    }
+    Ok(())
+}
+
+/// An older app told a change without saying of which finding. The finding is withdrawn, and the first release after the
+/// upgrade omits its record. What was told waits for it: the same class is not told again, and a later downgrade has its
+/// alert (#600). As without an upgrade.
+#[tokio::test]
+async fn what_an_older_app_told_waits_when_the_next_release_omits_the_record() -> R {
+    let up = ("2026-10-01", "upgraded_to_plp", true);
+    for old in [LastRelease, OldApp { places: false }, OldApp { places: true }] {
+        for vcf in [false, true] {
+            for omitted in [&[Without][..], &[Without, Without]] {
+                for (class, change) in [(PLP, None), (VUS, Some("downgraded_from_plp"))] {
+                    let w = World {
+                        vcf,
+                        ..World::default()
+                    };
+                    let upgraded = [
+                        &[Release(ONE, PLP), old, Away("A")],
+                        omitted,
+                        &[Back("A"), Release(ONE, class), Release(ONE, class)],
+                    ]
+                    .concat();
+                    let not: Vec<Step> = upgraded
+                        .iter()
+                        .copied()
+                        .filter(|s| !matches!(s, OldApp { .. } | LastRelease))
+                        .collect();
+                    let what = format!("{old:?}, vcf {vcf}, {} omitted, {class}", omitted.len());
+                    let day = format!("2026-10-{:02}", omitted.len() + 2);
+                    let mut told = vec![up];
+                    told.extend(change.map(|kind| (day.as_str(), kind, true)));
+                    for (how, steps) in [("no upgrade", not), ("upgraded", upgraded)] {
+                        let with = live_in(w, &["A", "B"], &steps).await?;
+                        let alone = live_in(w, &["A"], &steps).await?;
+                        for n in steps.len() - 3..steps.len() {
+                            assert_eq!(with[n], alone[n], "{what}, {how}: the hidden finding, step {n}");
+                        }
+                        for read in &with[steps.len() - 2..] {
+                            assert_eq!(in_short(read), short(&told), "{what}, {how}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A line that an older app told of a finding goes when the finding is withdrawn and comes back with it. A hidden finding
+/// of the same gene does not keep it in the list: the line was never one of a finding that is kept back (#600).
+#[tokio::test]
+async fn a_line_of_an_older_app_goes_with_its_finding() -> R {
+    for old in [LastRelease, OldApp { places: false }, OldApp { places: true }] {
+        for vcf in [false, true] {
+            let w = World {
+                vcf,
+                ..World::default()
+            };
+            let steps = [
+                Release(ONE, PLP),
+                old,
+                Away("A"),
+                Without,
+                Without,
+                Back("A"),
+                Release(ONE, PLP),
+            ];
+            let read = paired_in(w, &format!("{old:?}, vcf {vcf}"), &["A", "B"], &steps).await?;
+            let up = short(&[("2026-10-01", "upgraded_to_plp", true)]);
+            assert_eq!(
+                (in_short(&read[1]), in_short(&read[6])),
+                (up.clone(), up),
+                "{old:?}, vcf {vcf}"
+            );
+            // with a calls file and no finding or place on file, the line can be one of another call, so it stays
+            let stays = vcf && matches!(old, LastRelease);
+            for away in &read[2..5] {
+                assert_eq!(away.entries.len(), usize::from(stays), "{old:?}, vcf {vcf}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The ways from a finding that is hidden to one that shows again, with and without an upgrade. `same` is a release that
+/// changes nothing.
+fn until_it_shows(same: Step) -> Vec<Vec<Step>> {
+    let mut ways = vec![vec![Back("D")], vec![same, Back("D")]];
+    for places in [true, false] {
+        let old = OldApp { places };
+        ways.push(vec![old, Back("D")]);
+        ways.push(vec![old, same, Back("D")]);
+        ways.push(vec![Back("D"), old]);
+        ways.push(vec![same, Back("D"), old]);
+    }
+    ways
+}
+
+const PAIR: World = World {
+    vcf: false,
+    swapped: false,
+    backwards: false,
+    gene: Some("HFE"),
+    unlisted: false,
+};
+
+/// Live through `first`, then through a way until the finding shows again, then through `last`. While the finding is
+/// hidden the guardian reads nothing; from then on they read `told`, after every step up to `last`. Gives what they read
+/// after each step of `last`.
+async fn shows_again(
+    first: &[Step],
+    way: &[Step],
+    last: &[Step],
+    told: &[(&str, &str, &str)],
+) -> anyhow::Result<Vec<Read>> {
+    let steps = [first, way, last].concat();
+    let what = format!("{steps:?}");
+    let read = live_in(PAIR, &["A", "C", "D"], &steps).await?;
+    let hidden = steps.iter().position(|s| matches!(s, Away(_))).unwrap_or_default();
+    let shows = steps.iter().position(|s| matches!(s, Back(_))).unwrap_or_default();
+    for (n, read) in read[..shows].iter().enumerate().skip(hidden) {
+        assert!(
+            read.entries.is_empty() && read.alerts.is_empty(),
+            "{what}, step {n}: {read:?}"
+        );
+    }
+    let told = states_of(told);
+    let end = first.len() + way.len();
+    for (n, read) in read[..end].iter().enumerate().skip(shows) {
+        assert_eq!(states(read), told, "{what}, step {n}");
+    }
+    Ok(read[end..].to_vec())
+}
+
+fn states_of(told: &[(&str, &str, &str)]) -> Vec<(String, String, Option<String>)> {
+    let own = |(to, kind, state): &(&str, &str, &str)| (to.to_string(), kind.to_string(), Some(state.to_string()));
+    told.iter().map(own).collect()
+}
+
+const DOWN: &str = "downgraded_from_plp";
+const UP: &str = "upgraded_to_plp";
+
+/// A finding is hidden and shows again. That is no change of its own: the line comes back with its date, and its alert
+/// is open or dismissed as it was (#600).
+#[tokio::test]
+async fn a_line_that_shows_again_keeps_its_date_and_the_state_of_its_alert() -> R {
+    let same = Release(PAIR_ONE, BLB);
+    for dismissed in [false, true] {
+        for upgraded in [false, true] {
+            let mut first = vec![same];
+            first.extend(dismissed.then_some(DismissShown));
+            first.extend(upgraded.then_some(LastRelease));
+            first.push(Away("D"));
+            let told = [("2026-10-01", DOWN, if dismissed { "dismissed" } else { "open" })];
+            for way in until_it_shows(same) {
+                for read in shows_again(&first, &way, &[same, same], &told).await? {
+                    assert_eq!(states(&read), states_of(&told), "{first:?}, {way:?}: the next releases");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// After a finding was hidden and shows again, another change of its record has its own line and alert, once. So has the
+/// same change when the record stands at the variant of another finding (#600).
+#[tokio::test]
+async fn a_different_change_after_a_finding_shows_again_is_told_once() -> R {
+    let same = Release(PAIR_ONE, BLB);
+    for way in until_it_shows(same) {
+        let first = [same, DismissShown, Away("D")];
+        let days = 1 + way.iter().filter(|s| is_release(s)).count();
+        let day = |n: usize| format!("2026-10-{:02}", days + n);
+        let (up, other, down) = (day(1), day(3), day(5));
+        let told = [
+            ("2026-10-01", DOWN, "dismissed"),
+            (up.as_str(), UP, "open"),
+            (other.as_str(), UP, "open"),
+            (down.as_str(), DOWN, "open"),
+        ];
+        let last = [
+            Release(PAIR_ONE, PLP),
+            Release(PAIR_ONE, PLP),
+            Release(ONE, PLP),
+            Release(ONE, PLP),
+            Release(ONE, VUS),
+            Release(ONE, VUS),
+        ];
+        let read = shows_again(&first, &way, &last, &told[..1]).await?;
+        for (n, read) in read.iter().enumerate() {
+            assert_eq!(
+                states(read),
+                states_of(&told[..2 + n / 2]),
+                "{way:?}, later release {n}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A change to P/LP while the finding is hidden was never seen by the guardian. It is there with an open alert once the
+/// finding shows, before and after an upgrade (#600). A downgrade is there without an alert: the minor rule raises none
+/// for a hidden finding, and none later.
+#[tokio::test]
+async fn a_change_that_nobody_saw_has_an_open_alert_when_the_finding_shows_again() -> R {
+    let same = Release(PAIR_ONE, PLP);
+    for dismissed in [false, true] {
+        for upgraded in [
+            None,
+            Some(LastRelease),
+            Some(OldApp { places: true }),
+            Some(OldApp { places: false }),
+        ] {
+            let mut first = vec![Release(PAIR_ONE, BLB)];
+            first.extend(dismissed.then_some(DismissShown));
+            first.push(Away("D"));
+            // the last release had no withdrawal: there the finding is hidden after the upgrade
+            let at = first.len() - usize::from(matches!(upgraded, Some(LastRelease)));
+            if let Some(old) = upgraded {
+                first.insert(at, old);
+            }
+            first.push(same);
+            let told = [
+                ("2026-10-01", DOWN, if dismissed { "dismissed" } else { "open" }),
+                ("2026-10-02", UP, "open"),
+            ];
+            for way in until_it_shows(same) {
+                for read in shows_again(&first, &way, &[same, same], &told).await? {
+                    assert_eq!(states(&read), states_of(&told), "{first:?}, {way:?}: the next releases");
+                }
+            }
+        }
+    }
+    let steps = [
+        Release(PAIR_ONE, BLB),
+        Release(PAIR_ONE, PLP),
+        Away("D"),
+        Release(PAIR_ONE, VUS),
+        Back("D"),
+        Release(PAIR_ONE, VUS),
+    ];
+    let read = live_in(PAIR, &["C", "D"], &steps).await?;
+    let seen = short(&[
+        ("2026-10-01", DOWN, true),
+        ("2026-10-02", UP, true),
+        ("2026-10-03", DOWN, false),
+    ]);
+    assert_eq!((in_short(&read[4]), in_short(&read[5])), (seen.clone(), seen));
+    Ok(())
+}
+
+/// A finding was withdrawn and restored before the upgrade, and the first release after it omits its record. The older app
+/// does not say whether it compared a release in between. What was told counts: the same class is not told again, and a
+/// downgrade has its alert (#600). Without an upgrade the first case is the same, and in the second one the record left
+/// and is new when it comes back, as before.
+#[tokio::test]
+async fn what_an_older_app_told_counts_for_a_finding_restored_before_the_upgrade() -> R {
+    const NEW: &str = "new_assertion_on_carried_variant";
+    let between: [(&str, &[Step]); 2] = [
+        ("compared", &[Away("A"), Release(ONE, PLP), Back("A")]),
+        ("not compared", &[Away("A"), Back("A")]),
+    ];
+    for (what, middle) in between {
+        for old in [None, Some(OldApp { places: true }), Some(OldApp { places: false })] {
+            for vcf in [false, true] {
+                for class in [PLP, VUS] {
+                    let mut steps = [&[Release(ONE, PLP)], middle].concat();
+                    steps.extend(old);
+                    steps.extend([Without, Release(ONE, class), Release(ONE, class)]);
+                    let what = format!("{what}, {old:?}, vcf {vcf}, {class}");
+                    let w = World {
+                        vcf,
+                        ..World::default()
+                    };
+                    let with = live_in(w, &["A", "B"], &steps).await?;
+                    assert_eq!(with, live_in(w, &["A"], &steps).await?, "{what}: the hidden finding");
+                    let day = format!("2026-10-{:02}", steps.iter().filter(|s| is_release(s)).count() - 1);
+                    let left = old.is_none() && middle.len() == 2;
+                    let change = match (left, class) {
+                        (true, PLP) => Some((UP, true)),
+                        (true, _) => Some((NEW, false)),
+                        (false, PLP) => None,
+                        (false, _) => Some((DOWN, true)),
+                    };
+                    let mut told = vec![("2026-10-01", UP, true)];
+                    told.extend(change.map(|(kind, alert)| (day.as_str(), kind, alert)));
+                    for read in &with[steps.len() - 2..] {
+                        assert_eq!(in_short(read), short(&told), "{what}");
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
