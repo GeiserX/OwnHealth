@@ -46,6 +46,7 @@ pub const MINUTE: u64 = 60_000;
 pub const DAY: u64 = 86_400_000;
 pub const RESOURCE_NOT_FOUND: i32 = -32002;
 pub const INVALID_PARAMS: i32 = -32602;
+const INTERNAL_ERROR: i32 = -32603;
 
 #[allow(clippy::unwrap_used)]
 // These resource patterns are source literals.
@@ -363,7 +364,7 @@ pub async fn read(
 ) -> Result<Sealed, ReadError> {
     let internal = |e: Error| -> ReadError {
         tracing::error!(error = %e, "resources/read failed");
-        (-32603, "Internal error".into())
+        (INTERNAL_ERROR, "Internal error".into())
     };
     let token_id = principal.token_id.unwrap_or_default();
     let Admission {
@@ -420,12 +421,17 @@ pub async fn read(
         e.resource_ids = Some(vec![uri.chars().take(200).collect()]);
     }
     // a read that failed inside leaves its row too, as a tool call does
-    e.result_kind = Some(if refusal.is_ok() { "denied" } else { "error" }.into());
+    let refused = refusal.as_ref().is_ok_and(|code| *code != kept_changing().code);
+    e.result_kind = Some(if refused { "denied" } else { "error" }.into());
     write_audit(&mut tx, &e).await.map_err(internal)?;
     tx.commit().await.map_err(|e| internal(Error::Db(e)))?;
     let code = refusal.map_err(internal)?;
     if counted && let Some(t) = throttled {
         return Err(t);
+    }
+    if !refused {
+        let e = kept_changing();
+        return Err((INTERNAL_ERROR, format!("{} Repeat the read.", e.message)));
     }
     // one answer for every refusal, so a uri never tells whether its target exists
     Err((

@@ -26,9 +26,17 @@ const A: &str = "src_one_state_a";
 const B: &str = "src_one_state_b";
 const HIDDEN: &str = "src_one_state_hidden";
 const LATE: &str = "src_one_state_late";
+const NIGHT: &str = "src_one_state_night";
 
-/// An import of step counts, `(days ago, hour, steps)` each. A detached one is hidden from every agent.
-async fn import(c: &mut PgConnection, w: &World, src: &str, detached: bool, steps: &[(i64, u32, f32)]) -> R {
+/// An import of `metric`, `(days ago, hour, value)` each. A detached one is hidden from every agent.
+async fn import(
+    c: &mut PgConnection,
+    w: &World,
+    src: &str,
+    detached: bool,
+    metric: &str,
+    values: &[(i64, u32, f32)],
+) -> R {
     let pid = w.pid("alex");
     let doc: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes) \
@@ -60,13 +68,16 @@ async fn import(c: &mut PgConnection, w: &World, src: &str, detached: bool, step
     .bind(pid)
     .fetch_one(&mut *c)
     .await?;
-    for (ago, hour, v) in steps {
+    for (ago, hour, v) in values {
+        let t = at(*ago, *hour)?;
         sqlx::query(
-            "insert into wearable_sample (profile_id, metric, t, v, tz_offset_min, source_id, document_id) \
-             values ($1, 'steps', $2, $3, 0, $4, $5)",
+            "insert into wearable_sample (profile_id, metric, t, t_end, v, tz_offset_min, source_id, document_id) \
+             values ($1, $2, $3, $4, $5, 0, $6, $7)",
         )
         .bind(pid)
-        .bind(at(*ago, *hour)?)
+        .bind(metric)
+        .bind(t)
+        .bind((metric == "sleep_asleep").then_some(t + Duration::hours(1)))
         .bind(v)
         .bind(sid)
         .bind(doc)
@@ -91,6 +102,10 @@ enum Change {
     FileLeaves,
     /// An import that is hidden from agents brings newer days.
     HiddenDaysArrive,
+    /// A newer copy of a hidden night puts it on the next day.
+    HiddenNightMoves,
+    /// The samples move to a new table of the same name, as the switch to partitions does it.
+    SamplesMoveToANewTable,
 }
 
 async fn change(c: &mut PgConnection, w: &World, what: &Change) -> R {
@@ -103,7 +118,27 @@ async fn change(c: &mut PgConnection, w: &World, what: &Change) -> R {
             detach(&mut *c, A).await?;
             ownhealth_ingest_structured::wearables::recompute_rollups(&mut *c, w.pid("alex"), None, None).await?;
         }
-        Change::HiddenDaysArrive => import(&mut *c, w, LATE, true, &[(1, 12, 9000.0)]).await?,
+        Change::HiddenDaysArrive => import(&mut *c, w, LATE, true, "steps", &[(1, 12, 9000.0)]).await?,
+        Change::HiddenNightMoves => {
+            sqlx::query(
+                "update wearable_sample set t = t + interval '1 day', t_end = t_end + interval '1 day' \
+                 where document_id = (select document_id from src where id = $1)",
+            )
+            .bind(NIGHT)
+            .execute(&mut *c)
+            .await?;
+            ownhealth_ingest_structured::wearables::recompute_rollups(&mut *c, w.pid("alex"), None, None).await?;
+        }
+        Change::SamplesMoveToANewTable => {
+            sqlx::raw_sql(
+                "alter table wearable_sample rename to wearable_sample_before; \
+                 create table wearable_sample (like wearable_sample_before including all); \
+                 insert into wearable_sample select * from wearable_sample_before; \
+                 drop table wearable_sample_before cascade",
+            )
+            .execute(&mut *c)
+            .await?;
+        }
     }
     Ok(())
 }
@@ -135,10 +170,13 @@ async fn assert_one_state(ask: Ask, what: Change) -> R {
     {
         let mut c = w.conn().await?;
         // both files have steps on day 4
-        import(&mut c, &w, A, false, &[(5, 12, 4000.0), (4, 12, 5000.0)]).await?;
-        import(&mut c, &w, B, false, &[(4, 18, 1000.0), (3, 12, 6000.0)]).await?;
+        import(&mut c, &w, A, false, "steps", &[(5, 12, 4000.0), (4, 12, 5000.0)]).await?;
+        import(&mut c, &w, B, false, "steps", &[(4, 18, 1000.0), (3, 12, 6000.0)]).await?;
         // one hidden import is there from the start, so that every call has to look for hidden days
-        import(&mut c, &w, HIDDEN, true, &[(8, 12, 3000.0)]).await?;
+        import(&mut c, &w, HIDDEN, true, "steps", &[(8, 12, 3000.0)]).await?;
+        if matches!(what, Change::HiddenNightMoves) {
+            import(&mut c, &w, NIGHT, true, "sleep_asleep", &[(2, 12, 300.0)]).await?;
+        }
     }
     let c = w.connect_real(&w.tok().await?).await?;
     let before = answer(&c, &ask).await?;
@@ -219,6 +257,22 @@ async fn list_profiles_shows_no_day_that_arrives_hidden() -> R {
 async fn the_health_status_shows_no_day_that_arrives_hidden() -> R {
     let ask = Ask::Tool("get_health_status", json!({"profile": "alex"}));
     assert_one_state(ask, Change::HiddenDaysArrive).await
+}
+
+#[tokio::test]
+async fn the_health_status_shows_no_hidden_night_that_moves_to_the_next_day() -> R {
+    let ask = Ask::Tool("get_health_status", json!({"profile": "alex"}));
+    assert_one_state(ask, Change::HiddenNightMoves).await
+}
+
+/// The hidden day is found through the samples, so a call must not read the new table in an older state.
+#[tokio::test]
+async fn a_hidden_day_stays_hidden_while_the_samples_move_to_a_new_table() -> R {
+    assert_one_state(
+        Ask::Tool("get_wearables", steps("series")),
+        Change::SamplesMoveToANewTable,
+    )
+    .await
 }
 
 #[tokio::test]

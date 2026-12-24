@@ -1,0 +1,16 @@
+--- a/server/crates/ownhealth-mcp/src/tools/mod.rs
++++ b/server/crates/ownhealth-mcp/src/tools/mod.rs
+@@ -1282,7 +1282,12 @@
+     /// The access is read again here: a grant withdrawn or narrowed meanwhile counts for this answer.
+     async fn answer_in_snapshot(&self, pin: &Pin) -> ToolResult<Answered> {
+         let mut tx = begin_snapshot(&self.rt.pool).await?;
+-        let ready = self.prepare(&mut tx, Some(pin)).await?;
++        let mut pin = Pin { as_of: pin.as_of.clone(), family_history: pin.family_history };
++        if self.args.get("cursor").is_none() {
++            let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()").fetch_one(&mut *tx).await?;
++            pin.as_of.at = Some(now.fixed_offset());
++        }
++        let ready = self.prepare(&mut tx, Some(&pin)).await?;
+         let answered = self.answer(&mut tx, ready, Ok(None)).await?;
+         tx.commit().await?;
+         Ok(answered)

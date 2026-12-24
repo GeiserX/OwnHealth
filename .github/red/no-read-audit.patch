@@ -1,0 +1,10 @@
+--- a/server/crates/ownhealth-mcp/src/resources.rs
++++ b/server/crates/ownhealth-mcp/src/resources.rs
+@@ -402,6 +402,7 @@
+         Err(Fail::Core(Error::AccessDenied { code, .. })) => Ok(code),
+         Err(Fail::Core(e)) => Err(e),
+     };
++    let refusal = Ok::<String, Error>(refusal.map_err(internal)?);
+     let mut tx = rt.pool.begin().await.map_err(|e| internal(Error::Db(e)))?;
+     let counted = limits::count_refused(&mut tx, token_id, day).await.map_err(internal)?;
+     let refusal = match refusal {
