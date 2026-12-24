@@ -2297,6 +2297,26 @@ async fn two_equal_files_name_one_file_everywhere() -> R {
     Ok(())
 }
 
+/// Two files give the same marker with the same confidence, and the phenotype of the first sample id contradicts it.
+/// The drug check does not take that file's answer, so the list does not name it either.
+#[tokio::test]
+async fn a_file_that_contradicts_itself_wins_no_tie() -> R {
+    let mut first = text_file(&hla(OWN, true), "allopurinol", "medium", "Text A", "2026-09");
+    first["facts"][0]["value"]["phenotype"] = json!("HLA-B*58:01 negative");
+    let first = of_sample(first, "TIE-A");
+    let second = text_file(&hla(OWN, true), "allopurinol", "medium", "Text B", "2026-09");
+    let second = of_sample(second, "TIE-B");
+    for in_order in [true, false] {
+        let e = Asked::new().await?;
+        let [_, b] = seed_two(&e, [&first, &second], in_order).await?;
+        let (found, _) = e.listed().await?;
+        assert_eq!(found["src"], json!(b), "in order {in_order}: {found}");
+        let (out, _) = e.ask("allopurinol").await?;
+        assert_eq!(answer(&out).1, Some(b.as_str()), "in order {in_order}: {out}");
+    }
+    Ok(())
+}
+
 /// The file with the result has no text, and two others have one of the same version. Both answers take it from the
 /// first sample id. A hidden file that sorts before them lends nothing and is not named.
 #[tokio::test]

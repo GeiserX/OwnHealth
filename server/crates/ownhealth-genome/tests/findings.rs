@@ -1074,10 +1074,10 @@ async fn two_equal_files_are_settled_everywhere_but_in_the_hash_of_a_backup() ->
     Ok(())
 }
 
-/// A file whose result is under the evidence level of the page is not equal to one whose result shows: the tie never
-/// hides a positive marker (#596).
+/// A file whose result is under the evidence level of the page is not equal to one whose result shows: settling
+/// the tie never hides a positive marker that showed (#596).
 #[tokio::test]
-async fn a_tie_between_two_files_never_hides_a_result_that_shows() -> R {
+async fn settling_a_tie_hides_no_result_that_showed() -> R {
     let (e, [_, newer]) = two_equal_markers(["E4", "E1"]).await?;
     let mut c = e.conn().await?;
     let found = find(&mut c, e.profile("sam"), &closed(), gene("HLA-B")).await?;
