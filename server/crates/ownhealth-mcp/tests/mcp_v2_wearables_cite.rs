@@ -9,8 +9,10 @@ use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// The day the tests count back from, read once: a run that passes midnight keeps its dates.
 fn day(ago: i64) -> NaiveDate {
-    today() - Duration::days(ago)
+    static REFERENCE: std::sync::OnceLock<NaiveDate> = std::sync::OnceLock::new();
+    *REFERENCE.get_or_init(today) - Duration::days(ago)
 }
 
 fn at(d: NaiveDate, h: u32) -> anyhow::Result<DateTime<Utc>> {
@@ -147,7 +149,7 @@ async fn get_wearables_cites_the_export_that_brought_each_day() -> R {
     let c = w.connect_real(&w.tok().await?).await?;
     let window = |metric: &str| {
         json!({"profile": "alex", "view": "series", "metric": metric,
-               "from": day(10).to_string(), "to": today().to_string()})
+               "from": day(10).to_string(), "to": day(0).to_string()})
     };
     let steps = c.call("get_wearables", window("steps")).await?.ok();
     assert_eq!(cited(&steps, "items"), expected(), "{steps}");
@@ -164,7 +166,7 @@ async fn get_wearables_cites_the_export_that_brought_each_day() -> R {
     let summary = c
         .call(
             "get_wearables",
-            json!({"profile": "alex", "metric": "steps", "from": day(10).to_string(), "to": today().to_string()}),
+            json!({"profile": "alex", "metric": "steps", "from": day(10).to_string(), "to": day(0).to_string()}),
         )
         .await?
         .ok();
@@ -196,7 +198,7 @@ async fn search_observations_cites_the_export_that_brought_each_day() -> R {
     let c = w.connect_real(&w.tok().await?).await?;
     let search = |q: &str| {
         json!({"profile": "alex", "query": q, "category": "wearable", "detail": "full",
-               "from": day(10).to_string(), "to": today().to_string()})
+               "from": day(10).to_string(), "to": day(0).to_string()})
     };
     let steps = c.call("search_observations", search("steps")).await?.ok();
     assert_eq!(cited(&steps, "results"), expected(), "{steps}");
@@ -277,7 +279,7 @@ async fn a_staged_sample_counts_toward_its_days_citation() -> R {
         .call(
             "get_wearables",
             json!({"profile": "alex", "view": "series", "metric": "steps",
-                   "from": day(10).to_string(), "to": today().to_string()}),
+                   "from": day(10).to_string(), "to": day(0).to_string()}),
         )
         .await?
         .ok();
@@ -420,7 +422,7 @@ async fn assert_step_days(w: &World, want: &[Value], hidden: Option<&str>) -> R 
     let token = w.tok().await?;
     let handle = w.handle(&token, "alex").await?;
     let c = w.connect_real(&token).await?;
-    let (from, to) = (day(10).to_string(), today().to_string());
+    let (from, to) = (day(10).to_string(), day(0).to_string());
     for profile in ["alex", handle.as_str()] {
         for (tool, list, args) in [
             (
@@ -532,44 +534,99 @@ async fn detach(w: &World, src: &str) -> R {
 }
 
 /// The trend of the steps over every day on record, by the profile's slug and by its handle. Each answer
-/// must hold statistics of `days` (days ago, value; oldest first) and of no other day.
-async fn assert_step_trend(w: &World, days: &[(i64, f64)], samples: i64, hidden: Option<&str>) -> R {
+/// must hold the numbers of `days` (days ago, value, samples; oldest first) and of no other day.
+async fn assert_step_trend(w: &World, days: &[(i64, f64, i64)], hidden: Option<&str>) -> R {
     let token = w.tok().await?;
     let handle = w.handle(&token, "alex").await?;
     let c = w.connect_real(&token).await?;
-    let (Some(first), Some(last)) = (days.first(), days.last()) else {
+    let Some(first) = days.first() else {
         anyhow::bail!("a trend of no day");
     };
     let min = days.iter().map(|d| d.1).fold(f64::INFINITY, f64::min);
     let max = days.iter().map(|d| d.1).fold(f64::NEG_INFINITY, f64::max);
     // a window "all" starts on the first day the caller may see
     let coverage = (100.0 * days.len() as f64 / (first.0 + 1) as f64).round();
+    let start = |d: NaiveDate, resolution: &str| match resolution {
+        "week" => d - Duration::days(i64::from(d.weekday().num_days_from_monday())),
+        "month" => d - Duration::days(i64::from(d.day0())),
+        _ => d,
+    };
     for profile in ["alex", handle.as_str()] {
-        for resolution in ["auto", "day", "week"] {
+        for asked in ["auto", "day", "week", "month"] {
+            let resolution = if asked == "auto" { "day" } else { asked };
+            // (start, day totals, samples) of each bucket
+            let mut buckets: Vec<(NaiveDate, Vec<f64>, i64)> = Vec::new();
+            for (ago, value, n) in days {
+                let k = start(day(*ago), resolution);
+                match buckets.last_mut() {
+                    Some(b) if b.0 == k => {
+                        b.1.push(*value);
+                        b.2 += n;
+                    }
+                    _ => buckets.push((k, vec![*value], *n)),
+                }
+            }
+            let want: Vec<Value> = buckets
+                .iter()
+                .map(|(k, v, n)| {
+                    let mean = (v.iter().sum::<f64>() / v.len() as f64 * 100.0).round() / 100.0;
+                    let low = v.iter().copied().fold(f64::INFINITY, f64::min);
+                    let high = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    json!([k.to_string(), mean, low, high, n])
+                })
+                .collect();
             let r = c
                 .call(
                     "get_trend",
-                    json!({"profile": profile, "code": "steps", "window": "all", "resolution": resolution}),
+                    json!({"profile": profile, "code": "steps", "window": "all", "resolution": asked,
+                           "as_of": day(0).to_string()}),
                 )
                 .await?;
             assert!(!r.is_error, "{}", r.raw);
-            let (data, case) = (&r.sc["data"], format!("{profile}, {resolution}: {}", r.sc));
-            let points = data["points"].as_array().cloned().unwrap_or_default();
-            assert_eq!(data["stats"]["min"], min, "{case}");
-            assert_eq!(data["stats"]["max"], max, "{case}");
-            assert_eq!(data["stats"]["n"], points.len(), "{case}");
-            assert_eq!(data["coverage_pct"], coverage, "{case}");
+            let (data, case) = (&r.sc["data"], format!("{profile}, {asked}: {}", r.sc));
+            let shown: Vec<Value> = data["points"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| {
+                    json!([
+                        p["date"],
+                        p["value"].as_f64(),
+                        p["min"].as_f64(),
+                        p["max"].as_f64(),
+                        p["n"]
+                    ])
+                })
+                .collect();
+            assert_eq!(shown, want, "{case}");
+            assert_eq!(data["resolution"], resolution, "{case}");
+            assert_eq!(data["coverage_pct"].as_f64(), Some(coverage), "{case}");
+            let stats = &data["stats"];
+            assert_eq!(stats["n"], buckets.len(), "{case}");
+            assert_eq!(stats["min"].as_f64(), Some(min), "{case}");
+            assert_eq!(stats["max"].as_f64(), Some(max), "{case}");
             assert_eq!(
-                points.iter().filter_map(|p| p["n"].as_i64()).sum::<i64>(),
-                samples,
+                stats["first"],
+                json!(buckets.first().map(|b| b.0.to_string())),
                 "{case}"
             );
-            if resolution != "week" {
-                let shown: Vec<Value> = points.iter().map(|p| json!([p["date"], p["value"].as_f64()])).collect();
-                let want: Vec<Value> = days.iter().map(|d| json!([day(d.0).to_string(), d.1])).collect();
-                assert_eq!(shown, want, "{case}");
-                assert_eq!(data["stats"]["first"], json!(day(first.0).to_string()), "{case}");
-                assert_eq!(data["stats"]["last"], json!(day(last.0).to_string()), "{case}");
+            assert_eq!(
+                stats["last"],
+                json!(buckets.last().map(|b| b.0.to_string())),
+                "{case}"
+            );
+            if resolution == "day" {
+                // 7000 after 6000
+                assert_eq!(stats["last_vs_previous_pct"].as_f64(), Some(17.0), "{case}");
+                if days.len() == 4 {
+                    // five of the six pairs rise and one is level; the median slope is 1000 steps a day
+                    assert_eq!(stats["trend"], "no significant trend", "{case}");
+                    assert_eq!(stats["mk_z"].as_f64(), Some(1.36), "{case}");
+                    assert_eq!(stats["slope_per_year"].as_f64(), Some(365_250.0), "{case}");
+                } else {
+                    assert_eq!(stats["trend"], "not enough points", "{case}");
+                    assert!(stats.get("slope_per_year").is_none(), "{case}");
+                }
             }
             if let Some(hidden) = hidden {
                 assert!(!dumps(&r.raw).contains(hidden), "{case}");
@@ -579,14 +636,14 @@ async fn assert_step_trend(w: &World, days: &[(i64, f64)], samples: i64, hidden:
     Ok(())
 }
 
-const EVERY_STEP_DAY: [(i64, f64); 4] = [(5, 4000.0), (4, 6000.0), (3, 6000.0), (2, 7000.0)];
+const EVERY_STEP_DAY: [(i64, f64, i64); 4] = [(5, 4000.0, 1), (4, 6000.0, 2), (3, 6000.0, 1), (2, 7000.0, 1)];
 
 /// While the caller may see every export, each number of a trend counts every day.
 #[tokio::test]
 async fn a_trend_counts_every_day_while_all_exports_are_visible() -> R {
     let w = world().await?;
     let _ = seed(&w).await?;
-    assert_step_trend(&w, &EVERY_STEP_DAY, 5, None).await
+    assert_step_trend(&w, &EVERY_STEP_DAY, None).await
 }
 
 /// The statistics, the coverage and the week means of a trend read no day that rests on a hidden export
@@ -596,7 +653,164 @@ async fn a_trend_computes_nothing_from_a_day_that_rests_on_a_hidden_export() -> 
     let w = world().await?;
     let _ = seed(&w).await?;
     detach(&w, "src_cite_export_a").await?;
-    assert_step_trend(&w, &EVERY_STEP_DAY[2..], 2, Some("src_cite_export_a")).await
+    assert_step_trend(&w, &EVERY_STEP_DAY[2..], Some("src_cite_export_a")).await
+}
+
+/// The device names of the "one source only" limitation: the one shown and the ones left out.
+fn hrv_devices(env: &Value) -> Vec<String> {
+    let notes = env["limitations"].as_array().into_iter().flatten();
+    notes
+        .filter(|l| l.get("shown").is_some())
+        .flat_map(|l| {
+            std::iter::once(&l["shown"])
+                .chain(l["left_out"].as_array().into_iter().flatten())
+                .map(|n| n["text"].as_str().unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
+/// Heart-rate variability comes from one device. Days that rest on a hidden export count neither toward
+/// the choice of the device nor in the sentence that names the devices (issue 609): the agent gets the
+/// other device's days, not an empty series.
+#[tokio::test]
+async fn a_hidden_export_does_not_choose_the_hrv_device() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut ids: Vec<i16> = Vec::new();
+    // two devices of the same rank, so the one with more days is shown
+    for (provider, device) in [("apple_health", "Ring One"), ("gadgetbridge", "Band Two")] {
+        ids.push(
+            sqlx::query_scalar(
+                "insert into wearable_source (profile_id, provider, device) values ($1, $2, $3) returning id",
+            )
+            .bind(pid)
+            .bind(provider)
+            .bind(device)
+            .fetch_one(&w.db.pool)
+            .await?,
+        );
+    }
+    let a = export(&w, "src_cite_export_a", 60).await?;
+    let b = export(&w, "src_cite_export_b", 1).await?;
+    for ago in 3..=6 {
+        sample(&w, ids[0], "hrv_rmssd", at(day(ago), 12)?, None, 40.0, Some(a)).await?;
+    }
+    sample(&w, ids[0], "hrv_rmssd", at(day(2), 12)?, None, 40.0, Some(b)).await?;
+    for ago in 4..=6 {
+        sample(&w, ids[1], "hrv_rmssd", at(day(ago), 12)?, None, 60.0, None).await?;
+    }
+    let mut conn = w.conn().await?;
+    ownhealth_ingest_structured::wearables::recompute_rollups(&mut conn, pid, None, None).await?;
+    drop(conn);
+
+    let token = w.tok().await?;
+    let handle = w.handle(&token, "alex").await?;
+    let c = w.connect_real(&token).await?;
+    // (the export hidden before the round, the days shown, their value, the devices named)
+    let rounds: [(Option<&str>, Vec<i64>, f64, Vec<&str>); 3] = [
+        (None, vec![2, 3, 4, 5, 6], 40.0, vec!["Ring One", "Band Two"]),
+        // the ring keeps one day, the band has three
+        (
+            Some("src_cite_export_a"),
+            vec![4, 5, 6],
+            60.0,
+            vec!["Band Two", "Ring One"],
+        ),
+        // the ring keeps no day, so nothing was left out
+        (Some("src_cite_export_b"), vec![4, 5, 6], 60.0, vec![]),
+    ];
+    for (hide, days, value, devices) in rounds {
+        if let Some(src) = hide {
+            detach(&w, src).await?;
+        }
+        let want: Vec<Value> = days.iter().map(|d| json!([day(*d).to_string(), value])).collect();
+        let (from, to) = (day(9).to_string(), day(0).to_string());
+        for profile in ["alex", handle.as_str()] {
+            for (tool, list, newest_only, args) in [
+                (
+                    "get_trend",
+                    "points",
+                    false,
+                    json!({"profile": profile, "code": "hrv_rmssd", "window": "all", "resolution": "day"}),
+                ),
+                (
+                    "search_observations",
+                    "results",
+                    false,
+                    json!({"profile": profile, "query": "hrv_rmssd", "category": "wearable", "detail": "full",
+                           "from": from, "to": to}),
+                ),
+                (
+                    "search_observations",
+                    "results",
+                    true,
+                    json!({"profile": profile, "query": "hrv_rmssd", "category": "wearable",
+                           "from": from, "to": to}),
+                ),
+                (
+                    "get_wearables",
+                    "items",
+                    false,
+                    json!({"profile": profile, "view": "series", "metric": "hrv_rmssd", "from": from, "to": to}),
+                ),
+                (
+                    "get_wearables",
+                    "items",
+                    true,
+                    json!({"profile": profile, "metric": "hrv_rmssd", "from": from, "to": to}),
+                ),
+            ] {
+                let r = c.call(tool, args.clone()).await?;
+                assert!(!r.is_error, "{}", r.raw);
+                let case = format!("{tool} {args}, hidden {hide:?}: {}", r.sc);
+                let mut shown: Vec<Value> = r.sc["data"][list]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| json!([p["date"], p["value"].as_f64()]))
+                    .collect();
+                // the trend lists its days oldest first
+                shown.sort_by_key(|p| std::cmp::Reverse(p[0].to_string()));
+                assert_eq!(shown, want[..if newest_only { 1 } else { want.len() }], "{case}");
+                assert_eq!(hrv_devices(&r.sc), devices, "{case}");
+                if let Some(src) = hide {
+                    assert!(!dumps(&r.raw).contains(src), "{case}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The summary of `get_wearables` gives the newest day the caller may see, and its coverage counts only
+/// such days (issue 609).
+#[tokio::test]
+async fn a_wearables_summary_reads_no_day_that_rests_on_a_hidden_export() -> R {
+    let w = world().await?;
+    let _ = seed(&w).await?;
+    let c = w.connect_real(&w.tok().await?).await?;
+    let (from, to) = (day(9).to_string(), day(0).to_string());
+    let read = |view: &str| json!({"profile": "alex", "view": view, "metric": "steps", "from": from, "to": to});
+    for (newest, shown_days) in [(2, 4), (5, 1)] {
+        let series = c.call("get_wearables", read("series")).await?.ok();
+        let covered: Vec<f64> = series["data"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["coverage"].as_f64())
+            .collect();
+        assert_eq!(covered.len(), shown_days, "{series}");
+        let summary = c.call("get_wearables", read("summary")).await?.ok();
+        let item = &summary["data"]["items"][0];
+        assert_eq!(item["date"], json!(day(newest).to_string()), "{summary}");
+        // percent of the ten days asked for; the series rounds each day to three decimals
+        let want = covered.iter().sum::<f64>() * 10.0;
+        let got = item["coverage_pct"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - want).abs() < 0.11, "{got} is not {want}: {summary}");
+        // the second round: export B, which the three newest days cite, is hidden
+        detach(&w, "src_cite_export_b").await?;
+    }
+    Ok(())
 }
 
 /// The brief search gives the newest day the caller may see, not an empty answer, and flagged_only counts

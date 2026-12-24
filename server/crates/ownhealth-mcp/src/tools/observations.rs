@@ -24,10 +24,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::wearables::add_day_sources;
+use super::wearables::{Cite, add_day_sources};
 use super::{Answer, Call, ToolResult, ToolSpec, end_of_day, parse_iso_date, start_of_day};
 use crate::envelope::{ToolError, z_time};
-use crate::gate::{self, Withheld};
+use crate::gate::Withheld;
 
 const FLAGGED: [&str; 5] = ["L", "H", "LL", "HH", "A"];
 pub const MAX_POINTS: usize = 120;
@@ -821,16 +821,6 @@ fn analyte_of(group: &str) -> &str {
     group.split('@').next().unwrap_or(group)
 }
 
-async fn wearable_src(call: &mut Call<'_>) -> ToolResult<Option<String>> {
-    let pid = call.profile_id()?;
-    Ok(sqlx::query_scalar(
-        "select id from src where profile_id = $1 and kind = 'apple_health' order by created_at desc limit 1",
-    )
-    .bind(pid)
-    .fetch_optional(&mut *call.conn)
-    .await?)
-}
-
 /// The wearable metric key a name or code asks for: the slug itself, or `glucose_cgm` for the CGM
 /// glucose names and its LOINC (99504-3).
 fn wearable_key(name: &str) -> String {
@@ -874,6 +864,8 @@ struct Day {
 struct Rollups {
     /// Only days whose every source the caller may see.
     days: Vec<Day>,
+    /// Matching days in the window before summary mode slices to the latest day.
+    total_days: usize,
     /// What was left out: the provider policy's days, and the days that rest on a withheld source.
     withheld: Withheld,
 }
@@ -912,9 +904,8 @@ async fn has_wearable_day_in_window(
 /// serves (`ownhealth_core::providers`): the days a withheld provider holds are counted in
 /// `withheld.vendor_terms` and said in `limitations`, never shown or named.
 ///
-/// A day that rests on a source the caller may not see is left out here, before any reader computes
-/// with it: a mean, a range or a count over hidden days would give their values away (issue 609).
-/// `latest_only` returns the newest day the caller may see.
+/// A day that rests on a source the caller may not see is left out before a source is chosen
+/// (`Cite::series`), so no reader computes with it. `latest_only` returns the newest of the other days.
 async fn rollups(
     call: &mut Call<'_>,
     metric: &str,
@@ -925,16 +916,11 @@ async fn rollups(
 ) -> ToolResult<Rollups> {
     let pid = call.profile_id()?;
     let (since_t, until_t) = rollup_bounds(since, until);
-    let series = ownhealth_ingest_structured::wearables::points_and_left_out(
-        &mut *call.conn,
-        pid,
-        metric,
-        since_t,
-        until_t,
-        "day",
-        ownhealth_ingest_structured::wearables::Reader::Shared,
-    )
-    .await?;
+    let cite = Cite::read(call, pid).await?;
+    let mut withheld = Withheld::default();
+    let series = cite
+        .series(call, pid, metric, (since_t, until_t), &mut withheld)
+        .await?;
     if series.withheld > 0 {
         limitations.push(json!(ownhealth_ingest_structured::wearables::VENDOR_TERMS_SENTENCE));
     }
@@ -947,54 +933,16 @@ async fn rollups(
             "left_out": names.iter().map(|n| wrap(Some(n), "fhir_note")).collect::<Vec<_>>(),
         }));
     }
-    let mut withheld = Withheld {
-        vendor_terms: i64::try_from(series.withheld).unwrap_or(i64::MAX),
-        ..Withheld::default()
-    };
-    let apple: HashSet<i16> = sqlx::query_scalar::<_, i16>(
-        "select id from wearable_source where profile_id = $1 and provider = 'apple_health'",
-    )
-    .bind(pid)
-    .fetch_all(&mut *call.conn)
-    .await?
-    .into_iter()
-    .collect();
-    let days = if latest_only {
-        // Resolve citations only for the day the brief observation search returns, and for the older
-        // ones only when that day is hidden.
-        let (older, last) = series.points.split_at(series.points.len().saturating_sub(1));
-        let mut days = visible_days(call, metric, last, &apple, true, &mut withheld).await?;
-        if days.is_empty() {
-            days = visible_days(call, metric, older, &apple, true, &mut withheld).await?;
-        }
-        days
+    let total_days = series.points.len();
+    let points = if latest_only {
+        // Resolve citations only for the day the brief observation search returns.
+        &series.points[total_days.saturating_sub(1)..]
     } else {
-        visible_days(call, metric, &series.points, &apple, false, &mut withheld).await?
-    };
-    Ok(Rollups { days, withheld })
-}
-
-/// The days of `points` (oldest first) whose sources the caller may all see, newest first: every one,
-/// or with `newest_only` the first. The check is the one `get_wearables` makes on its items. A day it
-/// passes over is recorded in `withheld`.
-async fn visible_days(
-    call: &mut Call<'_>,
-    metric: &str,
-    points: &[ownhealth_ingest_structured::wearables::Point],
-    apple: &HashSet<i16>,
-    newest_only: bool,
-    withheld: &mut Withheld,
-) -> ToolResult<Vec<Day>> {
-    let pid = call.profile_id()?;
-    let apple_src = if points.iter().any(|p| apple.contains(&p.source_id)) {
-        wearable_src(call).await?
-    } else {
-        None
+        &series.points
     };
     // Each Apple Health day cites the imports that brought it, falling back to the newest import.
-    let mut produced =
-        ownhealth_ingest_structured::wearables::day_sources(&mut *call.conn, pid, metric, points, apple).await?;
-    let days: Vec<Day> = points
+    let produced = cite.days(call, pid, metric, points).await?;
+    let days = points
         .iter()
         .rev()
         .map(|p| Day {
@@ -1003,32 +951,14 @@ async fn visible_days(
             v_min: p.min,
             v_max: p.max,
             v_day: p.value,
-            srcs: if apple.contains(&p.source_id) {
-                produced
-                    .remove(&(p.source_id, p.t))
-                    .unwrap_or_else(|| apple_src.iter().cloned().collect())
-            } else {
-                Vec::new()
-            },
+            srcs: cite.sources(&produced, p).to_vec(),
         })
         .collect();
-    let cited: BTreeSet<&String> = days.iter().flat_map(|d| &d.srcs).collect();
-    let cited: Vec<String> = cited.into_iter().cloned().collect();
-    let perm = call.perm()?.clone();
-    let policy = call.gate()?;
-    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &cited, None, call.as_of.at_utc()).await?;
-    let mut visible = Vec::new();
-    for d in days {
-        if let Some(why) = d.srcs.iter().find_map(|s| hidden.get(s)) {
-            withheld.record(why);
-            continue;
-        }
-        visible.push(d);
-        if newest_only {
-            break;
-        }
-    }
-    Ok(visible)
+    Ok(Rollups {
+        days,
+        total_days,
+        withheld,
+    })
 }
 
 /// The last day of a window: `to`, never past the day of an as_of the caller asked for. A window
@@ -1216,18 +1146,19 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                     *a = set.into_iter().map(Value::String).collect();
                 }
             } else {
-                // flagged_only says how many days it leaves out, so it reads them all
-                let latest_only = !full && !flagged_only;
-                let Rollups { days, withheld: held } =
-                    rollups(call, &metric, window.from, until, latest_only, &mut limitations).await?;
+                let Rollups {
+                    days,
+                    total_days,
+                    withheld: held,
+                } = rollups(call, &metric, window.from, until, !full, &mut limitations).await?;
                 if !days.is_empty() {
                     wearable_snapshot_limit(call, &mut limitations);
                 }
                 add_withheld(&mut withheld, &held);
                 if flagged_only {
                     // a wearable day carries no flag: flagged_only leaves it out, and says so
-                    unflagged += days.len();
-                    if !days.is_empty() {
+                    unflagged += total_days;
+                    if total_days > 0 {
                         limitations.push(json!("Wearable days carry no flag, so flagged_only leaves them out."));
                     }
                 }
@@ -1671,7 +1602,9 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             )
             .into());
         }
-        let Rollups { days, withheld: held } = rollups(call, &metric, since, until, false, &mut limitations).await?;
+        let Rollups {
+            days, withheld: held, ..
+        } = rollups(call, &metric, since, until, false, &mut limitations).await?;
         if !days.is_empty() {
             wearable_snapshot_limit(call, &mut limitations);
         }
