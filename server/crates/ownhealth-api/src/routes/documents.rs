@@ -561,11 +561,15 @@ async fn get_document(
     .bind(document_id)
     .fetch_all(&mut *tx)
     .await?;
-    let expected: Vec<(Option<String>, Option<String>, Option<String>)> =
-        sqlx::query_as("select printed_name, alias_group, reason from expected_test where report_document_id = $1")
-            .bind(document_id)
-            .fetch_all(&mut *tx)
-            .await?;
+    // the names of the pending tests are text of the file: none for a caller who may not open it, as for a report
+    // that has none (#620)
+    let expected: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "select printed_name, alias_group, reason from expected_test where report_document_id = $1 and $2",
+    )
+    .bind(document_id)
+    .bind(opens)
+    .fetch_all(&mut *tx)
+    .await?;
     audit(
         &mut tx,
         &principal,
