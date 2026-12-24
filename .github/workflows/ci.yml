@@ -23,10 +23,10 @@ jobs:
       matrix:
         include:
           - name: green-616-mcp
-            car: 74bea9eebc6575fc9087720503a71a3369e25424
+            car: 7b6e5966d0a0022bdcd6adf17d98eccfa5f7e114
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp
           - name: green-616-rules
-            car: 74bea9eebc6575fc9087720503a71a3369e25424
+            car: 7b6e5966d0a0022bdcd6adf17d98eccfa5f7e114
             run: cargo test --locked --no-fail-fast -p ownhealth-rules
           - name: red-616
             car: 061715c096404f0a5ed972546a535e5b4098642d
@@ -36,16 +36,20 @@ jobs:
             red: "622"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
           - name: red-612b
-            car: 1df97f6045cb57246b808800964a13b9c8fb65a2
+            car: ee46fb09c90ebb4ca00b75771fbaf3ce62c7e90a
             red: "612b"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
           - name: red-612c
-            car: 1df97f6045cb57246b808800964a13b9c8fb65a2
+            car: ee46fb09c90ebb4ca00b75771fbaf3ce62c7e90a
             red: "612c"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
           - name: red-612d
-            car: 1df97f6045cb57246b808800964a13b9c8fb65a2
+            car: ee46fb09c90ebb4ca00b75771fbaf3ce62c7e90a
             red: "612d"
+            run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
+          - name: red-612f
+            car: ee46fb09c90ebb4ca00b75771fbaf3ce62c7e90a
+            red: "612f"
             run: cargo test --locked --no-fail-fast -p ownhealth-mcp --test mcp_v2_wearables_cite
           - name: time-before
             car: 718695fed30d7665d14d1a2a9e716991bfdf08b0

@@ -1,9 +1,9 @@
 diff --git a/server/crates/ownhealth-mcp/src/tools/wearables.rs b/server/crates/ownhealth-mcp/src/tools/wearables.rs
-index b39ba85c..06f8ffde 100644
+index d67a6c46..7f0a13bd 100644
 --- a/server/crates/ownhealth-mcp/src/tools/wearables.rs
 +++ b/server/crates/ownhealth-mcp/src/tools/wearables.rs
 @@ -296,7 +296,7 @@ pub(crate) async fn newest_day(
-     // counts when it had begun at `until` by the clock its samples were taken with
+     // counts when it had begun at `until` by the person's clock, which is the one of the sample nearest to `until`
      let newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
          "select max(r.t) from wearable_rollup r join wearable_source s on s.id = r.source_id \
 -         where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \

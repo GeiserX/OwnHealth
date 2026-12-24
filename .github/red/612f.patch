@@ -1,0 +1,13 @@
+diff --git a/server/crates/ownhealth-mcp/src/tools/wearables.rs b/server/crates/ownhealth-mcp/src/tools/wearables.rs
+index d67a6c46..8cddde1d 100644
+--- a/server/crates/ownhealth-mcp/src/tools/wearables.rs
++++ b/server/crates/ownhealth-mcp/src/tools/wearables.rs
+@@ -301,7 +301,7 @@ pub(crate) async fn newest_day(
+            + make_interval(mins => coalesce((select w.tz_offset_min from wearable_sample w \
+            where w.profile_id = r.profile_id and w.metric = r.metric and w.source_id = r.source_id \
+            and w.t > $3 - interval '2 days' and w.t < r.t + interval '36 hours' \
+-           order by abs(extract(epoch from w.t - $3)) limit 1), 0))))",
++           order by w.t desc limit 1), 0))))",
+     )
+     .bind(pid)
+     .bind(ownhealth_core::providers::served_providers())
