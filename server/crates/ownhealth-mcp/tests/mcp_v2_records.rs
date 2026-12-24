@@ -4093,52 +4093,42 @@ async fn a_visit_shows_the_note_as_an_agent_correction_left_it() -> R {
     Ok(())
 }
 
-/// A list of a value for a day before its correction shows the note it had that day, once, whether the
-/// correction moved the note, rewrote it or cleared it (#526).
+/// A list that began before a correction goes on as it was: its next page shows the note the value had
+/// then, once, whether the correction moved the note, rewrote it or cleared it (#526).
 #[tokio::test]
-async fn a_past_list_of_a_corrected_value_shows_the_note_it_had() -> R {
+async fn a_list_begun_before_a_correction_shows_the_note_the_value_had() -> R {
     let w = world().await?;
     let mcp = w.connect(&w.tok().await?).await?;
-    let day = (chrono::Utc::now() - chrono::Duration::days(2))
-        .date_naive()
-        .to_string();
     for (mode, fields) in [
         ("move", json!({"value": "8"})),
         ("rewrite", json!({"note": "Synthetic newer note"})),
         ("clear", json!({"note": null})),
     ] {
-        let row = observation(
-            &w,
-            json!({"alias_group": format!("synthetic_past_{mode}"), "value_num": 7}),
-            SrcIn::manual(Some(w.user("alex"))),
-        )
-        .await?;
-        w.exec(
-            "alter table observation disable trigger user;
-             update observation set recorded_at = now() - interval '5 days' where alias_group like 'synthetic\\_past\\_%';
-             alter table observation enable trigger user;",
-        )
-        .await?;
+        let group = format!("synthetic_page_{mode}");
+        let source = || SrcIn::manual(Some(w.user("alex")));
+        let row = observation(&w, json!({"alias_group": group, "value_num": 7}), source()).await?;
+        let newer = json!({"alias_group": format!("{group}_newer"), "value_num": 7});
+        let newer = observation(&w, newer, source()).await?;
         sqlx::query(
-            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, recorded_at, src_id) \
-             values ($1, 'journal', 'person', $2, 'en', $3, 'Synthetic older note', now() - interval '4 days', $3)",
+            "insert into note (profile_id, kind, author_kind, author_id, lang, attach_to, body, src_id) \
+             values ($1, 'journal', 'person', $2, 'en', $3, 'Synthetic older note', $3)",
         )
         .bind(w.pid("alex"))
         .bind(w.user("alex"))
         .bind(&row.src_id)
         .execute(&w.db.pool)
         .await?;
+        let mut list = json!({"profile": "alex", "kind": "observation", "query": group, "limit": 1});
+        let page = mcp.call("list_records", list.clone()).await?.ok();
+        assert_eq!(page["data"]["records"][0]["id"], json!(newer.id), "{mode}: {page}");
         let queued = propose_correction(&mcp, row.id, fields).await?.ok();
         accept_correction(&w, queued).await?;
-        let past = mcp
-            .call(
-                "list_records",
-                json!({"profile": "alex", "kind": "observation", "id": row.id, "as_of": day}),
-            )
-            .await?;
-        let past = listed_fields(&past);
-        assert_eq!(past["note"]["text"], "Synthetic older note", "{mode}: {past}");
-        assert_eq!(past["note_ids"].as_array().map(Vec::len), Some(1), "{mode}: {past}");
+        list["cursor"] = page["next_cursor"].clone();
+        let page = mcp.call("list_records", list).await?;
+        assert_eq!(page.ok()["data"]["records"][0]["id"], json!(row.id), "{mode}");
+        let then = listed_fields(&page);
+        assert_eq!(then["note"]["text"], "Synthetic older note", "{mode}: {then}");
+        assert_eq!(then["note_ids"].as_array().map(Vec::len), Some(1), "{mode}: {then}");
     }
     Ok(())
 }
