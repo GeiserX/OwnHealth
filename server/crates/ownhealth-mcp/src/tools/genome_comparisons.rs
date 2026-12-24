@@ -298,6 +298,7 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
         return Ok(answer);
     }
 
+    let gate = call.gate()?;
     let visible_dataset_ids: Vec<Uuid> = datasets
         .iter()
         .filter_map(|row| {
@@ -326,8 +327,9 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
                  limit 1 \
              ) f on true \
              where e.profile_id = $1 and ($2::timestamptz is null or e.created_at <= $2) and e.dataset_id = any($3) \
-             and not {}",
-            ownhealth_genome::withdrawal::withdrawn_event_sql("e", "$2", on_file)
+             and not {} and not {}",
+            ownhealth_genome::withdrawal::withdrawn_event_sql("e", "$2", on_file),
+            ownhealth_genome::clinvar::other_reader_sql("e", gate.minor)
         )))
         .bind(profile_id)
         .bind(cutoff)
@@ -336,7 +338,6 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
         .await?
     };
 
-    let gate = call.gate()?;
     let from_release_str = from_release.map(|date| date.to_string());
     let mut event_rows = Vec::with_capacity(rows.len());
     let mut event_backing = HashMap::new();
