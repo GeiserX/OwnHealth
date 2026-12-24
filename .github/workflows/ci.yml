@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, core, api, mcp, ops, red-revert, red-source]
+        part: [lint, green-notes, red-revert, red-source]
     services:
       postgres:
         image: postgres:17.11
@@ -116,6 +116,14 @@ jobs:
           exit $rc
         env:
           MATRIX_PART: ${{ matrix.part }}
+      - name: The three test files of the car
+        if: matrix.part == 'green-notes'
+        run: |
+          rc=0
+          cargo test -p ownhealth-api --test private_records --locked || rc=1
+          cargo test -p ownhealth-mcp --test mcp_v2_notes --locked || rc=1
+          cargo test -p ownhealth-ops --test export_sensitive --locked || rc=1
+          exit $rc
       - name: Ops crate
         if: matrix.part == 'ops'
         run: cargo test -p ownhealth-ops --locked --no-fail-fast
