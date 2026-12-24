@@ -17,6 +17,7 @@ use ownhealth_core::notes::LEGACY_NOTE_KINDS;
 use ownhealth_core::observations::{CATEGORIES, category_scope};
 use ownhealth_core::review::MCP_CHANGE_KIND;
 use ownhealth_core::{Result, documents, family, health_log};
+use ownhealth_genome::clinvar::other_reader_sql;
 use ownhealth_ingest_structured::fhir::mapping;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -215,7 +216,9 @@ impl Withheld {
         }
         if let Some(flagged) = reach.hidden_genome() {
             let events: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "select id from genome_event where profile_id = $1 and {flagged}"
+                "select id from genome_event where profile_id = $1 and ({flagged} or ({} and {}))",
+                reach.minor,
+                other_reader_sql("genome_event", true)
             )))
             .bind(profile)
             .fetch_all(&mut *conn)
