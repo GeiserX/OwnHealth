@@ -4951,6 +4951,228 @@ async fn what_an_older_app_told_counts_for_a_finding_restored_before_the_upgrade
     Ok(())
 }
 
+/// The first finding after an upgrade that ClinVar gets a record for: the older app had no such number, so it is new, as
+/// without the upgrade. The finding shows all the time, or it was hidden while one release was compared (#600).
+fn a_while(own: Step) -> [Vec<Step>; 3] {
+    [
+        vec![],
+        vec![Away("D"), Without, Back("D")],
+        vec![Away("D"), own, Back("D")],
+    ]
+}
+
+const OLDER: [Option<Step>; 4] = [
+    None,
+    Some(LastRelease),
+    Some(OldApp { places: false }),
+    Some(OldApp { places: true }),
+];
+
+/// `before`, an upgrade, one of the ways and then the record at D twice: the guardian reads `told` of the first of the
+/// two, with and without another hidden finding.
+async fn after_an_upgrade(before: Step, own: Step, told: Option<(&str, bool)>) -> R {
+    for old in OLDER {
+        for way in a_while(own) {
+            let mut steps = vec![before];
+            steps.extend(old);
+            steps.extend(way);
+            steps.extend([own, own]);
+            let day = format!("2026-10-{:02}", steps.iter().filter(|s| is_release(s)).count() - 1);
+            let told: Vec<(&str, &str, bool)> =
+                told.iter().map(|(kind, alert)| (day.as_str(), *kind, *alert)).collect();
+            for names in [&["C", "D"][..], &["B", "C", "D"]] {
+                let read = live_in(PAIR, names, &steps).await?;
+                for read in &read[steps.len() - 2..] {
+                    assert_eq!(in_short(read), short(&told), "{names:?}, {steps:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_record_after_an_upgrade_is_told_with_its_alert() -> R {
+    after_an_upgrade(Without, Release(PAIR_TWO, PLP), Some((UP, true))).await
+}
+
+/// ClinVar did not have the variant before, so it takes nothing back from the genome file: no downgrade and no alert.
+#[tokio::test]
+async fn a_new_record_of_another_class_after_an_upgrade_is_no_downgrade() -> R {
+    let new = Some(("new_assertion_on_carried_variant", false));
+    after_an_upgrade(Without, Release(PAIR_TWO, VUS), new).await
+}
+
+/// The opposite case: the finding had its record all along, with the class of the genome file. That is no change.
+#[tokio::test]
+async fn a_record_that_an_older_app_had_is_not_new_after_an_upgrade() -> R {
+    let own = Release(PAIR_TWO, PLP);
+    after_an_upgrade(own, own, None).await
+}
+
+/// The record stands at one finding while the other is hidden, and moves to it later. Each finding has its own line and
+/// alert (#600).
+#[tokio::test]
+async fn a_record_that_moves_to_a_finding_that_was_hidden_is_told_of_it() -> R {
+    let same = Release(PAIR_ONE, BLB);
+    for old in OLDER {
+        let mut steps = vec![same];
+        steps.extend(old);
+        steps.extend([Away("D"), same, Back("D"), Release(PAIR_ONE, PLP)]);
+        steps.extend([Release(PAIR_TWO, PLP); 2]);
+        let told = [
+            ("2026-10-01", DOWN, true),
+            ("2026-10-03", UP, true),
+            ("2026-10-04", UP, true),
+        ];
+        for names in [&["C", "D"][..], &["B", "C", "D"]] {
+            let read = live_in(PAIR, names, &steps).await?;
+            for read in &read[steps.len() - 2..] {
+                assert_eq!(in_short(read), short(&told), "{names:?}, {steps:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The genome file of A does not say P/LP. A P/LP record is told of it once, whether it is new or the older app told it.
+#[tokio::test]
+async fn a_record_of_a_finding_without_that_class_in_its_file_is_told_once() -> R {
+    let own = Release(ONE, PLP);
+    for old in OLDER {
+        for (before, day) in [(Without, "2026-10-03"), (own, "2026-10-01")] {
+            let mut steps = vec![before];
+            steps.extend(old);
+            steps.extend([Away("A"), Without, Back("A"), own, own]);
+            for names in [&["A"][..], &["A", "B"]] {
+                let read = live(names, &steps).await?;
+                let told = [(day, UP, true)];
+                for read in &read[steps.len() - 2..] {
+                    assert_eq!(in_short(read), short(&told), "{names:?}, {steps:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An open limit, not a wish. Without a calls file, a record number moves from the variant of a hidden finding to one
+/// that shows, and the last release compared the first of the two. It stored no place, so its file is the same as if
+/// the record had always been at the second one. An older app that stored places has no such limit.
+#[tokio::test]
+async fn the_last_release_does_not_say_that_a_record_came_from_a_hidden_finding() -> R {
+    let up = short(&[("2026-10-02", UP, true)]);
+    for (old, with) in [(LastRelease, short(&[])), (OldApp { places: true }, up.clone())] {
+        let steps = [Release(TWO, PLP), old, Release(PAIR_TWO, PLP), Release(PAIR_TWO, PLP)];
+        for (names, told) in [(&["C", "D"][..], &up), (&["B", "C", "D"], &with)] {
+            let read = live_in(PAIR, names, &steps).await?;
+            assert_eq!(&in_short(&read[3]), told, "{names:?}, {old:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The last release named one finding in a line. When that finding is withheld from the upgrade on, a line that was told
+/// stays for another finding of the same variant that shows, and its alert stays open (#600).
+#[tokio::test]
+async fn a_line_that_was_told_stays_for_the_finding_that_shows() -> R {
+    let at = |category: &str, gene: &str, pos: i64, stars: i64| {
+        let vrs = synthetic::vrs_id("chr3", pos, "C", "T");
+        let key = if category == "pgx" { gene } else { vrs.as_str() };
+        json!({
+            "id": ownhealth_genome::fact_id(category, gene, key), "category": category, "gene": gene,
+            "variants": [{"chrom": "chr3", "pos": pos, "ref": "C", "alt": "T", "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "value": {"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"},
+            "condition": {"name": "A made-up condition", "inheritance": "AD"},
+            "summary": "A made-up finding.", "evidence": {"level": "E1", "native": "synthetic", "clinvar_stars": stars},
+            "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}})
+    };
+    let own = at("monogenic_pathogenic", "DPYD", 1_000_000, 2);
+    let first = json!({"class": "plp", "stars": 2});
+    let later = json!({"class": "plp", "stars": 2, "significance": "Pathogenic"});
+    let cases = [
+        (
+            "the same class in its file",
+            &first,
+            Some(at("monogenic_pathogenic", "SYNTH1", 1_000_000, 3)),
+            Some(3),
+        ),
+        (
+            "another class in its file",
+            &first,
+            Some(at("pgx", "SYNTH1", 1_000_000, 2)),
+            None,
+        ),
+        (
+            "a later comparison",
+            &later,
+            Some(at("pgx", "SYNTH1", 1_000_000, 2)),
+            Some(2),
+        ),
+        (
+            "another variant",
+            &later,
+            Some(at("monogenic_pathogenic", "SYNTH1", 1_000_010, 2)),
+            None,
+        ),
+        ("no other finding", &later, None, None),
+    ];
+    for (what, old, other, stays) in cases {
+        let e = env().await?;
+        let mut k = e.conn().await?;
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!(
+            [Some(own.clone()), other.clone()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        e.seed(&mut k, "lucia", &doc, &[]).await?;
+        let dataset: Uuid = sqlx::query_scalar("select id from genome_dataset where profile_id = $1")
+            .bind(e.profile("lucia"))
+            .fetch_one(&mut *k)
+            .await?;
+        // the last release did not know that the name of the gene hides the finding
+        for sql in [
+            "alter table genome_finding disable trigger genome_finding_lifecycle",
+            "update genome_finding set carrier = false",
+            "alter table genome_finding enable trigger genome_finding_lifecycle",
+        ] {
+            sqlx::query(sql).execute(&mut *k).await?;
+        }
+        let mut old = old.clone();
+        old["fact_id"] = own["id"].clone();
+        let line: Uuid = sqlx::query_scalar(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, carrier, old, new, \
+             release_to, alerted) values ($1, $2, 900040, 'downgraded_from_plp', 'SYNTH1', false, false, false, $3, \
+             '{\"class\": \"vus\", \"significance\": \"Uncertain_significance\", \"stars\": 2}', '2026-10-01', true) returning id",
+        )
+        .bind(e.profile("lucia"))
+        .bind(dataset)
+        .bind(&old)
+        .fetch_one(&mut *k)
+        .await?;
+        for _ in 0..2 {
+            ownhealth_genome::ingest::recheck_stored_flags(&e.db.pool).await?;
+        }
+        let hidden: bool = sqlx::query_scalar("select carrier from genome_finding where fact_id = $1")
+            .bind(own["id"].as_str())
+            .fetch_one(&mut *k)
+            .await?;
+        assert!(hidden, "{what}");
+        let (withheld, now): (bool, Value) = sqlx::query_as("select carrier, old from genome_event where id = $1")
+            .bind(line)
+            .fetch_one(&mut *k)
+            .await?;
+        assert_eq!(withheld, stays.is_none(), "{what}");
+        let named = if stays.is_some() { other } else { Some(own.clone()) };
+        assert_eq!(now["fact_id"], named.unwrap_or_default()["id"], "{what}");
+        assert_eq!(now["stars"], json!(stays.unwrap_or(2)), "{what}");
+    }
+    Ok(())
+}
+
 /// No waiting class can mean two things: nothing waits, or an older app compared last. The stored release tells them
 /// apart: only the older app's comparison is read from what the finding itself shows.
 #[tokio::test]

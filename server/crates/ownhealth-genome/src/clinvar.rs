@@ -2189,6 +2189,62 @@ async fn diff_dataset(
     Ok(report)
 }
 
+/// The lines that a finding of `raised` leaves to another finding, with what changes in `old`. An older app named one
+/// finding in a line, the first of those at the variant. When that one is withheld from now on, a line that was told
+/// stays for a finding of the same variant that shows, with its date and its alert (#600). The class of a first
+/// comparison is the one of the genome file, so such a line stays only for a finding that has that class there.
+pub(crate) async fn left_to_shown(conn: &mut PgConnection, raised: &[Uuid]) -> Result<Vec<(Uuid, Value)>> {
+    if raised.is_empty() {
+        return Ok(Vec::new());
+    }
+    type Line = (Uuid, Uuid, i64, String, sqlx::types::Json<Value>);
+    let lines: Vec<Line> = sqlx::query_as(
+        "select e.id, e.dataset_id, e.variation_id, f.fact_id, e.old from genome_event e join genome_finding f \
+         on f.dataset_id = e.dataset_id and f.fact_id = e.old ->> 'fact_id' where f.id = any($1) \
+         and e.fact_id is null and not (e.sensitive or e.adult_onset or e.carrier) order by e.id",
+    )
+    .bind(raised)
+    .fetch_all(&mut *conn)
+    .await?;
+    let withheld: HashSet<(Uuid, String)> =
+        sqlx::query_as("select dataset_id, fact_id from genome_finding where id = any($1)")
+            .bind(raised)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+    let mut files: HashMap<Uuid, Vec<FactSite>> = HashMap::new();
+    let mut out = Vec::new();
+    for (line, dataset, vid, named, old) in lines {
+        if let std::collections::hash_map::Entry::Vacant(file) = files.entry(dataset) {
+            file.insert(fact_sites(&mut *conn, dataset).await?);
+        }
+        let sites = files.get(&dataset).map(Vec::as_slice).unwrap_or_default();
+        let own: Vec<&FactSite> = sites.iter().filter(|s| s.fact_id == named).collect();
+        // with more than one variant and no number, nothing says which of them the line is about
+        let place = match own.iter().find(|s| s.variation_id == Some(vid)) {
+            Some(cited) => Some(*cited),
+            None if own.len() == 1 => own.first().copied(),
+            None => None,
+        };
+        let first = old.0.get("significance").is_none();
+        let heir = sites
+            .iter()
+            .filter(|s| !s.kept_back() && !withheld.contains(&(dataset, s.fact_id.clone())))
+            .filter(|s| s.variation_id == Some(vid) || place.is_some_and(|p| p.key == s.key && p.alleles == s.alleles))
+            .filter(|s| s.plp || !first)
+            .min_by_key(|s| !s.plp);
+        if let Some(heir) = heir {
+            let mut now = json!({"fact_id": heir.fact_id});
+            if first {
+                now["stars"] = json!(heir.stars);
+            }
+            out.push((line, now));
+        }
+    }
+    Ok(out)
+}
+
 /// The open alerts of events that became sensitive after they were raised say what a new one would: a withheld
 /// result changed, unless the person shows sensitive results. `minors_only`: the events tell a carrier state,
 /// which is withheld from a child's guardians alone.
