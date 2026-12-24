@@ -166,7 +166,9 @@ impl Env {
             "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
              carrier, old, new, release_from, release_to, alerted, fact_id) select profile_id, id, 999001, \
              'significance_changed', 'CFTR', $2 = 'sensitive', $2 = 'adult_onset', $2 = 'carrier', '{}', \
-             '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', '2026-10-12', true, null from genome_dataset \
+             '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', '2026-10-12', true, \
+             case when $2 = '' then (select f.fact_id from genome_finding f where f.dataset_id = genome_dataset.id \
+             and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) end from genome_dataset \
              where profile_id = $1 returning id",
         )
         .bind(self.fam.profile(slug))
@@ -1249,8 +1251,10 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
     drop(c);
     let other: Uuid = sqlx::query_scalar(
         "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
-         carrier, old, new, release_from, release_to, alerted) select e.profile_id, d.id, e.variation_id, e.kind, \
-         e.gene, false, false, false, e.old, e.new, '2026-09-07', e.release_to, true from genome_event e \
+         carrier, old, new, release_from, release_to, alerted, fact_id) select e.profile_id, d.id, e.variation_id, e.kind, \
+         e.gene, false, false, false, e.old, e.new, '2026-09-07', e.release_to, true, \
+             (select f.fact_id from genome_finding f where f.dataset_id = d.id \
+             and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) from genome_event e \
          join genome_dataset d on d.profile_id = e.profile_id and d.document_id = $2 where e.id = $1 returning id",
     )
     .bind(own)
@@ -1365,9 +1369,10 @@ async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows
 
     // two more files have the change: one is kept back and older, one shows and is newer with the lowest id
     let of_file = "insert into genome_event (id, created_at, profile_id, dataset_id, variation_id, kind, gene, \
-         sensitive, adult_onset, carrier, old, new, release_from, release_to, alerted) select $3, e.created_at + $4, \
+         sensitive, adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) select $3, e.created_at + $4, \
          e.profile_id, d.id, e.variation_id, e.kind, e.gene, $5, false, false, e.old, e.new, '2026-08-03', \
-         e.release_to, true from genome_event e join genome_dataset d on d.profile_id = e.profile_id \
+         e.release_to, true, (select f.fact_id from genome_finding f where f.dataset_id = d.id \
+             and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) from genome_event e join genome_dataset d on d.profile_id = e.profile_id \
          and d.document_id = $2 where e.id = $1";
     for (name, id, hours, hidden) in [("THIRD", 2, -48, true), ("FOURTH", 1, 48, false)] {
         doc["subject"]["sample_id"] = json!(name);
@@ -1702,6 +1707,85 @@ async fn a_change_that_reads_in_two_ways_never_tells_a_guardian_of_the_other_one
             .collect();
         assert_eq!(kinds, of_age, "{what}, of age: {}", seen[0].1);
         assert_eq!(with.alerts("lucia").await?.len(), alerts, "{what}, alerts of age");
+    }
+    Ok(())
+}
+
+/// The calls VCF has a variant that no finding of one child names. The other child has a hidden finding at it, outside
+/// every list of genes. The guardians read the same everywhere, with and without a finding that shows for the changed
+/// record: a change that only the raw calls bring is not there, and nothing says so. Of age, the person reads it.
+#[tokio::test]
+async fn a_change_that_only_the_raw_calls_bring_reads_like_a_hidden_one() -> R {
+    const RAW: (i64, [&str; 2]) = (1_000_600, ["C", "T"]);
+    const OWN: (i64, [&str; 2]) = (1_000_700, ["C", "T"]);
+    let fact = |(pos, alleles): (i64, [&str; 2]), level: &str| {
+        let mut fact = dpyd("carrier", (pos, alleles));
+        let vrs = synthetic::vrs_id("chr3", pos, alleles[0], alleles[1]);
+        fact["id"] = json!(fact_id("monogenic_pathogenic", "SYNTH3", &vrs));
+        fact["category"] = json!("monogenic_pathogenic");
+        fact["gene"] = json!("SYNTH3");
+        fact["variants"][0]["chrom"] = json!("chr3");
+        fact["variants"][0]["vrs_id"] = json!(vrs);
+        fact["sensitivity"] = json!({"level": level});
+        fact
+    };
+    // the file has the finding of OWN as pathogenic, so its first release is no change
+    for (changed, shows, of_age) in [(RAW, 0, 3), (OWN, 2, 2)] {
+        let (with, without) = (env().await?, env().await?);
+        for (e, hidden) in [(&with, true), (&without, false)] {
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = json!([fact(OWN, "normal")]);
+            if hidden {
+                doc["facts"] = json!([fact(OWN, "normal"), fact(RAW, "adult_onset")]);
+            }
+            let calls = [RAW, OWN].map(|(pos, [r, a])| synthetic::VcfRow::new("chr3", pos, r, a, "0/1"));
+            let files = [(
+                "calls_vcf".to_string(),
+                synthetic::write_vcf("LR-01.vcf.gz", &calls, "LR-01")?,
+            )];
+            let owner = ownhealth_core::blobs::BlobOwner::Reference;
+            let (doc, attached) = synthetic::with_files(&doc, &e.rt.blobs, owner, &files)?;
+            let mut c = e.db.pool.acquire().await?;
+            let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+        }
+        for (n, class) in ["Pathogenic", "Uncertain_significance", "Pathogenic"]
+            .into_iter()
+            .enumerate()
+        {
+            for e in [&with, &without] {
+                let (pos, [r, a]) = changed;
+                let file = e._dir.path().join(format!("{n}.vcf"));
+                std::fs::write(
+                    &file,
+                    format!(
+                        "##fileformat=VCFv4.1\n##fileDate=202610{:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                         3\t{pos}\t900040\t{r}\t{a}\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,\
+                         _no_conflicts;CLNSIG={class};GENEINFO=SYNTH3:1\n",
+                        n + 1
+                    ),
+                )?;
+                let done = ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &file).await?;
+                anyhow::ensure!(done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()));
+            }
+            let (seen, alone) = (with.told().await?, without.told().await?);
+            for (a, b) in compared(&seen).iter().zip(&compared(&alone)) {
+                assert_eq!(a, b, "{changed:?}, after release {n}");
+            }
+            assert_eq!(seen.len(), alone.len());
+            let shown = seen[0].1["events"].as_array().map_or(0, Vec::len);
+            assert_eq!(shown, if n == 0 { 0 } else { n.min(shows) }, "{changed:?}, {n}");
+        }
+        let alerts = without.alerts("lucia").await?.len();
+        assert_eq!(alerts, shows, "{changed:?}: alerts");
+        without.born("lucia", 30).await?;
+        assert_eq!(without.alerts("lucia").await?.len(), of_age, "{changed:?}: of age");
+        let page = without.told().await?;
+        assert_eq!(
+            page[0].1["events"].as_array().map_or(0, Vec::len),
+            of_age,
+            "{changed:?}: of age"
+        );
     }
     Ok(())
 }
