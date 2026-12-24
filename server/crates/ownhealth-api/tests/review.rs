@@ -9249,16 +9249,18 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
         }
         let (earlier, _) = imported_by_a_job(&a, sample, day, rows).await?;
         if reason == "near_duplicate" {
-            // the same words, of the day before: no edition of the second file, and no result of its day
-            sqlx::query("update document set collected_at = collected_at - interval '1 day' where id = $1")
+            // the same words, of ten days before: no edition of the second file, and no result near its day
+            sqlx::query("update document set collected_at = collected_at - interval '10 days' where id = $1")
                 .bind(earlier)
                 .execute(&a.rt.pool)
                 .await?;
             let mut tx = editing_stored(&a).await?;
-            sqlx::query("update observation set effective_at = effective_at - interval '1 day' where document_id = $1")
-                .bind(earlier)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "update observation set effective_at = effective_at - interval '10 days' where document_id = $1",
+            )
+            .bind(earlier)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
         }
         let (_, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 0)).await?;
@@ -9435,6 +9437,75 @@ async fn i621_a_finished_import_of_a_copy_counts_its_matches_while_the_original_
     Ok(())
 }
 
+/// Issue 621: a third file with the same pages went to a profile the reader does not reach. While the original opens
+/// to them, the counts of a copy are those of an import that never had a third file beside it.
+#[tokio::test]
+async fn i621_a_closed_third_copy_changes_no_count_while_the_original_opens() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    ownhealth_ingest_pdf::register();
+    let names = ["Glucosa", "Creatinina", "Sodio"];
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: "05/05/2026",
+        report_id: "LN-621-5",
+        pages: vec![day_rows(&names, 0)],
+    });
+    let mut shown = Vec::new();
+    for third in [false, true] {
+        let a = app().await?;
+        let (original, _) = file_imported_by(&a, "import.pdf", "application/pdf", &pdf).await?;
+        let mut closed = None;
+        if third {
+            let bytes = [pdf.as_slice(), b"\n%third"].concat();
+            let (file, _) = file_imported_by(&a, "import.pdf", "application/pdf", &bytes).await?;
+            move_to_lucia(&a, file).await?;
+            alex_leaves_lucia(&a).await?;
+            closed = Some(file);
+        }
+        let result: Uuid =
+            sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+                .bind(original)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let mut c = a.conn().await?;
+        ownhealth_core::observations::retract_observation(&mut c, result, "Synthetic withdrawal").await?;
+        let copy = [pdf.as_slice(), b"\n%copy"].concat();
+        let (doc, job) = file_imported_by(&a, "import.pdf", "application/pdf", &copy).await?;
+        let mut same_pages: Vec<Uuid> = ownhealth_ingest_pdf::copied_files(&mut c, &[doc])
+            .await?
+            .into_iter()
+            .map(|(_, file)| file)
+            .collect();
+        let mut expected: Vec<Uuid> = closed.into_iter().chain([original]).collect();
+        same_pages.sort();
+        expected.sort();
+        assert_eq!(same_pages, expected, "third file {third}");
+        drop(c);
+        let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(
+            counts["reasons"]["copy_row_unmatched"],
+            json!(1),
+            "third file {third}: {counts}"
+        );
+        shown.push(counts);
+
+        // with the original closed as well, nothing with these pages opens
+        move_to_lucia(&a, original).await?;
+        alex_leaves_lucia(&a).await?;
+        let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(
+            counts["reasons"].get("copy_row_unmatched"),
+            None,
+            "third file {third}: {counts}"
+        );
+    }
+    assert_eq!(shown[0], shown[1], "the counts tell of the third file");
+    Ok(())
+}
+
 /// Every review place that shows the amendment `item` of `doc` to Alex with `scopes`, as text.
 async fn amendment_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> anyhow::Result<Vec<(String, String)>> {
     let places = review_places(a, scopes, doc, item).await?;
@@ -9481,7 +9552,8 @@ async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R
                 }
             }
             let (_, counted) = a.get("alex", "/review?profile=carmen").await?;
-            assert_eq!(counted["open_by_kind"]["amended_report"], json!(1), "{case}: {counted}");
+            // the glucose and the creatinine
+            assert_eq!(counted["open_by_kind"]["amended_report"], json!(2), "{case}: {counted}");
             let uri = format!("/review/{item}/accept");
             let (status, body) = a.post("alex", &uri, Some(json!({}))).await?;
             assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
