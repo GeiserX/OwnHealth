@@ -3581,6 +3581,79 @@ async fn reviewed_approval_does_not_reactivate_a_duplicate_hidden_from_the_propo
     Ok(())
 }
 
+/// Issue 599: the card of an accepted upload does not tell whether it repeated a file that the proposer may not see.
+/// Its twin, an upload of an ordinary new file, reads the same, for the person who accepted both and for a reader
+/// who did not.
+#[tokio::test]
+async fn an_accepted_hidden_duplicate_reads_as_an_accepted_new_file() -> R {
+    let a = app().await?;
+    let hidden = glucose_pdf("LN-HIDDEN-DUPLICATE");
+    let new = glucose_pdf("LN-VISIBLE-ORDINARY");
+    assert_eq!(hidden.len(), new.len());
+    let (code, upload) = a
+        .upload("alex", &[("profile", "alex")], &[("synthetic.pdf", &hidden)])
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{upload}");
+    sqlx::query("update document set doc_type = 'lab_report', flags = '{\"sensitive\": 1}'")
+        .execute(&a.rt.pool)
+        .await?;
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories) \
+         values ($1, $2, 'caregiver', '{read:records,read:labs}') \
+         on conflict (user_id, profile_id) do update set role = excluded.role, categories = excluded.categories",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("sam"))
+    .execute(&a.rt.pool)
+    .await?;
+    let token = transfer_token(&a).await?;
+    let mut sent = Vec::new();
+    for pdf in [&hidden, &new] {
+        let item = stage_document(&a, token, "synthetic.pdf", pdf).await?.proposal_id;
+        let (code, result) = a
+            .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        sent.push(item);
+    }
+    // the first became no document and says so nowhere, the second is a new file
+    let landed: Vec<bool> = sqlx::query_scalar(
+        "select document_id is not null from import_transfer where proposal_id = any($1) order by 1",
+    )
+    .bind(&sent)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(landed, [false, true]);
+
+    for who in ["alex", "sam"] {
+        let (code, list) = a.get(who, "/review?profile=alex&status=accepted").await?;
+        assert_eq!(code, StatusCode::OK, "{list}");
+        let listed = list["items"].as_array().cloned().unwrap_or_default();
+        let mut cards = Vec::new();
+        for id in &sent {
+            let (code, one) = a.get(who, &format!("/review/{id}")).await?;
+            assert_eq!(code, StatusCode::OK, "{who}: {one}");
+            let in_list = listed.iter().find(|item| item["id"] == json!(id)).cloned();
+            let mut pair = [in_list.unwrap_or_default(), one];
+            for item in &mut pair {
+                assert_eq!(item["id"], json!(id), "{who}: {item}");
+                let fields = item.as_object_mut().map(std::mem::take).unwrap_or_default();
+                let own = ["id", "created_at", "decided_at"];
+                *item = fields
+                    .into_iter()
+                    .filter(|(key, _)| !own.contains(&key.as_str()))
+                    .collect();
+            }
+            cards.push(pair);
+        }
+        assert_eq!(
+            cards[0], cards[1],
+            "{who} can tell the hidden duplicate from the new file"
+        );
+    }
+    Ok(())
+}
+
 /// An approval that lands no file of its own, here because the duplicate is hidden from the proposer,
 /// settles its upload under the blob locks, as a rollback does: it never clears a marker that another
 /// approval of the same name has just made. While a backup copies the files, it leaves the settle to
