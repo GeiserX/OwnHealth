@@ -2654,3 +2654,66 @@ async fn per_dataset_failure_retains_last_successful_release_and_unsupported_bui
     );
     Ok(())
 }
+
+/// Scratch only. The last release told a change, and its finding is withdrawn. Is the line in the list?
+#[tokio::test]
+async fn look_at_a_line_of_a_withdrawn_finding() -> R {
+    const HERE: (&str, i64, &str, &str) = ("3", 1_000_700, "C", "T");
+    const THERE: (&str, i64, &str, &str) = ("3", 1_000_600, "C", "T");
+    let fact = |category: &str, gene: &str, at: (&str, i64, &str, &str)| {
+        let chrom = format!("chr{}", at.0);
+        let vrs = synthetic::vrs_id(&chrom, at.1, at.2, at.3);
+        let key = if category == "pgx" { gene } else { vrs.as_str() };
+        let mut fact = json!({
+            "id": ownhealth_genome::fact_id(category, gene, key), "category": category, "gene": gene,
+            "variants": [{"chrom": chrom, "pos": at.1, "ref": at.2, "alt": at.3, "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "summary": "A made-up finding.", "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}});
+        if category == "pgx" {
+            fact["value"] = json!({"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"});
+        } else {
+            fact["evidence"]["clinvar_stars"] = json!(2);
+            fact["condition"] = json!({"name": "A made-up condition", "inheritance": "AD"});
+        }
+        fact
+    };
+    for hidden in [true, false] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let lucia = e.profile("lucia");
+        let shown = fact("pgx", "DPYD", HERE);
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = if hidden {
+            json!([shown.clone(), fact("monogenic_pathogenic", "DPYD", THERE)])
+        } else {
+            json!([shown.clone()])
+        };
+        e.seed(&mut c, "lucia", &doc, &[]).await?;
+        let row = cv(HERE, 900040, "Pathogenic", MULTI, "DPYD");
+        let release = write_release(e.dir.path(), "a.vcf", "20261001", &[row], false)?;
+        clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+        for sql in [
+            "update genome_event set fact_id = null, chrom = null, pos = null, ref_allele = null, alt_allele = null",
+            "update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null",
+        ] {
+            sqlx::query(sql).execute(&mut *c).await?;
+        }
+        for withdrawn in [false, true] {
+            if withdrawn {
+                let id = shown["id"].as_str().unwrap_or_default();
+                ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a lab artefact", None).await?;
+            }
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select count(*) from genome_event e where e.profile_id = $1 \
+                 and not (e.sensitive or e.adult_onset or e.carrier) and not {}",
+                ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", true)
+            )))
+            .bind(lucia)
+            .fetch_one(&mut *c)
+            .await?;
+            println!("MAIN hidden {hidden} | withdrawn {withdrawn} | lines {n}");
+        }
+    }
+    Ok(())
+}
