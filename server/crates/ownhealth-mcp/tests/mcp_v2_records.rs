@@ -290,6 +290,57 @@ async fn a_listed_medicine_names_its_drug_and_a_code_that_disagrees() -> R {
     Ok(())
 }
 
+/// A rename drops the old codes and ingredient. The card says so, and after approval the medicine is the
+/// drug of its new name (#525).
+#[tokio::test]
+async fn a_proposed_rename_shows_the_identity_it_removes() -> R {
+    let w = world().await?;
+    let mcp = w.connect(&w.tok().await?).await?;
+    let stored = json!({"name": "Zocor", "ingredient": "simvastatin", "code_system": "rxnorm", "code": "36567"});
+    let all = json!({"code": null, "code_system": null, "ingredient": null});
+    for (extra, cleared, conflict) in [
+        (json!({}), all, Value::Null),
+        // the agent repeats the code: it stays, and the medicine shows that code and name differ
+        (
+            json!({"code_system": "rxnorm", "code": "36567"}),
+            json!({"ingredient": null}),
+            json!({"code_drug": "simvastatin", "text_drug": "warfarin"}),
+        ),
+    ] {
+        let id = clinical_record(&w, "medication", stored.clone()).await?;
+        let list = |id: Uuid| json!({"profile": "alex", "kind": "medication", "id": id});
+        let row = mcp.call("list_records", list(id)).await?.ok()["data"]["records"][0].clone();
+        let mut fields = extra;
+        fields["name"] = json!("Warfarin");
+        let queued = mcp
+            .call(
+                "propose_change",
+                json!({
+                    "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "medication", "op": "correct",
+                    "target": {"id": row["id"], "version": row["version"]}, "reason": "Synthetic rename",
+                    "fields": fields,
+                }),
+            )
+            .await?
+            .ok();
+        let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
+        let payload: Value = sqlx::query_scalar("select payload from review_item where id = $1")
+            .bind(proposal)
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(payload["next_fields"], cleared, "{payload}");
+        assert_eq!(payload["previous_fields"]["ingredient"], "simvastatin", "{payload}");
+        let saved = accept_correction(&w, queued).await?;
+        let now = mcp.call("list_records", list(saved)).await?.ok()["data"]["records"][0].clone();
+        assert!(now["fields"].get("ingredient").is_none(), "{now}");
+        let identity = &now["fields"]["drug_identity"];
+        assert_eq!(identity["conflict"], conflict, "{now}");
+        let drug = if conflict.is_null() { "warfarin" } else { "simvastatin" };
+        assert_eq!(identity["drug"], drug, "{now}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn undated_procedure_is_visible_only_without_a_date_filter() -> R {
     let w = world().await?;

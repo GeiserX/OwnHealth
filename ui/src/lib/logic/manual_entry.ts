@@ -248,28 +248,34 @@ export function recordBody(kind: EntryKind, f: Fields, today: string, stored?: R
 	return out;
 }
 
-/**
- * Whether a correction gives a coded medicine another name. Its saved code may then be for another drug, and
- * the checks read the code first, so the form asks before it keeps the code.
- */
-export function renamedCoded(stored: Record<string, unknown> | undefined, name: string): boolean {
-	return !!stored?.code && name.trim() !== String(stored.name ?? '').trim();
+/** What a stored medicine says about its drug besides its name: the codes and the ingredient. */
+export function savedIdentity(stored: Record<string, unknown> | undefined): string[] {
+	const others = Array.isArray(stored?.codes) ? stored.codes.map((c) => (c as { code?: unknown })?.code) : [];
+	return [...new Set([stored?.code, stored?.ingredient, ...others].filter(Boolean).map(String))];
 }
 
 /**
- * The code a medicine form sends over the stored one: the drug table's match when the person takes it; none
- * when the name changed and the person did not keep the saved code; else nothing, so the stored one stays.
- * The other codes the source sent go with the old one, because an export sends them all.
+ * Whether a correction gives another name to a medicine with a saved code or ingredient. These may then be
+ * another drug's, and the checks read them before the name, so the form asks before it keeps them.
+ */
+export function renamedIdentified(stored: Record<string, unknown> | undefined, name: string): boolean {
+	return savedIdentity(stored).length > 0 && name.trim() !== String(stored?.name ?? '').trim();
+}
+
+/**
+ * What a medicine form sends over the stored codes and ingredient: the drug table's match when the person
+ * takes it; none of them when the name changed and the person did not keep them; else nothing, so they stay.
+ * The codes the source sent and the ingredient go with the old code, because they name the old drug too.
  */
 export function medicineCode(
 	stored: Record<string, unknown> | undefined,
 	name: string,
 	match: { code_system: string; code: string } | null,
 	keepSaved: boolean
-): { code_system?: string | null; code?: string | null; codes?: null } {
-	const renamed = renamedCoded(stored, name);
-	if (match) return { code_system: match.code_system, code: match.code, ...(renamed ? { codes: null } : {}) };
-	return renamed && !keepSaved ? { code_system: null, code: null, codes: null } : {};
+): { code_system?: string | null; code?: string | null; codes?: null; ingredient?: null } {
+	const old = renamedIdentified(stored, name) ? { codes: null, ingredient: null } : {};
+	if (match) return { ...old, code_system: match.code_system, code: match.code };
+	return 'codes' in old && !keepSaved ? { ...old, code_system: null, code: null } : {};
 }
 
 /** A form's fields from a stored record: its values as text, and for a medicine its type and whether it is stopped or on hold. */

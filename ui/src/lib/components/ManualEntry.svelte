@@ -15,7 +15,7 @@
 	import { cap, errText, tf } from '#lib/components/pages1/util.svelte';
 	import { endMin, rangeError, rangeFields } from '#lib/logic/date_range';
 	import { t } from '#lib/i18n/index.svelte';
-	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields, visitDayMax, medicineCode, renamedCoded } from '#lib/logic/manual_entry';
+	import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, conditionEndMax, draftAfterSave, fieldText, fieldsOf, manualValueToSend, normalizeComparator, observationEffectiveAt, parseManualValue, pendingKind, recordBody, stripInlineComparator, switchKind, toggleDay, toggleNoLonger, validateRefRange, WEEKDAYS, type Comparator, type EntryKind, type Fields, visitDayMax, medicineCode, renamedIdentified, savedIdentity } from '#lib/logic/manual_entry';
 	import { todayIso } from '#lib/logic/people';
 	import { stopDecision, stopPrefill } from '#lib/logic/meds';
 
@@ -128,7 +128,7 @@
 	const match = $derived(medMatch && medMatch.for === (fieldText(f.name) ?? '').trim() ? medMatch : null);
 	// A new name with no match taken: the saved code may be for another drug, so it goes unless kept here.
 	const keepSavedCode = $derived(keepFor !== null && keepFor === (fieldText(f.name) ?? '').trim());
-	const renamed = $derived(kind === 'medication' && !stopping && renamedCoded(correcting?.detail, fieldText(f.name) ?? ''));
+	const renamed = $derived(kind === 'medication' && !stopping && renamedIdentified(correcting?.detail, fieldText(f.name) ?? ''));
 	const medCode = () =>
 		kind === 'medication' && !stopping ? medicineCode(correcting?.detail, fieldText(f.name) ?? '', useMedCode ? match : null, keepSavedCode) : {};
 
@@ -404,7 +404,7 @@
 		{/if}
 		{#if renamed && !(match && useMedCode)}
 			<label class="mecheck"
-				><input type="checkbox" checked={keepSavedCode} onchange={(e) => (keepFor = e.currentTarget.checked ? (fieldText(f.name) ?? '').trim() : null)} disabled={busy} />{tf('med_code_keep', { code: String(correcting?.detail.code) })}</label
+				><input type="checkbox" checked={keepSavedCode} onchange={(e) => (keepFor = e.currentTarget.checked ? (fieldText(f.name) ?? '').trim() : null)} disabled={busy} />{tf('med_code_keep', { saved: savedIdentity(correcting?.detail).join(', ') })}</label
 			>
 		{/if}
 	{/if}

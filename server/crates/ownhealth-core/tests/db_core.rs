@@ -933,9 +933,10 @@ async fn condition_correction_and_retraction() -> R {
     Ok(())
 }
 
-/// The checks read a medicine's code before its name (#525), so a code must not stay under a new name unseen.
+/// The checks read a medicine's code and ingredient before its name (#525), so neither may stay under a new
+/// name unseen.
 #[test]
-fn a_patch_that_renames_a_medicine_drops_the_codes_it_does_not_repeat() -> R {
+fn a_patch_that_renames_a_medicine_drops_the_identity_it_does_not_repeat() -> R {
     let p = Uuid::new_v4();
     let object = |value: Value| match value {
         Value::Object(fields) => fields,
@@ -945,25 +946,43 @@ fn a_patch_that_renames_a_medicine_drops_the_codes_it_does_not_repeat() -> R {
     let old = object(json!({
         "name": "Zocor", "ingredient": "simvastatin", "code_system": "rxnorm", "code": "36567", "codes": codes,
     }));
-    let patched = |patch: Value| -> anyhow::Result<(Option<String>, Option<String>, usize)> {
+    // the answer: ingredient, code system, code, number of other codes
+    type Identity = (Option<String>, Option<String>, Option<String>, usize);
+    let patched = |patch: Value| -> anyhow::Result<Identity> {
         let RecordIn::Medication(m) = prepare_record_patch("medication", p, Some(&old), &object(patch))? else {
             panic!("expected medication");
         };
-        Ok((m.code_system, m.code, m.codes.map_or(0, |c| c.len())))
+        Ok((m.ingredient, m.code_system, m.code, m.codes.map_or(0, |c| c.len())))
     };
-    let kept = (Some("rxnorm".to_string()), Some("36567".to_string()), 1);
-    assert_eq!(patched(json!({"name": "Enalapril"}))?, (None, None, 0));
-    assert_eq!(patched(json!({"ingredient": "enalapril"}))?, (None, None, 0));
-    // the same name, another field, or an ingredient taken away: the codes stay
-    for patch in [
-        json!({"name": " zocor "}),
-        json!({"dose_text": "1 tablet"}),
-        json!({"ingredient": null}),
-    ] {
+    let some = |text: &str| Some(text.to_string());
+    let kept = (some("simvastatin"), some("rxnorm"), some("36567"), 1);
+    assert_eq!(patched(json!({"name": "Enalapril"}))?, (None, None, None, 0));
+    assert_eq!(
+        patched(json!({"ingredient": "enalapril"}))?,
+        (some("enalapril"), None, None, 0)
+    );
+    // a code system alone does not keep the code
+    assert_eq!(
+        patched(json!({"name": "Enalapril", "code_system": "rxnorm"}))?,
+        (None, some("rxnorm"), None, 0)
+    );
+    // a new code keeps the system of the old one
+    assert_eq!(
+        patched(json!({"name": "Warfarin", "code": "11289"}))?,
+        (None, some("rxnorm"), some("11289"), 0)
+    );
+    // the same name, or another field: everything stays
+    for patch in [json!({"name": " zocor "}), json!({"dose_text": "1 tablet"})] {
         assert_eq!(patched(patch)?, kept);
     }
-    // codes given with the new name are the ones saved
-    let given = json!({"name": "Simvastatin", "code_system": "rxnorm", "code": "36567", "codes": codes});
+    // an ingredient taken away is no new drug: the codes stay
+    assert_eq!(
+        patched(json!({"ingredient": null}))?,
+        (None, some("rxnorm"), some("36567"), 1)
+    );
+    // what the patch repeats with the new name is saved
+    let given = json!({"name": "Simvastatin", "ingredient": "simvastatin", "code_system": "rxnorm",
+                       "code": "36567", "codes": codes});
     assert_eq!(patched(given)?, kept);
     Ok(())
 }

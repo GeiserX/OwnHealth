@@ -105,6 +105,13 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                     .then(|| ReplacedNote {
                         note: note.as_ref().map(|note| note.id),
                     });
+                // a new name also drops the old codes and ingredient: the card shows it
+                let cleared = match (&candidate.old, &draft.fields) {
+                    (Some(Target::Clinical { row, .. }), Some(fields)) => {
+                        records::cleared_identity(&draft.record_kind, Some(row), fields)
+                    }
+                    _ => Map::new(),
+                };
                 let sources = procedure_sources(&draft, candidate.old.as_ref());
                 let sensitive = candidate.sensitive
                     || note.as_ref().is_some_and(|note| note.sensitive)
@@ -129,7 +136,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         manage: false,
                         checks: judged.stored,
                         previous_fields: before,
-                        next_fields: None,
+                        next_fields: (!cleared.is_empty()).then_some(cleared),
                         required_documents: Vec::new(),
                         replaces_note,
                         unassessed_checks,

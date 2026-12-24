@@ -174,10 +174,14 @@ async fn a_warning_for_the_drug_of_the_name_survives_a_code_for_another_drug() -
     let mut tx = s.pool().begin().await?;
     add(&s, &mut tx, "alex", "Plavix", RXNORM, SIMVASTATIN).await?;
     let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
-    assert!(
-        body["flags"]
-            .as_array()
-            .is_some_and(|f| f.iter().any(|f| f["rule"] == "pgx.cyp2c19.clopidogrel")),
+    let flag = body["flags"]
+        .as_array()
+        .and_then(|f| f.iter().find(|f| f["rule"] == "pgx.cyp2c19.clopidogrel"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        flag["identity_conflict"],
+        json!({"code_drug": "simvastatin", "text_drug": "clopidogrel"}),
         "{}",
         body["flags"]
     );
