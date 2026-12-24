@@ -430,10 +430,14 @@ async fn opens_document_once(
     if !shows_cycle_traces_in(&mut *conn, item, perm, &decided.batch).await? {
         return Ok(false);
     }
+    if item.kind == ALERT_KIND {
+        // one that ended for this reader is on file as open for a change that is kept back
+        let shown = alert_shown(conn, item, &perm.profile).await?;
+        return Ok(shown.is_some_and(|shown| shown.status == item.status));
+    }
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
-        || item.kind == ALERT_KIND
         || item.payload["projection"] == "health_log"
         || replaced_result(item).is_some()
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
