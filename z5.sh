@@ -1,0 +1,18 @@
+set -uo pipefail; cd server; export CARGO_TERM_COLOR=never; . ../lib.sh; set +e
+O=$X/ownhealth-genome/src/clinvar_older.rs; F=$X/ownhealth-genome/src/clinvar_fetch.rs; C="-p ownhealth-genome --test clinvar_older --"
+r(){ one "$2" "$5" "$6"; red "$1" "$3" "$4" $C "$3" --exact; }
+W=only_the_whole_published_file_of_the_day_is_taken; S=a_dataset_with_calls_goes_on_only_if_its_rows_are_the_ones_of_the_file; U=a_dataset_waits_for_the_older_release_and_then_catches_up_once
+r "any checksum" $O $W "a wrong checksum" '!= hash.to_ascii_lowercase()' '== *"no"'
+r "any day" $O $W "another day inside" 'whole_release(path)? != date' 'whole_release(path)? == NaiveDate::MIN'
+r "not read to the end" $O $W "a cut file that agrees" 'whole_release(path)? != date' 'crate::clinvar::release_date(path)? != date'
+r "any name" $O $W "clinvar_20261012" 'of.rsplit('"'/'"').next() != Some(name.as_str())' 'of.is_empty()'
+r "any build" $O $W "another build" 'return Ok(line.contains("GRCh38"));' 'return Ok(line.contains("GRCh3"));'
+r "any class" $O $S "another class, places on file: true" 'c.significance == *class && ' ''
+r "any gene" $O $S "another gene, places on file: true" 'c.gene == *gene && ' ''
+r "a record more" $O $S "a record less, places on file: true" 'stored.len() == first.len()' 'stored.len() <= first.len()'
+r "no rows" $O $S "none in the file" '!stored.is_empty()' '(!stored.is_empty() || first.is_empty())'
+r "no place" $O $S "places changed, places on file: true" 'there && c.gene' '(there || !there) && c.gene'
+r "no error" $F $U "nothing" 'out.error = Some(WAITS_ERROR.into());' 'out.error = None;'
+r "without calls" $O a_dataset_without_calls_waits_and_holds_up_no_other "awaiting_comparison" 'const WITHOUT_CALLS_GOES_ON: bool = false;' 'const WITHOUT_CALLS_GOES_ON: bool = true;'
+r "the publisher is asked" $F a_household_with_its_own_mirror_asks_the_publisher_only_for_a_checksum_it_wants "awaiting_comparison" 'None if own =>' 'None if own || !own =>'
+exit $rc
