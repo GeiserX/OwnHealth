@@ -543,7 +543,13 @@ async fn later(app: &App, rt: &Runtime, kept: &Value, (kind, second): (usize, us
     })?;
     let last = clinvar::diff_release(&app.pool, &rt.blobs, &file).await?;
     anyhow::ensure!(last.datasets[0].skipped.is_some() == (waits == 3), "{who}: {last:?}");
-    let after = app.read().await?.0;
+    let mut after = app.read().await?.0;
+    // the alerts dismissed above are no news
+    for [_, alerts] in after.values_mut() {
+        for a in alerts {
+            a["status"] = json!("open");
+        }
+    }
     let told = after.iter().filter(|(vid, lists)| got.get(vid) != Some(lists)).count();
     println!("CONTROL {who} | records with news after a release that turns the classes | {told} | waits {waits}");
     Ok(())

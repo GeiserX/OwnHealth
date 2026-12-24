@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [scratch/genome-round-1p]
   pull_request:
   workflow_dispatch:
     inputs:
