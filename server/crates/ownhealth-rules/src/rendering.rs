@@ -350,6 +350,8 @@ pub fn render_shown(
             out.insert("gene".into(), f.get("gene").cloned().unwrap_or(Value::Null));
             out.insert("phenotype".into(), f.get("phenotype").cloned().unwrap_or(Value::Null));
             out.insert("guideline".into(), json!("CPIC"));
+            let conflict = f.get("identity_conflict").cloned().unwrap_or(Value::Null);
+            out.insert("identity_conflict".into(), conflict);
             text_out = pack.text(
                 "GENE_DRUG",
                 lang,

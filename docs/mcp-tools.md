@@ -91,7 +91,7 @@ A typical correction runs read, correct, review, retry: `list_records` with `kin
 
 ### get_health_status
 
-The current state of one profile, from the rule pack: flags (each value judged against the printing lab's own range), stale and never-measured tests, medications, active conditions, items waiting for review, corrections and the person's own notes. Same data and same rule pack give the same `state_hash`. Under 2 KB.
+The current state of one profile, from the rule pack: flags (each value judged against the printing lab's own range), stale and never-measured tests, medications, active conditions, items waiting for review, corrections and the person's own notes. Same data and same rule pack give the same `state_hash`. Under 2 KB. A gene flag for a medicine whose code and name are for different drugs has `identity_conflict`, with the two drugs.
 
 Input: `profile`, `as_of`, `cursor`. Scope: `read:summary`; domain scopes add their sections.
 
@@ -421,6 +421,8 @@ A `medication` record whose drug the drug table knows has `fields.drug_identity`
 ### propose_change
 
 Queue a new record (`op: "add"`), a correction (`op: "correct"`, with `target: {id, version}` and only the fields that change) or a retraction (`op: "retract"`) for a person to review. Every call needs `record_kind`, a UUID `request_id` and, on a correction or retraction, a `reason`. A new record needs the fields that kind cannot do without. Nothing changes until a person accepts it in Import & review. Needs `write:propose` and the read scope of the record kind on the profile.
+
+A correction that gives a `medication` another `name` also removes its saved `code`, `code_system`, `codes` and `ingredient`, because the checks read them before the name. A new `ingredient` removes the saved codes. Send again in `fields` the ones that are still right. The reviewer sees each field that goes.
 
 ### get_timeline
 

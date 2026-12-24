@@ -368,6 +368,23 @@ fn flag_groups(rendered: &[Value], body: &[Map<String, Value>]) -> Vec<(String, 
     out
 }
 
+/// The words of a flag, and for a medicine whose code and name are for different drugs, both drugs: the
+/// warning may be for either of them (#525).
+fn flag_text(flag: &Value, l: &Map<String, Value>) -> Value {
+    let conflict = &flag["identity_conflict"];
+    match (
+        flag["text"].as_str(),
+        conflict["code_drug"].as_str(),
+        conflict["text_drug"].as_str(),
+    ) {
+        (Some(text), Some(code), Some(words)) => {
+            let drugs = [("code_drug", code.to_owned()), ("text_drug", words.to_owned())];
+            json!(format!("{text} {}", fill(&label(l, "code_and_name_differ"), &drugs)))
+        }
+        _ => flag["text"].clone(),
+    }
+}
+
 /// How a medicine is taken: the dose and the schedule, both when the record has both.
 fn taken(m: &Map<String, Value>) -> Value {
     match (s(m, "dose_text"), s(m, "schedule_text")) {
@@ -793,7 +810,7 @@ pub async fn read_for(
     let flag_groups = flag_groups(rendered_flags, &ev.flags);
     let flags: Vec<Value> = rendered_flags
         .iter()
-        .map(|f| json!({"rank": f["rank"].as_i64().unwrap_or(0), "text": f["text"], "src": src_list(&f["src"])}))
+        .map(|f| json!({"rank": f["rank"].as_i64().unwrap_or(0), "text": flag_text(f, &l), "src": src_list(&f["src"])}))
         .collect();
 
     let prof = &ev.profile;

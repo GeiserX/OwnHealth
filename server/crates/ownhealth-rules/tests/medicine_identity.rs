@@ -11,7 +11,7 @@ use ownhealth_core::langs::LANGS;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
 use ownhealth_rules::wording::imperative_phrases;
-use ownhealth_rules::{build_state, check_drug, dashboard};
+use ownhealth_rules::{build_state, check_drug, dashboard, summary};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
@@ -174,10 +174,14 @@ async fn a_warning_for_the_drug_of_the_name_survives_a_code_for_another_drug() -
     let mut tx = s.pool().begin().await?;
     add(&s, &mut tx, "alex", "Plavix", RXNORM, SIMVASTATIN).await?;
     let body = build_state(&mut tx, s.pid("alex"), as_of(), None).await?;
-    assert!(
-        body["flags"]
-            .as_array()
-            .is_some_and(|f| f.iter().any(|f| f["rule"] == "pgx.cyp2c19.clopidogrel")),
+    let flag = body["flags"]
+        .as_array()
+        .and_then(|f| f.iter().find(|f| f["rule"] == "pgx.cyp2c19.clopidogrel"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        flag["identity_conflict"],
+        json!({"code_drug": "simvastatin", "text_drug": "clopidogrel"}),
         "{}",
         body["flags"]
     );
@@ -193,6 +197,25 @@ async fn a_warning_for_the_drug_of_the_name_survives_a_code_for_another_drug() -
         json!({"code_drug": "simvastatin", "text_drug": "clopidogrel"}),
         "{med}"
     );
+    // the printed summary names both drugs beside the warning, in every language
+    for lang in LANGS {
+        let opts = summary::Options {
+            lang: lang.into(),
+            specialty: "gp".into(),
+            sensitive_open: true,
+            as_of: as_of(),
+        };
+        let sheet = summary::build(&mut tx, s.pid("alex"), &all_scopes(), &opts).await?;
+        let named = |f: &Value| {
+            let text = f["text"].as_str().unwrap_or_default();
+            text.contains("CYP2C19") && text.contains("simvastatin") && text.contains("clopidogrel")
+        };
+        assert!(
+            sheet["flags"].as_array().is_some_and(|f| f.iter().any(named)),
+            "{lang}: {}",
+            sheet["flags"]
+        );
+    }
     Ok(())
 }
 

@@ -1440,7 +1440,8 @@ pub struct McpChange {
     pub previous_fields: Map<String, Value>,
     /// The values approval stores for fields whose stored value differs from what the draft says or
     /// that the draft changes without naming them (a family change's dates, precisions and death
-    /// age after normalization). The review card shows these instead of the draft's own values.
+    /// age after normalization; the codes and ingredient a renamed medicine loses). The review card
+    /// shows these instead of the draft's own values.
     /// A family change always has it, empty when approval stores no field (a change that only
     /// attaches files); a family change without it was proposed before the server computed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

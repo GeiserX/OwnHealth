@@ -647,8 +647,8 @@ pub const ALLERGY_STATUSES: &[&str] = &["active", "inactive", "resolved"];
 
 /// Validate a reviewed add or correction from its explicit fields. The previous version comes
 /// from the scoped reader. Unmentioned fields survive, and null clears a nullable field. One exception: a
-/// medicine given another name or ingredient loses the codes the patch does not repeat, because they may
-/// be another drug's and the checks read the code first.
+/// medicine given another name loses the codes and the ingredient the patch does not repeat, because the
+/// checks read them before the name ([`cleared_identity`]).
 pub fn prepare_record_patch(
     kind: &str,
     profile_id: Uuid,
@@ -698,15 +698,7 @@ pub fn prepare_record_patch(
         }
         merged.insert(field.clone(), value.clone());
     }
-    if kind == "medication" && names_another_medicine(previous, patch) {
-        if !patch.contains_key("code") && !patch.contains_key("code_system") {
-            merged.insert("code_system".into(), Value::Null);
-            merged.insert("code".into(), Value::Null);
-        }
-        if !patch.contains_key("codes") {
-            merged.insert("codes".into(), Value::Null);
-        }
-    }
+    merged.extend(cleared_identity(kind, previous, patch));
     merged.insert("profile_id".into(), serde_json::json!(profile_id));
     // an end before the start says which dates, so the caller can name them
     RecordIn::from_correction(kind, Value::Object(merged), previous).map_err(|e| match e {
@@ -715,14 +707,36 @@ pub fn prepare_record_patch(
     })
 }
 
-/// Whether a patch gives a stored medicine another name, or another ingredient than the one it had. An
-/// ingredient added where there was none only completes the record.
-fn names_another_medicine(previous: Option<&Map<String, Value>>, patch: &Map<String, Value>) -> bool {
-    ["name", "ingredient"].into_iter().any(|field| {
+/// The stored fields that may name the old drug once a patch gives a medicine another name or ingredient,
+/// with the null a correction saves for each. A field the patch gives itself is not in the answer, so an
+/// agent keeps one by repeating it. An ingredient added where there was none only completes the record.
+/// The review card of a proposed change shows these fields too, because the draft does not name them.
+pub fn cleared_identity(
+    kind: &str,
+    previous: Option<&Map<String, Value>>,
+    patch: &Map<String, Value>,
+) -> Map<String, Value> {
+    let Some(previous) = previous.filter(|_| kind == "medication") else {
+        return Map::new();
+    };
+    let changed = |field: &str| {
         let text = |row: &Map<String, Value>| row.get(field).and_then(Value::as_str).map(|t| t.trim().to_lowercase());
-        let (old, new) = (previous.and_then(text), text(patch));
+        let (old, new) = (text(previous), text(patch));
         old.is_some() && new.is_some() && old != new
-    })
+    };
+    let renamed = changed("name");
+    if !renamed && !changed("ingredient") {
+        return Map::new();
+    }
+    // a code the patch gives keeps its system: the one of the patch, else the stored one
+    let system = (!patch.contains_key("code")).then_some("code_system");
+    ["code", "codes"]
+        .into_iter()
+        .chain(system)
+        .chain(renamed.then_some("ingredient"))
+        .filter(|field| !patch.contains_key(*field) && previous.get(*field).is_some_and(|v| !v.is_null()))
+        .map(|field| (field.to_owned(), Value::Null))
+        .collect()
 }
 
 fn valid_med_code(value: &Value) -> bool {

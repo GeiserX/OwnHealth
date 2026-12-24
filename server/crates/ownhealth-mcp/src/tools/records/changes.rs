@@ -106,6 +106,8 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                     .then(|| ReplacedNote {
                         note: note.as_ref().map(|note| note.id),
                     });
+                // a new name also drops the old codes and ingredient: the card shows it
+                let cleared = cleared_identity(&draft, candidate.old.as_ref());
                 let sources = procedure_sources(&draft, candidate.old.as_ref());
                 let sensitive = candidate.sensitive
                     || note.as_ref().is_some_and(|note| note.sensitive)
@@ -130,7 +132,7 @@ const fn clinical_domain(kind: &'static str, schema: fn() -> Value) -> ChangeDom
                         manage: false,
                         checks: judged.stored,
                         previous_fields: before,
-                        next_fields: None,
+                        next_fields: (!cleared.is_empty()).then_some(cleared),
                         required_documents: Vec::new(),
                         replaces_note,
                         unassessed_checks,
@@ -1175,6 +1177,11 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             saved
         }
         (Some(fields), old) => {
+            // a proposal made before the card showed what a new name removes: the reviewer did not see it
+            let cleared = cleared_identity(draft, old);
+            if !cleared.is_empty() && proposal.next_fields.as_ref() != Some(&cleared) {
+                return Err(identity_unshown().into());
+            }
             let record = clinical_input(proposer, draft, fields, old)?;
             let src = clinical_source(conn, source, &record, old).await?;
             let saved = if let Some(old) = old {
@@ -1221,6 +1228,24 @@ async fn clear_visible_labels(
         }
     }
     Ok(())
+}
+
+/// The saved codes and ingredient a correction removes with the old name ([`records::cleared_identity`]).
+fn cleared_identity(draft: &ChangeDraft, old: Option<&Target>) -> Map<String, Value> {
+    match (old, &draft.fields) {
+        (Some(Target::Clinical { row, .. }), Some(fields)) => {
+            records::cleared_identity(&draft.record_kind, Some(row), fields)
+        }
+        _ => Map::new(),
+    }
+}
+
+fn identity_unshown() -> crate::envelope::ToolError {
+    crate::envelope::ToolError::fix(
+        v2::STALE_VERSION,
+        "This proposal does not show the saved code or ingredient that the new name removes.",
+        "Reject it and ask the agent to propose the change again.",
+    )
 }
 
 fn note_unresolved() -> crate::envelope::ToolError {

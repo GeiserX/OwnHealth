@@ -1,5 +1,6 @@
 // Entering records by hand: no date is made up, a medicine can be marked as no longer taken without an
 // end date, a procedure has its own form, and a half-typed form survives a switch of kind.
+import { LANGS } from '../src/lib/i18n/langs.ts';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -611,10 +612,16 @@ test('a renamed medicine keeps its saved code only when the person says so', () 
 	const stored = { name: 'Zocor', code_system: 'rxnorm', code: '36567' };
 	const match = { code_system: 'http://www.nlm.nih.gov/research/umls/rxnorm', code: '11289' };
 	// a name the drug table does not know: the old code would name the old drug, and the checks read it first
-	assert.deepEqual(sent(stored, 'Zorvexil', null, false), { code_system: null, code: null, codes: null });
+	assert.deepEqual(sent(stored, 'Zorvexil', null, false), { code_system: null, code: null, codes: null, ingredient: null });
 	assert.deepEqual(sent(stored, 'Zorvexil', null, true), {}, 'kept: the stored code stays');
-	assert.deepEqual(sent(stored, 'Warfarin', match, false), { ...match, codes: null }, 'the match replaces it');
+	assert.deepEqual(sent(stored, 'Warfarin', match, false), { ...match, codes: null, ingredient: null }, 'the match replaces it');
 	assert.deepEqual(sent(undefined, 'Warfarin', match, false), match, 'a new medicine has no old codes');
+	// an ingredient names the old drug as well as a code does
+	const named = { name: 'Zocor', ingredient: 'simvastatin' };
+	assert.deepEqual(sent(named, 'Zorvexil', null, false), { code_system: null, code: null, codes: null, ingredient: null });
+	assert.deepEqual(sent(named, 'Zorvexil', null, true), {});
+	assert.deepEqual(entry.savedIdentity({ ...stored, ...named, codes: [{ code: '36567' }, { code: 'C10AA01' }] }), ['36567', 'simvastatin', 'C10AA01']);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).med_code_keep?.includes('{saved}'), l.code);
 	// another field corrected, a medicine with no code, and a new medicine: nothing is sent
 	assert.deepEqual(sent(stored, ' Zocor ', null, false), {});
 	assert.deepEqual(sent({ name: 'Zocor' }, 'Zorvexil', null, false), {});
@@ -622,6 +629,9 @@ test('a renamed medicine keeps its saved code only when the person says so', () 
 	const src = readFileSync(new URL('../src/lib/components/ManualEntry.svelte', import.meta.url), 'utf8');
 	assert.match(src, /\{#if renamed && !\(match && useMedCode\)\}/, 'the form shows the choice');
 	assert.match(src, /med_code_keep/);
+	// taking the match removes the saved ingredient and the other codes: the form names them
+	assert.match(src, /\{:else if replaced\.length\}\s*<div class="mecheck">\{tf\('med_code_goes'/);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).med_code_goes?.includes('{saved}'), l.code);
 	// the answer belongs to the name it was given for: a late match does not undo it, a new name asks again
 	assert.match(src, /if \(m\) useMedCode = keepFor !== name;/);
 	assert.match(src, /const keepSavedCode = \$derived\(keepFor !== null && keepFor === /);

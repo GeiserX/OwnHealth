@@ -1438,6 +1438,10 @@ async fn evaluate_as(
                     flag.insert("gene".into(), opt(f.gene.as_deref()));
                     flag.insert("phenotype".into(), opt(f.phenotype.as_deref()));
                     flag.insert("drug".into(), json!(drug));
+                    // the flag may be for the drug of the code or of the words
+                    if let Some(conflict) = drug_identity(pack, med).and_then(|id| id.conflict) {
+                        flag.insert("identity_conflict".into(), json!(conflict));
+                    }
                     flag.insert(
                         "date".into(),
                         date_of(med, "started").map_or(Value::Null, |d| json!(iso(d))),
