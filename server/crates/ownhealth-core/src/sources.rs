@@ -725,7 +725,8 @@ fn polled_kinds() -> Vec<String> {
 
 /// The `source.poll` job: run the kind's poller between `begin_run` and `finish_run`. A failed poll is
 /// recorded on the source and the job completes: the next schedule is the retry, so a source that is
-/// down does not fill the queue with dead jobs.
+/// down does not fill the queue with dead jobs. An error that waits ([`JobError::waits`]) puts the job
+/// back in the queue instead, so a poll that somebody asked for is not lost.
 async fn poll_job(ctx: JobContext, job: Job) -> jobs::HandlerResult {
     let source_id = job.uuid("source_id")?;
     // Keep the source snapshot and the run's grant together if a reconnect lands here.
@@ -751,6 +752,7 @@ async fn poll_job(ctx: JobContext, job: Job) -> jobs::HandlerResult {
             json!({"run_id": run_id, "status": if o.error.is_some() { "error" } else { "ok" }, "new": o.new, "duplicate": o.duplicate,
                         "quarantined": o.quarantined, "problems": o.problems.len()})
         }
+        Err(e) if e.waits => return Err(e),
         Err(_) => json!({"run_id": run_id, "status": "error"}),
     }))
 }

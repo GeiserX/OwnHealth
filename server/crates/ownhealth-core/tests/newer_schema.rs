@@ -13,6 +13,7 @@ use ownhealth_core::migrate::{self, Migration};
 use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+use ownhealth_core::sources;
 use ownhealth_core::testing::TestDb;
 use regex::Regex;
 use serde_json::json;
@@ -264,11 +265,41 @@ async fn a_job_that_stores_a_result_after_the_upgrade_goes_back_to_the_queue() -
     Ok(())
 }
 
-/// Files whose versions end inside a job, with the reason no check follows the update.
-const AUDITED: &[(&str, &str)] = &[(
-    "ownhealth-genome/src/ingest.rs",
-    "only the genome import job runs it, and a worker older than the schema takes no job",
-)];
+/// A poll records its failure on the source and ends, except when it must wait for the current version.
+#[tokio::test]
+async fn a_poll_that_stores_a_result_after_the_upgrade_goes_back_to_the_queue() -> R {
+    sources::register();
+    sources::register_poller("gadgetbridge", |ctx, source| {
+        Box::pin(async move {
+            let alex = source
+                .profile_id
+                .ok_or_else(|| ownhealth_core::jobs::JobError::permanent("no profile"))?;
+            sqlx::query(FUTURE).execute(&ctx.pool).await?;
+            let mut tx = ctx.pool.begin().await?;
+            commit_observation(&mut tx, &obs(alex, "98"), &src(), CommitOptions::new("auto")).await?;
+            tx.commit().await?;
+            Ok(sources::RunOutcome::default())
+        })
+    });
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let new = sources::NewSource {
+        profile_id: Some(f.profile("alex")),
+        ..sources::NewSource::new(f.household_id, "gadgetbridge", "Synthetic band")
+    };
+    let source = sources::create_source(&mut c, &new).await?;
+    let id = sources::enqueue_poll(&mut c, source).await?;
+    let id = id.ok_or_else(|| anyhow::anyhow!("not queued"))?;
+    let dir = tempfile::tempdir()?;
+    let rt = ownhealth_core::Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
+    let ran = run_one(&rt.job_context(), "core", Some(&[sources::POLL_JOB.to_string()])).await?;
+    assert_eq!(ran.map(|j| j.id), Some(id));
+    assert!(versions(&db.pool).await?.is_empty());
+    assert_eq!(job_row(&db.pool, id).await?, ready());
+    assert_eq!(sources::list_runs(&mut c, source, 1).await?[0].status, "error");
+    Ok(())
+}
 
 /// The updates in `source` that replace a version: how many, and the text of those with no check after
 /// them in the same function.
@@ -316,9 +347,7 @@ fn every_update_that_replaces_a_version_checks_the_schema() -> R {
             let (n, found) = replacements(&std::fs::read_to_string(&file)?)?;
             all += n;
             let name = file.strip_prefix(&crates)?.to_string_lossy().into_owned();
-            if !AUDITED.iter().any(|(audited, _)| *audited == name) {
-                open.extend(found.into_iter().map(|sql| format!("{name}: {sql}")));
-            }
+            open.extend(found.into_iter().map(|sql| format!("{name}: {sql}")));
         }
     }
     assert!(
