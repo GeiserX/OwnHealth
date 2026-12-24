@@ -736,13 +736,23 @@ pub struct ObservationEdit {
 /// against a range that is no longer the one shown is refused.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ShownRange {
+pub(crate) struct ShownRange {
     #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
     ref_low: Option<Decimal>,
     #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
     ref_high: Option<Decimal>,
     #[serde(default)]
     printed_ref_range: Option<String>,
+}
+
+impl ShownRange {
+    fn of(obs: &ObservationIn) -> Self {
+        Self {
+            ref_low: obs.ref_low,
+            ref_high: obs.ref_high,
+            printed_ref_range: obs.printed_ref_range.clone(),
+        }
+    }
 }
 
 /// The answer to an edit of a range that is no longer the one its reviewer was shown.
@@ -821,16 +831,38 @@ impl ObservationEdit {
     /// does not say it is refused when the range moved since the item was queued: what it typed, left out or
     /// sent back could be read against a range its reviewer never saw. A range that moved and came back is
     /// not told apart without it.
-    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
+    ///
+    /// `hidden` is what the reviewer's card shows in place of a range it hides (issue 586). The edits are then
+    /// made on that: what it shows, sent back, is no edit, and the hidden range is replaced whole, so no limit
+    /// the reviewer never saw is stored beside a typed one or refuses it. Edits that do not say what the card
+    /// showed are made on what it shows now, whichever range was queued. Answers `obs` with the edits to apply to
+    /// it.
+    pub(crate) fn against_shown(
+        mut self,
+        mut obs: ObservationIn,
+        now: ObservationIn,
+        hidden: Option<ShownRange>,
+    ) -> Result<(ObservationIn, ObservationEdit)> {
+        let hides = hidden.is_some();
+        let card = hidden.unwrap_or_else(|| ShownRange::of(&now));
         let shown = match &self.shown_range {
-            Some(shown) => (shown.ref_low, shown.ref_high, &shown.printed_ref_range),
-            None => (obs.ref_low, obs.ref_high, &obs.printed_ref_range),
+            Some(shown) => shown.clone(),
+            None if hides => card.clone(),
+            None => ShownRange::of(&obs),
         };
-        if shown != (now.ref_low, now.ref_high, &now.printed_ref_range) {
+        if shown != card {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
+        if hides
+            && self.printed_ref_range != Some(None)
+            && changed(&self.printed_ref_range, &card.printed_ref_range).is_none()
+            && changed(&self.ref_low, &card.ref_low).is_none()
+            && changed(&self.ref_high, &card.ref_high).is_none()
+        {
+            (self.printed_ref_range, self.ref_low, self.ref_high) = (None, None, None);
+        }
         if !self.touches_range() {
-            return Ok(obs);
+            return Ok((obs, self));
         }
         let received = now
             .ref_basis
@@ -838,13 +870,13 @@ impl ObservationEdit {
             .is_some_and(|basis| basis.source == BoundsSource::Received);
         let picked_again =
             (now.ref_low, now.ref_high, &now.ref_applies) != (obs.ref_low, obs.ref_high, &obs.ref_applies);
-        obs.printed_ref_range = now.printed_ref_range;
-        if received && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
+        obs.printed_ref_range = card.printed_ref_range;
+        if (received || hides) && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
             // an empty text, so that clearing it differs from what is there
             obs.printed_ref_range = Some(String::new());
         }
-        obs.ref_low = now.ref_low;
-        obs.ref_high = now.ref_high;
+        obs.ref_low = card.ref_low;
+        obs.ref_high = card.ref_high;
         obs.ref_applies = now.ref_applies;
         // the limits of an item queued with no basis do not say their unit, and a basis judged now would
         // claim it is known: only limits picked again now bring theirs, when their source stated one. An
@@ -854,7 +886,7 @@ impl ObservationEdit {
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
-        Ok(obs)
+        Ok((obs, self))
     }
 
     /// Whether the edits name a reference limit or the range text.

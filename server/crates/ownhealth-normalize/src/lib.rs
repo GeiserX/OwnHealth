@@ -45,7 +45,8 @@ pub mod text;
 pub mod units;
 
 pub use held::{
-    ResultReader, change_date, pregnancy_covers, rederive_row_withheld, settle_change_checks, show_held_judgement,
+    ResultReader, change_date, hidden_card_range, pregnancy_covers, rederive_row_withheld, settle_change_checks,
+    show_held_judgement,
 };
 pub use store::{
     AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, PregnantDays, RangeInput, RangeOutcome,
