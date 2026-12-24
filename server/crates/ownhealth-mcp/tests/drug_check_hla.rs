@@ -314,10 +314,26 @@ async fn phenytoin_world(imported: &str, with_result: bool) -> anyhow::Result<Wo
     Ok(w)
 }
 
-/// The whole answer for phenytoin as of `at`, without its own clock and with each source named by the place where it
-/// first shows, so the answers for two people compare.
-async fn phenytoin_as_of(w: &World, at: &str) -> anyhow::Result<Value> {
-    fn name_sources(v: &mut Value, seen: &mut Vec<String>) {
+/// The whole answer for phenytoin as of `at` (None: now), without its own clock.
+async fn phenytoin_as_of(w: &World, at: Option<&str>) -> anyhow::Result<Value> {
+    let agent = w.connect_real(&w.tok().await?).await?;
+    let mut args = json!({"profile": "alex", "drug": "phenytoin"});
+    if let Some(at) = at {
+        args["as_of"] = json!(at);
+    }
+    let mut env = agent.call_tool("check_drug", args).await?.ok();
+    assert!(
+        env["data"]["guidance"].as_array().is_some_and(|g| !g.is_empty()),
+        "{at:?}: the HLA-B warning stays: {env}"
+    );
+    assert!(env["generated_at"].is_string(), "{env}");
+    env["generated_at"] = Value::Null;
+    Ok(env)
+}
+
+/// The answer with each source named by the place where it first shows, so the answers for two people compare.
+fn without_source_ids(mut env: Value) -> Value {
+    fn walk(v: &mut Value, seen: &mut Vec<String>) {
         match v {
             Value::String(s) if s.starts_with("src_") => {
                 let n = seen.iter().position(|x| x == s).unwrap_or_else(|| {
@@ -326,95 +342,151 @@ async fn phenytoin_as_of(w: &World, at: &str) -> anyhow::Result<Value> {
                 });
                 *s = format!("source {n}");
             }
-            Value::Array(items) => items.iter_mut().for_each(|x| name_sources(x, seen)),
-            Value::Object(m) => m.values_mut().for_each(|x| name_sources(x, seen)),
+            Value::Array(items) => items.iter_mut().for_each(|x| walk(x, seen)),
+            Value::Object(m) => m.values_mut().for_each(|x| walk(x, seen)),
             _ => {}
         }
     }
-    let agent = w.connect_real(&w.tok().await?).await?;
-    let mut env = agent
-        .call_tool(
-            "check_drug",
-            json!({"profile": "alex", "drug": "phenytoin", "as_of": at}),
-        )
-        .await?
-        .ok();
-    assert!(
-        env["data"]["guidance"].as_array().is_some_and(|g| !g.is_empty()),
-        "{at}: the HLA-B warning stays: {env}"
-    );
-    assert!(env["generated_at"].is_string(), "{env}");
-    env["generated_at"] = Value::Null;
-    name_sources(&mut env, &mut Vec::new());
-    Ok(env)
+    walk(&mut env, &mut Vec::new());
+    env
 }
 
-/// At each instant the answer names the result, or it is the whole answer of the twin.
-async fn names_the_result_only_when_on_file(w: &World, twin: &World, cases: &[(&str, bool)]) -> R {
-    let sentence = "CYP2C9: no CPIC recommendation text in the snapshot matches Intermediate Metabolizer";
-    for (at, on_file) in cases {
-        let env = phenytoin_as_of(w, at).await?;
-        let says = env["not_assessed"].to_string();
-        assert_eq!(says.contains(sentence), *on_file, "{at}, the sentence: {says}");
-        let without = phenytoin_as_of(twin, at).await?;
-        let says = without["not_assessed"].to_string();
-        assert!(
-            says.contains("CYP2C9: no genome finding on record"),
-            "{at}, the twin: {says}"
-        );
-        assert_eq!(env == without, !*on_file, "{at}, the whole answer:\n{env}\n{without}");
+/// The source of the CYP2C9 result.
+async fn cyp2c9_source(w: &World) -> anyhow::Result<String> {
+    let mut c = w.conn().await?;
+    let sql = "select src_id from genome_finding where profile_id = $1 and fact_id = $2";
+    Ok(sqlx::query_scalar(sql)
+        .bind(w.pid("alex"))
+        .bind(odd_cyp2c9()["id"].as_str())
+        .fetch_one(&mut *c)
+        .await?)
+}
+
+/// Withdraw the CYP2C9 result from one instant to another, or for good.
+async fn withdrawn(w: &World, from: &str, to: Option<&str>) -> R {
+    let mut c = w.conn().await?;
+    sqlx::query(
+        "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_at, restored_at) \
+         values ($1, $2, 'Synthetic', cast($3 as text)::timestamptz, cast($4 as text)::timestamptz)",
+    )
+    .bind(w.pid("alex"))
+    .bind(odd_cyp2c9()["id"].as_str())
+    .bind(from)
+    .bind(to)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// The sentence, the row and the source of the CYP2C9 result are all in the answer, or none is and the whole answer is
+/// the one of the twin.
+async fn all_or_nothing(w: &World, twin: &World, at: Option<&str>, on_file: bool) -> R {
+    let src = cyp2c9_source(w).await?;
+    let env = phenytoin_as_of(w, at).await?;
+    let sentence = env["not_assessed"]
+        .to_string()
+        .contains("CYP2C9: no CPIC recommendation text in the snapshot matches Intermediate Metabolizer");
+    let row = env["data"]["pgx"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r["gene"] == "CYP2C9"));
+    let source = env["data"].to_string().contains(&src);
+    assert_eq!(
+        (sentence, row, source),
+        (on_file, on_file, on_file),
+        "{at:?}: sentence, row and source: {env}"
+    );
+    let without = without_source_ids(phenytoin_as_of(twin, at).await?);
+    let says = without["not_assessed"].to_string();
+    assert!(
+        says.contains("CYP2C9: no genome finding on record"),
+        "{at:?}, the twin: {says}"
+    );
+    let env = without_source_ids(env);
+    assert_eq!(env == without, !on_file, "{at:?}, the whole answer:\n{env}\n{without}");
+    Ok(())
+}
+
+const SAME_DAY: &str = "2026-06-01T08:00:00Z";
+
+/// The drug check reads whole days, and the source rule judges a withdrawal at the same instant, the end of that day.
+/// Judged at 12:00, a result withdrawn at 10:00 and restored at 14:00 lost its row and its source, while the list of
+/// parts that were not assessed, which cites no source, still told its phenotype (#623).
+#[tokio::test]
+async fn a_result_restored_the_same_day_is_whole_in_the_drug_check() -> R {
+    let w = phenytoin_world(SAME_DAY, true).await?;
+    let twin = phenytoin_world(SAME_DAY, false).await?;
+    withdrawn(&w, "2026-06-10T10:00:00Z", Some("2026-06-10T14:00:00Z")).await?;
+    for at in [
+        "2026-06-09",
+        "2026-06-10",
+        "2026-06-10T09:00:00Z",
+        "2026-06-10T12:00:00Z",
+        // the same instant, written with an offset
+        "2026-06-10T07:00:00-05:00",
+        "2026-06-10T15:00:00Z",
+    ] {
+        all_or_nothing(&w, &twin, Some(at), true).await?;
     }
     Ok(())
 }
 
-/// The drug check reads the genome at the instant the agent asks for, as the source rule does. While a result is
-/// withdrawn, the answer is the one of a person who never had it: the list of parts that were not assessed cites no
-/// source, so nothing could take the phenotype out afterwards (#623). A day alone means the end of that day.
+/// A result that is still withdrawn at the end of the day is in no part of the answer, whatever time the agent names.
 #[tokio::test]
-async fn an_agent_reads_no_word_of_a_result_withdrawn_at_that_instant() -> R {
-    let w = phenytoin_world("2026-06-01T08:00:00Z", true).await?;
-    let twin = phenytoin_world("2026-06-01T08:00:00Z", false).await?;
-    let mut c = w.conn().await?;
-    for (from, to) in [
-        ("2026-06-10T10:00:00Z", "2026-06-10T14:00:00Z"),
-        ("2026-06-12T10:00:00Z", "2026-06-13T10:00:00Z"),
+async fn a_result_withdrawn_for_good_leaves_the_answer_of_a_person_without_it() -> R {
+    let w = phenytoin_world(SAME_DAY, true).await?;
+    let twin = phenytoin_world(SAME_DAY, false).await?;
+    withdrawn(&w, "2026-06-10T10:00:00Z", None).await?;
+    all_or_nothing(&w, &twin, Some("2026-06-09T12:00:00Z"), true).await?;
+    for at in [
+        Some("2026-06-10"),
+        Some("2026-06-10T09:00:00Z"),
+        Some("2026-06-10T12:00:00Z"),
+        Some("2026-06-11T12:00:00Z"),
+        None,
     ] {
-        sqlx::query(
-            "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_at, restored_at) \
-             values ($1, $2, 'Synthetic', cast($3 as text)::timestamptz, cast($4 as text)::timestamptz)",
-        )
-        .bind(w.pid("alex"))
-        .bind(odd_cyp2c9()["id"].as_str())
-        .bind(from)
-        .bind(to)
-        .execute(&mut *c)
-        .await?;
+        all_or_nothing(&w, &twin, at, false).await?;
     }
-    drop(c);
-    let cases = [
-        ("2026-06-09", true),
-        ("2026-06-10T09:00:00Z", true),
-        ("2026-06-10T12:00:00Z", false),
-        ("2026-06-10T15:00:00Z", true),
-        ("2026-06-10", true),
-        ("2026-06-12T09:00:00Z", true),
-        ("2026-06-12T12:00:00Z", false),
-        ("2026-06-12", false),
-        ("2026-06-13", true),
-    ];
-    names_the_result_only_when_on_file(&w, &twin, &cases).await
+    Ok(())
 }
 
-/// A file imported later the same day is not in the answer for an earlier instant of that day.
+/// The end of today is still to come: a withdrawal made now counts at once, and so does a restore.
 #[tokio::test]
-async fn an_agent_reads_no_word_of_a_result_imported_after_that_instant() -> R {
+async fn a_withdrawal_of_today_counts_at_once() -> R {
+    let w = phenytoin_world(SAME_DAY, true).await?;
+    let twin = phenytoin_world(SAME_DAY, false).await?;
+    let (alex, id) = (
+        w.pid("alex"),
+        odd_cyp2c9()["id"].as_str().unwrap_or_default().to_string(),
+    );
+    all_or_nothing(&w, &twin, None, true).await?;
+    let mut c = w.conn().await?;
+    ownhealth_genome::withdrawal::withdraw(&mut c, alex, &id, "Synthetic", None).await?;
+    let today = ownhealth_core::access::today().to_string();
+    for at in [None, Some(today.as_str())] {
+        all_or_nothing(&w, &twin, at, false).await?;
+    }
+    let open: uuid::Uuid =
+        sqlx::query_scalar("select id from genome_finding_withdrawal where profile_id = $1 and restored_at is null")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+    ownhealth_genome::withdrawal::restore(&mut c, alex, &id, open, None).await?;
+    for at in [None, Some(today.as_str())] {
+        all_or_nothing(&w, &twin, at, true).await?;
+    }
+    Ok(())
+}
+
+/// A file imported at 14:00 counts for the whole day, and the answer for 12:00 says that later data can be included.
+#[tokio::test]
+async fn a_file_imported_later_that_day_is_whole_in_the_drug_check() -> R {
     let w = phenytoin_world("2026-06-10T14:00:00Z", true).await?;
     let twin = phenytoin_world("2026-06-10T14:00:00Z", false).await?;
-    let cases = [
-        ("2026-06-09", false),
-        ("2026-06-10T12:00:00Z", false),
-        ("2026-06-10T15:00:00Z", true),
-        ("2026-06-10", true),
-    ];
-    names_the_result_only_when_on_file(&w, &twin, &cases).await
+    all_or_nothing(&w, &twin, Some("2026-06-09"), false).await?;
+    all_or_nothing(&w, &twin, Some("2026-06-10"), true).await?;
+    all_or_nothing(&w, &twin, Some("2026-06-10T12:00:00Z"), true).await?;
+    let env = phenytoin_as_of(&w, Some("2026-06-10T12:00:00Z")).await?;
+    let says = env["limitations"].to_string();
+    assert!(says.contains("data recorded later that day can be included"), "{says}");
+    Ok(())
 }
