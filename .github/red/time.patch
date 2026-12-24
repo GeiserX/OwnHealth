@@ -1,9 +1,9 @@
 diff --git a/server/crates/ownhealth-mcp/tests/result_gate_time.rs b/server/crates/ownhealth-mcp/tests/result_gate_time.rs
 new file mode 100644
-index 00000000..0274bee9
+index 00000000..ab7538ca
 --- /dev/null
 +++ b/server/crates/ownhealth-mcp/tests/result_gate_time.rs
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,49 @@
 +//! Scratch only: how long the two observation tools take on a profile with 5000 results.
 +mod common;
 +use common::*;
@@ -22,15 +22,20 @@ index 00000000..0274bee9
 +    .bind(&src)
 +    .execute(&w.db.pool)
 +    .await?;
-+    sqlx::query(
-+        "insert into observation select (jsonb_populate_record(o, jsonb_build_object('id', gen_random_uuid(), \
-+         'src_id', 'src_bulk_' || g, 'effective_at', o.effective_at - g * interval '1 day', \
-+         'alias_group', 'synthetic_' || g % 50))).* \
-+         from observation o, generate_series(1, 5000) g where o.src_id = $1",
++    // every column but the generated ones
++    let columns: String = sqlx::query_scalar(
++        "select string_agg(quote_ident(column_name), ', ' order by ordinal_position) from information_schema.columns \
++         where table_schema = current_schema() and table_name = 'observation' and is_generated = 'NEVER'",
 +    )
-+    .bind(&src)
-+    .execute(&w.db.pool)
++    .fetch_one(&w.db.pool)
 +    .await?;
++    let sql = format!(
++        "insert into observation ({columns}) select {columns} from (select (jsonb_populate_record(o, \
++         jsonb_build_object('id', gen_random_uuid(), 'src_id', 'src_bulk_' || g, 'effective_at', \
++         o.effective_at - g * interval '1 day', 'alias_group', 'synthetic_' || g % 50))).* \
++         from observation o, generate_series(1, 5000) g where o.src_id = $1) bulk"
++    );
++    sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&src).execute(&w.db.pool).await?;
 +    w.exec("analyze").await?;
 +    let c = w.connect_real(&w.tok().await?).await?;
 +    for (tool, args) in [
