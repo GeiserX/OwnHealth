@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, core, api, mcp, ops]
+        part: [lint, core, api, mcp, ops, red-revert, red-source]
     services:
       postgres:
         image: postgres:17.11
@@ -105,6 +105,17 @@ jobs:
       - name: API crate
         if: matrix.part == 'api'
         run: cargo test -p ownhealth-api --locked --no-fail-fast
+      - name: Red proof (fix reverted)
+        if: startsWith(matrix.part, 'red-')
+        run: |
+          python3 ../.github/scratch/red.py "${MATRIX_PART#red-}"
+          rc=0
+          cargo test -p ownhealth-api --test private_records --locked -- a_note_on_a a_note_shows a_list_of_many_notes a_current_state_note_is || rc=1
+          cargo test -p ownhealth-mcp --test mcp_v2_notes --locked -- an_agent_reads_a_note_on_a_value || rc=1
+          cargo test -p ownhealth-ops --test export_sensitive --locked -- a_note_on_a a_sensitive_note_takes || rc=1
+          exit $rc
+        env:
+          MATRIX_PART: ${{ matrix.part }}
       - name: Ops crate
         if: matrix.part == 'ops'
         run: cargo test -p ownhealth-ops --locked --no-fail-fast
