@@ -1559,6 +1559,10 @@ pub async fn export_profile_for<W: Write + Seek>(
         // of it reads it.
         let from = if table == "audit_event" && !reach.cycle {
             ownhealth_core::cycle_reach::audit_rows_sql("t", "array[]::uuid[]")
+        } else if table == "genome_event" {
+            // a change that reads in two ways: only the one of the person's age now, as in the app
+            let other = ownhealth_genome::clinvar::other_reader_sql("e", reach.minor);
+            format!("(select e.* from genome_event e where not {other}) t")
         } else {
             format!("{} t", quote(table))
         };

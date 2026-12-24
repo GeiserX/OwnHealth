@@ -329,7 +329,7 @@ async fn two_releases_fire_exactly_on_the_three_alert_classes() -> R {
             ev("alex", 900010, "vus_resolved", true, a, b),     // ACMG SF gene
             ev("alex", 900020, "upgraded_to_plp", true, a, b),
             ev("alex", 900030, "stars_changed", false, a, b),
-            ev("lucia", 7105, "downgraded_from_plp", false, a, b), // a minor's carrier fact is not shown
+            ev("lucia", 7105, "downgraded_from_plp", true, a, b), // kept back from a minor's guardians
             ev("sam", 900020, "upgraded_to_plp", true, a, b),
         ]
     );
@@ -357,7 +357,8 @@ async fn two_releases_fire_exactly_on_the_three_alert_classes() -> R {
         sqlx::query_scalar("select reasons from review_item where kind = 'genome_reinterpretation'")
             .fetch_all(&mut *c)
             .await?;
-    assert_eq!(reasons.len(), 5, "{reasons:?}");
+    // four of alex, one of sam, and lucia's, which waits for the day the reader may have it
+    assert_eq!(reasons.len(), 6, "{reasons:?}");
     assert!(reasons.iter().all(|r| r == &["clinvar_change"]), "{reasons:?}");
 
     let sam = alerts_of(&mut c, e.profile("sam")).await?;
@@ -567,7 +568,7 @@ async fn one_unreadable_calls_vcf_does_not_stop_the_other_datasets() -> R {
     assert_eq!(
         events(&mut c).await?,
         vec![
-            ev("lucia", 7105, "downgraded_from_plp", false, "2026-10-05", "2026-10-12"),
+            ev("lucia", 7105, "downgraded_from_plp", true, "2026-10-05", "2026-10-12"),
             ev("sam", 900020, "upgraded_to_plp", true, "2026-10-05", "2026-10-12"),
         ]
     );
@@ -1047,6 +1048,10 @@ async fn a_legacy_siteless_carried_row_survives_omission_with_withdrawn_allele_o
     let one = write_release(e.dir.path(), "one.vcf", "20261005", &lct_plp, false)?;
     clinvar::diff_release(&e.db.pool, &e.blobs, &one).await?;
 
+    // that app had no waiting class per finding either
+    sqlx::query("delete from clinvar_finding_state")
+        .execute(&mut *c)
+        .await?;
     // Simulate a pre-1899 legacy clinvar_carried row without stored coordinates or alleles.
     sqlx::query(
         "update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null \
@@ -2838,12 +2843,20 @@ impl Story<'_> {
                 )
                 .execute(&mut *c)
                 .await?;
+                // that version kept no waiting class of each finding either
+                sqlx::raw_sql("delete from clinvar_finding_state; delete from clinvar_finding_baseline")
+                    .execute(&mut *c)
+                    .await?;
             }
         }
         Ok(sqlx::query_scalar(
             "select jsonb_build_object('to', e.release_to, 'kind', e.kind, 'old', e.old, 'alerted', e.alerted, \
-             'item', exists (select 1 from review_item r where r.ref_id = e.id)) from genome_event e \
-             where e.profile_id = $1 and ($2 or not (e.sensitive or e.adult_onset or e.carrier)) order by e.release_to",
+             'item', exists (select 1 from review_item r join genome_event o on o.id = r.ref_id \
+             where o.dataset_id = e.dataset_id and o.variation_id = e.variation_id and o.release_to = e.release_to \
+             and (o.id = e.id or e.alerted))) from genome_event e \
+             where e.profile_id = $1 and ($2 or not (e.sensitive or e.adult_onset or e.carrier)) \
+             and not exists (select 1 from genome_event_reader r where r.event_id = e.id and r.minor = $2) \
+             order by e.release_to",
         )
         .bind(lucia)
         .bind(grown.is_some())
@@ -3044,7 +3057,7 @@ async fn a_change_during_the_withdrawal_of_a_finding_kept_back_is_told_once_the_
         let later = told(&grown).last().copied();
         assert_eq!(
             later,
-            Some(("2026-10-26", "downgraded_from_plp", true)),
+            Some(("2026-10-19", "downgraded_from_plp", true)),
             "returned: {grown:?}"
         );
     }
@@ -3090,7 +3103,7 @@ async fn the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart()
     let there = |class: &'static str| vec![cv(DPYD_OTHER, 900040, class, MULTI, "DPYD")];
     let vus = "Uncertain_significance";
     // the releases; when the finding that shows is away; when the hidden one is; what each person's guardian is
-    // told last; what the person with both findings is told of the last release when of age before it
+    // told last; what the person with both findings reads last when of age before the last release
     let cases = [
         (
             "no baseline for the other",
@@ -3106,7 +3119,7 @@ async fn the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart()
             None,
             (1, 3),
             Some(("2026-10-19", "new_assertion_on_carried_variant", false)),
-            Some(Some(("2026-10-26", "downgraded_from_plp", true))),
+            Some(("2026-10-19", "downgraded_from_plp", true)),
         ),
         (
             "used up by its own change",
@@ -3114,7 +3127,7 @@ async fn the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart()
             None,
             (1, 2),
             None,
-            Some(None),
+            Some(("2026-10-19", "downgraded_from_plp", true)),
         ),
         (
             "the older one stays",
@@ -3122,7 +3135,7 @@ async fn the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart()
             None,
             (1, 3),
             None,
-            Some(Some(("2026-10-26", "downgraded_from_plp", true))),
+            Some(("2026-10-26", "downgraded_from_plp", true)),
         ),
         (
             "gives way to the other",
@@ -3149,10 +3162,9 @@ async fn the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart()
         assert_eq!(told(&alone).last().copied(), last, "{what}, alone: {alone:?}");
         let both = story(Some(hidden.clone()));
         assert_eq!(both.changes().await?, alone, "{what}, the guardian");
-        if let Some(of_age) = of_age {
+        if of_age.is_some() {
             let grown = both.changes_of(Some(3)).await?;
-            let later = told(&grown).into_iter().find(|(day, _, _)| *day == "2026-10-26");
-            assert_eq!(later, of_age, "{what}, of age: {grown:?}");
+            assert_eq!(told(&grown).last().copied(), of_age, "{what}, of age: {grown:?}");
         }
     }
     Ok(())
@@ -3275,6 +3287,852 @@ async fn the_current_class_comes_from_the_newest_file_whose_finding_shows() -> R
         let [minor, adult] = now_of_shown(&e, &mut c).await?;
         assert_eq!(minor["release"], "2026-10-05", "second file at {site:?}: {minor}");
         assert_eq!(adult["release"], day, "{adult}");
+    }
+    Ok(())
+}
+
+/// One step in the years of a made-up person. A step about a finding the person does not have does nothing.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// The next ClinVar release has the record at this variant, with this class.
+    Release((&'static str, i64, &'static str, &'static str), &'static str),
+    /// The next release does not have the record.
+    Without,
+    /// A finding is withdrawn or restored.
+    Away(&'static str),
+    Back(&'static str),
+    /// An app from before migration 1906 withdraws the first finding, which hides the second one.
+    OldAppAway(&'static str, &'static str),
+    /// The date of birth says that the person is of age, or a child.
+    Grown,
+    Child,
+    /// The household's age of majority. The person is a child of a few years.
+    Majority(i32),
+    /// The app starts and checks the stored flags again.
+    Start,
+    /// The person with B also has a change on file that is kept back and names A, the finding that shows.
+    HiddenChangeOfA,
+    /// All that an app from before migration 1906 left on file. `places`: it stored where a record stands.
+    OldApp {
+        places: bool,
+    },
+}
+use Step::{Away, Back, Child, Grown, HiddenChangeOfA, Majority, OldApp, OldAppAway, Release, Start, Without};
+
+const PLP: &str = "Pathogenic";
+const VUS: &str = "Uncertain_significance";
+const BLB: &str = "Benign";
+/// Two variants of one gene of the carrier panel. Together they show; when one is withdrawn, the other is kept back.
+const PAIR_ONE: (&str, i64, &str, &str) = ("6", 26_092_913, "G", "A");
+const PAIR_TWO: (&str, i64, &str, &str) = ("6", 26_091_128, "C", "G");
+
+/// The findings by name. A shows. B is kept back. C and D show each other.
+fn cast(names: &[&'static str]) -> Vec<(&'static str, Value)> {
+    let pair = |at: (&str, i64, &str, &str)| {
+        let mut fact = synth("HFE", at, None);
+        fact["condition"]["inheritance"] = json!("AR");
+        fact
+    };
+    names
+        .iter()
+        .map(|name| {
+            let fact = match *name {
+                "A" => made_up("pgx", DPYD_REF, None),
+                "B" => made_up("carrier", DPYD_OTHER, None),
+                "C" => pair(PAIR_ONE),
+                _ => pair(PAIR_TWO),
+            };
+            (*name, fact)
+        })
+        .collect()
+}
+
+/// What the reader of the person has after one step.
+#[derive(Debug, Clone, PartialEq)]
+struct Read {
+    minor: bool,
+    /// Each change: release, record, earlier release, kind, both classes, its finding and whether it alerts.
+    entries: Vec<Value>,
+    /// Each alert with its words, and the release of the change it tells of.
+    alerts: Vec<Value>,
+}
+
+/// Live through `steps`, and read after each one. Every release is compared a second time, which must change nothing.
+async fn live(names: &[&'static str], steps: &[Step]) -> anyhow::Result<Vec<Read>> {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let facts = cast(names);
+    let id = |name: &str| {
+        let own = facts.iter().find(|(n, _)| *n == name);
+        own.and_then(|(_, f)| f["id"].as_str()).map(str::to_string)
+    };
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = facts.iter().map(|(_, f)| f.clone()).collect();
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
+    let mut out = Vec::new();
+    let mut day = 0;
+    for (n, step) in steps.iter().enumerate() {
+        match *step {
+            Release(..) | Without => {
+                day += 1;
+                let rows = match *step {
+                    Release(at, class) => vec![cv(at, 900040, class, MULTI, "DPYD")],
+                    _ => without_dpyd(),
+                };
+                let name = format!("202610{day:02}");
+                let release = write_release(e.dir.path(), &format!("{name}.vcf"), &name, &rows, false)?;
+                clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+                let first = read(&mut c, lucia).await?;
+                let again = clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+                assert!(
+                    again.datasets.iter().all(|d| d.events == 0 && d.alerts == 0),
+                    "{steps:?}, step {n}, compared again: {again:?}"
+                );
+                assert_eq!(read(&mut c, lucia).await?, first, "{steps:?}, step {n}, read again");
+            }
+            Away(name) => {
+                if let Some(id) = id(name) {
+                    ownhealth_genome::withdrawal::withdraw(&mut c, lucia, &id, "a lab artefact", None).await?;
+                }
+            }
+            Back(name) => {
+                if let Some(id) = id(name) {
+                    let open: Uuid = sqlx::query_scalar(
+                        "select id from genome_finding_withdrawal where profile_id = $1 and fact_id = $2 \
+                         and restored_at is null",
+                    )
+                    .bind(lucia)
+                    .bind(&id)
+                    .fetch_one(&mut *c)
+                    .await?;
+                    ownhealth_genome::withdrawal::restore(&mut c, lucia, &id, open, None).await?;
+                }
+            }
+            OldAppAway(name, hides) => {
+                if let (Some(gone), Some(hidden)) = (id(name), id(hides)) {
+                    sqlx::query(
+                        "insert into genome_finding_withdrawal (profile_id, fact_id, reason) values ($1, $2, 'x')",
+                    )
+                    .bind(lucia)
+                    .bind(gone)
+                    .execute(&mut *c)
+                    .await?;
+                    sqlx::query("update genome_finding set carrier = true where profile_id = $1 and fact_id = $2")
+                        .bind(lucia)
+                        .bind(hidden)
+                        .execute(&mut *c)
+                        .await?;
+                }
+            }
+            Grown | Child => {
+                let years = if matches!(step, Grown) { 30 } else { 8 };
+                sqlx::query("update profile set birth_date = (now() - make_interval(years => $2))::date where id = $1")
+                    .bind(lucia)
+                    .bind(years)
+                    .execute(&mut *c)
+                    .await?;
+            }
+            Majority(age) => {
+                sqlx::query(
+                    "insert into household_setting (household_id, key, value) values ($1, 'age_of_majority', $2) \
+                     on conflict (household_id, key) do update set value = excluded.value",
+                )
+                .bind(e.fam.household_id)
+                .bind(json!(age))
+                .execute(&mut *c)
+                .await?;
+            }
+            Start => {
+                ownhealth_genome::ingest::recheck_stored_flags(&e.db.pool).await?;
+            }
+            HiddenChangeOfA => {
+                if let (Some(shown), true) = (id("A"), names.contains(&"B")) {
+                    sqlx::query(
+                        "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+                         adult_onset, carrier, old, new, release_to, alerted, fact_id) select profile_id, id, 900040, \
+                         'upgraded_to_plp', 'DPYD', false, false, true, '{}', \
+                         '{\"class\": \"plp\", \"significance\": \"Pathogenic\", \"stars\": 2}', \
+                         clinvar_compared::text, false, $2 from genome_dataset where profile_id = $1",
+                    )
+                    .bind(lucia)
+                    .bind(shown)
+                    .execute(&mut *c)
+                    .await?;
+                }
+            }
+            OldApp { places } => old_app(&mut c, places).await?,
+        }
+        let now = read(&mut c, lucia).await?;
+        for list in [&now.entries, &now.alerts] {
+            let mut told: Vec<&str> = list.iter().filter_map(|v| v["to"].as_str()).collect();
+            let all = told.len();
+            told.dedup();
+            assert_eq!(told.len(), all, "{steps:?}, step {n}: one change told twice: {now:#?}");
+        }
+        out.push(now);
+    }
+    Ok(out)
+}
+
+/// Leave on file what an app from before migration 1906 has there: one waiting class per record, and one event per
+/// change, as all findings together tell it.
+async fn old_app(c: &mut PgConnection, places: bool) -> R {
+    for sql in [
+        // an alert that names the reading for a minor named the other one
+        "update review_item r set ref_id = o.id, \
+         payload = r.payload || jsonb_build_object('event_id', o.id, 'release_from', o.release_from) \
+         from genome_event e join genome_event_reader m on m.event_id = e.id and m.minor \
+         join genome_event o on o.dataset_id = e.dataset_id and o.variation_id = e.variation_id \
+         and o.release_to = e.release_to and o.id <> e.id and o.alerted where r.ref_id = e.id",
+        "delete from review_item where ref_id in (select event_id from genome_event_reader where minor)",
+        "delete from genome_event where id in (select event_id from genome_event_reader where minor)",
+        "delete from genome_event_reader",
+        "delete from clinvar_finding_baseline",
+        "delete from clinvar_finding_state",
+    ] {
+        sqlx::query(sql).execute(&mut *c).await?;
+    }
+    if !places {
+        for sql in [
+            "update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null",
+            "update genome_event set chrom = null, pos = null, ref_allele = null, alt_allele = null",
+            "delete from clinvar_withdrawn_baseline",
+        ] {
+            sqlx::query(sql).execute(&mut *c).await?;
+        }
+    }
+    Ok(())
+}
+
+/// What the reader has now: the list of changes as the app and an agent read it, and the alerts that show.
+async fn read(c: &mut PgConnection, person: Uuid) -> anyhow::Result<Read> {
+    let profile = ownhealth_core::access::get_profile(&mut *c, person).await?;
+    let profile = profile.ok_or_else(|| anyhow::anyhow!("no such person"))?;
+    let minor = clinvar::is_minor_now(&mut *c, &profile).await?;
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select e.id, jsonb_build_object('to', e.release_to, 'record', e.variation_id, 'from', e.release_from, \
+         'kind', e.kind, 'old', e.old, 'new', e.new, 'fact', e.fact_id, 'alerted', e.alerted) from genome_event e \
+         where e.profile_id = $1 and not ({minor} and (e.sensitive or e.adult_onset or e.carrier)) and not {} \
+         and not {} order by e.release_to, e.id",
+        clinvar::other_reader_sql("e", minor),
+        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", true)
+    )))
+    .bind(person)
+    .fetch_all(&mut *c)
+    .await?;
+    let items: Vec<Uuid> =
+        sqlx::query_scalar("select id from review_item where kind = 'genome_reinterpretation' and profile_id = $1")
+            .bind(person)
+            .fetch_all(&mut *c)
+            .await?;
+    let mut alerts = Vec::new();
+    for id in items {
+        let Some(item) = ownhealth_core::review::get_item(&mut *c, id).await? else {
+            continue;
+        };
+        if let Some(shown) = clinvar::alert_shown(&mut *c, &item, &profile).await? {
+            let mut payload = shown.payload;
+            payload["to"] = payload["release_to"].clone();
+            let event = payload.as_object_mut().and_then(|p| p.shift_remove("event_id"));
+            let event: Uuid = serde_json::from_value(event.unwrap_or_default())?;
+            // the change it names is never one this reader does not have
+            let own: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select e.alerted from genome_event e where e.id = $1 and not {} \
+                 and not ({minor} and (e.sensitive or e.adult_onset or e.carrier))",
+                clinvar::other_reader_sql("e", minor)
+            )))
+            .bind(event)
+            .fetch_optional(&mut *c)
+            .await?;
+            assert_eq!(own, Some(true), "an alert of another reader's change: {payload}");
+            alerts.push(payload);
+        }
+    }
+    alerts.sort_by_key(|a| a["to"].to_string());
+    Ok(Read {
+        minor,
+        entries: rows.into_iter().map(|(_, row)| row).collect(),
+        alerts,
+    })
+}
+
+/// The kinds and alerts of the last step, each with its release.
+fn in_short(read: &Read) -> Vec<(String, String, bool)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let entry = |e: &Value| {
+        (
+            text(&e["to"]),
+            text(&e["kind"]),
+            read.alerts.iter().any(|a| a["to"] == e["to"]),
+        )
+    };
+    read.entries.iter().map(entry).collect()
+}
+
+fn short(list: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
+    let own = |(to, kind, alert): &(&str, &str, bool)| (to.to_string(), kind.to_string(), *alert);
+    list.iter().map(own).collect()
+}
+
+/// `steps` for a person with every finding of `names`, for one without B, and for an adult with all of them. After
+/// every step a guardian reads the same with and without B, and a person of age what the adult reads. Gives what the
+/// first person reads.
+async fn paired(what: &str, names: &[&'static str], steps: &[Step]) -> anyhow::Result<Vec<Read>> {
+    let without: Vec<&'static str> = names.iter().copied().filter(|n| *n != "B").collect();
+    let grown: Vec<Step> = std::iter::once(Grown)
+        .chain(steps.iter().map(|s| match s {
+            Child | Majority(_) => Grown,
+            other => *other,
+        }))
+        .collect();
+    let with = live(names, steps).await?;
+    let alone = live(&without, steps).await?;
+    let adult = live(names, &grown).await?;
+    for (n, seen) in with.iter().enumerate() {
+        if seen.minor {
+            assert_eq!(*seen, alone[n], "{what}, the guardian after step {n}, {:?}", steps[n]);
+        } else {
+            assert_eq!(*seen, adult[n + 1], "{what}, of age after step {n}, {:?}", steps[n]);
+        }
+    }
+    Ok(with)
+}
+
+/// The same sequence with the person coming of age before each step in turn, and never.
+async fn at_every_age(what: &str, names: &[&'static str], steps: &[Step]) -> R {
+    paired(what, names, steps).await?;
+    for n in 1..=steps.len() {
+        let mut later = steps.to_vec();
+        later.insert(n, Grown);
+        paired(&format!("{what}, of age before step {n}"), names, &later).await?;
+    }
+    Ok(())
+}
+
+const ONE: (&str, i64, &str, &str) = DPYD_REF;
+const TWO: (&str, i64, &str, &str) = DPYD_OTHER;
+
+/// Two withdrawals overlap, and each finding waits with its own class (#600). The later downgrade raises its alert.
+#[tokio::test]
+async fn overlapping_withdrawals_lose_no_downgrade() -> R {
+    let steps = [
+        Release(TWO, PLP),
+        Away("B"),
+        Release(TWO, BLB),
+        Away("A"),
+        Release(ONE, VUS),
+        Back("A"),
+        Back("B"),
+        Release(TWO, VUS),
+        Release(TWO, VUS),
+    ];
+    at_every_age("overlap", &["A", "B"], &steps).await?;
+    let mut grown = steps.to_vec();
+    grown.insert(5, Grown);
+    let last = paired("overlap", &["A", "B"], &grown).await?;
+    let told = last.last().map(in_short).unwrap_or_default();
+    let downgrade = ("2026-10-04", "downgraded_from_plp", true);
+    assert_eq!(told, short(&[downgrade]));
+
+    let mirror = [
+        Release(ONE, PLP),
+        Away("A"),
+        Release(ONE, BLB),
+        Away("B"),
+        Release(TWO, VUS),
+        Back("B"),
+        Back("A"),
+        Release(ONE, VUS),
+        Release(ONE, VUS),
+    ];
+    at_every_age("overlap, mirror", &["A", "B"], &mirror).await?;
+    let last = paired("overlap, mirror", &["A", "B"], &mirror).await?;
+    let told = last.last().map(in_short).unwrap_or_default();
+    assert_eq!(
+        told,
+        short(&[("2026-10-01", "upgraded_to_plp", true), downgrade]),
+        "mirror"
+    );
+    Ok(())
+}
+
+/// The waiting class of the finding that shows stays when the other one's change is told, and no release tells that
+/// change again (#600).
+#[tokio::test]
+async fn one_upgrade_is_told_once() -> R {
+    let steps = [
+        Release(ONE, BLB),
+        Away("A"),
+        Release(TWO, PLP),
+        Release(TWO, PLP),
+        Release(TWO, PLP),
+        Back("A"),
+        Release(ONE, PLP),
+    ];
+    at_every_age("upgrade", &["A", "B"], &steps).await?;
+    let mut grown = steps.to_vec();
+    grown.insert(3, Grown);
+    let last = paired("upgrade", &["A", "B"], &grown).await?;
+    let told = last.last().map(in_short).unwrap_or_default();
+    assert_eq!(told, short(&[("2026-10-02", "upgraded_to_plp", true)]));
+    // the guardian's own upgrade is compared with the class that waited
+    let last = paired("upgrade", &["A", "B"], &steps).await?;
+    let last = last.last().map(|r| r.entries.clone()).unwrap_or_default();
+    assert_eq!((last.len(), &last[0]["old"]["class"]), (1, &json!("blb")), "{last:?}");
+
+    let mirror = [
+        Release(TWO, BLB),
+        Away("B"),
+        Release(ONE, PLP),
+        Release(ONE, PLP),
+        Release(ONE, PLP),
+        Back("B"),
+        Release(TWO, PLP),
+    ];
+    at_every_age("upgrade, mirror", &["A", "B"], &mirror).await
+}
+
+/// One record that moves between the two variants is one change per release. The guardian reads it from the visible
+/// history. Once the person is of age, the same entry has the words of the whole history, without a second one.
+#[tokio::test]
+async fn one_change_has_one_entry_that_follows_the_reader() -> R {
+    let up = |day| (day, "upgraded_to_plp", true);
+    // without an alert for the guardian, and the first one comes with the age
+    let silent = [
+        Release(TWO, PLP),
+        Away("B"),
+        Release(TWO, PLP),
+        Release(ONE, VUS),
+        Release(ONE, VUS),
+        Grown,
+        Release(ONE, VUS),
+        Child,
+    ];
+    let seen = paired("new, then downgrade", &["A", "B"], &silent).await?;
+    let new = short(&[("2026-10-03", "new_assertion_on_carried_variant", false)]);
+    let down = ("2026-10-03", "downgraded_from_plp", true);
+    assert_eq!(in_short(&seen[4]), new);
+    assert_eq!(in_short(&seen[5]), short(&[down]));
+    assert_eq!(in_short(&seen[6]), short(&[down]), "not told again");
+    assert_eq!(in_short(&seen[7]), new, "a corrected date of birth");
+    at_every_age("new, then downgrade", &["A", "B"], &silent[..5]).await?;
+
+    // both readings alert: one alert, with the words of its reader
+    let both = [
+        Release(TWO, BLB),
+        Release(ONE, PLP),
+        Release(ONE, PLP),
+        Grown,
+        Release(ONE, PLP),
+    ];
+    let seen = paired("two readings of one alert", &["A", "B"], &both).await?;
+    assert_eq!(in_short(&seen[2]), short(&[up("2026-10-02")]));
+    let first = ("2026-10-01", "downgraded_from_plp", true);
+    assert_eq!(in_short(&seen[4]), short(&[first, up("2026-10-02")]));
+    assert_eq!(seen[2].entries[0]["old"], json!({"in_previous_release": false}));
+    assert_eq!(seen[4].entries[1]["old"]["class"], "blb");
+    at_every_age("two readings of one alert", &["A", "B"], &both[..3]).await?;
+
+    // new for the guardian, and no change for the person of age, whose file has the class from the start
+    let only_one = [Release(TWO, PLP), Release(ONE, PLP), Release(ONE, PLP), Grown];
+    let seen = paired("only for the guardian", &["A", "B"], &only_one).await?;
+    assert_eq!(in_short(&seen[2]), short(&[up("2026-10-02")]));
+    assert_eq!(in_short(&seen[3]), short(&[]));
+    at_every_age("only for the guardian", &["A", "B"], &only_one[..3]).await
+}
+
+/// Everything that makes a finding visible or hides it, with and without a release in between: a withdrawal, a
+/// restore, a start of the app, the date of birth and the age of majority. A waiting class survives each one.
+#[tokio::test]
+async fn a_change_of_what_shows_loses_no_waiting_class() -> R {
+    let changes: [(&str, &[Step]); 7] = [
+        ("a third finding is hidden", &[Away("C")]),
+        ("and shows again", &[Away("C"), Back("C")]),
+        ("a start", &[Start]),
+        ("a hidden third finding and a start", &[Away("C"), Start]),
+        ("the date of birth", &[Grown, Child]),
+        ("the age of majority", &[Majority(1), Majority(18)]),
+        ("the old app hides a third finding", &[OldAppAway("C", "D")]),
+    ];
+    for (what, change) in changes {
+        for between in [None, Some(Release(TWO, PLP)), Some(Without)] {
+            for split in 0..change.len() {
+                let mut steps = vec![Release(ONE, BLB), Away("A"), Release(TWO, PLP)];
+                steps.extend_from_slice(&change[..=split]);
+                steps.extend(between);
+                steps.extend_from_slice(&change[split + 1..]);
+                steps.extend([Back("A"), Release(ONE, PLP)]);
+                let what = format!("{what}, {between:?} after {split}");
+                let seen = paired(&what, &["A", "B", "C", "D"], &steps).await?;
+                if let Some(last) = seen.last().filter(|r| r.minor) {
+                    let old: Vec<&Value> = last.entries.iter().map(|e| &e["old"]["class"]).collect();
+                    assert_eq!(old, [&json!("blb")], "{what}: the waiting class of A");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// D becomes visible again when C is restored. B, which stays hidden, had the same record in the meantime. Nothing
+/// that D's guardian reads then comes from B.
+#[tokio::test]
+async fn a_finding_that_shows_again_brings_only_its_own_history() -> R {
+    let release = |at, class| Release(at, class);
+    let histories: [(&str, Vec<Step>); 5] = [
+        (
+            "compared by B",
+            vec![release(PAIR_TWO, BLB), Away("C"), release(TWO, PLP)],
+        ),
+        (
+            "D waits, B is told",
+            vec![
+                release(PAIR_TWO, BLB),
+                Away("D"),
+                release(TWO, PLP),
+                Away("C"),
+                Back("D"),
+            ],
+        ),
+        (
+            "both wait",
+            vec![
+                release(TWO, PLP),
+                Away("B"),
+                release(TWO, BLB),
+                Away("D"),
+                release(PAIR_TWO, VUS),
+                Away("C"),
+                Back("D"),
+            ],
+        ),
+        (
+            "told while hidden",
+            vec![release(TWO, BLB), Away("C"), release(PAIR_TWO, PLP), release(TWO, PLP)],
+        ),
+        (
+            "hidden by the old app",
+            vec![release(PAIR_TWO, BLB), OldAppAway("C", "D"), release(TWO, PLP)],
+        ),
+    ];
+    for (what, history) in histories {
+        for between in [None, Some(release(TWO, VUS)), Some(Without)] {
+            for last in [PLP, VUS] {
+                let mut steps = history.clone();
+                steps.extend(between);
+                steps.push(Back("C"));
+                steps.extend([release(PAIR_TWO, last), release(PAIR_TWO, last)]);
+                paired(&format!("{what}, {between:?}, {last}"), &["B", "C", "D"], &steps).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the reader has of the releases from `day` on.
+fn since(read: &Read, day: &str) -> Read {
+    let late = |list: &[Value]| {
+        let late = list.iter().filter(|v| v["to"].as_str().is_some_and(|to| to >= day));
+        late.cloned().collect()
+    };
+    Read {
+        minor: read.minor,
+        entries: late(&read.entries),
+        alerts: late(&read.alerts),
+    }
+}
+
+/// The first comparison after an upgrade, or after a restore of an older backup. The old app kept one waiting class
+/// per record, so the hidden finding may have replaced or used up the one of the finding that shows. The guardian
+/// reads the same with and without it, and what the visible history proves is still told.
+#[tokio::test]
+async fn the_first_comparison_after_an_upgrade_does_not_depend_on_a_hidden_finding() -> R {
+    // the steps of the old app, those after it, and what the guardian is told of the first release after it
+    type Upgrade = (&'static str, Vec<Step>, Vec<Step>, Option<(&'static str, bool)>);
+    let up = Some(("upgraded_to_plp", true));
+    let down = Some(("downgraded_from_plp", true));
+    let cases: [Upgrade; 9] = [
+        (
+            "used up",
+            vec![Release(ONE, BLB), Away("A"), Release(TWO, PLP)],
+            vec![Back("A"), Release(ONE, PLP)],
+            up,
+        ),
+        (
+            "replaced",
+            vec![
+                Release(TWO, PLP),
+                Away("B"),
+                Release(TWO, BLB),
+                Away("A"),
+                Release(ONE, VUS),
+            ],
+            vec![Back("A"), Release(ONE, PLP)],
+            up,
+        ),
+        (
+            "used up after a change that was told",
+            vec![Release(ONE, PLP), Away("A"), Release(TWO, BLB)],
+            vec![Back("A"), Release(ONE, VUS)],
+            down,
+        ),
+        (
+            "told before, and nothing new",
+            vec![Release(ONE, PLP), Away("A"), Release(TWO, BLB)],
+            vec![Back("A"), Release(ONE, PLP)],
+            None,
+        ),
+        (
+            "restored before the upgrade",
+            vec![Release(ONE, PLP), Away("A"), Release(TWO, BLB), Back("A")],
+            vec![Release(ONE, VUS)],
+            down,
+        ),
+        (
+            "the record of the other finding",
+            vec![Release(TWO, PLP)],
+            vec![Release(ONE, PLP)],
+            up,
+        ),
+        (
+            "never withdrawn",
+            vec![Release(ONE, PLP)],
+            vec![Release(ONE, VUS)],
+            down,
+        ),
+        (
+            "still withdrawn, and restored later",
+            vec![Release(ONE, PLP), Away("A"), Release(TWO, BLB)],
+            vec![Release(TWO, BLB), Back("A"), Release(ONE, VUS)],
+            None,
+        ),
+        (
+            "a silent class that nobody was told",
+            vec![Release(ONE, BLB), Release(ONE, BLB)],
+            vec![Release(ONE, PLP)],
+            up,
+        ),
+    ];
+    for (what, before, after, told) in cases {
+        for places in [true, false] {
+            let what = format!("{what}, with places {places}");
+            let releases = before.iter().filter(|s| matches!(s, Release(..) | Without)).count();
+            let day = format!("2026-10-{:02}", releases + 1);
+            let mut steps = before.clone();
+            steps.push(OldApp { places });
+            steps.extend_from_slice(&after);
+            let with = live(&["A", "B"], &steps).await?;
+            let alone = live(&["A"], &steps).await?;
+            for n in before.len()..steps.len() {
+                assert_eq!(since(&with[n], &day), since(&alone[n], &day), "{what}, after step {n}");
+            }
+            let first = after.iter().position(|s| matches!(s, Release(..))).unwrap_or_default();
+            let seen = since(&with[before.len() + 1 + first], &day);
+            let told: Vec<(&str, &str, bool)> = told.iter().map(|(k, a)| (day.as_str(), *k, *a)).collect();
+            assert_eq!(in_short(&seen), short(&told), "{what}");
+            // of age, nothing of the old app is lost
+            steps.push(Grown);
+            let mut adult = vec![Grown];
+            adult.extend_from_slice(&steps);
+            let (grown, adult) = (live(&["A", "B"], &steps).await?, live(&["A", "B"], &adult).await?);
+            assert_eq!(grown.last(), adult.last(), "{what}, of age");
+        }
+    }
+    Ok(())
+}
+
+/// No waiting class can mean two things: nothing waits, or an older app compared last. The stored release tells them
+/// apart: only the older app's comparison is read from what the finding itself shows.
+#[tokio::test]
+async fn an_empty_list_of_waiting_classes_says_whether_it_was_written() -> R {
+    for written in [true, false] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let lucia = e.profile("lucia");
+        let shown = made_up("pgx", ONE, None);
+        let id = shown["id"].as_str().unwrap_or_default();
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!([shown]);
+        e.seed(&mut c, "lucia", &doc, &[]).await?;
+        let first = write_release(e.dir.path(), "a.vcf", "20261001", &dpyd(BLB, MULTI), false)?;
+        clinvar::diff_release(&e.db.pool, &e.blobs, &first).await?;
+        assert_eq!(waiting(&mut c).await?, json!([0, "2026-10-01", "2026-10-01"]));
+        let gone = ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a lab artefact", None).await?;
+        let open: Uuid = serde_json::from_value(gone["withdrawal_id"].clone())?;
+        ownhealth_genome::withdrawal::restore(&mut c, lucia, id, open, None).await?;
+        if !written {
+            sqlx::query("delete from clinvar_finding_state")
+                .execute(&mut *c)
+                .await?;
+        }
+        let next = write_release(e.dir.path(), "b.vcf", "20261002", &dpyd(PLP, MULTI), false)?;
+        clinvar::diff_release(&e.db.pool, &e.blobs, &next).await?;
+        let seen = read(&mut c, lucia).await?;
+        assert_eq!(in_short(&seen), short(&[("2026-10-02", "upgraded_to_plp", true)]));
+        let old = if written { json!("blb") } else { Value::Null };
+        assert_eq!(seen.entries[0]["old"]["class"], old, "written {written}: {seen:?}");
+        assert_eq!(waiting(&mut c).await?, json!([0, "2026-10-02", "2026-10-02"]));
+    }
+    Ok(())
+}
+
+/// How many classes wait, the release that wrote them and the last release compared.
+async fn waiting(c: &mut PgConnection) -> anyhow::Result<Value> {
+    Ok(sqlx::query_scalar(
+        "select jsonb_build_array((select count(*) from clinvar_finding_baseline), \
+         (select max(release_date) from clinvar_finding_state), (select max(clinvar_compared) from genome_dataset))",
+    )
+    .fetch_one(c)
+    .await?)
+}
+
+/// The events, who reads them, the alert, the waiting classes, the release they are of and the comparison are stored
+/// together or not at all, wherever it stops.
+#[tokio::test]
+async fn a_comparison_that_stops_changes_nothing() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let (shown, hidden) = (made_up("pgx", ONE, None), made_up("carrier", TWO, None));
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = json!([shown, hidden]);
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
+    let first = write_release(
+        e.dir.path(),
+        "a.vcf",
+        "20261001",
+        &[cv(TWO, 900040, BLB, MULTI, "DPYD")],
+        false,
+    )?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &first).await?;
+    let id = hidden["id"].as_str().unwrap_or_default();
+    ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a lab artefact", None).await?;
+    // two readings of one change, one alert, and a class that waits
+    let rows = [cv(ONE, 900040, PLP, MULTI, "DPYD"), cv(TWO, 900041, PLP, MULTI, "DPYD")];
+    let next = write_release(e.dir.path(), "b.vcf", "20261002", &rows, false)?;
+    let tables = [
+        "genome_event",
+        "genome_event_reader",
+        "review_item",
+        "clinvar_carried",
+        "clinvar_withdrawn_baseline",
+        "clinvar_finding_baseline",
+        "clinvar_finding_state",
+        "genome_dataset",
+    ];
+    let before = stored(&mut c, &tables).await?;
+    sqlx::raw_sql(
+        "create function stop_here() returns trigger language plpgsql as $$ begin raise exception 'stop'; end $$",
+    )
+    .execute(&mut *c)
+    .await?;
+    for table in tables {
+        // after the statement, also when it changed no row
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "create trigger stop_here after insert or update on {table} for each statement \
+             execute function stop_here()"
+        )))
+        .execute(&mut *c)
+        .await?;
+        assert!(
+            clinvar::diff_release(&e.db.pool, &e.blobs, &next).await.is_err(),
+            "{table}"
+        );
+        assert_eq!(stored(&mut c, &tables).await?, before, "stopped at {table}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("drop trigger stop_here on {table}")))
+            .execute(&mut *c)
+            .await?;
+    }
+    clinvar::diff_release(&e.db.pool, &e.blobs, &next).await?;
+    let after = stored(&mut c, &tables).await?;
+    for (table, (before, after)) in tables.iter().zip(before.iter().zip(&after)) {
+        assert_ne!(before, after, "{table} has no part in the comparison");
+    }
+    Ok(())
+}
+
+async fn stored(c: &mut PgConnection, tables: &[&str]) -> anyhow::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for table in tables {
+        let sql = format!("select coalesce(jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text), '[]') from {table} t");
+        out.push(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(&mut *c).await?);
+    }
+    Ok(out)
+}
+
+/// A change that is kept back, but names the finding that shows, is no source for that finding: not of a class, and
+/// not of whether its record was known.
+#[tokio::test]
+async fn a_hidden_change_of_a_visible_finding_does_not_say_that_its_record_was_known() -> R {
+    let after: [&[Step]; 4] = [
+        &[Without, Back("A"), Release(ONE, VUS)],
+        &[Without, Back("A"), Release(ONE, PLP)],
+        &[Back("A"), Release(ONE, VUS)],
+        &[Release(TWO, PLP), Back("A"), Without, Release(ONE, VUS)],
+    ];
+    for places in [true, false] {
+        for (n, after) in after.iter().enumerate() {
+            let mut steps = vec![Without, Away("A"), HiddenChangeOfA, OldApp { places }];
+            steps.extend_from_slice(after);
+            let what = format!("case {n}, places {places}");
+            assert_eq!(live(&["A", "B"], &steps).await?, live(&["A"], &steps).await?, "{what}");
+        }
+    }
+    Ok(())
+}
+
+/// An event of this version without its mark is a fault: no guardian reads it or its alert, and it is counted. An
+/// event of an older app never had one, and reads as before.
+#[tokio::test]
+async fn an_event_whose_mark_is_missing_does_not_show_to_a_guardian() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = json!([made_up("pgx", ONE, None)]);
+    e.seed(&mut c, "lucia", &doc, &[]).await?;
+    let release = write_release(e.dir.path(), "a.vcf", "20261001", &dpyd(PLP, MULTI), false)?;
+    clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+    let told = read(&mut c, lucia).await?;
+    assert_eq!(in_short(&told), short(&[("2026-10-01", "upgraded_to_plp", true)]));
+    assert_eq!(clinvar::unmarked_events(&mut c).await?, 0);
+
+    sqlx::query("delete from genome_event_reader").execute(&mut *c).await?;
+    let lost = read(&mut c, lucia).await?;
+    assert_eq!((lost.entries.len(), lost.alerts.len()), (0, 0), "{lost:?}");
+    assert_eq!(clinvar::unmarked_events(&mut c).await?, 1);
+
+    sqlx::query("delete from clinvar_finding_state")
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(read(&mut c, lucia).await?, told, "an older app compared this release");
+    assert_eq!(clinvar::unmarked_events(&mut c).await?, 0);
+    Ok(())
+}
+
+/// A record that never made an entry, of a finding that names no record number. An older app kept it without its
+/// place, the finding was withdrawn, and a release omitted the record. When it comes back it is nothing new.
+#[tokio::test]
+async fn a_record_that_waited_without_its_place_does_not_come_back_as_new() -> R {
+    for (class, told) in [(VUS, 0), (PLP, 1)] {
+        let steps = [
+            Release(ONE, class),
+            OldApp { places: false },
+            Away("A"),
+            Without,
+            Without,
+            Back("A"),
+            Without,
+            Release(ONE, class),
+        ];
+        let seen = paired(class, &["A", "B"], &steps).await?;
+        let last = seen.last().ok_or_else(|| anyhow::anyhow!("no reading"))?;
+        assert_eq!(
+            (last.entries.len(), last.alerts.len()),
+            (told, told),
+            "{class}: {last:#?}"
+        );
     }
     Ok(())
 }
