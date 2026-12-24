@@ -58,7 +58,9 @@ async fn person(labelled: bool) -> anyhow::Result<(World, [String; 2])> {
             "alter table observation disable trigger user;
              update observation set recorded_at = '2026-06-01T12:00:00Z' where id = '{}';
              alter table observation enable trigger user;
-             update medication_statement set recorded_at = '2026-06-01T12:00:00Z' where id = '{}';",
+             alter table medication_statement disable trigger user;
+             update medication_statement set recorded_at = '2026-06-01T12:00:00Z' where id = '{}';
+             alter table medication_statement enable trigger user;",
             plain.id, med.id
         ))
         .await?;
@@ -91,21 +93,14 @@ async fn agent(w: &World, sensitive: bool) -> anyhow::Result<Client> {
     w.connect_real(&token).await
 }
 
-/// The ways to ask `list_records` for `kind`, with whether the first version is part of that answer.
-fn list_calls(kind: &str) -> Vec<(String, Value)> {
-    let ask = |lifecycle: &str, as_of: Option<&str>| {
-        let mut args = json!({"profile": "alex", "kind": kind, "lifecycle": lifecycle});
-        if let Some(day) = as_of {
-            args["as_of"] = json!(day);
-        }
-        (format!("list_records {kind} {lifecycle} as of {as_of:?}"), args)
-    };
-    vec![
-        ask("current", Some(BETWEEN)),
-        ask("all", Some(BETWEEN)),
-        ask("history", None),
-        ask("all", None),
-    ]
+/// The ways to ask `list_records` for a version that another one replaced. The tool takes no `as_of`.
+fn list_calls(kind: &str) -> [(String, Value); 2] {
+    ["history", "all"].map(|lifecycle| {
+        (
+            format!("list_records {kind}, lifecycle {lifecycle}"),
+            json!({"profile": "alex", "kind": kind, "lifecycle": lifecycle}),
+        )
+    })
 }
 
 /// The answers of `list_records` in which an agent without `read:sensitive` still reads `text`. The same calls show it
