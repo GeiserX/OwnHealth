@@ -1702,6 +1702,46 @@ async fn audit(
     Ok(())
 }
 
+/// The document that each accepted upload of the profile became, by its review item. A structured file has one only
+/// once its import ran.
+pub async fn accepted_documents(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    proposal: Option<Uuid>,
+) -> Result<Vec<(Uuid, Option<Uuid>)>> {
+    Ok(sqlx::query_as(
+        "select r.id, coalesce(t.document_id, (j.result->>'document_id')::uuid)
+         from import_transfer t join review_item r on r.id = t.proposal_id left join job j on j.id = t.job_id
+         where t.profile_id = $1 and r.status = 'accepted' and ($2::uuid is null or r.id = $2)",
+    )
+    .bind(profile)
+    .bind(proposal)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Whether a review item is an upload that a person accepted: its draft holds the size of the file, which shows
+/// only with the document it became (#599).
+pub fn is_accepted_upload(status: &str, ref_table: Option<&str>) -> bool {
+    status == "accepted" && ref_table == Some(REF_TABLE)
+}
+
+/// Take the size of the file out of an item's payload. The stored draft keeps it.
+pub fn without_size(payload: &mut Value) {
+    if let Some(bytes) = payload.pointer_mut("/draft/fields/bytes") {
+        *bytes = Value::Null;
+    }
+}
+
+/// Whether the caller may open the document that an accepted upload became.
+pub async fn accepted_upload_opens(conn: &mut PgConnection, perm: &Permission, proposal: Uuid) -> Result<bool> {
+    let found = accepted_documents(&mut *conn, perm.profile.id, Some(proposal)).await?;
+    match found.first() {
+        Some((_, Some(document))) => file_opens(conn, perm, *document).await,
+        _ => Ok(false),
+    }
+}
+
 pub struct ReviewTransfer {
     pub proposal_id: Uuid,
     pub kind: ImportKind,

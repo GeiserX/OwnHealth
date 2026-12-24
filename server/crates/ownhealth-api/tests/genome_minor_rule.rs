@@ -11,6 +11,8 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{Principal, all_scopes, set_grant};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::demo::{Family, create_rivera_family};
+use ownhealth_core::documents::import_transfer;
+use ownhealth_core::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{fact_id, synthetic, withdrawal};
 use regex::Regex;
@@ -2609,6 +2611,106 @@ impl Env {
         write_audit(&mut c, &entry).await?;
         Ok(())
     }
+
+    /// An upload of an assistant for alex: accepted when it became a document, at once or through a job. Its item.
+    async fn sent(&self, bytes: i64, document: Option<Uuid>, through_job: Option<Uuid>) -> anyhow::Result<Uuid> {
+        let (house, alex) = (self.fam.household_id, self.fam.profile("alex"));
+        let mut c = self.db.pool.acquire().await?;
+        let token: Uuid = sqlx::query_scalar("select id from api_token limit 1")
+            .fetch_one(&mut *c)
+            .await?;
+        let transfer = Uuid::new_v4();
+        let change = McpChange {
+            draft: ChangeDraft {
+                record_kind: import_transfer::REVIEW_RECORD_KIND.into(),
+                op: ChangeOp::Add,
+                target: None,
+                reason: None,
+                fields: Some(Map::from_iter([
+                    ("kind".into(), json!("document")),
+                    ("format".into(), json!("pdf")),
+                    ("bytes".into(), json!(bytes)),
+                ])),
+                based_on: Vec::new(),
+            },
+            category: "read:records".into(),
+            sensitive: false,
+            manage: false,
+            checks: Vec::new(),
+            previous_fields: Map::new(),
+            next_fields: None,
+            required_documents: Vec::new(),
+            replaces_note: None,
+            unassessed_checks: None,
+        };
+        let item = ReviewItemIn {
+            kind: MCP_CHANGE_KIND.into(),
+            household_id: Some(house),
+            profile_id: Some(alex),
+            proposed_by_token: Some(token),
+            ref_table: Some(import_transfer::REF_TABLE.into()),
+            ref_id: Some(transfer),
+            payload: serde_json::to_value(change)?,
+            ..ReviewItemIn::default()
+        };
+        let item = create_item(&mut c, &item).await?;
+        let job: Option<i64> = match through_job {
+            Some(document) => Some(
+                sqlx::query_scalar(
+                    "insert into job (kind, payload, state, result) values ('test.import', '{}', 'done', $1) \
+                     returning id",
+                )
+                .bind(json!({"document_id": document}))
+                .fetch_one(&mut *c)
+                .await?,
+            ),
+            None => None,
+        };
+        sqlx::query(
+            "insert into import_transfer (id, token_id, household_id, profile_id, kind, metadata, expected_bytes, \
+             expires_at, proposal_id, document_id, job_id) \
+             values ($1, $2, $3, $4, 'document', '', $5, now() + interval '1 day', $6, $7, $8)",
+        )
+        .bind(transfer)
+        .bind(token)
+        .bind(house)
+        .bind(alex)
+        .bind(bytes)
+        .bind(item)
+        .bind(document)
+        .bind(job)
+        .execute(&mut *c)
+        .await?;
+        if document.or(through_job).is_some() {
+            sqlx::query("update review_item set status = 'accepted', decided_at = now() where id = $1")
+                .bind(item)
+                .execute(&mut *c)
+                .await?;
+        }
+        Ok(item)
+    }
+
+    /// A failed genome import of alex with this error: its job and its review item.
+    async fn failed_job(&self, error: &str) -> R {
+        let alex = self.fam.profile("alex");
+        let job: i64 = sqlx::query_scalar(
+            "insert into job (kind, payload, state, last_error) values ('import.genome_facts', \
+             jsonb_build_object('profile_id', $1::text, 'filename', 'a.json'), 'dead', $2) returning id",
+        )
+        .bind(alex.to_string())
+        .bind(error)
+        .fetch_one(&self.db.pool)
+        .await?;
+        sqlx::query(
+            "insert into review_item (household_id, profile_id, kind, payload) values ($1, $2, 'job_failed', $3)",
+        )
+        .bind(self.fam.household_id)
+        .bind(alex)
+        .bind(json!({"job_id": job, "kind": "import.genome_facts", "attempts": 1, "error": error}))
+        .execute(&self.db.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 /// A device archive becomes no document. Without genome data the switch for sensitive results keeps back nothing,
@@ -2634,6 +2736,8 @@ async fn the_log_of_a_person_without_a_genome_keeps_the_digest_of_every_upload()
 #[tokio::test]
 async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
     const INPUT_BYTES: i64 = 7_654_321;
+    const SENT_BYTES: i64 = 8_765_432;
+    const WAITING_BYTES: i64 = 6_543_217;
     let e = env().await?;
     let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
     let mut doc = synthetic::alex_facts();
@@ -2663,6 +2767,18 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
     // the second file became no document
     let uploaded = [digest.clone(), "5e".repeat(32)];
     e.upload(&uploaded).await?;
+    // two uploads of an assistant that became this file, one of them through a job, and one that waits
+    let sent = [
+        (e.sent(SENT_BYTES, Some(file), None).await?, SENT_BYTES),
+        (e.sent(SENT_BYTES, None, Some(file)).await?, SENT_BYTES),
+        (e.sent(WAITING_BYTES, None, None).await?, WAITING_BYTES),
+    ];
+    // the error of a failed import as an older version stored it
+    e.failed_job(&format!(
+        "ValueError: a.vcf.gz: its sha256 ({}…) matches no file",
+        &digest[..12]
+    ))
+    .await?;
 
     for opens in [true, false] {
         sqlx::query("update profile set genome_sensitive_ui = $2, genome_sensitive_agents = $2 where id = $1")
@@ -2701,6 +2817,34 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
         assert_eq!(route["document"]["id"], json!(file));
         assert_eq!(route["document"]["sha256"], shown(json!(digest)), "route: {route}");
         assert_eq!(route["import_ref"], shown(json!(cited)), "route: {route}");
+        let kept = rows("review_item");
+        let mut proposals = Vec::new();
+        for (id, bytes) in sent {
+            let expected = if bytes == WAITING_BYTES {
+                json!(bytes)
+            } else {
+                shown(json!(bytes))
+            };
+            let status = if bytes == WAITING_BYTES { "open" } else { "accepted" };
+            let (_, list) = e
+                .app("alex", None, &format!("/api/review?profile=alex&status={status}"))
+                .await?;
+            let (_, one) = e.app("alex", None, &format!("/api/review/{id}")).await?;
+            let listed = list["items"].as_array().cloned().unwrap_or_default();
+            let one_only = std::slice::from_ref(&one);
+            for (place, items) in [("list", &listed[..]), ("item", one_only), ("archive", &kept[..])] {
+                let item = items.iter().find(|i| i["id"] == json!(id));
+                let item = item.ok_or_else(|| anyhow::anyhow!("{place}: no item, opens {opens}"))?;
+                let fields = &item["payload"]["draft"]["fields"];
+                assert_eq!(fields["format"], "pdf", "{place}: {item}");
+                assert_eq!(fields["bytes"], expected, "{place}, opens {opens}: {item}");
+            }
+            proposals.extend([list, one]);
+        }
+        // the digits of a digest leave a stored error for everyone
+        for error in e.import_errors("alex").await? {
+            assert_eq!(error, "ValueError: a.vcf.gz: its sha256 (…) matches no file");
+        }
         let stored = rows("src");
         let stored = stored.iter().find(|r| r["id"] == json!(src));
         let refs = ["import_ref", "fhir_bundle_key"].map(|k| stored.map(|r| r[k].clone()));
@@ -2739,10 +2883,12 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
                 ("log", log.to_string()),
                 ("source", source.to_string()),
                 ("route", route.to_string()),
+                ("review", json!(proposals).to_string()),
                 ("archive", format!("{archive:?}")),
             ] {
                 assert!(!answer.contains(&digest[..12]), "a digest in: {name}");
                 assert!(!answer.contains(&INPUT_BYTES.to_string()), "a size in: {name}");
+                assert!(!answer.contains(&SENT_BYTES.to_string()), "an upload's size in: {name}");
             }
         }
     }

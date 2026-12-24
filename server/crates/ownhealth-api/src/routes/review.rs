@@ -32,12 +32,13 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission, get_profile};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_reach::ReviewBatch;
+use ownhealth_core::documents::import_transfer;
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown, is_minor_now};
-use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
+use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor, error_without_digest};
 use ownhealth_mcp::review_shown::shown_document;
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
@@ -219,16 +220,21 @@ async fn item_out(
     for k in OUT_KEYS {
         out.insert(k.into(), full.get(k).cloned().unwrap_or(Value::Null));
     }
-    // the error of a minor's failed genome import names no single fact, as in GET /api/jobs (#561)
+    // the error of a failed genome import quotes no digest (#599), and that of a minor names no single fact, as in
+    // GET /api/jobs (#561)
     if item.kind == "job_failed"
         && item.payload["kind"] == GENOME_JOB
         && let Some(error) = item.payload["error"].as_str()
-        && let Some(id) = item.profile_id
-        && let Some(profile) = get_profile(&mut *conn, id).await?
-        && is_minor_now(&mut *conn, &profile).await?
         && let Some(payload) = out.get_mut("payload")
     {
-        payload["error"] = json!(error_for_a_minor(error));
+        let mut error = error_without_digest(error);
+        if let Some(id) = item.profile_id
+            && let Some(profile) = get_profile(&mut *conn, id).await?
+            && is_minor_now(&mut *conn, &profile).await?
+        {
+            error = error_for_a_minor(&error);
+        }
+        payload["error"] = json!(error);
     }
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND {
         if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
@@ -237,6 +243,18 @@ async fn item_out(
                 .profile_id
                 .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
             ownhealth_normalize::settle_change_checks(conn, perm, payload).await?;
+        }
+        if import_transfer::is_accepted_upload(&item.status, item.ref_table.as_deref()) {
+            let perm = item
+                .profile_id
+                .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+            let opens = match perm {
+                Some(perm) => import_transfer::accepted_upload_opens(conn, perm, item.id).await?,
+                None => false,
+            };
+            if let Some(payload) = out.get_mut("payload").filter(|_| !opens) {
+                import_transfer::without_size(payload);
+            }
         }
         if item.status == "accepted"
             && let Some(ids) = item.result_ids.as_deref()
@@ -1090,7 +1108,6 @@ async fn accept(
             None
         }
     };
-    use ownhealth_core::documents::import_transfer;
     let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;
     if let Some(item) = found.as_ref().filter(|item| {
         item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)

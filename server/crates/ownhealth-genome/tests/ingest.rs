@@ -185,6 +185,7 @@ async fn a_vcf_whose_sha256_differs_is_refused_and_nothing_is_written() -> R {
     }
     let err = import_err(e.seed(&mut tx, "alex", &facts, &att).await);
     assert!(err.contains("matches no file listed"), "{err}");
+    assert!(!err.contains(&stranger[..12]), "{err}");
     tx.rollback().await?;
     let mut c = e.conn().await?;
     assert_eq!(count(&mut c, "genome_finding", e.profile("alex")).await?, 0);
@@ -213,7 +214,8 @@ async fn corrupted_blob_bytes_are_refused() -> R {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
     std::fs::write(&path, b"tampered")?;
     let err = import_err(e.seed(&mut c, "alex", &facts, &att).await);
-    assert!(err.contains("do not match sha256"), "{err}");
+    assert!(err.contains("do not match the sha256"), "{err}");
+    assert!(!err.contains(&sha[..12]), "{err}");
     Ok(())
 }
 
