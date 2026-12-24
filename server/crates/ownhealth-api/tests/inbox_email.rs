@@ -374,7 +374,8 @@ async fn a_released_mail_shows_the_size_only_of_the_open_files_it_created() -> R
             [Value::Null],
             "already stored, opens {opens}"
         );
-        assert_eq!(reader.sizes(waiting).await?, [size.clone()], "waits, opens {opens}");
+        let sizes = reader.sizes(waiting).await?;
+        assert_eq!(sizes, std::slice::from_ref(&size), "waits, opens {opens}");
     }
     // who may open the file still finds its size in the details
     let path = format!("/api/documents/{}", created[0].as_str().unwrap_or_default());

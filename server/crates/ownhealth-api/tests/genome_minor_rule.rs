@@ -2481,12 +2481,18 @@ impl Env {
 
     async fn flag(&self, column: &str, fact: &str, dataset: Uuid) -> R {
         let sql = format!("update genome_finding set {column} = true where fact_id = $1 and dataset_id = $2");
+        let mut tx = self.db.pool.begin().await?;
+        // the row guard lets no writer change `adult_onset`: this stands for a file that came with the flag
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await?;
         let done = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(fact)
             .bind(dataset)
-            .execute(&self.db.pool)
+            .execute(&mut *tx)
             .await?;
         assert_eq!(done.rows_affected(), 1);
+        tx.commit().await?;
         Ok(())
     }
 }
