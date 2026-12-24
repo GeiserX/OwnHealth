@@ -100,7 +100,7 @@ jobs:
           pnpm exec tsc -p e2e
           pnpm exec playwright install --with-deps --only-shell chromium
       - name: Install pinned PDFium
-        run: bash scripts/fetch-pdfium.sh linux-x64
+        run: bash scripts/fetch-pdfium.sh
       - name: Build OwnHealth with the debug connector egress override
         working-directory: server
         run: cargo build -p ownhealth --locked

@@ -66,7 +66,7 @@ jobs:
           pnpm exec playwright install --with-deps --only-shell chromium
       - name: Build OwnHealth and generate the CT CD
         run: |
-          bash scripts/fetch-pdfium.sh linux-x64
+          bash scripts/fetch-pdfium.sh
           cargo build --manifest-path server/Cargo.toml --locked \
             -p ownhealth -p ownhealth-imaging --bin ownhealth --example imaging_cd
           zip="$RUNNER_TEMP/labnorte-ct.zip"
@@ -115,7 +115,6 @@ jobs:
           export OWNHEALTH_HOST=127.0.0.1 OWNHEALTH_PORT=8244
           export OWNHEALTH_STATIC_DIR="$PWD/server/static"
           export OWNHEALTH_DATA_DIR="$RUNNER_TEMP/imaging-data"
-          export OWNHEALTH_PDFIUM_LIB="$PWD/server/vendor/pdfium/linux-x64/lib/libpdfium.so"
           OWNHEALTH_SECRETS_KEY="$(openssl rand -base64 32)"
           OWNHEALTH_SECRET_KEY="$(openssl rand -hex 48)"
           export OWNHEALTH_SECRETS_KEY OWNHEALTH_SECRET_KEY

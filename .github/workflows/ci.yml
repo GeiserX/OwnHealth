@@ -29,8 +29,12 @@ env:
 jobs:
   # The server (server/): format, lints, every crate's tests against a throwaway Postgres, and the
   # deploy checks (crates/ownhealth/tests/deploy.rs: the app role, the compose files).
+  #
+  # With the repository variable STUDIO_RUNNER set to "on", our own PRs and manual runs off main use
+  # the arm64 Linux runner `studio-ci`. Everything else stays on ubuntu-latest: main (so every merge is
+  # also checked on x64), forks, Dependabot, and every run while the variable is unset.
   server:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.STUDIO_RUNNER == 'on' && github.ref != 'refs/heads/main' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'GeiserX')) && 'studio-ci' || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17.11
@@ -70,12 +74,20 @@ jobs:
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y --no-install-recommends postgresql-client-17
           echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/restic.bz2 https://github.com/restic/restic/releases/download/v0.18.0/restic_0.18.0_linux_amd64.bz2
-          echo "98f6dd8bf5b59058d04bfd8dab58e196cc2a680666ccee90275a3b722374438e  /tmp/restic.bz2" | sha256sum -c -
-          bunzip2 /tmp/restic.bz2 && sudo install -m 0755 /tmp/restic /usr/local/bin/restic
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 sum=98f6dd8bf5b59058d04bfd8dab58e196cc2a680666ccee90275a3b722374438e ;;
+            ARM64) arch=arm64 sum=ce18179c25dc5f2e33e3c233ba1e580f9de1a4566d2977e8d9600210363ec209 ;;
+            *) echo "::error::no pinned restic for $RUNNER_ARCH"; exit 1 ;;
+          esac
+          # RUNNER_TEMP is emptied for each job; bunzip2 refuses to overwrite a file left in /tmp
+          restic="$RUNNER_TEMP/restic"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$restic.bz2" "https://github.com/restic/restic/releases/download/v0.18.0/restic_0.18.0_linux_$arch.bz2"
+          echo "$sum  $restic.bz2" | sha256sum -c -
+          bunzip2 "$restic.bz2"
+          sudo install -m 0755 "$restic" /usr/local/bin/restic
       - name: PDFium (pinned, sha256-checked)
         working-directory: .
-        run: bash scripts/fetch-pdfium.sh linux-x64
+        run: bash scripts/fetch-pdfium.sh
       # uv runs the official Python MCP SDK client (pinned in its lock file) that ownhealth-mcp's
       # tests/python_client.rs drives against the server; the test fails in CI without it
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -150,7 +162,7 @@ jobs:
           key: ${{ hashFiles('server/Cargo.toml') }}
       - name: PDFium (pinned, sha256-checked)
         working-directory: .
-        run: bash scripts/fetch-pdfium.sh linux-x64
+        run: bash scripts/fetch-pdfium.sh
       - run: mkdir -p static
       - name: Every mutant turns a named family test red
         shell: bash
@@ -198,7 +210,7 @@ jobs:
           key: ocr-${{ hashFiles('server/Cargo.toml') }}
       - name: PDFium (pinned, sha256-checked)
         working-directory: .
-        run: bash scripts/fetch-pdfium.sh linux-x64
+        run: bash scripts/fetch-pdfium.sh
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: server/vendor/ocr-models
@@ -265,7 +277,7 @@ jobs:
       - run: pnpm build
         working-directory: ui
       - name: PDFium (pinned, sha256-checked), so the demo's PDFs extract as they do in production
-        run: bash scripts/fetch-pdfium.sh linux-x64
+        run: bash scripts/fetch-pdfium.sh
       - run: cargo build -p ownhealth --locked
         working-directory: server
       - name: Chromium for Playwright (the version @playwright/test pins)
@@ -300,7 +312,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ hashFiles('server/Cargo.toml') }}
       - name: PDFium (pinned, sha256-checked)
-        run: bash scripts/fetch-pdfium.sh linux-x64
+        run: bash scripts/fetch-pdfium.sh
       - run: mkdir -p server/static
       - run: bash contract-tests/run.sh rust
 
@@ -325,10 +337,15 @@ jobs:
       - name: cargo-deny 0.22.1 (pinned, sha256-checked)
         working-directory: .
         run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/cargo-deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/cargo-deny-0.22.1-x86_64-unknown-linux-musl.tar.gz
-          echo "13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d  /tmp/cargo-deny.tar.gz" | sha256sum -c -
+          case "$RUNNER_ARCH" in
+            X64) target=x86_64-unknown-linux-musl sum=13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d ;;
+            ARM64) target=aarch64-unknown-linux-musl sum=0bac0838a1653ce693e4602b8634d15ca179edd2198e438af9c35ab1c551d509 ;;
+            *) echo "::error::no pinned cargo-deny for $RUNNER_ARCH"; exit 1 ;;
+          esac
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/cargo-deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/cargo-deny-0.22.1-$target.tar.gz"
+          echo "$sum  /tmp/cargo-deny.tar.gz" | sha256sum -c -
           tar -xzf /tmp/cargo-deny.tar.gz -C /tmp
-          sudo install -m 0755 /tmp/cargo-deny-0.22.1-x86_64-unknown-linux-musl/cargo-deny /usr/local/bin/cargo-deny
+          sudo install -m 0755 "/tmp/cargo-deny-0.22.1-$target/cargo-deny" /usr/local/bin/cargo-deny
       - name: "Red controls: a vulnerable crate joins the lockfile, and an unsound one deep in the tree"
         if: inputs.red_controls
         run: |
