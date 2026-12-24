@@ -1279,38 +1279,60 @@ async fn the_newest_wearable_day_follows_the_persons_clock_west_and_east() -> R 
 }
 
 /// East of Greenwich a new day begins while the date in UTC is still the one before. A measurement of that day
-/// counts as soon as it is there. The cutoff of the call is fixed: 20:00 UTC, and the person's clock says 06:00.
+/// counts as soon as it is there, and a day that has not begun by the person's clock does not. The cutoff of the
+/// call is fixed at 20:00 UTC, as it is for a later page.
 #[tokio::test]
-async fn the_newest_wearable_day_counts_from_its_first_hour_east_of_greenwich() -> R {
-    let w = world().await?;
-    let pid = w.pid("alex");
-    let sid: i16 = sqlx::query_scalar(
-        "insert into wearable_source (profile_id, provider, device) values ($1, 'apple_health', 'Apple Watch') \
-         returning id",
-    )
-    .bind(pid)
-    .fetch_one(&w.db.pool)
-    .await?;
-    let doc = export(&w, "src_cite_export_a", 1).await?;
-    sample(&w, sid, "steps", at(day(-1), 19)?, None, 900.0, Some(doc)).await?;
-    w.exec("update wearable_sample set tz_offset_min = 600").await?;
-    ownhealth_ingest_structured::wearables::recompute_rollups(&mut *w.conn().await?, pid, None, None).await?;
-    sqlx::query(
-        "insert into stamp_floor (backend, newest) values (pg_backend_pid(), $1) \
-         on conflict (backend) do update set newest = excluded.newest",
-    )
-    .bind(at(day(-1), 20)?)
-    .execute(&w.db.pool)
-    .await?;
-    // the second round: an import that no day rests on is hidden
-    for round in 0..2 {
-        let c = w.connect_real(&w.tok().await?).await?;
-        let list = c.call("list_profiles", json!({})).await?.ok();
-        let given = &list["data"]["profiles"][0]["freshness"]["wearables"];
-        assert_eq!(given, &json!(day(-2).to_string()), "round {round}");
-        if round == 0 {
-            let _ = export(&w, "src_cite_export_c", 90).await?;
-            detach(&w, "src_cite_export_c").await?;
+async fn the_newest_wearable_day_is_one_that_has_begun_at_the_cutoff() -> R {
+    // minutes from UTC, the samples as (days ago, hour) in UTC, and the newest day at the cutoff
+    for (case, offset, samples, newest) in [
+        ("east, already the next day", 600, vec![(-1, 19)], day(-2)),
+        ("east, the next day comes later", 60, vec![(-1, 12), (-2, 8)], day(-1)),
+        (
+            "Greenwich, the next day comes later",
+            0,
+            vec![(-1, 12), (-2, 8)],
+            day(-1),
+        ),
+        (
+            "west, the next day comes later",
+            -300,
+            vec![(-1, 12), (-2, 13)],
+            day(-1),
+        ),
+    ] {
+        let w = world().await?;
+        let pid = w.pid("alex");
+        let sid: i16 = sqlx::query_scalar(
+            "insert into wearable_source (profile_id, provider, device) values ($1, 'apple_health', 'Apple Watch') \
+             returning id",
+        )
+        .bind(pid)
+        .fetch_one(&w.db.pool)
+        .await?;
+        let doc = export(&w, "src_cite_export_a", 1).await?;
+        for (ago, hour) in samples {
+            sample(&w, sid, "steps", at(day(ago), hour)?, None, 900.0, Some(doc)).await?;
+        }
+        w.exec(&format!("update wearable_sample set tz_offset_min = {offset}"))
+            .await?;
+        ownhealth_ingest_structured::wearables::recompute_rollups(&mut *w.conn().await?, pid, None, None).await?;
+        sqlx::query(
+            "insert into stamp_floor (backend, newest) values (pg_backend_pid(), $1) \
+             on conflict (backend) do update set newest = excluded.newest",
+        )
+        .bind(at(day(-1), 20)?)
+        .execute(&w.db.pool)
+        .await?;
+        // the second round: an import that no day rests on is hidden
+        for round in 0..2 {
+            let c = w.connect_real(&w.tok().await?).await?;
+            let list = c.call("list_profiles", json!({})).await?.ok();
+            let given = &list["data"]["profiles"][0]["freshness"]["wearables"];
+            assert_eq!(given, &json!(newest.to_string()), "{case}, round {round}");
+            if round == 0 {
+                let _ = export(&w, "src_cite_export_c", 90).await?;
+                detach(&w, "src_cite_export_c").await?;
+            }
         }
     }
     Ok(())
