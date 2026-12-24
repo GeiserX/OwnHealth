@@ -151,13 +151,31 @@ fn same_variant_sql() -> (String, String) {
 /// counts keep it in use on tables with them: after `exists` the planner reads every finding, as if a match came
 /// early.
 pub fn supported_sql(event: &str) -> String {
+    support_sql(event, "gs.status in ('current', 'superseded')")
+}
+
+/// [`supported_sql`], or such a finding supported the event until its file was retracted. This is for what stays on
+/// file: a closed alert, and a line where a reader lists the changes of a retracted file. A finding that was withdrawn
+/// or retracted for another reason does not count. No open alert and no new one rests on it.
+pub fn supported_until_retracted_sql(event: &str) -> String {
+    let with_its_file = format!(
+        "(gs.status in ('current', 'superseded') or (gs.status = 'retracted' \
+         and starts_with(gs.status_reason, '{}') and {}))",
+        ownhealth_core::documents::RETRACTED_WITH_DOCUMENT,
+        not_withdrawn_sql("gs", "null", true)
+    );
+    support_sql(event, &with_its_file)
+}
+
+/// [`supported_sql`] by the findings for which `counts` is true. `gs` names the finding there.
+fn support_sql(event: &str, counts: &str) -> String {
     let shows = format!(
         "gs.dataset_id = {event}.dataset_id and gs.profile_id = {event}.profile_id \
-         and gs.status in ('current', 'superseded') and not (gs.sensitive or gs.adult_onset or gs.carrier)"
+         and {counts} and not (gs.sensitive or gs.adult_onset or gs.carrier)"
     );
     let citing = |key: &str, value: &str| {
         format!(
-            "(select g.dataset_id, g.profile_id, g.status, g.sensitive, g.adult_onset, g.carrier, g.fact \
+            "(select g.dataset_id, g.profile_id, g.fact_id, g.status, g.status_reason, g.sensitive, g.adult_onset, g.carrier, g.fact \
              from genome_finding g \
              where g.fact -> 'variants' @> jsonb_build_array(jsonb_build_object('{key}', {value})) offset 0) gs"
         )

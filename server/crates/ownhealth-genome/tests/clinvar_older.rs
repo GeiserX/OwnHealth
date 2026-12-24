@@ -937,3 +937,235 @@ async fn a_household_with_its_own_mirror_asks_the_publisher_only_for_a_checksum_
     );
     Ok(())
 }
+
+/// A server that answers the names in `bad` in its own way, and everything else like `f`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fault {
+    /// This status, with no file.
+    Says(u16),
+    /// The head promises the whole file, and the connection ends halfway.
+    Cut,
+    /// The head and half the file come, and then nothing more.
+    Hangs,
+}
+
+async fn faulty(files: Files, asked: Asked, bad: &'static str, fault: Fault) -> anyhow::Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let at = format!("http://{}/weekly/clinvar.vcf.gz", listener.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let (files, asked) = (files.clone(), asked.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                let body = files
+                    .lock()
+                    .ok()
+                    .and_then(|f| f.get(&name).cloned())
+                    .unwrap_or_default();
+                if let Ok(mut a) = asked.lock() {
+                    a.push(request);
+                }
+                let status = match fault {
+                    Fault::Says(status) if name == bad => status,
+                    _ if body.is_empty() => 404,
+                    _ => 200,
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} Made up\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    if status == 200 { body.len() } else { 0 }
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                if status != 200 {
+                    return;
+                }
+                if name != bad {
+                    let _ = s.write_all(&body).await;
+                    return;
+                }
+                let _ = s.write_all(&body[..body.len() / 2]).await;
+                let _ = s.flush().await;
+                if fault == Fault::Hangs {
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                }
+            });
+        }
+    });
+    Ok(at)
+}
+
+/// The older file, its checksum or the newest file does not come: the server says that it is gone or broken, the
+/// connection ends halfway, or the app stops while it reads. Nothing on file changes, no downloaded part stays, and the
+/// next run that gets all three tells the change once.
+#[tokio::test]
+async fn a_release_that_does_not_come_whole_changes_nothing_on_file() -> R {
+    const OLDER: &str = "clinvar_20261005.vcf.gz";
+    const SUM: &str = "clinvar_20261005.vcf.gz.md5";
+    const NEWEST: &str = "clinvar.vcf.gz";
+    let faults = [
+        Fault::Says(404),
+        Fault::Says(410),
+        Fault::Says(500),
+        Fault::Says(503),
+        Fault::Cut,
+        Fault::Hangs,
+    ];
+    for bad in [OLDER, SUM, NEWEST] {
+        for fault in faults {
+            let what = format!("{bad}: {fault:?}");
+            let mut f = Fx::new().await?;
+            older_app(&f.e, true, &ONE, true).await?;
+            f.publish(5, &ONE)?;
+            f.newest(12, &UP)?;
+            let good = f.at.clone();
+            f.at.url = faulty(f.files.clone(), f.asked.clone(), bad, fault).await?;
+            let id = f.source(json!({})).await?.id;
+            let before = f.state().await?;
+            if fault == Fault::Hangs {
+                // the app stops while the file comes
+                let run = tokio::time::timeout(std::time::Duration::from_secs(3), f.poll(id)).await;
+                assert!(run.is_err(), "{what}: the run ended by itself");
+                assert!(names(&f.asked).contains(&bad.to_string()), "{what}: not asked for");
+                assert_eq!(f.state().await?, before, "{what}");
+            } else {
+                match f.poll(id).await {
+                    Ok(s) => {
+                        assert_ne!(bad, NEWEST, "{what}");
+                        assert_eq!(
+                            (s.consecutive_failures, s.last_error.as_deref()),
+                            (1, Some(WAITS_ERROR)),
+                            "{what}"
+                        );
+                    }
+                    // without the newest file the job fails, and the queue tries it again
+                    Err(e) => assert!(bad == NEWEST, "{what}: {e}"),
+                }
+                let now = f.state().await?;
+                let state = if bad == NEWEST {
+                    before.0.as_str()
+                } else {
+                    "awaiting_comparison"
+                };
+                assert_eq!(now.0, state, "{what}");
+                assert_eq!(
+                    (now.1, now.2, now.3, now.4),
+                    (before.1, before.2, before.3, before.4),
+                    "{what}"
+                );
+            }
+            let left = std::fs::read_dir(f.e.dir.path().join("blobs/tmp")).map_or(0, |d| d.count());
+            assert_eq!(left, 0, "{what}: a part of a file stays");
+            f.at = good;
+            for _ in 0..2 {
+                f.poll(id).await?;
+                let now = f.state().await?;
+                assert_eq!((now.0.as_str(), now.1), ("compared", Some(day(12))), "{what}");
+                assert_eq!((now.2 - before.2, now.3 - before.3), (1, 1), "{what}: told once");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Several weekly releases went by between the last run of the older app and the first one of this version. What is told
+/// is the difference between the two releases compared, once and dated with the later one. A change that came and went
+/// between them is not told, as when a run is missed without an upgrade.
+#[tokio::test]
+async fn releases_missed_before_the_upgrade_are_told_as_one_change() -> R {
+    for upgrade in [true, false] {
+        for (what, last, told) in [("it stays", &UP, 1), ("it came and went", &ONE, 0)] {
+            let what = format!("{what}, an upgrade between: {upgrade}");
+            let f = Fx::new().await?;
+            older_app(&f.e, true, &ONE, true).await?;
+            if !upgrade {
+                sqlx::query("insert into clinvar_finding_state (dataset_id, release_date, release_sha256) select id, clinvar_compared, repeat('0', 64) from genome_dataset")
+                    .execute(&f.e.db.pool)
+                    .await?;
+            }
+            f.publish(5, &ONE)?;
+            for d in [12, 19] {
+                f.publish(d, &UP)?;
+            }
+            f.newest(26, last)?;
+            let id = f.source(json!({})).await?.id;
+            let before = f.state().await?;
+            names(&f.asked);
+            f.poll(id).await?;
+            let asked = names(&f.asked);
+            assert_eq!(
+                asked.iter().any(|n| n.contains("1012") || n.contains("1019")),
+                false,
+                "{what}: only the release compared last is read again: {asked:?}"
+            );
+            let now = f.state().await?;
+            assert_eq!((now.0.as_str(), now.1), ("compared", Some(day(26))), "{what}");
+            assert_eq!((now.2 - before.2, now.3 - before.3), (told, told), "{what}");
+            let days: Vec<String> = sqlx::query_scalar(
+                "select release_from || ' ' || release_to from genome_event where release_to > '2026-10-05'",
+            )
+            .fetch_all(&f.e.db.pool)
+            .await?;
+            assert_eq!(days, vec!["2026-10-05 2026-10-26"; usize::try_from(told)?], "{what}");
+            f.newest(28, last)?;
+            f.poll(id).await?;
+            let again = f.state().await?;
+            assert_eq!((again.2, again.3), (now.2, now.3), "{what}: told again");
+        }
+    }
+    Ok(())
+}
+
+/// The rows of a dataset with a calls file are not the ones of the published file. No later release ends that wait. The
+/// next genome file of the sample is compared, and tells the class that ClinVar has then. The page says the same of the
+/// dataset whatever the cause is.
+#[tokio::test]
+async fn only_another_genome_file_ends_a_wait_of_rows_that_do_not_match() -> R {
+    let class = [(1, MTHFR, 900_030, PLP, "MTHFR"), ONE[1]];
+    let mut first: Option<Vec<(String, Option<NaiveDate>, i64, i64, i64)>> = None;
+    for (what, used) in [("another class", &class[..]), ("a record less", &ONE[..1])] {
+        let f = Fx::new().await?;
+        older_app(&f.e, true, used, true).await?;
+        f.publish(5, &ONE)?;
+        let before = f.state().await?;
+        let id = f.source(json!({})).await?.id;
+        let mut seen = Vec::new();
+        for d in [12, 19, 26] {
+            f.newest(d, &UP)?;
+            f.poll(id).await?;
+            let now = f.state().await?;
+            assert_eq!(now.0, "awaiting_comparison", "{what}, day {d}");
+            assert_eq!(
+                (now.1, now.2, now.3, now.4),
+                (before.1, before.2, before.3, before.4),
+                "{what}, day {d}"
+            );
+            seen.push((now.0, now.1, 0, 0, 0));
+        }
+        assert_eq!(first.get_or_insert_with(|| seen.clone()), &seen, "{what}");
+        {
+            let mut c = f.e.conn().await?;
+            let rows = [("chr1", MTHFR), ("chr2", LCT)].map(|(chrom, pos)| VcfRow::new(chrom, pos, "G", "A", "0/1"));
+            let files = [("calls_vcf".to_string(), write_vcf("AR-01.vcf.gz", &rows, "AR-01")?)];
+            let mut again = synthetic::alex_facts();
+            again["provenance"]["generated_utc"] = json!("2026-10-04T00:00:00Z");
+            let (facts, attached) = synthetic::with_files(&again, &f.e.blobs, BlobOwner::Reference, &files)?;
+            f.e.seed(&mut c, "alex", &facts, &attached).await?;
+        }
+        f.newest(28, &UP)?;
+        f.poll(id).await?;
+        let datasets: Vec<(String, String, Option<NaiveDate>)> =
+            sqlx::query_as("select status, clinvar_state, clinvar_compared from genome_dataset order by 1")
+                .fetch_all(&f.e.db.pool)
+                .await?;
+        let want = [
+            ("current", "compared", Some(day(28))),
+            ("superseded", "awaiting_comparison", Some(day(5))),
+        ]
+        .map(|(status, state, date)| (status.to_string(), state.to_string(), date));
+        assert_eq!(datasets, want, "{what}: another genome file of the sample");
+    }
+    Ok(())
+}
