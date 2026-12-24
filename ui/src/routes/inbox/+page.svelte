@@ -278,7 +278,7 @@ Authorization: Bearer {fresh.token.slice(0, 12)}…</pre>
 							<td class="ut"><span title={t('fu_untrusted_title')}>{plain(q.subject) || t('fu_q_nosubject')}</span></td>
 							<td data-label={q.attachments.length ? undefined : t('fu_q_files')}>
 								{#each q.attachments as a, i (i)}
-									<div class="att"><span class="mono">{plain(a.filename)}</span> <span class="dim">{fileSize(a.size)}</span></div>
+									<div class="att"><span class="mono">{plain(a.filename)}</span> <span class="dim">{a.size == null ? '' : fileSize(a.size)}</span></div>
 								{:else}<span class="dim">{t('fu_q_nofiles')}</span>{/each}
 							</td>
 							<td class="rsn"><span class="pill {why.tone}" title={why.key === 'fu_qr_auth_unchecked' ? t('fu_q_auth_unchecked_d') : undefined}><i aria-hidden="true"></i>{t(why.key)}</span></td>

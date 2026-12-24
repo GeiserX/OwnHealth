@@ -15,6 +15,8 @@
 //! | `POST /senders/{id}/pdf-passwords` | `{password, label?}` (sealed; never returned) -> `{id, unlocked_document_ids}`: the sender's locked PDFs waiting in review are tried again |
 //! | `DELETE /pdf-passwords/{id}` | one password rule |
 
+use std::collections::HashMap;
+
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -23,6 +25,7 @@ use ownhealth_auth::household::{can_manage, require_manage};
 use ownhealth_auth::sessions;
 use ownhealth_core::access::{Principal, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::documents::files_open;
 use ownhealth_core::keys::Slot;
 use ownhealth_core::quarantine::{self, QuarantineItem};
 use ownhealth_core::secrets::{SecretBox, SecretString};
@@ -117,7 +120,32 @@ fn untrusted(text: Option<&str>, origin: &str) -> Value {
     }
 }
 
-fn item_out(q: &QuarantineItem) -> Value {
+/// The files these items became that the caller may not open, each with its size: the size of such a file is not shown
+/// (#599). A mail that still waits became no file.
+async fn closed_files(conn: &mut PgConnection, p: &Principal, items: &[QuarantineItem]) -> R<HashMap<Uuid, i64>> {
+    let ids: Vec<Uuid> = items
+        .iter()
+        .flat_map(|q| q.released_document_ids.iter().flatten().copied())
+        .collect();
+    let files: Vec<(Uuid, i64)> = sqlx::query_as("select id, size_bytes from document where id = any($1)")
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut closed: HashMap<Uuid, i64> = files.into_iter().collect();
+    if !closed.is_empty() {
+        for perm in accessible_profiles(&mut *conn, p).await? {
+            for id in files_open(&mut *conn, &perm, &ids).await? {
+                closed.remove(&id);
+            }
+        }
+    }
+    Ok(closed)
+}
+
+fn item_out(q: &QuarantineItem, closed: &HashMap<Uuid, i64>) -> Value {
+    let became = q.released_document_ids.iter().flatten();
+    let hidden: Vec<i64> = became.filter_map(|id| closed.get(id).copied()).collect();
+    let shown = |size: &&Value| !size.as_i64().is_some_and(|size| hidden.contains(&size));
     let attachments: Vec<Value> = q
         .attachments
         .as_array()
@@ -125,7 +153,7 @@ fn item_out(q: &QuarantineItem) -> Value {
             a.iter()
                 .map(|f| {
                     json!({"filename": untrusted(f.get("filename").and_then(Value::as_str), "filename"),
-                           "mime": f.get("mime"), "size": f.get("size")})
+                           "mime": f.get("mime"), "size": f.get("size").filter(shown)})
                 })
                 .collect()
         })
@@ -153,7 +181,8 @@ async fn list_quarantine(State(rt): State<Runtime>, Caller(p): Caller, Query(q):
         _ => return Err(Error::Invalid("status is held, released, deleted or all".into()).into()),
     };
     let items = quarantine::list_items(&mut conn, household, status, q.limit.unwrap_or(100)).await?;
-    ok(Value::Array(items.iter().map(item_out).collect()))
+    let closed = closed_files(&mut conn, &p, &items).await?;
+    ok(Value::Array(items.iter().map(|q| item_out(q, &closed)).collect()))
 }
 
 #[derive(Deserialize)]

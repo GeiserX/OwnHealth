@@ -73,7 +73,7 @@ export interface QuarantineOut {
 	source_id: Uuid | null;
 	sender: UntrustedText | string | null;
 	subject: UntrustedText | string | null;
-	attachments: { filename: UntrustedText | string; mime: string; size: number }[];
+	attachments: { filename: UntrustedText | string; mime: string; size: number | null }[];
 	reason: QuarantineReason;
 	status: 'held' | 'released' | 'deleted';
 	received_at: IsoDateTime;

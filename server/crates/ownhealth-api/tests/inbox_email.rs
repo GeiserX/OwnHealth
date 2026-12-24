@@ -312,6 +312,47 @@ async fn quarantine_routes_list_release_and_delete() -> R {
     Ok(())
 }
 
+/// Issue 599: the size of an attachment that became a file shows only to a person who may open that file. One that
+/// still waits in the inbox shows its size to everyone who manages the inbox.
+#[tokio::test]
+async fn an_attachment_that_became_a_closed_file_shows_no_size() -> R {
+    let env = env().await?;
+    let source = mailbox(&env, 1).await?;
+    let pdf = fixture("labslips/injection/inj-metadata.pdf")?;
+    let size = json!(pdf.len());
+    let mail = |id: &str| {
+        Mail::new(id, "citas@clinica-norte.example")
+            .attach("informe.pdf", "application/pdf", pdf.clone())
+            .build()
+    };
+    let released = hold(&env, source, &mail("one@clinica-norte.example")).await?;
+    let waiting = hold(&env, source, &mail("two@clinica-norte.example")).await?;
+    // both manage the inbox; Alex may not open the files of Sam
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let path = format!("/api/inboxes/quarantine/{released}/release");
+    let r = sam.post(&path, &json!({"profile_id": env.profile("sam")})).await?;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let file = r.json["document_ids"][0].as_str().unwrap_or_default().to_string();
+
+    for (reader, opens) in [(&mut sam, true), (&mut alex, false)] {
+        let r = reader.get(&format!("/api/documents/{file}/file")).await?;
+        assert_eq!(r.status == StatusCode::OK, opens, "the file route: {}", r.status);
+        let all = reader.get("/api/inboxes/quarantine?status=all").await?.json;
+        let attachment = |q: Uuid| {
+            let item = all.as_array().into_iter().flatten().find(|i| i["id"] == json!(q));
+            item.map(|i| i["attachments"][0].clone()).unwrap_or_default()
+        };
+        for q in [released, waiting] {
+            assert_eq!(attachment(q)["filename"]["text"], "informe.pdf", "{all}");
+        }
+        assert_eq!(attachment(waiting)["size"], size, "still waits, opens {opens}");
+        let shown = if opens { size.clone() } else { Value::Null };
+        assert_eq!(attachment(released)["size"], shown, "became a file, opens {opens}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sender_and_password_routes_never_return_a_password() -> R {
     let env = env().await?;
