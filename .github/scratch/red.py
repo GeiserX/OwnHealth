@@ -9,7 +9,7 @@ EDITS = {
         (NOTES, "    let newest = newest_sources(&mut *conn, attached).await?;\n    let asked: HashSet",
          "    if attached.len() < usize::MAX {\n        return Ok(attached.iter().map(|src| (*src).to_owned()).collect());\n    }\n"
          "    let newest = newest_sources(&mut *conn, attached).await?;\n    let asked: HashSet"),
-        (NOTES, "if SINGLETON_KINDS.contains(&input.kind.as_str()) && attachment(", "if input.kind.is_empty() && attachment("),
+        (NOTES, "if SINGLETON_KINDS.contains(&kind) && attachment(", "if kind.is_empty() && attachment("),
         (EXPORT, ".chain(&noted)", ""),
     ],
     "source": [
