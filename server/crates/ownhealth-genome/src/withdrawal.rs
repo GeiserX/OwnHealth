@@ -110,18 +110,41 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
         return "false".into();
     }
     let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
+    // Without a calls VCF a stored row is there because of the findings at its site: an event that shows takes
+    // its site only from a row of a finding that shows. The alleles of a stored row are trimmed already, so those of
+    // a finding are the same with one common end.
+    let at_row = |kept_back: &str| {
+        format!(
+            "exists (select 1 from genome_finding gb, jsonb_array_elements(case when \
+             jsonb_typeof(gb.fact -> 'variants') = 'array' then gb.fact -> 'variants' else '[]'::jsonb end) bv, \
+             lateral (select upper(btrim(coalesce(bv ->> 'ref', ''))) as r, \
+             upper(btrim(coalesce(bv ->> 'alt', ''))) as a) b \
+             where gb.dataset_id = {event}.dataset_id and gb.status in ('current', 'superseded') \
+             and {kept_back} (gb.sensitive or gb.adult_onset or gb.carrier) \
+             and bv -> 'genotype' ->> 'call_state' = 'alt' and bv ->> 'pos' = k.pos::text \
+             and {chrom} = {k_chrom} \
+             and starts_with(b.r, k.ref_allele) and starts_with(b.a, k.alt_allele) \
+             and substr(b.r, length(k.ref_allele) + 1) = substr(b.a, length(k.alt_allele) + 1))",
+            chrom = norm_chrom_sql("coalesce(bv ->> 'chrom', '')"),
+            k_chrom = norm_chrom_sql("k.chrom"),
+        )
+    };
     let known_sites = format!(
         "(select {event}.chrom, {event}.pos, {event}.ref_allele, {event}.alt_allele \
          where {event}.chrom is not null and {event}.pos is not null \
          and {event}.ref_allele is not null and {event}.alt_allele is not null \
          union all \
-         select chrom, pos, ref_allele, alt_allele from clinvar_carried \
-         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
-         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null \
-         union all \
-         select chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline \
-         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
-         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null)"
+         select k.chrom, k.pos, k.ref_allele, k.alt_allele from ( \
+           select dataset_id, variation_id, chrom, pos, ref_allele, alt_allele from clinvar_carried \
+           union all \
+           select dataset_id, variation_id, chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline) k \
+         where {event}.pos is null and k.dataset_id = {event}.dataset_id and k.variation_id = {event}.variation_id \
+         and k.chrom is not null and k.pos is not null and k.ref_allele is not null and k.alt_allele is not null \
+         and ({event}.sensitive or {event}.adult_onset or {event}.carrier \
+         or exists (select 1 from genome_dataset gd where gd.id = {event}.dataset_id and gd.vcf_blob is not null) \
+         or {} or not {}))",
+        at_row("not"),
+        at_row("")
     );
     let site_match = format!(
         "exists (select 1 from {known_sites} ks \

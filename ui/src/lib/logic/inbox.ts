@@ -736,6 +736,14 @@ export function clinvarNote(demo: boolean): 'gen_cv_set_auto' | 'gen_cv_set_demo
 	return demo ? 'gen_cv_set_demo' : 'gen_cv_set_auto';
 }
 
+/** What the server says of a run that needs the release compared last (clinvar_fetch::WAITS_ERROR). */
+export const CLINVAR_WAITS = 'An older ClinVar release is needed first. New comparisons and alerts are delayed.';
+
+/** Whether the last run of the ClinVar check waits for the release compared last. */
+export function clinvarWaits(src: { consecutive_failures: number; last_error: string | null }): boolean {
+	return src.consecutive_failures > 0 && src.last_error === CLINVAR_WAITS;
+}
+
 /** The config a Settings save sends: a typed path, else the mirror set through the API, else NCBI. */
 export function clinvarConfig(path: string, current: Record<string, unknown> | undefined): Record<string, unknown> {
 	const p = path.trim();
