@@ -4512,6 +4512,83 @@ async fn a_change_told_of_another_variant_is_not_the_one_of_a_finding() -> R {
     Ok(())
 }
 
+/// A guardian reads a ClinVar change only when a finding that shows supports it for that variant. The raw calls alone do
+/// not count, with or without a hidden finding there, so a missing line says nothing. A change with such a finding is
+/// never held back because of a hidden one. The person of age reads every change.
+#[tokio::test]
+async fn a_guardian_reads_only_a_change_that_a_finding_that_shows_supports() -> R {
+    let (up, down) = ("upgraded_to_plp", "downgraded_from_plp");
+    let all = short(&[("2026-10-02", up, true), ("2026-10-04", down, true)]);
+    let one_row = |at| [Release(at, BLB), Release(at, PLP), Release(at, PLP), Release(at, VUS)];
+    const OWN: &[Row] = &[(ONE, PLP), (TWO, BLB)];
+    const OTHER: &[Row] = &[(ONE, BLB), (TWO, PLP)];
+    // the second row never changes: only one of the two variants has something to tell
+    const OWN_DOWN: &[Row] = &[(ONE, VUS), (TWO, BLB)];
+    const OTHER_DOWN: &[Row] = &[(ONE, BLB), (TWO, VUS)];
+    let two_rows = |rows, last| [Rows(&[(ONE, BLB), (TWO, BLB)]), Rows(rows), Rows(rows), Rows(last)];
+    // what changes, and whether it changes at the variant of A
+    let cases = [
+        ("at the variant of A", one_row(ONE), true),
+        ("at the other variant", one_row(TWO), false),
+        ("two rows, A", two_rows(OWN, OWN_DOWN), true),
+        ("two rows, the other", two_rows(OTHER, OTHER_DOWN), false),
+    ];
+    for (what, steps, at_a) in cases {
+        for vcf in [true, false] {
+            for backwards in [false, true] {
+                let w = World {
+                    vcf,
+                    backwards,
+                    gene: Some("SYNTH3"),
+                    unlisted: true,
+                    ..World::default()
+                };
+                for (with, without) in [(&["A", "B"][..], &["A"][..]), (&["B"], &[])] {
+                    let what = format!("{what}, {w:?}, {with:?}");
+                    let supported = at_a && with.contains(&"A");
+                    let expected = if supported { all.clone() } else { Vec::new() };
+                    // a guardian all the time; of age for the comparisons and a minor again; a minor who comes of age
+                    let mut again = vec![Grown];
+                    again.extend(steps);
+                    again.push(Child);
+                    for steps in [steps.to_vec(), again] {
+                        let (seen, alone) = (live_in(w, with, &steps).await?, live_in(w, without, &steps).await?);
+                        for (n, (a, b)) in seen.iter().zip(&alone).enumerate() {
+                            assert!(!a.minor || a == b, "{what}, step {n}: {a:#?}\n{b:#?}");
+                        }
+                        assert_eq!(seen.last().map(in_short), Some(expected.clone()), "{what}: {seen:#?}");
+                    }
+                    // of age, the person has what the calls bring too
+                    let mut grown = steps.to_vec();
+                    grown.push(Grown);
+                    let brought = vcf || with.contains(&if at_a { "A" } else { "B" });
+                    let of_age = live_in(w, with, &grown).await?.pop();
+                    let kinds: Vec<String> = of_age.iter().flat_map(in_short).map(|(_, kind, _)| kind).collect();
+                    if brought && !what.starts_with("two rows") {
+                        // the file has B as pathogenic, so its first release is a change too
+                        assert!(
+                            kinds.ends_with(&[up.to_string(), down.to_string()]),
+                            "{what}, of age: {kinds:?}"
+                        );
+                    }
+                    // and a person who is always of age reads the calls of a file without any finding there
+                    if vcf && without.is_empty() {
+                        let mut adult = vec![Grown];
+                        adult.extend(steps);
+                        let read = live_in(w, without, &adult).await?.pop();
+                        assert_eq!(
+                            read.as_ref().map(in_short),
+                            Some(all.clone()),
+                            "{what}, an adult: {read:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// No waiting class can mean two things: nothing waits, or an older app compared last. The stored release tells them
 /// apart: only the older app's comparison is read from what the finding itself shows.
 #[tokio::test]

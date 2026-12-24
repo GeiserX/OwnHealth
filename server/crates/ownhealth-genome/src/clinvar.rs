@@ -1219,11 +1219,15 @@ fn unmarked_sql(event: &str) -> String {
 /// SQL that is true when the ClinVar event `event` (a `genome_event` alias) is not for this reader: it is the reading
 /// of the other age, or a guardian would read one whose mark is missing. An event from before migration 1906 has no
 /// mark and needs none. `minor` is the minor rule for this reader now.
+///
+/// A guardian also reads no event that only the raw calls bring ([`crate::withdrawal::supported_sql`]). The same line
+/// is missing when a finding that is kept back stands at the variant, and it must not be possible to tell the two apart.
 pub fn other_reader_sql(event: &str, minor: bool) -> String {
     let other =
         format!("exists (select 1 from genome_event_reader gr where gr.event_id = {event}.id and gr.minor <> {minor})");
     if minor {
-        format!("({other} or {})", unmarked_sql(event))
+        let supported = crate::withdrawal::supported_sql(event);
+        format!("({other} or {} or not {supported})", unmarked_sql(event))
     } else {
         other
     }
