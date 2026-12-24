@@ -312,7 +312,9 @@ pub(crate) async fn newest_day(
     until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Option<chrono::NaiveDate>, Error> {
     let pid = perm.profile.id;
-    // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day
+    // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day. A day is
+    // stored as its date at midnight UTC, and east of Greenwich it began up to 14 hours before that
+    let last_start = until.map(|t| t + chrono::Duration::hours(14));
     let newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "select max(r.t) from wearable_rollup r join wearable_source s on s.id = r.source_id \
          where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \
@@ -320,7 +322,7 @@ pub(crate) async fn newest_day(
     )
     .bind(pid)
     .bind(ownhealth_core::providers::served_providers())
-    .bind(until)
+    .bind(last_start)
     .fetch_one(&mut *conn)
     .await?;
     let Some(newest) = newest.map(|t| t.date_naive()) else {
@@ -334,7 +336,7 @@ pub(crate) async fn newest_day(
         return Ok(Some(newest));
     }
     let first = w::day_start(chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(newest));
-    let last = until.unwrap_or_else(|| w::day_start(newest));
+    let last = w::day_start(newest);
     let mut seen: Option<chrono::DateTime<chrono::Utc>> = None;
     for metric in w::metrics_present(&mut *conn, pid).await? {
         let mut points = w::candidates(&mut *conn, pid, &metric, first, last, "day", w::Reader::Shared)
