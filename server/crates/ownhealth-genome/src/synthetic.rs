@@ -797,3 +797,27 @@ pub fn chip_with_rare_brca2() -> Value {
     }
     doc
 }
+
+/// Put a ClinVar release beside itself as NCBI publishes one: the dated name, gzipped, for GRCh38, with its .md5 file.
+/// Tests only: the app reads the release that an older app compared last from there.
+pub fn publish(release: &std::path::Path) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let raw = std::fs::read(release)?;
+    let mut text = String::new();
+    if raw.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::MultiGzDecoder::new(raw.as_slice()).read_to_string(&mut text)?;
+    } else {
+        text = String::from_utf8(raw).map_err(io::Error::other)?;
+    }
+    let date = crate::clinvar::release_date(release).map_err(io::Error::other)?;
+    if !text.contains("##reference=") {
+        text = text.replacen("#CHROM", "##reference=GRCh38\n#CHROM", 1);
+    }
+    let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    w.write_all(text.as_bytes())?;
+    let data = w.finish()?;
+    let name = crate::clinvar_older::file_name(date);
+    let sum = hex::encode(md5::Md5::digest(&data));
+    std::fs::write(release.with_file_name(format!("{name}.md5")), format!("{sum}  /inside/{name}\n"))?;
+    std::fs::write(release.with_file_name(name), data)
+}

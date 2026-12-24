@@ -93,6 +93,9 @@
 								<span>{copy.last_compared.replace('{release}', day(d.last_compared_release))}</span>
 							{/if}
 						</div>
+						{#if d.state === 'awaiting_comparison' && d.last_compared_release}
+							<div class="meta muted">{copy.delayed}</div>
+						{/if}
 						{#if d.basis}
 							<div class="meta muted">{copy[d.basis]}</div>
 						{/if}
