@@ -520,18 +520,28 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         earlier.traced = edition.is_some();
         earlier.files.extend(edition);
     }
-    let left: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
-        "select i.document_id, d.id, count(*) from review_item i \
-             join observation o on o.id = (i.payload->>'old_observation_id')::uuid left join src s on s.id = o.src_id \
-             join document d on d.id = coalesce(o.document_id, s.document_id) \
-         where i.document_id = any($1) and i.kind = 'amended_report' and d.profile_id is distinct from i.profile_id \
-         group by i.document_id, d.id",
+    // the amendments of a result whose file left the profile, and those that name no result that can be read
+    let left: Vec<(Uuid, bool, Option<Uuid>, i64)> = sqlx::query_as(
+        "select i.document_id, old.id is null, d.id, count(*) from review_item i \
+             cross join lateral (select case when true \
+                                             then (i.payload->>'old_observation_id')::uuid end as id) old \
+             left join observation o on o.id = old.id left join src s on s.id = o.src_id \
+             left join document d on d.id = coalesce(o.document_id, s.document_id) \
+         where i.document_id = any($1) and i.kind = 'amended_report' \
+           and (old.id is null or (d.id is not null and d.profile_id is distinct from i.profile_id)) \
+         group by i.document_id, old.id is null, d.id",
     )
     .bind(documents)
     .fetch_all(&mut *conn)
     .await?;
-    for (document, file, items) in left {
-        out.entry(document).or_default().left.push((file, items));
+    let (mut unnamed, mut copies) = (BTreeSet::new(), BTreeSet::new());
+    for (document, unreadable, file, items) in left {
+        if unreadable {
+            unnamed.insert(document);
+        }
+        if let Some(file) = file {
+            out.entry(document).or_default().left.push((file, items));
+        }
     }
     // the checks that tell of a stored result, each naming it; those from before issue 551 do not
     let checks: Vec<(Uuid, Value)> = sqlx::query_as(
@@ -542,7 +552,6 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     .bind(documents)
     .fetch_all(&mut *conn)
     .await?;
-    let (mut unnamed, mut copies) = (BTreeSet::new(), BTreeSet::new());
     let (mut of, mut results) = (Vec::new(), Vec::new());
     for (document, check) in checks {
         match ownhealth_normalize::matched_observation(&check) {
@@ -674,10 +683,11 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     } else {
         earlier_files(&mut tx, &matched).await?
     };
-    let asked: Vec<Uuid> = earlier
+    let asked: BTreeSet<Uuid> = earlier
         .values()
         .flat_map(|met| met.files.iter().chain(&met.same_pages).copied().chain(met.near))
         .collect();
+    let asked = Vec::from_iter(asked);
     // a file that moved to another profile the caller reaches still opens to their own grant there
     let mut open_anywhere = BTreeSet::new();
     if !asked.is_empty() {

@@ -2196,8 +2196,12 @@ pub async fn copied_files(conn: &mut PgConnection, documents: &[Uuid]) -> Result
         return Ok(Vec::new());
     }
     Ok(sqlx::query_as(
-        "select c.id, d.id from document c join document d on d.household_id = c.household_id and d.id <> c.id \
-           and d.pages = c.pages and d.created_at <= c.created_at \
+        // the first page finds the few files to compare in full
+        "select c.id, d.id from document c \
+           join document_page mine on mine.document_id = c.id and mine.page_no = 1 \
+           join document_page theirs on theirs.page_no = 1 and theirs.words_blob = mine.words_blob \
+           join document d on d.id = theirs.document_id and d.household_id = c.household_id and d.id <> c.id \
+             and d.pages = c.pages and d.created_at <= c.created_at \
          where c.id = any($1) and c.pages > 0 \
            and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
                 where a.document_id = c.id and b.document_id = d.id \
