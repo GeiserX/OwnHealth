@@ -7675,10 +7675,14 @@ async fn i560_a_document_like_a_closed_one_is_told_only_to_who_may_open_that_one
         }
         let missing = json!({"status": 404, "body": a.get("alex", &format!("/review/{}", Uuid::new_v4())).await?.1});
         assert_eq!(with[2].1, missing, "a hidden item answers as a missing one");
-        let (status, _) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        for decision in ["accept", "reject", "dismiss"] {
+            let uri = format!("/review/{item}/{decision}");
+            let (status, body) = a.post("alex", &uri, Some(json!({}))).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{decision}: {body}");
+        }
+        assert_eq!(status_of(&a, item).await?, "open");
 
-        // who may open the earlier file is told, in every place that lists the item
+        // the same reader, once they may open the earlier file, is told in every place that lists the item
         let told = review_places(&a, &SENSITIVE_READER, second, item).await?;
         for (place, shown) in &told {
             if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
@@ -7721,6 +7725,57 @@ async fn i560_a_document_like_a_closed_one_is_told_only_to_who_may_open_that_one
     }
     let (status, body) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+/// Issue 560: when the earlier document leaves the profile, the item that names it shows to nobody and counts
+/// nowhere. When it is retracted its file still opens, so the item shows and can be closed.
+#[tokio::test]
+async fn i560_a_near_duplicate_of_a_document_that_left_waits_for_nobody() -> R {
+    for moved in [true, false] {
+        let a = app().await?;
+        let (first, second, item) = two_alike(&a, false, false).await?;
+        let (_, before) = a.get("alex", "/review?profile=carmen").await?;
+        assert_eq!(before["open_by_kind"]["near_duplicate"], json!(1), "{before}");
+        let mut tx = a.rt.pool.begin().await?;
+        if moved {
+            let (to, by) = (a.family.profile("lucia"), a.family.user("alex"));
+            ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &a.rt.blobs, first, to, by, None).await?;
+        } else {
+            let by = ownhealth_core::access::Principal::session(a.family.user("alex"), a.family.household_id);
+            ownhealth_api::routes::documents::retract_document(&mut tx, &by, first, "Wrong file")
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+        tx.commit().await?;
+        let places = review_places(&a, &SENSITIVE_READER, second, item).await?;
+        let dismissing = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
+        for (place, shown) in &places {
+            if ["list", "list of a document", "item"].contains(&place.as_str()) {
+                let told = shown.to_string().contains("near_duplicate");
+                assert_eq!(told, !moved, "moved {moved}: {place}: {shown}");
+            }
+        }
+        let expected = if moved { StatusCode::NOT_FOUND } else { StatusCode::OK };
+        assert_eq!(dismissing.0, expected, "moved {moved}: {}", dismissing.1);
+        if moved {
+            // the counts are those of a profile without the item
+            sqlx::query("delete from review_item where id = $1")
+                .bind(item)
+                .execute(&a.rt.pool)
+                .await?;
+            let without = review_places(&a, &SENSITIVE_READER, second, item).await?;
+            for ((place, with), (_, without)) in places.iter().zip(&without) {
+                if place != "export" {
+                    assert_eq!(
+                        ids_and_instants_normalized(with)?,
+                        ids_and_instants_normalized(without)?,
+                        "{place} counts an item nobody can close"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
