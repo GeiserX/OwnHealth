@@ -141,17 +141,26 @@ async fn show_alert(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Valu
     let Some(alert) = alert_shown(&mut *conn, &stored, &profile).await? else {
         return Ok(None);
     };
-    if alert.payload["event_id"] != stored.payload["event_id"] {
-        item["ref_id"] = alert.payload["event_id"].clone();
+    let shown = alert.item(&stored);
+    if shown.payload["event_id"] != stored.payload["event_id"] {
+        item["ref_id"] = shown.payload["event_id"].clone();
     }
-    item["payload"] = alert.payload;
-    item["document_id"] = json!(alert.document_id);
-    if alert.created_at != stored.created_at {
-        item["created_at"] = sqlx::query_scalar("select to_jsonb($1::timestamptz)")
-            .bind(alert.created_at)
-            .fetch_one(&mut *conn)
-            .await?;
+    for (key, at, was) in [
+        ("created_at", Some(shown.created_at), Some(stored.created_at)),
+        ("decided_at", shown.decided_at, stored.decided_at),
+    ] {
+        if at != was {
+            item[key] = sqlx::query_scalar("select to_jsonb($1::timestamptz)")
+                .bind(at)
+                .fetch_one(&mut *conn)
+                .await?;
+        }
     }
+    item["payload"] = shown.payload;
+    item["document_id"] = json!(shown.document_id);
+    item["status"] = json!(shown.status);
+    item["decided_by"] = json!(shown.decided_by);
+    item["decision_reason"] = json!(shown.decision_reason);
     Ok(Some(item))
 }
 
