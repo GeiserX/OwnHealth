@@ -883,9 +883,6 @@ impl ToldBefore {
     }
 }
 
-/// Stands for a record whose number is not known. ClinVar numbers begin at 1.
-const ANY_RECORD: i64 = 0;
-
 /// The comparison of the findings that show, without what is known of a finding that the minor rule keeps back
 /// (#600). It runs for a person of every age. A finding that is kept back is compared alone, so that nothing of
 /// another one comes with it when it shows one day.
@@ -909,6 +906,8 @@ struct Apart<'a> {
     /// The findings that were ever withdrawn, and those of them that may have been at the last comparison.
     ever_withdrawn: HashSet<String>,
     unsettled: HashSet<String>,
+    /// The records that waited for a withdrawn finding in an older app.
+    frozen: HashSet<i64>,
 }
 
 impl<'a> Apart<'a> {
@@ -977,6 +976,13 @@ impl<'a> Apart<'a> {
         last.and_then(ToldBefore::row).unwrap_or_else(BaselineRow::facts)
     }
 
+    /// Whether an older app can have known the record as one of this group. A number that it did not have is new to every
+    /// reader. One that it had without a place can be the group's, because nothing says whose it was.
+    fn may_have_had(&self, group: &[&FactSite], vid: i64) -> bool {
+        let here = |b: &BaselineRow| b.place().is_none_or(|p| group.iter().any(|s| s.is_at(&p)));
+        self.frozen.contains(&vid) || self.carried.get(&vid).is_some_and(here)
+    }
+
     /// What was known before of the record for this group, and whether it waited. None: the last release had no such
     /// record, or this is the first comparison.
     fn baseline(&self, group: &[&FactSite], vid: i64) -> Option<(BaselineRow, bool)> {
@@ -990,7 +996,11 @@ impl<'a> Apart<'a> {
             if self.vcf && !any(&self.ever_withdrawn) {
                 return None;
             }
-            return Some((self.evidence(group, vid), true));
+            let known = self.evidence(group, vid);
+            if known.significance == FACTS_BASELINE && !self.may_have_had(group, vid) {
+                return None;
+            }
+            return Some((known, true));
         }
         // A finding without a waiting class was compared last time, and then nothing waits for the group.
         let waiting: Option<Vec<&BaselineRow>> = group
@@ -1003,13 +1013,11 @@ impl<'a> Apart<'a> {
         if let Some(b) = self.last_class(group, vid) {
             return Some((b.clone(), false));
         }
-        let unknown = |s: &&FactSite| self.waiting.contains_key(&(s.fact_id.clone(), ANY_RECORD));
-        (!group.is_empty() && group.iter().all(unknown)).then(|| (BaselineRow::facts(), true))
+        None
     }
 
     fn wait(&mut self, group: &[&FactSite], vid: i64, row: &BaselineRow) {
         for s in group {
-            self.next.remove(&(s.fact_id.clone(), ANY_RECORD));
             self.next.insert((s.fact_id.clone(), vid), row.clone());
         }
     }
@@ -1106,7 +1114,6 @@ impl<'a> Apart<'a> {
         }
         for s in group {
             self.next.remove(&(s.fact_id.clone(), vid));
-            self.next.remove(&(s.fact_id.clone(), ANY_RECORD));
         }
         let active: Vec<&FactSite> = group.iter().copied().filter(|s| !s.withdrawn).collect();
         let (row, waited) = baseline.map_or((None, false), |(b, waited)| (Some(b), waited));
@@ -1185,6 +1192,11 @@ impl<'a> Apart<'a> {
                 let row = if self.first_run || self.rebuild {
                     let told = self.evidence(&group, vid);
                     let nothing = told.significance == FACTS_BASELINE;
+                    let told = if nothing && !self.first_run && !self.may_have_had(&group, vid) {
+                        BaselineRow::absent(self.prev_date)
+                    } else {
+                        told
+                    };
                     // a restored finding of which nothing was told is as any other: its record left
                     (!nothing || group.iter().all(|s| s.withdrawn)).then_some(told)
                 } else {
@@ -1196,15 +1208,21 @@ impl<'a> Apart<'a> {
             }
         }
         if self.rebuild {
-            self.keep_unknown();
+            self.keep_unknown(places);
         }
     }
 
     /// An older app compared last, this release omits the record of a withdrawn finding, and the finding does not say
-    /// which record that is. Whether ClinVar had one before is not known, so a later one is not new: it is compared with
-    /// the genome file. A record that was told, and that can be the one of the finding, waits with the class that was
+    /// which record that is. Each record that the older app had without a place, and that this release omits, can be the
+    /// one: it waits and is compared with the genome file. Any other number is new. A record that was told, and that can be the one of the finding, waits with the class that was
     /// told, so the same class is not told again and a later one is.
-    fn keep_unknown(&mut self) {
+    fn keep_unknown(&mut self, places: &HashMap<i64, Vec<Site>>) {
+        let unplaced = self
+            .carried
+            .iter()
+            .filter(|(_, b)| b.site.is_none())
+            .map(|(vid, _)| *vid);
+        let gone: Vec<i64> = unplaced.filter(|vid| !places.contains_key(vid)).collect();
         let sites: &'a [FactSite] = self.sites;
         for s in sites.iter().filter(|s| s.alt_called) {
             let here: Vec<&FactSite> = sites
@@ -1215,7 +1233,9 @@ impl<'a> Apart<'a> {
             let numbered = here.iter().any(|o| o.variation_id.is_some());
             let known = self.next.keys().any(|(id, _)| *id == s.fact_id);
             if !numbered && !known && here.iter().all(|o| o.withdrawn) {
-                self.next.insert((s.fact_id.clone(), ANY_RECORD), BaselineRow::facts());
+                for vid in &gone {
+                    self.next.insert((s.fact_id.clone(), *vid), BaselineRow::facts());
+                }
                 let told = self.told_before.iter().filter(|e| {
                     !s.kept_back() && !e.kept_back && e.fact_id.is_none() && e.place().is_none() && !e.of_no_finding
                 });
@@ -1486,6 +1506,7 @@ async fn load_apart<'a>(
         told_before: Vec::new(),
         ever_withdrawn: HashSet::new(),
         unsettled: HashSet::new(),
+        frozen: HashSet::new(),
     };
     if !apart.rebuild {
         type WaitingRow = (String, i64, String, i16, Option<NaiveDate>);
@@ -1820,6 +1841,7 @@ async fn diff_dataset(
         prev_date,
     };
     let mut apart = load_apart(&mut tx, ds, prev_date, &sites, &prev_carried).await?;
+    apart.frozen = prev_frozen.keys().copied().collect();
     // Where the release has each record. It can have one more than once.
     let mut places: HashMap<i64, Vec<Site>> = HashMap::new();
     // Each carried record in this release: the dataset's current ClinVar classification.
