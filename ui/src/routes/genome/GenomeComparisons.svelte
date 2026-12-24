@@ -5,6 +5,7 @@
 	import { Loader } from '#lib/components/pages1/util.svelte';
 	import { day } from '#lib/components/pages2/fmt';
 	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { waitWords } from '#lib/logic/genome';
 	import GenomeHistory from './GenomeEvents.svelte';
 	import words from './comparison-words.json';
 
@@ -93,9 +94,9 @@
 								<span>{copy.last_compared.replace('{release}', day(d.last_compared_release))}</span>
 							{/if}
 						</div>
-						{#if d.state === 'awaiting_comparison' && d.last_compared_release}
-							<div class="meta muted">{copy.delayed}</div>
-						{/if}
+						{#each waitWords(d) as word (word)}
+							<div class="meta muted">{copy[word]}</div>
+						{/each}
 						{#if d.basis}
 							<div class="meta muted">{copy[d.basis]}</div>
 						{/if}
