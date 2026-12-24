@@ -538,13 +538,16 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     .bind(documents)
     .fetch_all(&mut *conn)
     .await?;
-    let mut unnamed = BTreeSet::new();
+    let (mut unnamed, mut copies) = (BTreeSet::new(), BTreeSet::new());
     let (mut of, mut results) = (Vec::new(), Vec::new());
     for (document, check) in checks {
         match ownhealth_normalize::matched_observation(&check) {
             Some(result) => {
                 of.push(document);
                 results.push(result);
+            }
+            None if check["detail"] == ownhealth_ingest_pdf::COPY_ROW_UNMATCHED => {
+                copies.insert(document);
             }
             None => {
                 unnamed.insert(document);
@@ -580,7 +583,15 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         earlier.traced = true;
         earlier.files.extend(file);
     }
-    for document in unnamed {
+    // a copy's row without a result in the original names none: the original is found by its pages
+    let asked: Vec<Uuid> = copies.iter().copied().collect();
+    for (document, original) in ownhealth_ingest_pdf::copied_files(&mut *conn, &asked).await? {
+        copies.remove(&document);
+        let earlier = out.entry(document).or_default();
+        earlier.traced = true;
+        earlier.files.insert(original);
+    }
+    for document in unnamed.into_iter().chain(copies) {
         out.entry(document).or_default().traced = false;
     }
     Ok(out)
