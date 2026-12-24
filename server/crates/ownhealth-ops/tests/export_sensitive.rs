@@ -1989,10 +1989,10 @@ async fn i614_a_device_file_linked_to_a_sensitive_result_needs_its_own_scope() -
     let e = Env::new().await?;
     let mut c = e.db.pool.acquire().await?;
     let original = e.device_file(&mut c, "original.txt").await?;
-    for (name, labels, by_source_only) in [
-        ("cites-ordinary.txt", &[][..], false),
-        ("cites-sensitive.txt", &["sexual_health"][..], false),
-        ("source-cites-sensitive.txt", &["sexual_health"][..], true),
+    for (name, labels, by_link, by_source) in [
+        ("cites-ordinary.txt", &[][..], true, true),
+        ("link-cites-sensitive.txt", &["sexual_health"][..], true, false),
+        ("source-cites-sensitive.txt", &["sexual_health"][..], false, true),
     ] {
         let copy = e.device_file(&mut c, name).await?;
         let row = json!({
@@ -2003,11 +2003,15 @@ async fn i614_a_device_file_linked_to_a_sensitive_result_needs_its_own_scope() -
             "fhir": {"resourceType": "Observation", "code": {"text": name}},
         });
         let id = e.row(&mut c, "observation", row).await?;
-        let src = e.src_of(&mut c, copy).await?;
+        let src = if by_source {
+            e.src_of(&mut c, copy).await?
+        } else {
+            e.src(&mut c, &format!("no-file/{name}")).await?
+        };
         sqlx::query("insert into observation_link (observation_id, src_id, document_id) values ($1, $2, $3)")
             .bind(id)
             .bind(src)
-            .bind((!by_source_only).then_some(copy))
+            .bind(by_link.then_some(copy))
             .execute(&mut *c)
             .await?;
     }
@@ -2019,7 +2023,7 @@ async fn i614_a_device_file_linked_to_a_sensitive_result_needs_its_own_scope() -
         all.contains(&bytes("cites-ordinary.txt")),
         "an ordinary result closes nothing"
     );
-    for closed in ["original.txt", "cites-sensitive.txt", "source-cites-sensitive.txt"] {
+    for closed in ["original.txt", "link-cites-sensitive.txt", "source-cites-sensitive.txt"] {
         assert!(!all.contains(&bytes(closed)), "{closed} is in the export");
     }
     let reads = e
@@ -2029,7 +2033,7 @@ async fn i614_a_device_file_linked_to_a_sensitive_result_needs_its_own_scope() -
     for name in [
         "original.txt",
         "cites-ordinary.txt",
-        "cites-sensitive.txt",
+        "link-cites-sensitive.txt",
         "source-cites-sensitive.txt",
     ] {
         assert!(all.contains(&bytes(name)), "{name} is missing for who may read it");

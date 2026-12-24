@@ -18,13 +18,20 @@ use std::io::{Cursor, Read};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-/// Everything about a report but its sensitive results.
-const PLAIN: [&str; 4] = ["read:summary", "read:labs", "read:records", "read:documents_text"];
-const SENSITIVE: [&str; 5] = [
+/// Everything about a report but its sensitive results. An agent reads a page with `write:propose`.
+const PLAIN: [&str; 5] = [
     "read:summary",
     "read:labs",
     "read:records",
     "read:documents_text",
+    "write:propose",
+];
+const SENSITIVE: [&str; 6] = [
+    "read:summary",
+    "read:labs",
+    "read:records",
+    "read:documents_text",
+    "write:propose",
     "read:sensitive",
 ];
 
@@ -166,7 +173,7 @@ async fn open_places(
     let mut out = Vec::new();
     for (place, uri) in [
         ("file", format!("/documents/{doc}/file")),
-        ("page", format!("/documents/{doc}/pages/1")),
+        ("page", format!("/documents/{doc}/pages/1.png")),
         ("words", format!("/documents/{doc}/pages/1/words")),
     ] {
         let (status, body) = a.get("alex", &uri).await?;
@@ -191,7 +198,7 @@ async fn open_places(
     let source = agent(a, sensitive, "get_source", json!({"src_id": src, "include_text": true})).await?;
     out.push((
         "agent source text",
-        source["structuredContent"]["text"].to_string().contains(word),
+        source["structuredContent"]["data"]["text"].to_string().contains(word),
     ));
 
     let (names, _) = export(a).await?;
@@ -304,7 +311,7 @@ async fn i614_a_card_that_is_missing_tells_nothing_when_the_copy_is_closed() -> 
     assert_eq!(cards, 0, "the copy prints the sensitive result, not an amendment");
 
     alex_on_carmen(&a, &PLAIN).await?;
-    for uri in ["file", "pages/1", "pages/1/words"] {
+    for uri in ["file", "pages/1.png", "pages/1/words"] {
         let (status, body) = a.get("alex", &format!("/documents/{second}/{uri}")).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
     }
@@ -411,8 +418,14 @@ async fn i614_a_copy_follows_its_linked_result_through_corrections_and_retractio
     link_observation(&mut c, ordinary, &src, Some(unrelated)).await?;
     drop(c);
 
-    for (starts, by_source_only) in [(false, false), (true, false), (true, true)] {
-        let case = format!("sensitive at first {starts}, link by source only {by_source_only}");
+    // a link names its document itself, through its source, or both
+    for (starts, by_link, by_source) in [
+        (false, true, true),
+        (true, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let case = format!("sensitive at first {starts}, copy named by the link {by_link}, by its source {by_source}");
         let labels: &[&str] = if starts { &["mental_health"] } else { &[] };
         let (original, copy) = (letter(&a, "original").await?, letter(&a, "copy").await?);
         let mut c = a.conn().await?;
@@ -424,8 +437,12 @@ async fn i614_a_copy_follows_its_linked_result_through_corrections_and_retractio
         )
         .await?
         .id;
-        let src = create_src(&mut c, &cites(&a, copy)).await?;
-        link_observation(&mut c, id, &src, (!by_source_only).then_some(copy)).await?;
+        let cited = SrcIn {
+            document_id: by_source.then_some(copy),
+            ..cites(&a, copy)
+        };
+        let src = create_src(&mut c, &cited).await?;
+        link_observation(&mut c, id, &src, by_link.then_some(copy)).await?;
         drop(c);
         assert_eq!(closed(&a, original, copy, &case).await?, starts, "{case}");
 
@@ -463,5 +480,67 @@ async fn i614_a_copy_follows_its_linked_result_through_corrections_and_retractio
         );
     }
     assert!(!closed(&a, other, unrelated, "an ordinary linked result").await?);
+    Ok(())
+}
+
+/// Up to 1.0.6 a correction left the links of a result on the version it replaced. The migration gives them to
+/// every later version, so a copy linked before an ordinary result was corrected to a sensitive one closes with
+/// the update, two corrections later too, and a second run of the migration adds nothing.
+#[tokio::test]
+async fn i614_the_update_closes_a_copy_whose_link_an_older_version_did_not_carry() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &PLAIN).await?;
+    let carmen = a.family.profile("carmen");
+    let (original, copy) = (letter(&a, "original").await?, letter(&a, "copy").await?);
+    let result = |value: &str, labels: &[&str]| {
+        lane_i::obs(carmen, value, json!({"document_id": original, "sensitivity": labels}))
+    };
+    let mut c = a.conn().await?;
+    let cited = SrcRef::New(cites(&a, original));
+    let first = commit_observation(&mut c, &result("97", &[]), &cited, CommitOptions::new("person"))
+        .await?
+        .id;
+    let src = create_src(&mut c, &cites(&a, copy)).await?;
+    link_observation(&mut c, first, &src, Some(copy)).await?;
+    let mut last = first;
+    for (value, labels) in [("98", &[][..]), ("99", &["mental_health"][..])] {
+        let cited = SrcRef::New(cites(&a, original));
+        let next = result(value, labels);
+        last = supersede_observation(&mut c, last, &next, &cited, "person", "synthetic correction", None)
+            .await?
+            .id;
+    }
+    // what an older version left: the link on the first version only
+    sqlx::query("delete from observation_link where observation_id <> $1")
+        .bind(first)
+        .execute(&mut *c)
+        .await?;
+    assert!(document_is_sensitive(&mut c, original).await?);
+    assert!(
+        !document_is_sensitive(&mut c, copy).await?,
+        "without the carried link nothing tells that the copy cites a sensitive result"
+    );
+    for run in 1..=2 {
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/1910_document_sensitive_linked.sql"
+        ))
+        .execute(&mut *c)
+        .await?;
+        let links: i64 = sqlx::query_scalar("select count(*) from observation_link where src_id = $1")
+            .bind(&src)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(links, 3, "run {run}: every version cites the copy once");
+    }
+    let carried: bool = sqlx::query_scalar(
+        "select exists (select 1 from observation_link where observation_id = $1 and document_id = $2)",
+    )
+    .bind(last)
+    .bind(copy)
+    .fetch_one(&mut *c)
+    .await?;
+    assert!(carried);
+    drop(c);
+    assert!(closed(&a, original, copy, "after the update").await?);
     Ok(())
 }
