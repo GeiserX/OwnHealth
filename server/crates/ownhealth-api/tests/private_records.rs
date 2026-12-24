@@ -7056,6 +7056,47 @@ async fn a_current_state_note_is_written_on_no_record() -> R {
         note["attach_to"] = Value::Null;
         let (s, added) = req_as(&a, "alex", Method::POST, uri, Some(note)).await?;
         assert_eq!(s, StatusCode::CREATED, "{kind}: {added}");
+
+        // an edit cannot put it on a record either
+        let id = added["id"].as_str().context("note id")?;
+        let mut edit = json!({"kind": kind, "body": "Synthetic edit", "reason": "Synthetic", "attach_to": value});
+        let (s, refused) = req_as(
+            &a,
+            "alex",
+            Method::POST,
+            &format!("{uri}/{id}/correct"),
+            Some(edit.clone()),
+        )
+        .await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {refused}");
+
+        // one that has a record from before stays editable, whether or not the edit repeats it
+        sqlx::query("update note set attach_to = $2 where id = $1::uuid")
+            .bind(id)
+            .bind(&value)
+            .execute(&a.rt.pool)
+            .await?;
+        let mut id = id.to_owned();
+        for repeated in [true, false] {
+            if !repeated {
+                edit["attach_to"] = Value::Null;
+            }
+            let (s, edited) = req_as(
+                &a,
+                "alex",
+                Method::POST,
+                &format!("{uri}/{id}/correct"),
+                Some(edit.clone()),
+            )
+            .await?;
+            assert_eq!(s, StatusCode::CREATED, "{kind}, {repeated}: {edited}");
+            id = edited["id"].as_str().context("note id")?.to_owned();
+            let on: Option<String> = sqlx::query_scalar("select attach_to from note where id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&a.rt.pool)
+                .await?;
+            assert_eq!(on.as_ref(), Some(&value), "{kind}, {repeated}");
+        }
     }
     Ok(())
 }

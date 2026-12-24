@@ -1367,3 +1367,47 @@ async fn an_agent_reads_a_note_on_a_value_only_with_access_to_the_value() -> R {
     assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
+
+/// An agent that sees an older current-state note written on a record can still propose an edit of it, and
+/// the accepted version keeps the record (#624).
+#[tokio::test]
+async fn an_agent_edits_an_older_current_state_note_on_a_record() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let value = obs(
+        "Synthetic marker",
+        "7",
+        Some("mg/dL"),
+        "synthetic_noted",
+        None,
+        "2024-03-02",
+    );
+    let src = SrcRef::New(manual(alex));
+    let value = commit_observation(&mut conn, &value.model(alex)?, &src, CommitOptions::new("person")).await?;
+    let state = person_note(&w, json!({"kind": "current_state", "body": "Synthetic state"})).await?;
+    sqlx::query("update note set attach_to = $2 where id = $1")
+        .bind(state)
+        .bind(&value.src_id)
+        .execute(&mut *conn)
+        .await?;
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let read = mcp
+        .call("get_note", json!({"profile": "alex", "id": state}))
+        .await?
+        .ok();
+    let note = &read["data"]["note"];
+    let edit = json!({"profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "note", "op": "correct",
+                      "target": {"id": note["id"], "version": note["version"]}, "reason": "Synthetic",
+                      "fields": {"body": "Synthetic state, edited"}});
+    let queued = mcp.call("propose_change", edit).await?.ok();
+    let edited = accept(&w, &queued).await?[0];
+    let (body, on): (String, Option<String>) = sqlx::query_as("select body, attach_to from note where id = $1")
+        .bind(edited)
+        .fetch_one(&mut *conn)
+        .await?;
+    assert_eq!((body.as_str(), on), ("Synthetic state, edited", Some(value.src_id)));
+    Ok(())
+}

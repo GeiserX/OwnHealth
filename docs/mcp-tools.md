@@ -436,6 +436,8 @@ ClinVar comparison coverage by genome dataset, or the visible ClinVar change eve
 
 A profile's notes without their text: the current state, the profile narrative, visit preparation, doctor briefs, records requests, visit notes and journal entries, with every version and its citations. Filter with `kind`, `from` and `to`. Read a body with `get_note`. Needs `read:records` or `read:summary`.
 
+A note that is written on a record, such as a lab result, shows only when the token can also read that record. Otherwise it reads as a note that does not exist. A new current-state note or profile narrative cannot be attached to a record (the browser API answers 422 to `attach_to`). An older one that is attached can still be edited by who sees it.
+
 ### get_note
 
 One version of a note: a section of its text (`offset` and `max_chars`, up to 12000 characters a call), its document excerpts and citations, and its earlier versions. Pass an earlier version's id to read that version. Needs `read:records` or `read:summary`.
