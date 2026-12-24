@@ -3670,6 +3670,7 @@ async fn read(c: &mut PgConnection, person: Uuid) -> anyhow::Result<Read> {
     let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, jsonb_build_object('to', e.release_to, 'record', e.variation_id, 'from', e.release_from, \
          'kind', e.kind, 'old', e.old, 'new', e.new, 'fact', e.fact_id, 'alerted', e.alerted, \
+         'place', jsonb_build_array(e.chrom, e.pos, e.ref_allele, e.alt_allele), \
          'kept', e.sensitive or e.adult_onset or e.carrier) from genome_event e \
          where e.profile_id = $1 and not ({minor} and (e.sensitive or e.adult_onset or e.carrier)) and not {} \
          and not {} order by e.release_to, e.id",
@@ -3800,6 +3801,58 @@ async fn paired_in(w: World, what: &str, names: &[&'static str], steps: &[Step])
         }
     }
     Ok(with)
+}
+
+/// A line of an older app has no place, and the next comparison gives it the one of the record, if a row of its own
+/// finding has it.
+#[tokio::test]
+async fn an_older_line_gets_its_place_from_a_row_of_its_own_finding() -> R {
+    let e = |read: &Read| read.entries.iter().map(|e| e["place"][1].clone()).collect::<Vec<_>>();
+    for vcf in [false, true] {
+        let w = World {
+            vcf,
+            ..World::default()
+        };
+        for (at, own) in [(ONE, true), (TWO, vcf)] {
+            let steps = [Release(ONE, PLP), OldApp { places: false }, Release(at, PLP)];
+            let read = paired_in(w, &format!("vcf {vcf}, {at:?}"), &["A", "B"], &steps).await?;
+            assert_eq!(e(&read[1])[0], Value::Null, "vcf {vcf}, {at:?}");
+            let place = if own { json!(at.1) } else { Value::Null };
+            assert_eq!(e(&read[2])[0], place, "vcf {vcf}, {at:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A line of an older app has neither a place nor a finding on file. The record moves to a variant of another finding,
+/// and the line still goes with its own finding, and comes back with it.
+#[tokio::test]
+async fn an_older_line_goes_with_its_own_finding_after_the_record_moved() -> R {
+    for old in [LastRelease, OldApp { places: false }] {
+        for (name, between) in [
+            ("moved", &[Release(TWO, PLP)][..]),
+            ("moved and left", &[Release(TWO, PLP), Without]),
+            ("moved, away and left", &[Release(TWO, PLP), Away("B"), Without]),
+            ("not compared since", &[]),
+        ] {
+            let steps = [
+                &[Release(ONE, PLP), old],
+                between,
+                &[Away("A"), Back("A"), Release(ONE, PLP)],
+            ]
+            .concat();
+            let what = format!("{name}, {old:?}");
+            let read = paired_in(World::default(), &what, &["A", "B"], &steps).await?;
+            let away = 2 + between.len();
+            let of_old = |read: &Read| read.entries.iter().filter(|e| e["to"] == "2026-10-01").count();
+            assert_eq!(
+                [away - 1, away, away + 1].map(|n| of_old(&read[n])),
+                [1, 0, 1],
+                "{what}: before, during and after the withdrawal"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The same sequence with the person coming of age before each step in turn, and never.
@@ -4943,6 +4996,199 @@ async fn what_an_older_app_told_counts_for_a_finding_restored_before_the_upgrade
                     told.extend(change.map(|(kind, alert)| (day.as_str(), kind, alert)));
                     for read in &with[steps.len() - 2..] {
                         assert_eq!(in_short(read), short(&told), "{what}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The last release named one finding in a line. When that finding is withheld from the upgrade on, a line that was told
+/// stays for another finding of the same variant that shows, and its alert stays open (#600).
+#[tokio::test]
+async fn a_line_that_was_told_stays_for_the_finding_that_shows() -> R {
+    let at = |category: &str, gene: &str, pos: i64, stars: i64| {
+        let vrs = synthetic::vrs_id("chr3", pos, "C", "T");
+        let key = if category == "pgx" { gene } else { vrs.as_str() };
+        json!({
+            "id": ownhealth_genome::fact_id(category, gene, key), "category": category, "gene": gene,
+            "variants": [{"chrom": "chr3", "pos": pos, "ref": "C", "alt": "T", "vrs_id": vrs,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "value": {"diplotype": "*1/*2A", "phenotype": "Intermediate Metabolizer"},
+            "condition": {"name": "A made-up condition", "inheritance": "AD"},
+            "summary": "A made-up finding.", "evidence": {"level": "E1", "native": "synthetic", "clinvar_stars": stars},
+            "confidence": {"level": "high", "basis": "synthetic"}, "sensitivity": {"level": "normal"}})
+    };
+    let own = at("monogenic_pathogenic", "DPYD", 1_000_000, 2);
+    let first = json!({"class": "plp", "stars": 2});
+    let later = json!({"class": "plp", "stars": 2, "significance": "Pathogenic"});
+    let cases = [
+        (
+            "the same class in its file",
+            &first,
+            Some(at("monogenic_pathogenic", "SYNTH1", 1_000_000, 3)),
+            Some(3),
+        ),
+        (
+            "another class in its file",
+            &first,
+            Some(at("pgx", "SYNTH1", 1_000_000, 2)),
+            None,
+        ),
+        (
+            "a later comparison",
+            &later,
+            Some(at("pgx", "SYNTH1", 1_000_000, 2)),
+            Some(2),
+        ),
+        (
+            "another variant",
+            &later,
+            Some(at("monogenic_pathogenic", "SYNTH1", 1_000_010, 2)),
+            None,
+        ),
+        ("no other finding", &later, None, None),
+        // no number says which of its variants the line is about, so nothing proves that it was of the hidden one alone
+        (
+            "at one of two variants",
+            &later,
+            Some(at("monogenic_pathogenic", "SYNTH1", 1_000_010, 2)),
+            Some(2),
+        ),
+    ];
+    for (what, old, other, stays) in cases {
+        let mut own = own.clone();
+        if what == "at one of two variants" {
+            let second = at("monogenic_pathogenic", "DPYD", 1_000_010, 2)["variants"][0].clone();
+            own["variants"]
+                .as_array_mut()
+                .into_iter()
+                .for_each(|v| v.push(second.clone()));
+        }
+        let e = env().await?;
+        let mut k = e.conn().await?;
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!(
+            [Some(own.clone()), other.clone()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        e.seed(&mut k, "lucia", &doc, &[]).await?;
+        let dataset: Uuid = sqlx::query_scalar("select id from genome_dataset where profile_id = $1")
+            .bind(e.profile("lucia"))
+            .fetch_one(&mut *k)
+            .await?;
+        // the last release did not know that the name of the gene hides the finding
+        for sql in [
+            "alter table genome_finding disable trigger genome_finding_lifecycle",
+            "update genome_finding set carrier = false",
+            "alter table genome_finding enable trigger genome_finding_lifecycle",
+        ] {
+            sqlx::query(sql).execute(&mut *k).await?;
+        }
+        let mut old = old.clone();
+        old["fact_id"] = own["id"].clone();
+        let line: Uuid = sqlx::query_scalar(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, carrier, old, new, \
+             release_to, alerted) values ($1, $2, 900040, 'downgraded_from_plp', 'SYNTH1', false, false, false, $3, \
+             '{\"class\": \"vus\", \"significance\": \"Uncertain_significance\", \"stars\": 2}', '2026-10-01', true) returning id",
+        )
+        .bind(e.profile("lucia"))
+        .bind(dataset)
+        .bind(&old)
+        .fetch_one(&mut *k)
+        .await?;
+        for _ in 0..2 {
+            ownhealth_genome::ingest::recheck_stored_flags(&e.db.pool).await?;
+        }
+        let hidden: bool = sqlx::query_scalar("select carrier from genome_finding where fact_id = $1")
+            .bind(own["id"].as_str())
+            .fetch_one(&mut *k)
+            .await?;
+        assert!(hidden, "{what}");
+        let (withheld, now): (bool, Value) = sqlx::query_as("select carrier, old from genome_event where id = $1")
+            .bind(line)
+            .fetch_one(&mut *k)
+            .await?;
+        assert_eq!(withheld, stays.is_none(), "{what}");
+        let named = if stays.is_some() { other } else { Some(own.clone()) };
+        assert_eq!(now["fact_id"], named.unwrap_or_default()["id"], "{what}");
+        assert_eq!(now["stars"], json!(stays.unwrap_or(2)), "{what}");
+    }
+    Ok(())
+}
+
+/// A guardian reads a ClinVar change only when a finding that shows supports it for that variant. The raw calls alone do
+/// not count, with or without a hidden finding there, so a missing line says nothing. A change with such a finding is
+/// never held back because of a hidden one. The person of age reads every change.
+#[tokio::test]
+async fn a_guardian_reads_only_a_change_that_a_finding_that_shows_supports() -> R {
+    let (up, down) = ("upgraded_to_plp", "downgraded_from_plp");
+    let all = short(&[("2026-10-02", up, true), ("2026-10-04", down, true)]);
+    let one_row = |at| [Release(at, BLB), Release(at, PLP), Release(at, PLP), Release(at, VUS)];
+    const OWN: &[Row] = &[(ONE, PLP), (TWO, BLB)];
+    const OTHER: &[Row] = &[(ONE, BLB), (TWO, PLP)];
+    // the second row never changes: only one of the two variants has something to tell
+    const OWN_DOWN: &[Row] = &[(ONE, VUS), (TWO, BLB)];
+    const OTHER_DOWN: &[Row] = &[(ONE, BLB), (TWO, VUS)];
+    let two_rows = |rows, last| [Rows(&[(ONE, BLB), (TWO, BLB)]), Rows(rows), Rows(rows), Rows(last)];
+    // what changes, and whether it changes at the variant of A
+    let cases = [
+        ("at the variant of A", one_row(ONE), true),
+        ("at the other variant", one_row(TWO), false),
+        ("two rows, A", two_rows(OWN, OWN_DOWN), true),
+        ("two rows, the other", two_rows(OTHER, OTHER_DOWN), false),
+    ];
+    for (what, steps, at_a) in cases {
+        for vcf in [true, false] {
+            for backwards in [false, true] {
+                let w = World {
+                    vcf,
+                    backwards,
+                    gene: Some("SYNTH3"),
+                    unlisted: true,
+                    ..World::default()
+                };
+                for (with, without) in [(&["A", "B"][..], &["A"][..]), (&["B"], &[])] {
+                    let what = format!("{what}, {w:?}, {with:?}");
+                    let supported = at_a && with.contains(&"A");
+                    let expected = if supported { all.clone() } else { Vec::new() };
+                    // a guardian all the time; of age for the comparisons and a minor again; a minor who comes of age
+                    let mut again = vec![Grown];
+                    again.extend(steps);
+                    again.push(Child);
+                    for steps in [steps.to_vec(), again] {
+                        let (seen, alone) = (live_in(w, with, &steps).await?, live_in(w, without, &steps).await?);
+                        for (n, (a, b)) in seen.iter().zip(&alone).enumerate() {
+                            assert!(!a.minor || a == b, "{what}, step {n}: {a:#?}\n{b:#?}");
+                        }
+                        assert_eq!(seen.last().map(in_short), Some(expected.clone()), "{what}: {seen:#?}");
+                    }
+                    // of age, the person has what the calls bring too
+                    let mut grown = steps.to_vec();
+                    grown.push(Grown);
+                    let brought = vcf || with.contains(&if at_a { "A" } else { "B" });
+                    let of_age = live_in(w, with, &grown).await?.pop();
+                    let kinds: Vec<String> = of_age.iter().flat_map(in_short).map(|(_, kind, _)| kind).collect();
+                    if brought && !what.starts_with("two rows") {
+                        // the file has B as pathogenic, so its first release is a change too
+                        assert!(
+                            kinds.ends_with(&[up.to_string(), down.to_string()]),
+                            "{what}, of age: {kinds:?}"
+                        );
+                    }
+                    // and a person who is always of age reads the calls of a file without any finding there
+                    if vcf && without.is_empty() {
+                        let mut adult = vec![Grown];
+                        adult.extend(steps);
+                        let read = live_in(w, without, &adult).await?.pop();
+                        assert_eq!(
+                            read.as_ref().map(in_short),
+                            Some(all.clone()),
+                            "{what}, an adult: {read:#?}"
+                        );
                     }
                 }
             }
