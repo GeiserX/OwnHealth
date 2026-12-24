@@ -9343,6 +9343,67 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
     Ok(())
 }
 
+/// Issue 621: a copy of a report has a row whose result the original no longer holds. The check on it names no result,
+/// so the counts are settled by the original itself: who may open both files gets them as the import wrote them.
+#[tokio::test]
+async fn i621_a_finished_import_of_a_copy_counts_its_matches_while_the_original_opens() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    ownhealth_ingest_pdf::register();
+    let names = ["Glucosa", "Creatinina", "Sodio"];
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: "05/05/2026",
+        report_id: "LN-621-4",
+        pages: vec![day_rows(&names, 0)],
+    });
+    let copy = [pdf.as_slice(), b"\n%copy"].concat();
+    // with every result withdrawn no row of the copy is linked, and only its pages tell of the original
+    for withdrawn in [1, names.len()] {
+        let a = app().await?;
+        let (original, _) = file_imported_by(&a, "import.pdf", "application/pdf", &pdf).await?;
+        let results: Vec<Uuid> = sqlx::query_scalar("select id from observation where document_id = $1 order by id")
+            .bind(original)
+            .fetch_all(&a.rt.pool)
+            .await?;
+        assert_eq!(results.len(), names.len());
+        let mut c = a.conn().await?;
+        for result in &results[..withdrawn] {
+            ownhealth_core::observations::retract_observation(&mut c, *result, "Synthetic withdrawal").await?;
+        }
+        drop(c);
+        let (doc, job) = file_imported_by(&a, "import.pdf", "application/pdf", &copy).await?;
+        let mut stored: Value = sqlx::query_scalar("select result from job where id = $1")
+            .bind(job)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        if let Some(fields) = stored.as_object_mut() {
+            fields.shift_remove("document_id");
+        }
+        assert_eq!(stored["reasons"]["copy_row_unmatched"], json!(withdrawn), "{stored}");
+        assert_eq!(stored["skipped"], json!(names.len() - withdrawn), "{stored}");
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, stored);
+
+        move_to_lucia(&a, original).await?;
+        let after = job_result(&a, &SENSITIVE_READER, job).await?;
+        for reason in ["copy_row_unmatched", "duplicate", "identical_in_earlier_edition"] {
+            assert_eq!(after["reasons"].get(reason), None, "{withdrawn}: {after}");
+        }
+        let (_, list) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        let cards = list["items"].as_array().map_or(0, Vec::len);
+        assert_eq!(
+            (&after["queued"], &after["skipped"]),
+            (&json!(cards), &json!(0)),
+            "{after}"
+        );
+    }
+    Ok(())
+}
+
 /// Every review place that shows the amendment `item` of `doc` to Alex with `scopes`, as text.
 async fn amendment_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> anyhow::Result<Vec<(String, String)>> {
     let places = review_places(a, scopes, doc, item).await?;
