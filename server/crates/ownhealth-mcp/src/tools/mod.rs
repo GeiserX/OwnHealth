@@ -180,6 +180,22 @@ pub struct Call<'c> {
     /// The household's shared family history this call reads at: captured for a current read,
     /// carried by a v2 cursor to its later pages. None for an explicit `as_of`.
     pub family_history: Option<ownhealth_core::family::shared::History>,
+    /// The whole state of the profile's day, when the answer was made from it: stored with the audit row.
+    pub state: Option<DayState>,
+}
+
+/// The state of a profile's day, and when the one that was there at the read had been stored.
+pub struct DayState {
+    pub profile: Uuid,
+    pub body: Value,
+    pub stored_at: Option<DateTime<Utc>>,
+}
+
+impl DayState {
+    /// Take it before the usage row, as every other lock.
+    pub(crate) async fn store(&self, conn: &mut PgConnection, svc: &dyn Services) -> Result<(), Error> {
+        svc.store_state(conn, self.profile, &self.body, self.stored_at).await
+    }
 }
 
 impl Call<'_> {
@@ -318,6 +334,19 @@ impl ToolSpec {
 
     pub fn is_v2(&self) -> bool {
         V2_REGISTRY.iter().any(|s| s.name == self.name)
+    }
+
+    /// The reads that put a day's value beside the imports it came from, or leave days out because of theirs:
+    /// all their data comes from one state of the store ([`Work::in_one_state`]).
+    fn reads_one_state(&self) -> bool {
+        [
+            wearables::SPEC.name,
+            observations::SEARCH_SPEC.name,
+            observations::TREND_SPEC.name,
+            profiles::SPEC.name,
+            status::SPEC.name,
+        ]
+        .contains(&self.name)
     }
 
     /// The tools/list entry.
@@ -958,6 +987,20 @@ pub async fn execute(
                 "Call tools/list for the tools this token has.",
             ));
         };
+        let work = Work {
+            rt,
+            svc,
+            spec,
+            args: &args,
+            principal,
+            meta,
+            lim,
+            day,
+            egress: &egress,
+        };
+        if spec.reads_one_state() {
+            return work.in_one_state().await.map_err(|f| tool_error_of(f, name));
+        }
         let (mut tx, verification) = if spec.name == imports::SUBMIT.name {
             validate_args(spec, &args).map_err(|f| tool_error_of(f, name))?;
             let mut tx = imports::begin_submit(&rt.pool, principal.token_id, &args)
@@ -973,21 +1016,7 @@ pub async fn execute(
                 Ok(None),
             )
         };
-        match run(
-            &mut tx,
-            rt,
-            svc,
-            spec,
-            &args,
-            principal,
-            meta,
-            lim,
-            day,
-            verification,
-            &egress,
-        )
-        .await
-        {
+        match work.in_one_transaction(&mut tx, verification).await {
             Ok(v) => {
                 tx.commit().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
                 Ok(v)
@@ -1149,242 +1178,424 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    conn: &mut PgConnection,
-    rt: &Runtime,
-    svc: &dyn Services,
-    spec: &ToolSpec,
-    args: &Map<String, Value>,
-    principal: &Principal,
-    meta: &Meta,
+/// One call's fixed parts.
+#[derive(Clone, Copy)]
+struct Work<'w> {
+    rt: &'w Runtime,
+    svc: &'w dyn Services,
+    spec: &'static ToolSpec,
+    args: &'w Map<String, Value>,
+    principal: &'w Principal,
+    meta: &'w Meta,
     lim: Limits,
     day: NaiveDate,
-    verification: imports::Verification,
-    egress: &Egress,
-) -> ToolResult<Sealed> {
-    let v2 = spec.is_v2();
-    if !v2 || !spec.profile_bound {
-        let profiles = access::accessible_profiles(&mut *conn, principal).await?;
-        if !v2_contract::can_discover(spec, &profiles) {
-            // Use the union only to explain missing scopes. Split grants still fail the
-            // per-profile check above, even if the union would satisfy the tool.
-            let held: Scopes = profiles.into_iter().flat_map(|p| p.scopes).collect();
-            let partial = (!v2 && !spec.visible(&held)).then_some(&held);
-            return Err(spec_scope_missing(spec, partial).into());
-        }
-    }
-    validate_args(spec, args)?;
+    egress: &'w Egress,
+}
 
-    let mut perm = None;
-    if spec.profile_bound {
-        let name = args.get("profile").and_then(Value::as_str);
-        let opaque = name.is_some_and(v2_contract::is_profile_handle);
-        let by_handle = v2_contract::by_handle_only(principal);
-        let p = if v2 || opaque {
-            let name = name
-                .filter(|name| !name.is_empty())
-                .ok_or_else(v2_contract::bad_input)?;
-            v2_contract::require_profile(&mut *conn, principal, &rt.settings.secret_key, name).await?
-        } else if by_handle {
-            v1_profile_by_handle(&mut *conn, principal, &rt.settings.secret_key, name).await?
-        } else {
-            access::require(&mut *conn, principal, ProfileRef::from(name), None, None)
-                .await
-                .map_err(access_error)?
-        };
-        if !spec.visible(&p.scopes) {
-            // minimal mode names no profile: the slug is a first name
-            if v2 || opaque || by_handle {
-                return Err(spec_scope_missing(spec, Some(&p.scopes)).into());
+/// The moment a call reads the store as of, decided once per call.
+struct Pin {
+    as_of: AsOf,
+    family_history: Option<ownhealth_core::family::shared::History>,
+}
+
+/// What a call is allowed to read and from where.
+struct Prepared {
+    perm: Option<Permission>,
+    pin: Pin,
+    qhash: String,
+    offset: usize,
+    inner: Option<Value>,
+}
+
+/// An answer that is ready but not yet paid for: it goes out only after [`Work::settle`].
+struct Answered {
+    sealed: Sealed,
+    body_text: String,
+    extra_content: Vec<Value>,
+    counters: Usage,
+    profile_id: Option<Uuid>,
+    audit_resources: Option<(&'static str, Vec<String>)>,
+    audit_profile_handles: Vec<(String, Uuid)>,
+    audit_record_handles: Vec<(String, Uuid)>,
+    state: Option<DayState>,
+}
+
+/// A transaction in which every read sees one state of the store. It writes nothing and takes no row lock, so
+/// while it holds the table it waits for no other request. The table lock must be the first statement,
+/// and a plain `lock table`: any query, also a `select` that takes an advisory lock, fixes the snapshot. The
+/// switch to partitions swaps the table while a call waits for this lock. A snapshot older than the switch
+/// would find the new tables without the rows it moved, and a day that rests on a hidden import would look
+/// like one without any.
+pub(crate) async fn begin_snapshot(pool: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Error> {
+    let mut tx = pool
+        .begin_with("begin isolation level repeatable read read only")
+        .await?;
+    sqlx::raw_sql("lock table only wearable_sample in access share mode")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+impl Work<'_> {
+    /// The whole call in the caller's transaction.
+    async fn in_one_transaction(
+        &self,
+        conn: &mut PgConnection,
+        verification: imports::Verification,
+    ) -> ToolResult<Sealed> {
+        let ready = self.prepare(&mut *conn, None).await?;
+        let answered = self.answer(&mut *conn, ready, verification).await?;
+        self.settle(conn, answered).await
+    }
+
+    /// The call in three transactions, so that its data comes from one state of the store (issue 610). The audit
+    /// chain takes no row from a snapshot, and a snapshot cannot check a budget another call is using up. So the
+    /// first decides the moment of the read and waits for the writers it must see, the second reads, and the third
+    /// stores the day's state, checks the budget, counts and writes the audit row. The data goes out only then.
+    async fn in_one_state(&self) -> ToolResult<Sealed> {
+        let pool = &self.rt.pool;
+        let pin = {
+            let mut tx = pool.begin().await?;
+            let ready = self.prepare(&mut tx, None).await?;
+            if self.spec.name == wearables::SPEC.name
+                && let Some(perm) = ready.perm.as_ref()
+            {
+                wearables::wait_for_writers(&mut tx, perm, self.args).await?;
             }
-            let missing: Vec<&str> = spec
-                .all_scopes
-                .iter()
-                .chain(spec.any_scope)
-                .copied()
-                .filter(|s| !p.scopes.contains(*s))
-                .collect();
-            let needs = if spec.all_scopes.is_empty() {
-                spec.any_scope.join(" or ")
+            tx.commit().await?;
+            ready.pin
+        };
+        let answered = self.answer_in_snapshot(&pin).await?;
+        let mut tx = pool.begin().await?;
+        let sealed = self.settle(&mut tx, answered).await?;
+        tx.commit().await?;
+        Ok(sealed)
+    }
+
+    /// The access is read again here: a grant withdrawn or narrowed meanwhile counts for this answer.
+    async fn answer_in_snapshot(&self, pin: &Pin) -> ToolResult<Answered> {
+        let mut tx = begin_snapshot(&self.rt.pool).await?;
+        let ready = self.prepare(&mut tx, Some(pin)).await?;
+        let answered = self.answer(&mut tx, ready, Ok(None)).await?;
+        tx.commit().await?;
+        Ok(answered)
+    }
+
+    /// Check the arguments and the access, and decide the moment of the read unless `pin` holds it.
+    async fn prepare(&self, conn: &mut PgConnection, pin: Option<&Pin>) -> ToolResult<Prepared> {
+        let Work {
+            rt,
+            spec,
+            args,
+            principal,
+            ..
+        } = *self;
+        let v2 = spec.is_v2();
+        if !v2 || !spec.profile_bound {
+            let profiles = access::accessible_profiles(&mut *conn, principal).await?;
+            if !v2_contract::can_discover(spec, &profiles) {
+                // Use the union only to explain missing scopes. Split grants still fail the
+                // per-profile check above, even if the union would satisfy the tool.
+                let held: Scopes = profiles.into_iter().flat_map(|p| p.scopes).collect();
+                let partial = (!v2 && !spec.visible(&held)).then_some(&held);
+                return Err(spec_scope_missing(spec, partial).into());
+            }
+        }
+        validate_args(spec, args)?;
+
+        let mut perm = None;
+        if spec.profile_bound {
+            let name = args.get("profile").and_then(Value::as_str);
+            let opaque = name.is_some_and(v2_contract::is_profile_handle);
+            let by_handle = v2_contract::by_handle_only(principal);
+            let p = if v2 || opaque {
+                let name = name
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(v2_contract::bad_input)?;
+                v2_contract::require_profile(&mut *conn, principal, &rt.settings.secret_key, name).await?
+            } else if by_handle {
+                v1_profile_by_handle(&mut *conn, principal, &rt.settings.secret_key, name).await?
             } else {
-                spec.all_scopes.join(" and ")
+                access::require(&mut *conn, principal, ProfileRef::from(name), None, None)
+                    .await
+                    .map_err(access_error)?
             };
-            let mut refused = ToolError::fix(
-                "scope_missing",
-                format!("This token cannot use {} on profile '{}'.", spec.name, p.profile.slug),
-                format!("Needs {needs}; missing {}.", missing.join(", ")),
-            );
-            // the `needs` and `missing` lists every other scope_missing carries
-            refused.extra = spec_scope_missing(spec, Some(&p.scopes)).extra;
-            return Err(refused.into());
+            if !spec.visible(&p.scopes) {
+                // minimal mode names no profile: the slug is a first name
+                if v2 || opaque || by_handle {
+                    return Err(spec_scope_missing(spec, Some(&p.scopes)).into());
+                }
+                let missing: Vec<&str> = spec
+                    .all_scopes
+                    .iter()
+                    .chain(spec.any_scope)
+                    .copied()
+                    .filter(|s| !p.scopes.contains(*s))
+                    .collect();
+                let needs = if spec.all_scopes.is_empty() {
+                    spec.any_scope.join(" or ")
+                } else {
+                    spec.all_scopes.join(" and ")
+                };
+                let mut refused = ToolError::fix(
+                    "scope_missing",
+                    format!("This token cannot use {} on profile '{}'.", spec.name, p.profile.slug),
+                    format!("Needs {needs}; missing {}.", missing.join(", ")),
+                );
+                // the `needs` and `missing` lists every other scope_missing carries
+                refused.extra = spec_scope_missing(spec, Some(&p.scopes)).extra;
+                return Err(refused.into());
+            }
+            perm = Some(p);
         }
-        perm = Some(p);
-    }
 
-    let mut rest = Map::new();
-    for (k, v) in args {
-        if k != "cursor" {
-            rest.insert(k.clone(), v.clone());
+        let mut rest = Map::new();
+        for (k, v) in args {
+            if k != "cursor" {
+                rest.insert(k.clone(), v.clone());
+            }
         }
-    }
-    let qhash = query_hash(&[
-        json!(spec.name),
-        json!(
-            principal
-                .token_id
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "None".into())
-        ),
-        perm.as_ref()
-            .map_or(Value::Null, |p: &Permission| json!(p.profile.id.to_string())),
-        if v2 {
-            v2_contract::filter_args(spec, args)
+        let qhash = query_hash(&[
+            json!(spec.name),
+            json!(
+                principal
+                    .token_id
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "None".into())
+            ),
+            perm.as_ref()
+                .map_or(Value::Null, |p: &Permission| json!(p.profile.id.to_string())),
+            if v2 {
+                v2_contract::filter_args(spec, args)
+            } else {
+                Value::Object(rest)
+            },
+        ]);
+        let mut offset = 0usize;
+        let mut inner = None;
+        let requested_as_of = args.get("as_of").and_then(Value::as_str);
+        let mut as_of = if v2 && let Some(value) = requested_as_of {
+            let day = v2_contract::date(value).ok_or_else(v2_contract::bad_input)?;
+            AsOf {
+                day,
+                at: Some(end_of_day(day)),
+                label: day.to_string(),
+            }
         } else {
-            Value::Object(rest)
-        },
-    ]);
-    let mut offset = 0usize;
-    let mut inner = None;
-    let requested_as_of = args.get("as_of").and_then(Value::as_str);
-    let mut as_of = if v2 && let Some(value) = requested_as_of {
-        let day = v2_contract::date(value).ok_or_else(v2_contract::bad_input)?;
-        AsOf {
-            day,
-            at: Some(end_of_day(day)),
-            label: day.to_string(),
-        }
-    } else {
-        parse_as_of(requested_as_of)?
-    };
-    let secret = rt.settings.secret_key.clone();
-    let mut family_history = None;
-    // Every cursor is sealed: its sort key can hold a raw id or date that a pseudonymous or minimal
-    // token must never read, so no tool hands out a cursor an agent can decode.
-    if let Some(cursor) = args
-        .get("cursor")
-        .and_then(Value::as_str)
-        .filter(|c| v2 || !c.is_empty())
-    {
-        let page = v2_contract::decode_page(&secret, &qhash, cursor)?;
-        // A later page reads the store as of the first page's instant, so a finding withdrawn (or
-        // restored) since then would still show (or stay hidden) on it: such a cursor is refused and
-        // the agent starts over. A read with an explicit as_of answers for that instant and keeps paging.
-        if requested_as_of.is_none()
-            && let Some(p) = perm.as_ref()
-            && ownhealth_genome::withdrawal::changed_since(&mut *conn, p.profile.id, page.cutoff.with_timezone(&Utc))
-                .await?
+            parse_as_of(requested_as_of)?
+        };
+        let mut family_history = None;
+        // Every cursor is sealed: its sort key can hold a raw id or date that a pseudonymous or minimal
+        // token must never read, so no tool hands out a cursor an agent can decode.
+        if let Some(cursor) = args
+            .get("cursor")
+            .and_then(Value::as_str)
+            .filter(|c| v2 || !c.is_empty())
         {
-            return Err(ToolError::fix(
-                "bad_input",
-                "A genome finding was withdrawn or restored after the first page, so this cursor is out of date.",
-                "Repeat the call without cursor.",
-            )
-            .into());
+            let page = v2_contract::decode_page(&rt.settings.secret_key, &qhash, cursor)?;
+            // A later page reads the store as of the first page's instant, so a finding withdrawn (or
+            // restored) since then would still show (or stay hidden) on it: such a cursor is refused and
+            // the agent starts over. A read with an explicit as_of answers for that instant and keeps paging.
+            if requested_as_of.is_none()
+                && let Some(p) = perm.as_ref()
+                && ownhealth_genome::withdrawal::changed_since(
+                    &mut *conn,
+                    p.profile.id,
+                    page.cutoff.with_timezone(&Utc),
+                )
+                .await?
+            {
+                return Err(ToolError::fix(
+                    "bad_input",
+                    "A genome finding was withdrawn or restored after the first page, so this cursor is out of date.",
+                    "Repeat the call without cursor.",
+                )
+                .into());
+            }
+            as_of.at = Some(page.cutoff);
+            as_of.day = page.cutoff.date_naive();
+            as_of.label = as_of.day.to_string();
+            // later pages read shared relatives at the history the first page captured
+            family_history = page.family_history;
+            if v2 {
+                inner = Some(page.after);
+            } else {
+                offset = page.after.get("off").and_then(Value::as_u64).unwrap_or(0) as usize;
+                inner = page.after.get("inner").cloned().filter(|v| !v.is_null());
+            }
         }
-        as_of.at = Some(page.cutoff);
-        as_of.day = page.cutoff.date_naive();
-        as_of.label = as_of.day.to_string();
-        // later pages read shared relatives at the history the first page captured
-        family_history = page.family_history;
-        if v2 {
-            inner = Some(page.after);
+
+        if let Some(pin) = pin {
+            as_of = pin.as_of.clone();
+            family_history = pin.family_history;
+        }
+        if as_of.at.is_none() {
+            // Pin the cutoff and its day together, so every page of a paginated answer reports the
+            // same store even when the floor is ahead of the current clock.
+            let mut cutoff = current_cutoff(&mut *conn).await?;
+            // Before any withdrawal or restore of a genome finding in flight on the profile: one that
+            // commits after this page then stamps later than the cutoff, and its next page is refused.
+            if let Some(p) = perm.as_ref() {
+                cutoff = writers_cutoff(
+                    &mut *conn,
+                    ownhealth_genome::withdrawal::WRITE_LOCK_CLASSID,
+                    p.profile.id,
+                    cutoff,
+                )
+                .await?;
+            }
+            as_of.day = cutoff.date_naive();
+            as_of.label = as_of.day.to_string();
+            as_of.at = Some(cutoff);
+        }
+
+        if v2
+            && requested_as_of.is_none()
+            && args.get("cursor").is_none()
+            && pin.is_none()
+            && let Some(household) = principal.household_id
+        {
+            family_history = Some(ownhealth_core::family::shared::capture(&mut *conn, household).await?);
+        }
+        Ok(Prepared {
+            perm,
+            pin: Pin { as_of, family_history },
+            qhash,
+            offset,
+            inner,
+        })
+    }
+
+    /// Read and render the answer.
+    async fn answer(
+        &self,
+        conn: &mut PgConnection,
+        ready: Prepared,
+        verification: imports::Verification,
+    ) -> ToolResult<Answered> {
+        let Work {
+            rt,
+            svc,
+            spec,
+            args,
+            principal,
+            lim,
+            day,
+            egress,
+            ..
+        } = *self;
+        let Prepared {
+            perm,
+            pin: Pin { as_of, family_history },
+            qhash,
+            offset,
+            inner,
+        } = ready;
+        let transfer = imports::is_transfer(spec.name);
+        let token_lock = if transfer || spec.name == propose::SPEC.name {
+            // Transfer egress and proposal accounting share the same token lock as the receipts.
+            match principal.token_id {
+                Some(id) => Some(lock_token(&mut *conn, id).await?),
+                None => None,
+            }
         } else {
-            offset = page.after.get("off").and_then(Value::as_u64).unwrap_or(0) as usize;
-            inner = page.after.get("inner").cloned().filter(|v| !v.is_null());
-        }
+            None
+        };
+        let usage = limits::usage(&mut *conn, principal.token_id.unwrap_or_default(), day).await?;
+        let mode = redact::stricter(&principal.identity_mode, None);
+        let lang: String = ownhealth_core::langs::mcp_lang(&principal.lang).into();
+        let majority = majority_of(&mut *conn, perm.as_ref()).await?;
+        let mut call = Call {
+            conn: &mut *conn,
+            rt,
+            svc,
+            principal,
+            perm,
+            args: args.clone(),
+            as_of,
+            lang,
+            units: principal.units.clone(),
+            mode,
+            offset,
+            inner_cursor: inner,
+            usage,
+            limits: lim,
+            tool: spec.name.to_string(),
+            majority,
+            family_history,
+            state: None,
+        };
+        let answer = if transfer && !spec.read_only {
+            let lock = token_lock.as_ref().ok_or_else(v2_contract::scope_missing)?;
+            imports::write(&mut call, verification, lock, day).await?
+        } else {
+            run_tool(&mut call).await?
+        };
+        let counters = answer.counters;
+        let audit_profile = answer.audit_profile_id;
+        let audit_resources = answer.audit_resources.clone();
+        let audit_profile_handles = answer.audit_profile_handles.clone();
+        let audit_record_handles = egress.shown_handles(
+            answer.audit_record_handles.clone(),
+            call.as_of.day,
+            v2_call(Some(spec), args),
+        );
+        let extra_content = answer.extra_content.clone();
+        let (sealed, body_text) = finish(&mut call, answer, &qhash, &rt.settings.secret_key, egress).await?;
+        let profile_id = if spec.profile_bound {
+            call.perm.as_ref().map(|p| p.profile.id)
+        } else {
+            audit_profile
+        };
+        let state = call.state.take();
+        Ok(Answered {
+            sealed,
+            body_text,
+            extra_content,
+            counters,
+            profile_id,
+            audit_resources,
+            audit_profile_handles,
+            audit_record_handles,
+            state,
+        })
     }
 
-    if as_of.at.is_none() {
-        // Pin the cutoff and its day together, so every page of a paginated answer reports the
-        // same store even when the floor is ahead of the current clock.
-        let mut cutoff = current_cutoff(&mut *conn).await?;
-        // Before any withdrawal or restore of a genome finding in flight on the profile: one that
-        // commits after this page then stamps later than the cutoff, and its next page is refused.
-        if let Some(p) = perm.as_ref() {
-            cutoff = writers_cutoff(
-                &mut *conn,
-                ownhealth_genome::withdrawal::WRITE_LOCK_CLASSID,
-                p.profile.id,
-                cutoff,
-            )
-            .await?;
+    /// Check the day's budget, count the answer and write its audit row, or refuse it.
+    async fn settle(&self, conn: &mut PgConnection, answered: Answered) -> ToolResult<Sealed> {
+        let Work {
+            svc,
+            spec,
+            args,
+            principal,
+            meta,
+            lim,
+            day,
+            ..
+        } = *self;
+        let token_id = principal.token_id.unwrap_or_default();
+        let Answered {
+            sealed,
+            body_text,
+            extra_content,
+            counters,
+            profile_id,
+            audit_resources,
+            audit_profile_handles,
+            audit_record_handles,
+            state,
+        } = answered;
+        let env = sealed.value();
+        // every other lock of this transaction comes before the usage row
+        if let Some(state) = &state {
+            state.store(&mut *conn, svc).await?;
         }
-        as_of.day = cutoff.date_naive();
-        as_of.label = as_of.day.to_string();
-        as_of.at = Some(cutoff);
-    }
-
-    if v2
-        && requested_as_of.is_none()
-        && args.get("cursor").is_none()
-        && let Some(household) = principal.household_id
-    {
-        family_history = Some(ownhealth_core::family::shared::capture(&mut *conn, household).await?);
-    }
-
-    let token_id = principal.token_id.unwrap_or_default();
-    let transfer = imports::is_transfer(spec.name);
-    let token_lock = if transfer || spec.name == propose::SPEC.name {
-        // Transfer egress and proposal accounting share the same token lock as the receipts.
-        match principal.token_id {
-            Some(id) => Some(lock_token(&mut *conn, id).await?),
-            None => None,
-        }
-    } else {
-        None
-    };
-    let usage = limits::usage(&mut *conn, token_id, day).await?;
-    let mode = redact::stricter(&principal.identity_mode, None);
-    let lang: String = ownhealth_core::langs::mcp_lang(&principal.lang).into();
-    let majority = majority_of(&mut *conn, perm.as_ref()).await?;
-    let mut call = Call {
-        conn: &mut *conn,
-        rt,
-        svc,
-        principal,
-        perm,
-        args: args.clone(),
-        as_of,
-        lang,
-        units: principal.units.clone(),
-        mode,
-        offset,
-        inner_cursor: inner,
-        usage,
-        limits: lim,
-        tool: spec.name.to_string(),
-        majority,
-        family_history,
-    };
-    let answer = if transfer && !spec.read_only {
-        let lock = token_lock.as_ref().ok_or_else(v2_contract::scope_missing)?;
-        imports::write(&mut call, verification, lock, day).await?
-    } else {
-        run_tool(&mut call).await?
-    };
-    let counters = answer.counters;
-    let audit_profile = answer.audit_profile_id;
-    let audit_resources = answer.audit_resources.clone();
-    let audit_profile_handles = answer.audit_profile_handles.clone();
-    let audit_record_handles = egress.shown_handles(
-        answer.audit_record_handles.clone(),
-        call.as_of.day,
-        v2_call(Some(spec), args),
-    );
-    let extra_content = answer.extra_content.clone();
-    let (sealed, body_text) = finish(&mut call, answer, &qhash, &secret, egress).await?;
-    let env = sealed.value();
-    let profile_id = if spec.profile_bound {
-        call.perm.as_ref().map(|p| p.profile.id)
-    } else {
-        audit_profile
-    };
-    drop(call);
-    let facts = count_facts(env.get("data").unwrap_or(&Value::Null)) as i64;
-    let nbytes = (dumps(env).len() + body_text.len()) as i64;
-    if usage.facts + facts > lim.egress_facts_per_day || usage.bytes + nbytes > lim.egress_bytes_per_day {
-        return Err(ToolError::fix(
+        session_report_enabled(&mut *conn, principal.household_id).await?;
+        let usage = limits::lock_usage(&mut *conn, token_id, day).await?;
+        let facts = count_facts(env.get("data").unwrap_or(&Value::Null)) as i64;
+        let nbytes = (dumps(env).len() + body_text.len()) as i64;
+        if usage.facts + facts > lim.egress_facts_per_day || usage.bytes + nbytes > lim.egress_bytes_per_day {
+            return Err(ToolError::fix(
             "egress_budget_exhausted",
             "This token's daily budget is used up.",
             "It resets at 00:00 in the install's timezone, on resets_on. Until then ask for less: a lower limit or narrower filters.",
@@ -1393,146 +1604,147 @@ async fn run(
         .with("facts_today", json!(usage.facts))
         .with("bytes_today", json!(usage.bytes))
         .into());
-    }
-    let add = Usage {
-        calls: 1,
-        facts,
-        bytes: nbytes,
-        lookups: counters.lookups,
-        proposals: counters.proposals,
-    };
-    limits::add_usage(&mut *conn, token_id, day, add).await?;
-    let data = env.get("data").cloned().unwrap_or(Value::Null);
-    let mut e = tool_event(principal, spec.name, meta);
-    e.profile_id = profile_id;
-    let truncated = env
-        .pointer("/budget/truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    e.result_kind = Some(if truncated { "budget_cut" } else { "ok" }.into());
-    e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
-    e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
-    // a v2 answer cites sources in its evidence too
-    let ids = collect_src_ids(if v2_call(Some(spec), args) { env } else { &data });
-    let mut srcs: Vec<String> = ids.into_iter().take(500).collect();
-    // the source a read opened is named by `src_id`, not by a `src` beside a fact (issue 553)
-    if (v2_call(Some(spec), args) || spec.name == source::SPEC.name)
-        && let Some(id) = data.get("src_id").and_then(Value::as_str)
-        && !srcs.iter().any(|src| src == id)
-    {
-        srcs.push(id.into());
-    }
-    e.src_ids = (spec.name != profiles::SPEC.name && !srcs.is_empty()).then_some(srcs);
-    e.withheld = env.get("withheld").cloned();
-    if spec.name == profiles::SPEC.name {
-        e.resource_type = Some("profile".into());
-        e.resource_ids = Some(v2_contract::returned_ids(
-            &data,
-            "profiles",
-            "profile",
-            &audit_profile_handles,
-        ));
-    } else if spec.name == records::SPEC.name {
-        e.resource_type = Some(data.get("kind").and_then(Value::as_str).unwrap_or("record").into());
-        e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
-        if e.resource_type.as_deref() == Some("observation") {
-            let categories: BTreeSet<_> = data["records"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| row["fields"]["category"].as_str())
-                .filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
-                .collect();
-            if !categories.is_empty() {
-                e.args_summary = Some(format!(
-                    "categories={}",
-                    categories.into_iter().collect::<Vec<_>>().join(",")
-                ));
-            }
         }
-    } else if spec.name == activity::SPEC.name {
-        e.resource_type = Some("timeline".into());
-        e.resource_ids = Some(v2_contract::returned_ids(
-            &data,
-            "events",
-            "record_id",
-            &audit_record_handles,
-        ));
-    } else if spec.name == genome_comparisons::SPEC.name {
-        let kind = if data.get("view").and_then(Value::as_str) == Some("events") {
-            "genome_event"
-        } else {
-            "genome_dataset"
+        let add = Usage {
+            calls: 1,
+            facts,
+            bytes: nbytes,
+            lookups: counters.lookups,
+            proposals: counters.proposals,
         };
-        e.resource_type = Some(kind.into());
-        e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
-    } else if spec.name == family_records::SPEC.name {
-        let view = data.get("view").and_then(Value::as_str).unwrap_or("members");
-        if view == "patterns" {
-            e.resource_type = Some("family_pattern".into());
-            e.resource_ids = Some(
-                data["items"]
+        limits::add_usage(&mut *conn, token_id, day, add).await?;
+        let data = env.get("data").cloned().unwrap_or(Value::Null);
+        let mut e = tool_event(principal, spec.name, meta);
+        e.profile_id = profile_id;
+        let truncated = env
+            .pointer("/budget/truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        e.result_kind = Some(if truncated { "budget_cut" } else { "ok" }.into());
+        e.rows_out = Some(i32::try_from(facts).unwrap_or(i32::MAX));
+        e.bytes_out = Some(i32::try_from(nbytes).unwrap_or(i32::MAX));
+        // a v2 answer cites sources in its evidence too
+        let ids = collect_src_ids(if v2_call(Some(spec), args) { env } else { &data });
+        let mut srcs: Vec<String> = ids.into_iter().take(500).collect();
+        // the source a read opened is named by `src_id`, not by a `src` beside a fact (issue 553)
+        if (v2_call(Some(spec), args) || spec.name == source::SPEC.name)
+            && let Some(id) = data.get("src_id").and_then(Value::as_str)
+            && !srcs.iter().any(|src| src == id)
+        {
+            srcs.push(id.into());
+        }
+        e.src_ids = (spec.name != profiles::SPEC.name && !srcs.is_empty()).then_some(srcs);
+        e.withheld = env.get("withheld").cloned();
+        if spec.name == profiles::SPEC.name {
+            e.resource_type = Some("profile".into());
+            e.resource_ids = Some(v2_contract::returned_ids(
+                &data,
+                "profiles",
+                "profile",
+                &audit_profile_handles,
+            ));
+        } else if spec.name == records::SPEC.name {
+            e.resource_type = Some(data.get("kind").and_then(Value::as_str).unwrap_or("record").into());
+            e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
+            if e.resource_type.as_deref() == Some("observation") {
+                let categories: BTreeSet<_> = data["records"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|row| row["code"].as_str().map(str::to_owned))
-                    .collect(),
-            );
-        } else {
-            let kind = match view {
-                "pedigree" => "family_edge",
-                "staged_evidence" => "family_ancestor_document",
-                _ => "family_member",
+                    .filter_map(|row| row["fields"]["category"].as_str())
+                    .filter(|category| matches!(*category, "lab" | "vital" | "wearable"))
+                    .collect();
+                if !categories.is_empty() {
+                    e.args_summary = Some(format!(
+                        "categories={}",
+                        categories.into_iter().collect::<Vec<_>>().join(",")
+                    ));
+                }
+            }
+        } else if spec.name == activity::SPEC.name {
+            e.resource_type = Some("timeline".into());
+            e.resource_ids = Some(v2_contract::returned_ids(
+                &data,
+                "events",
+                "record_id",
+                &audit_record_handles,
+            ));
+        } else if spec.name == genome_comparisons::SPEC.name {
+            let kind = if data.get("view").and_then(Value::as_str) == Some("events") {
+                "genome_event"
+            } else {
+                "genome_dataset"
             };
             e.resource_type = Some(kind.into());
             e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
+        } else if spec.name == family_records::SPEC.name {
+            let view = data.get("view").and_then(Value::as_str).unwrap_or("members");
+            if view == "patterns" {
+                e.resource_type = Some("family_pattern".into());
+                e.resource_ids = Some(
+                    data["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row["code"].as_str().map(str::to_owned))
+                        .collect(),
+                );
+            } else {
+                let kind = match view {
+                    "pedigree" => "family_edge",
+                    "staged_evidence" => "family_ancestor_document",
+                    _ => "family_member",
+                };
+                e.resource_type = Some(kind.into());
+                e.resource_ids = Some(v2_contract::returned_ids(&data, "items", "id", &audit_record_handles));
+            }
+        } else if spec.name == documents::SPEC.name {
+            e.resource_type = Some("document".into());
+            e.resource_ids = Some(v2_contract::returned_ids(
+                &data,
+                "documents",
+                "doc_id",
+                &audit_record_handles,
+            ));
+        } else if spec.name == cycle::LIST_SPEC.name {
+            e.resource_type = Some("cycle_entry".into());
+            e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
+        } else if spec.name == cycle::HISTORY_SPEC.name {
+            // the periods and every day or period a derived cycle cites, as the REST history names them
+            e.resource_type = Some("cycle_history".into());
+            e.resource_ids = Some(cycle::history_returned_ids(&data, &audit_record_handles));
+        } else if spec.name == notes::LIST_SPEC.name {
+            e.resource_type = Some("note".into());
+            e.resource_ids = Some(v2_contract::returned_ids(&data, "notes", "id", &audit_record_handles));
+        } else if spec.name == notes::GET_SPEC.name {
+            // One note, and only when the answer still carries it.
+            e.resource_type = Some("note".into());
+            let shown = json!({"notes": data.get("note").into_iter().cloned().collect::<Vec<_>>()});
+            e.resource_ids = Some(v2_contract::returned_ids(&shown, "notes", "id", &audit_record_handles));
+        } else if spec.name == notes::DIRECTIVES_SPEC.name {
+            e.resource_type = Some("care_directive".into());
+            e.resource_ids = Some(v2_contract::returned_ids(
+                &data,
+                "directives",
+                "id",
+                &audit_record_handles,
+            ));
+        } else if let Some((kind, ids)) = audit_resources {
+            e.resource_type = Some(kind.into());
+            e.resource_ids = Some(ids);
         }
-    } else if spec.name == documents::SPEC.name {
-        e.resource_type = Some("document".into());
-        e.resource_ids = Some(v2_contract::returned_ids(
-            &data,
-            "documents",
-            "doc_id",
-            &audit_record_handles,
-        ));
-    } else if spec.name == cycle::LIST_SPEC.name {
-        e.resource_type = Some("cycle_entry".into());
-        e.resource_ids = Some(v2_contract::returned_ids(&data, "records", "id", &audit_record_handles));
-    } else if spec.name == cycle::HISTORY_SPEC.name {
-        // the periods and every day or period a derived cycle cites, as the REST history names them
-        e.resource_type = Some("cycle_history".into());
-        e.resource_ids = Some(cycle::history_returned_ids(&data, &audit_record_handles));
-    } else if spec.name == notes::LIST_SPEC.name {
-        e.resource_type = Some("note".into());
-        e.resource_ids = Some(v2_contract::returned_ids(&data, "notes", "id", &audit_record_handles));
-    } else if spec.name == notes::GET_SPEC.name {
-        // One note, and only when the answer still carries it.
-        e.resource_type = Some("note".into());
-        let shown = json!({"notes": data.get("note").into_iter().cloned().collect::<Vec<_>>()});
-        e.resource_ids = Some(v2_contract::returned_ids(&shown, "notes", "id", &audit_record_handles));
-    } else if spec.name == notes::DIRECTIVES_SPEC.name {
-        e.resource_type = Some("care_directive".into());
-        e.resource_ids = Some(v2_contract::returned_ids(
-            &data,
-            "directives",
-            "id",
-            &audit_record_handles,
-        ));
-    } else if let Some((kind, ids)) = audit_resources {
-        e.resource_type = Some(kind.into());
-        e.resource_ids = Some(ids);
+        let not_assessed = env.get("not_assessed").and_then(Value::as_array).map_or(0, Vec::len);
+        write_tool_audit(conn, e, principal, Some(spec), args, not_assessed).await?;
+        let mut content = vec![json!({"type": "text", "text": body_text})];
+        content.extend(extra_content);
+        Ok(sealed.frame(|env| {
+            json!({
+                "content": content,
+                "structuredContent": env,
+                "isError": false,
+            })
+        }))
     }
-    let not_assessed = env.get("not_assessed").and_then(Value::as_array).map_or(0, Vec::len);
-    write_tool_audit(conn, e, principal, Some(spec), args, not_assessed).await?;
-    let mut content = vec![json!({"type": "text", "text": body_text})];
-    content.extend(extra_content);
-    Ok(sealed.frame(|env| {
-        json!({
-            "content": content,
-            "structuredContent": env,
-            "isError": false,
-        })
-    }))
 }
 
 /// Call before filtering, counting, sorting or limiting a domain collection.
@@ -1883,20 +2095,18 @@ mod tests {
         };
         let preflight = imports::verify_submit(&mut tx, &rt, &principal, args, limits, charged_day).await;
         assert!(matches!(preflight, Err(Fail::Tool(error)) if error.code == "propose_cap"));
-        let result = run(
-            &mut tx,
-            &rt,
-            &crate::services::Lanes,
-            &imports::SUBMIT,
+        let work = Work {
+            rt: &rt,
+            svc: &crate::services::Lanes,
+            spec: &imports::SUBMIT,
             args,
-            &principal,
-            &Meta::default(),
-            limits,
-            charged_day,
-            Ok(None),
-            &Egress::reference_only(&principal),
-        )
-        .await;
+            principal: &principal,
+            meta: &Meta::default(),
+            lim: limits,
+            day: charged_day,
+            egress: &Egress::reference_only(&principal),
+        };
+        let result = work.in_one_transaction(&mut tx, Ok(None)).await;
         assert!(matches!(result, Err(Fail::Tool(error)) if error.code == "propose_cap"));
         Ok(())
     }
