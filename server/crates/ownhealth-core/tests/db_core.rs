@@ -2297,6 +2297,7 @@ async fn a_note_saved_while_a_correction_waits_brings_its_document_before_the_va
         .bind(p)
         .execute(&mut *correction)
         .await?;
+    let timing = previous.timing();
     let correcting = correct_observation(
         &mut correction,
         &previous,
@@ -2304,7 +2305,7 @@ async fn a_note_saved_while_a_correction_waits_brings_its_document_before_the_va
         &manual,
         "typo",
         f.user("alex"),
-        &previous.timing(),
+        &timing,
     );
     let pool = &db.pool;
     let retraction = async move {
