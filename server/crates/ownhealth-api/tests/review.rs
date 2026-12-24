@@ -9221,14 +9221,14 @@ async fn move_to_lucia(a: &App, document: Uuid) -> R {
 /// had moved to another profile. It then reads as the import of the same file with no earlier one.
 #[tokio::test]
 async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
-    let names = ["Glucosa", "Creatinina", "Sodio"];
-    // (the reason, the day and the sample id of the earlier file)
-    for (reason, day, sample) in [
-        ("near_duplicate", "04/05/2026", "LN-621-1"),
-        ("identical_in_earlier_edition", "05/05/2026", "LN-621-2"),
+    let (names, day) = (SIX_TESTS, "05/05/2026");
+    // (the reason, the sample id of the earlier file)
+    for (reason, sample) in [
+        ("near_duplicate", "LN-621-1"),
+        ("identical_in_earlier_edition", "LN-621-2"),
     ] {
         let twin = app().await?;
-        let (_, job) = imported_by_a_job(&twin, "LN-621-2", "05/05/2026", day_rows(&names, 0)).await?;
+        let (_, job) = imported_by_a_job(&twin, "LN-621-2", day, day_rows(&names, 0)).await?;
         let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
         assert_eq!(expected["accepted"], json!(names.len()), "{reason}: {expected}");
 
@@ -9239,7 +9239,20 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
             rows.reverse();
         }
         let (earlier, _) = imported_by_a_job(&a, sample, day, rows).await?;
-        let (_, job) = imported_by_a_job(&a, "LN-621-2", "05/05/2026", day_rows(&names, 0)).await?;
+        if reason == "near_duplicate" {
+            // the same words, of the day before: no edition of the second file, and no result of its day
+            sqlx::query("update document set collected_at = collected_at - interval '1 day' where id = $1")
+                .bind(earlier)
+                .execute(&a.rt.pool)
+                .await?;
+            let mut tx = editing_stored(&a).await?;
+            sqlx::query("update observation set effective_at = effective_at - interval '1 day' where document_id = $1")
+                .bind(earlier)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        let (_, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 0)).await?;
         let before = job_result(&a, &SENSITIVE_READER, job).await?;
         assert!(before["reasons"][reason].is_i64(), "{reason}: {before}");
         assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
@@ -9400,7 +9413,13 @@ async fn i560_a_final_report_confirms_an_ordinary_result_beside_an_equal_sensiti
         let (a, doc, ordinary, _) = final_after_preliminary(twin).await?;
         assert_eq!(stored_as(&a, ordinary).await?, confirmed, "sensitive twin {twin}");
         let mut places = review_places(&a, &LAB_READER, doc, ordinary).await?;
-        let (_, results) = a.get("alex", "/profiles/carmen/observations").await?;
+        let (_, mut results) = a.get("alex", "/profiles/carmen/observations").await?;
+        // results of one time are listed by id, which differs from run to run
+        for list in results.as_object_mut().into_iter().flat_map(|body| body.values_mut()) {
+            if let Some(list) = list.as_array_mut() {
+                list.sort_by_key(|result| result["name"].to_string());
+            }
+        }
         places.push(("results".into(), results));
         let mut shown = Vec::new();
         for (place, v) in places {
