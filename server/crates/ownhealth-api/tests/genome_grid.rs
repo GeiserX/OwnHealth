@@ -2,15 +2,19 @@
 //! is none, and names the current medicines from the records that CPIC ties to it; a reader without
 //! read:records gets `meds: null`, never an empty list that reads as "no medicine".
 
+use axum::body::{Body, to_bytes};
+use http::{Request, header};
 use ownhealth_api::routes::genome;
+use ownhealth_auth::tokens::{TokenIn, create_token};
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Principal, PrincipalKind, scope_set, set_genome_switches};
-use ownhealth_core::demo::create_rivera_family;
+use ownhealth_core::access::{Principal, PrincipalKind, all_scopes, scope_set, set_genome_switches};
+use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::synthetic;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 type R = anyhow::Result<()>;
 
@@ -19,6 +23,43 @@ fn row<'a>(body: &'a Value, gene: &str) -> &'a Value {
         .as_array()
         .and_then(|g| g.iter().find(|r| r["gene"] == gene))
         .unwrap_or_else(|| panic!("no {gene} row in {}", body["pgx_grid"]))
+}
+
+/// What `get_health_status` answers an agent about Alex.
+async fn agent_status(rt: &Runtime, fam: &Family) -> anyhow::Result<Value> {
+    let token = create_token(
+        &mut *rt.pool.acquire().await?,
+        &TokenIn {
+            user_id: fam.user("alex"),
+            label: "test agent",
+            profile_ids: vec![fam.profile("alex")],
+            scopes: all_scopes().into_iter().collect(),
+            default_profile: None,
+            days: 90,
+            identity_mode: "full",
+            lang: "en",
+            units: "si",
+        },
+    )
+    .await?
+    .plaintext;
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "get_health_status", "arguments": {"profile": "alex"},
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  "io.modelcontextprotocol/clientCapabilities": {}},
+    }});
+    let req = Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "get_health_status")
+        .body(Body::from(call.to_string()))?;
+    let res = ownhealth_mcp::router(rt.clone()).oneshot(req).await?;
+    let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await?)?;
+    Ok(body["result"]["structuredContent"].clone())
 }
 
 #[tokio::test]
@@ -86,6 +127,15 @@ async fn the_grid_names_each_gene_and_the_current_medicines_it_touches() -> R {
         );
     }
     assert!(!body["pgx_grid"].to_string().contains("Paracetamol"));
+    // an agent reads the same mark on the warning for the drug of the name
+    let status = agent_status(&rt, &fam).await?;
+    let flags = status["data"]["flags"].as_array().cloned().unwrap_or_default();
+    let warning = flags.iter().find(|f| f["rule"] == "pgx.cyp2c19.clopidogrel");
+    assert_eq!(
+        warning.map(|f| &f["identity_conflict"]),
+        Some(&json!({"code_drug": "simvastatin", "text_drug": "clopidogrel"})),
+        "{status}"
+    );
     // a CPIC gene with an assessed coverage entry and no call is unknown
     let cyp3a5 = row(&body, "CYP3A5");
     assert_eq!(

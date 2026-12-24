@@ -129,6 +129,8 @@
 	// A new name with no match taken: the saved code may be for another drug, so it goes unless kept here.
 	const keepSavedCode = $derived(keepFor !== null && keepFor === (fieldText(f.name) ?? '').trim());
 	const renamed = $derived(kind === 'medication' && !stopping && renamedIdentified(correcting?.detail, fieldText(f.name) ?? ''));
+	// what taking the match removes: the form has no field for these, so it names them
+	const replaced = $derived(renamed ? savedIdentity(correcting?.detail).filter((v) => v !== match?.code) : []);
 	const medCode = () =>
 		kind === 'medication' && !stopping ? medicineCode(correcting?.detail, fieldText(f.name) ?? '', useMedCode ? match : null, keepSavedCode) : {};
 
@@ -406,6 +408,8 @@
 			<label class="mecheck"
 				><input type="checkbox" checked={keepSavedCode} onchange={(e) => (keepFor = e.currentTarget.checked ? (fieldText(f.name) ?? '').trim() : null)} disabled={busy} />{tf('med_code_keep', { saved: savedIdentity(correcting?.detail).join(', ') })}</label
 			>
+		{:else if replaced.length}
+			<div class="mecheck">{tf('med_code_goes', { saved: replaced.join(', ') })}</div>
 		{/if}
 	{/if}
 	{#each CHOICES[kind] ?? [] as c (c.field)}

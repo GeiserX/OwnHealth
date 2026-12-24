@@ -2321,6 +2321,7 @@ export const de: Table = {
 	med_gc_supplement: "Gen-Prüfung: nicht bewertet, Nahrungsergänzungsmittel sind nicht im CPIC",
 	med_code_match: "Code aus der Arzneimitteltabelle speichern: {name} · RxNorm {code}",
 	med_code_keep: "Gespeicherten Code oder Wirkstoff ({saved}) mit dem neuen Namen behalten",
+	med_code_goes: "Beim Speichern entfällt der Code oder Wirkstoff des alten Namens: {saved}",
 	med_codes: "Codes, wie die Quelle sie gesendet hat",
 	med_checked_as: "Geprüft als {drug}",
 	med_id_conflict: "Code und Name stimmen nicht überein",

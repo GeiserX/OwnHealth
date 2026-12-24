@@ -629,6 +629,9 @@ test('a renamed medicine keeps its saved code only when the person says so', () 
 	const src = readFileSync(new URL('../src/lib/components/ManualEntry.svelte', import.meta.url), 'utf8');
 	assert.match(src, /\{#if renamed && !\(match && useMedCode\)\}/, 'the form shows the choice');
 	assert.match(src, /med_code_keep/);
+	// taking the match removes the saved ingredient and the other codes: the form names them
+	assert.match(src, /\{:else if replaced\.length\}\s*<div class="mecheck">\{tf\('med_code_goes'/);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).med_code_goes?.includes('{saved}'), l.code);
 	// the answer belongs to the name it was given for: a late match does not undo it, a new name asks again
 	assert.match(src, /if \(m\) useMedCode = keepFor !== name;/);
 	assert.match(src, /const keepSavedCode = \$derived\(keepFor !== null && keepFor === /);

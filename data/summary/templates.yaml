@@ -82,6 +82,14 @@ templates:
   never: {en: none on record, es: sin registro, de: "nichts erfasst", fr: "aucun enregistrement", ca: "sense registre", it: "nessuna registrazione", pt: "sem registo"}
   # a diagnosis or an allergy nobody confirmed, printed beside its name
   unconfirmed: {en: "suspected, not confirmed", es: "sospecha, sin confirmar", de: "vermutet, nicht bestätigt", fr: "soupçon, non confirmé", ca: "sospita, sense confirmar", it: "sospetto, non confermato", pt: "suspeita, sem confirmação"}
+  code_and_name_differ:
+    en: "The saved code is for {code_drug}, but the ingredient or name on the record is for {text_drug}."
+    es: "El código guardado corresponde a {code_drug}, pero el principio activo o el nombre del registro corresponde a {text_drug}."
+    de: "Der gespeicherte Code steht für {code_drug}, der Wirkstoff oder Name im Eintrag aber für {text_drug}."
+    fr: "Le code enregistré correspond à {code_drug}, mais la substance active ou le nom inscrit correspond à {text_drug}."
+    ca: "El codi guardat correspon a {code_drug}, però el principi actiu o el nom del registre correspon a {text_drug}."
+    it: "Il codice salvato corrisponde a {code_drug}, ma il principio attivo o il nome nel registro corrisponde a {text_drug}."
+    pt: "O código guardado corresponde a {code_drug}, mas a substância ativa ou o nome no registo corresponde a {text_drug}."
   allergy_confirmed: {en: confirmed, es: confirmada, de: "bestätigt", fr: "confirmée", ca: "confirmada", it: "confermata", pt: "confirmada"}
   past_condition:
     resolved_on: {en: "resolved on {date}", es: "resuelto el {date}", de: "abgeklungen am {date}", fr: "résolu le {date}", ca: "resolt el {date}", it: "risolto il {date}", pt: "resolvido em {date}"}

@@ -38,8 +38,9 @@ const FRESHNESS_SCOPE: [(&str, &str); 5] = [
 ];
 /// Keep a 5-year profile under 2 KB whole without paging: a flag keeps its template text and drops
 /// the structured copies of what the text says; a stale or never-measured gap keeps its structured
-/// fields and drops the text that repeats them.
-const FLAG_FIELDS: [&str; 6] = ["rank", "kind", "rule", "code", "text", "src"];
+/// fields and drops the text that repeats them. The text does not say that a medicine's code and name
+/// differ, so that key stays.
+const FLAG_FIELDS: [&str; 7] = ["rank", "kind", "rule", "code", "text", "src", "identity_conflict"];
 const GAP_DROP: [&str; 2] = ["stale", "never_measured"];
 /// Each person note is quoted this far in the status; the whole note stays under its src.
 const NOTE_CHARS: usize = 200;

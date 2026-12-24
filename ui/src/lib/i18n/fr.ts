@@ -2321,6 +2321,7 @@ export const fr: Table = {
 	med_gc_supplement: "Vérification génétique : non évalué, les compléments ne sont pas dans le CPIC",
 	med_code_match: "Enregistrer le code de la table des médicaments : {name} · RxNorm {code}",
 	med_code_keep: "Garder le code ou la substance active enregistrés ({saved}) avec le nouveau nom",
+	med_code_goes: "L'enregistrement supprime le code ou la substance active de l'ancien nom : {saved}",
 	med_codes: "Codes tels que la source les a envoyés",
 	med_checked_as: "Vérifié comme {drug}",
 	med_id_conflict: "Le code et le nom ne concordent pas",
