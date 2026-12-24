@@ -5,15 +5,15 @@
 #[path = "auth_support.rs"]
 mod support;
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use ownhealth_auth::testing::SoftKey;
 use ownhealth_auth::{household, oauth};
 use ownhealth_core::access::{create_user, set_grant};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
-use support::Env;
+use support::{Env, Resp};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -572,5 +572,144 @@ async fn a_relative_shared_with_an_editor_and_their_closure_both_finish() -> R {
     sharing.commit().await?;
     let closed = closing.await?;
     assert!(shared.is_ok() && closed.is_ok(), "share {shared:?}, closure {closed:?}");
+    Ok(())
+}
+
+/// A one-pixel picture, for a label photo.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3A, 0x7E, 0x9B, 0x55, 0x00, 0x00, 0x00, 0x0A, 0x49,
+    0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x68, 0x00, 0x00, 0x00, 0x82, 0x00, 0x81, 0x77, 0xCD, 0x72, 0xB6, 0x00, 0x00,
+    0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// What a person does to a saved record of their own profile.
+enum Change {
+    Correct(Value),
+    LabelPhoto,
+}
+
+/// Save `record` under `path` of Alex's profile, and start `change` on it when the answer is polled.
+async fn change_of(
+    env: &Env,
+    path: &str,
+    record: Value,
+    change: Change,
+) -> anyhow::Result<impl Future<Output = anyhow::Result<Resp>> + use<>> {
+    let mut client = env.as_user(env.user("alex")).await?;
+    let base = format!("/api/profiles/alex/{path}");
+    let made = client.post(&base, &record).await?;
+    anyhow::ensure!(made.status == StatusCode::CREATED, "{}", made.json);
+    let id = made.json["id"].as_str().unwrap_or_default().to_string();
+    Ok(async move {
+        match change {
+            Change::Correct(body) => client.post(&format!("{base}/{id}/correct"), &body).await,
+            Change::LabelPhoto => {
+                let mut body =
+                    b"--synthetic\r\nContent-Disposition: form-data; name=\"file\"; filename=\"label.png\"\r\n\
+                                 Content-Type: application/octet-stream\r\n\r\n"
+                        .to_vec();
+                body.extend_from_slice(PNG);
+                body.extend_from_slice(b"\r\n--synthetic--\r\n");
+                let kind = "multipart/form-data; boundary=synthetic";
+                client
+                    .send_raw(Method::POST, &format!("{base}/{id}/label"), body, kind)
+                    .await
+            }
+        }
+    })
+}
+
+/// A change holds the record when it stores its first new row, which refers to the profile. A deletion holds
+/// the profile when it reaches the record. The change comes first here, so both finish.
+async fn a_change_beside_a_deletion(path: &str, record: Value, change: Change) -> R {
+    let env = Env::new(true).await?;
+    let pool = env.pool().clone();
+    let change = change_of(&env, path, record, change).await?;
+    // new sources and documents wait here, so the change stops with the record in its hands
+    let mut busy = pool.begin().await?;
+    sqlx::query("lock table src, document in share mode")
+        .execute(&mut *busy)
+        .await?;
+    let changing = tokio::spawn(change);
+    waiting(&pool, 1, &changing).await?;
+    let deleting = delete_profile(&pool, env.profile("alex"));
+    waiting(&pool, 2, &deleting).await?;
+    busy.commit().await?;
+    let (changed, deleted) = (changing.await??, deleting.await?);
+    assert!(
+        changed.status == StatusCode::CREATED && deleted.is_ok(),
+        "{path}: {} {}, deletion {deleted:?}",
+        changed.status,
+        changed.json
+    );
+    Ok(())
+}
+
+fn pregnancy() -> Value {
+    json!({"start_on": "2026-03-01", "start_precision": "month", "estimated_due_on": "2026-12-05",
+           "dating_source": "lmp"})
+}
+
+fn medicine(name: &str) -> Value {
+    json!({"kind": "supplement", "name": name, "strength": "2000 IU", "started": "2026-01-10"})
+}
+
+/// Issue 608: a correction in the Health log.
+#[tokio::test]
+async fn a_health_log_correction_and_a_profile_deletion_both_finish() -> R {
+    let change = Change::Correct(json!({"ended_on": "2026-11-30", "outcome": "live_birth"}));
+    a_change_beside_a_deletion("pregnancy-episodes", pregnancy(), change).await
+}
+
+/// The same for a clinical record.
+#[tokio::test]
+async fn a_record_correction_and_a_profile_deletion_both_finish() -> R {
+    let change = Change::Correct(medicine("Vitamin D3 drops"));
+    a_change_beside_a_deletion("records/medication", medicine("Vitamin D3"), change).await
+}
+
+/// The same for an appointment.
+#[tokio::test]
+async fn an_appointment_correction_and_a_profile_deletion_both_finish() -> R {
+    let visit = |title: &str| json!({"title": title, "starts_at": "2026-02-12T10:30:00+01:00"});
+    let mut renamed = visit("Second review");
+    renamed["reason"] = json!("renamed");
+    a_change_beside_a_deletion("appointments", visit("Review"), Change::Correct(renamed)).await
+}
+
+/// The same for a supplement plan.
+#[tokio::test]
+async fn a_supplement_plan_correction_and_a_profile_deletion_both_finish() -> R {
+    let plan = |dose: &str| json!({"name": "Omega-3", "decision": "planned", "dose_text": dose});
+    let mut doubled = plan("2000 mg");
+    doubled["reason"] = json!("a higher dose");
+    a_change_beside_a_deletion("supplement-plans", plan("1000 mg"), Change::Correct(doubled)).await
+}
+
+/// The same for the photo of a medicine's label.
+#[tokio::test]
+async fn a_label_photo_and_a_profile_deletion_both_finish() -> R {
+    a_change_beside_a_deletion("records/medication", medicine("Vitamin D3"), Change::LabelPhoto).await
+}
+
+/// The other way round: the deletion comes first, and the correction finds no record.
+#[tokio::test]
+async fn a_health_log_correction_after_a_profile_deletion_finds_no_record() -> R {
+    let env = Env::new(true).await?;
+    let pool = env.pool().clone();
+    let change = Change::Correct(json!({"ended_on": "2026-11-30", "outcome": "live_birth"}));
+    let change = change_of(&env, "pregnancy-episodes", pregnancy(), change).await?;
+    // the deletion holds the profile and waits to delete its sources
+    let mut busy = pool.begin().await?;
+    sqlx::query("lock table src in share mode").execute(&mut *busy).await?;
+    let deleting = delete_profile(&pool, env.profile("alex"));
+    waiting(&pool, 1, &deleting).await?;
+    let changing = tokio::spawn(change);
+    waiting(&pool, 2, &changing).await?;
+    busy.commit().await?;
+    let (deleted, changed) = (deleting.await?, changing.await??);
+    assert!(deleted.is_ok(), "{deleted:?}");
+    assert_eq!(changed.status, StatusCode::NOT_FOUND, "{}", changed.json);
     Ok(())
 }
