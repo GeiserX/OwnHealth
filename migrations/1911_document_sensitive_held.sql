@@ -42,7 +42,7 @@ create function oh_review_item_may_be_sensitive(item review_item) returns boolea
       select o.id from observation o where o.supersedes = v.id
       union all
       select o.supersedes from observation o where o.id = v.id and o.supersedes is not null) next)
-  select item.kind in ('candidate_row', 'amended_report') and item.status <> 'accepted' and (
+  select item.kind in ('candidate_row', 'amended_report') and item.status = 'none' and (
     exists (select 1 from named n where n.id is not null and not exists (select 1 from observation o where o.id = n.id))
     or exists (select 1 from version v join observation o on o.id = v.id where cardinality(o.sensitivity) > 0))
 $$;
