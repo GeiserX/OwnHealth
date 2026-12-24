@@ -43,6 +43,9 @@ pub const STAGED_BYTES_PER_HOUSEHOLD: i64 = 12 * 1024 * 1024 * 1024;
 
 pub const REVIEW_RECORD_KIND: &str = "inbox_import";
 pub const REF_TABLE: &str = "import_transfer";
+
+/// The log action of an upload that a person accepted.
+const APPLIED: &str = "mcp_change_apply";
 const CLEANUP_JOB: &str = "blobs.settle_reviewed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1660,7 +1663,7 @@ async fn approve_locked(
         .await?;
     mark_mcp_change_accepted(conn, &item, user_id, &[]).await?;
     write_audit(conn, &event("mcp_change_accept")).await?;
-    let mut applied = event("mcp_change_apply");
+    let mut applied = event(APPLIED);
     applied.resource_type = Some(REF_TABLE.into());
     applied.resource_ids = Some(
         [transfer.id.to_string(), proposal_id.to_string()]
@@ -1713,6 +1716,15 @@ pub fn is_accepted_upload(status: &str, ref_table: Option<&str>) -> bool {
 pub fn without_size(payload: &mut Value) {
     if let Some(bytes) = payload.pointer_mut("/draft/fields/bytes") {
         *bytes = Value::Null;
+    }
+}
+
+/// Take the document and the job out of a log entry about an accepted upload, for every reader (#635). An upload that
+/// repeats a file the proposer or the reviewer may not see gets neither, so the number of ids would tell which one it
+/// was. The upload and the proposal stay. The stored entry keeps every id: the log cannot change.
+pub fn without_landed_ids<T>(action: Option<&str>, resource_type: Option<&str>, ids: &mut Vec<T>) {
+    if action == Some(APPLIED) && resource_type == Some(REF_TABLE) {
+        ids.truncate(2);
     }
 }
 
@@ -1800,8 +1812,28 @@ pub async fn review_details(
 #[cfg(test)]
 mod format_tests {
     use super::DocumentFormat::{FhirJson, FhirNdjson, Image};
-    use super::FHIR_BYTES_MAX;
+    use super::{APPLIED, FHIR_BYTES_MAX, REF_TABLE, without_landed_ids};
     use std::io::{Cursor, Seek, Write};
+
+    #[test]
+    fn only_the_entry_of_an_accepted_upload_loses_its_document_and_job() {
+        let shown = |action: Option<&str>, about: Option<&str>, n: usize| {
+            let mut ids: Vec<usize> = (0..n).collect();
+            without_landed_ids(action, about, &mut ids);
+            ids
+        };
+        for n in [2, 3, 4] {
+            assert_eq!(shown(Some(APPLIED), Some(REF_TABLE), n), [0, 1]);
+        }
+        for (action, about) in [
+            (Some(APPLIED), Some("record")),
+            (Some("mcp_change_accept"), Some(REF_TABLE)),
+            (Some(APPLIED), None),
+            (None, Some(REF_TABLE)),
+        ] {
+            assert_eq!(shown(action, about, 4), [0, 1, 2, 3], "{action:?} {about:?}");
+        }
+    }
 
     #[test]
     #[ignore = "run in isolation to measure peak memory on a 64 MiB file"]

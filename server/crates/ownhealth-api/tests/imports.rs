@@ -3651,6 +3651,52 @@ async fn an_accepted_hidden_duplicate_reads_as_an_accepted_new_file() -> R {
             "{who} can tell the hidden duplicate from the new file"
         );
     }
+
+    // the stored log names the new document and its job, the shown log and the archive do not (#635)
+    let stored: Vec<i32> = sqlx::query_scalar(
+        "select cardinality(resource_ids) from audit_event \
+         where action = 'mcp_change_apply' and resource_type = 'import_transfer' order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(stored, [2, 4]);
+    let (code, log) = a.get("alex", "/audit?profile=alex&limit=500").await?;
+    assert_eq!(code, StatusCode::OK, "{log}");
+    let mut on_page = log["items"].as_array().cloned().unwrap_or_default();
+    on_page.reverse();
+    let request = Request::post("/profiles/alex/export")
+        .header(header::COOKIE, a.cookie("alex").await?)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"fmt": "zip"}).to_string()))?;
+    let (code, _, zip) = a.send_raw(request).await?;
+    assert_eq!(code, StatusCode::OK);
+    let files = ownhealth_auth::testing::unzip(&zip)?;
+    let raw = files
+        .iter()
+        .find(|(name, _)| name.ends_with("audit_event.ndjson"))
+        .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        .unwrap_or_default();
+    let mut in_zip = Vec::new();
+    for line in raw.lines() {
+        in_zip.push(serde_json::from_str::<serde_json::Value>(line)?);
+    }
+    in_zip.sort_by_key(|entry| entry["id"].as_i64());
+    for (view, entries) in [("page", on_page), ("archive", in_zip)] {
+        let about: Vec<_> = entries
+            .iter()
+            .filter(|e| e["action"] == "mcp_change_apply" && e["resource_type"] == "import_transfer")
+            .map(|e| e["resource_ids"].as_array().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(about.len(), 2, "{view}");
+        for (ids, proposal) in about.iter().zip(&sent) {
+            assert_eq!(
+                ids.len(),
+                2,
+                "the {view} tells which upload was a hidden duplicate: {about:?}"
+            );
+            assert_eq!(ids[1], json!(proposal), "{view}");
+        }
+    }
     Ok(())
 }
 

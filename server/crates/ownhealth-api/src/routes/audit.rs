@@ -16,7 +16,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{accessible_profiles, get_profile, majority, today};
 use ownhealth_core::audit::show_for_a_minor;
 use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
-use ownhealth_core::documents::upload_digests;
+use ownhealth_core::documents::{import_transfer, upload_digests};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use ownhealth_genome::clinvar::{events_not_read_of_age, without_events};
 use serde_json::{Value, json};
@@ -165,6 +165,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 r.client.as_deref(),
             );
             let mut resource_ids = r.resource_ids.unwrap_or_default();
+            import_transfer::without_landed_ids(Some(&r.action), r.resource_type.as_deref(), &mut resource_ids);
             if r.resource_type.as_deref() == Some(UPLOAD) {
                 let open = r.profile_id.and_then(|id| open.get(&id));
                 for digest in &mut resource_ids {

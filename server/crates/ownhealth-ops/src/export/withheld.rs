@@ -674,6 +674,12 @@ impl Withheld {
                 }
             }
         }
+        if table == "audit_event" {
+            let [action, about] = ["action", "resource_type"].map(|key| row[key].as_str().map(str::to_string));
+            if let Some(ids) = row.get_mut("resource_ids").and_then(Value::as_array_mut) {
+                documents::import_transfer::without_landed_ids(action.as_deref(), about.as_deref(), ids);
+            }
+        }
         let Some(reach) = self.reach else {
             return Some(row);
         };
