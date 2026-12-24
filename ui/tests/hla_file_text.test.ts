@@ -9,6 +9,7 @@ import { groupHla, hlaConditions, hlaFileNotes } from '../src/lib/logic/genome.t
 
 const t = (k: string) => (dict.en as Record<string, string>)[k] ?? k;
 const NONE = dict.en.gen_hla_none;
+const UNREAD = dict.en.gen_hla_unread;
 
 const hla = (id: string, marker: string, present: boolean, over: Record<string, unknown> = {}) => ({
 	id,
@@ -31,7 +32,7 @@ async function block(findings: ReturnType<typeof hla>[]): Promise<string> {
 	const { default: HlaFileText } = await import('data:text/javascript,' + encodeURIComponent(code));
 	const [row] = groupHla(findings);
 	const markers = row.hla_markers ?? [];
-	const props = { conditions: hlaConditions(markers, t), notes: hlaFileNotes(markers, t), title: dict.en.gen_hla_says, none: NONE };
+	const props = { conditions: hlaConditions(markers, t), notes: hlaFileNotes(markers, t), title: dict.en.gen_hla_says, none: NONE, unread: UNREAD };
 	return render(HlaFileText, { props }).body.replace(/<!--.*?-->/g, '');
 }
 
@@ -61,12 +62,20 @@ test('HTML in the text of the file shows as text', async () => {
 	assert.equal(html.split('&lt;img').length, 4, 'the condition, the summary and the limitation show it as written');
 });
 
-test('a file without a text says so, and a marker that was not read shows no summary', async () => {
+test('a file without a text says so, and a marker that was not read says that its summary is left out', async () => {
 	const blank = await block([hla('f_1', 'HLA-DQ2.5', true, { summary: { text: '  ' } })]);
-	assert.ok(blank.includes(NONE), blank);
+	assert.ok(blank.includes(NONE) && !blank.includes(UNREAD), blank);
 	for (const call_state of ['no_call', 'not_on_array', 'not_covered']) {
 		const html = await block([hla('f_1', 'HLA-DQ2.5', false, { call_state })]);
-		assert.ok(html.includes('DQ2.5 not determined') && html.includes('Limit of f_1.'), html);
+		assert.ok(html.includes('DQ2.5 not determined') && html.includes('Limit of f_1.') && html.includes(UNREAD), html);
 		assert.ok(!html.includes('Text of f_1.') && !html.includes('absent') && !html.includes(NONE), html);
 	}
+});
+
+test('a marker that was read keeps its text when the file does not say whether it is there', async () => {
+	const over = { value: { marker: 'HLA-DQ2.5', alleles: [] } };
+	const html = await block([hla('f_1', 'HLA-DQ2.5', true, over)]);
+	assert.ok(html.includes('DQ2.5 not determined') && html.includes('Text of f_1.') && !html.includes(UNREAD), html);
+	const blank = await block([hla('f_1', 'HLA-DQ2.5', true, { ...over, summary: null })]);
+	assert.ok(blank.includes(NONE) && !blank.includes(UNREAD), blank);
 });

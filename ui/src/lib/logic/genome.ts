@@ -202,6 +202,8 @@ export interface HlaMarker {
 	id: string;
 	marker: string;
 	present: boolean | null;
+	/** Its site was not read. A read result can be unknown too: then `present` is null and this is false. */
+	unread?: boolean;
 	src?: string;
 	alleles: string[];
 	condition?: string;
@@ -233,6 +235,7 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 			id: f.id,
 			marker: String(v.marker ?? f.gene),
 			present: typeof v.present === 'boolean' && !unread ? v.present : null,
+			unread,
 			src: f.src,
 			alleles: Array.isArray(v.alleles) && !unread ? v.alleles.map(String) : [],
 			condition: f.condition?.name?.trim() ?? '',
@@ -299,7 +302,7 @@ export function hlaResult(alleles: string[] | undefined, markers: HlaMarker[], t
 export interface HlaFileNote {
 	id: string;
 	result: string;
-	/** Whether the marker was read. The file's text about a marker that was not read is left out: it could pass for a result. */
+	/** Whether the marker was read. The file's summary of a marker that was not read is left out, and the row says so: it could pass for a result. */
 	read: boolean;
 	text: string;
 	limits: string[];
@@ -309,8 +312,8 @@ export function hlaFileNotes(markers: HlaMarker[], t: T): HlaFileNote[] {
 	return markers.map((m) => ({
 		id: m.id,
 		result: hlaMarkerText(m, t),
-		read: m.present !== null,
-		text: m.present === null ? '' : (m.text ?? ''),
+		read: !m.unread,
+		text: m.unread ? '' : (m.text ?? ''),
 		limits: m.limits ?? []
 	}));
 }

@@ -2575,6 +2575,7 @@ export const ca: Table = {
 	gen_chip_note: "Resultat de xip sense confirmar. En els xips, les variants comunes solen confirmar-se, però de les variants patogèniques molt rares només al voltant del {pct} % van resultar reals (UK Biobank, PMID 33589468).",
 	gen_hla_says: "Què diu el fitxer del genoma",
 	gen_hla_none: "El fitxer no explica què significa aquest resultat.",
+	gen_hla_unread: "Aquest marcador no s'ha llegit: el resum del fitxer no es mostra.",
 	gen_phase_note: "El fitxer indica una altra variant patogènica o probablement patogènica en aquest gen. No se sap si totes dues són a la mateixa còpia del gen o en còpies diferents.",
 	gen_lim_chip: "Xip: les variants patogèniques rares no estan confirmades (només al voltant del 16 % de les variants molt rares dels xips van resultar reals a UK Biobank, PMID 33589468) i un resultat negatiu no descarta res.",
 	gen_stale_steps: "OwnGenome torna a obtenir aquests resultats amb bin/og recheck --sample <name> --rerun, que torna a executar aquests passos:",

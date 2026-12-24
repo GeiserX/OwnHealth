@@ -389,7 +389,7 @@
 							{:else}
 								<button class="lnk" onclick={() => openSource(f.src)} title={t('open_src')}>{rowResult(f)}</button>
 							{/if}
-							{#if f.hla_markers}<HlaFileText conditions={hlaConditions(f.hla_markers, t)} notes={hlaFileNotes(f.hla_markers, t)} title={t('gen_hla_says')} none={t('gen_hla_none')} />{/if}
+							{#if f.hla_markers}<HlaFileText conditions={hlaConditions(f.hla_markers, t)} notes={hlaFileNotes(f.hla_markers, t)} title={t('gen_hla_says')} none={t('gen_hla_none')} unread={t('gen_hla_unread')} />{/if}
 							{#if f.stale}<span class="pill p-stale" style="margin-left:6px" title={staleTitle(f.stale)}><i aria-hidden="true"></i>{t('gen_stale')}</span>{/if}
 							{#if f.prs?.reason_code}<div class="dim" style="font-size:11px">{t('gen_prs_' + f.prs.reason_code)}</div>{/if}
 							{#if f.confirm_clinically || f.chip_note}<div class="dim" style="font-size:11px">{t('i2_confirm_clin')}</div>{/if}

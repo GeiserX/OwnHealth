@@ -2575,6 +2575,7 @@ export const de: Table = {
 	gen_chip_note: "Unbestätigtes Chip-Ergebnis. Chip-Ergebnisse häufiger Varianten bestätigen sich meist, aber von sehr seltenen pathogenen Ergebnissen waren nur etwa {pct} % echt (UK Biobank, PMID 33589468).",
 	gen_hla_says: "Was die Genomdatei dazu sagt",
 	gen_hla_none: "Die Datei erklärt nicht, was dieses Ergebnis bedeutet.",
+	gen_hla_unread: "Dieser Marker wurde nicht gelesen: Die Zusammenfassung der Datei wird nicht angezeigt.",
 	gen_phase_note: "Die Datei nennt eine weitere pathogene oder wahrscheinlich pathogene Variante in diesem Gen. Ob beide auf derselben Kopie des Gens liegen oder auf verschiedenen, ist nicht bekannt.",
 	gen_lim_chip: "Chip: Seltene pathogene Ergebnisse sind unbestätigt (nur etwa 16 % der sehr seltenen Chip-Ergebnisse waren in der UK Biobank echt, PMID 33589468), und ein negatives Ergebnis ist keine Entwarnung.",
 	gen_stale_steps: "OwnGenome bestimmt diese Ergebnisse erneut mit bin/og recheck --sample <name> --rerun, das diese Schritte erneut ausführt:",

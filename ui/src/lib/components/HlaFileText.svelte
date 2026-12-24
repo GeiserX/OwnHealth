@@ -3,7 +3,7 @@
 	// text, never HTML, and with no conclusion of ours.
 	import type { HlaFileNote } from '#lib/logic/genome';
 
-	let { conditions, notes, title, none }: { conditions: string[]; notes: HlaFileNote[]; title: string; none: string } = $props();
+	let { conditions, notes, title, none, unread }: { conditions: string[]; notes: HlaFileNote[]; title: string; none: string; unread: string } = $props();
 </script>
 
 {#each conditions as c (c)}<div class="cond">{c}</div>{/each}
@@ -12,7 +12,7 @@
 	{#each notes as n (n.id)}
 		<div class="hlasays">
 			<b>{n.result}</b>
-			{#if n.text}<p>{n.text}</p>{:else if n.read}<p class="dim">{none}</p>{/if}
+			{#if n.text}<p>{n.text}</p>{:else}<p class="dim">{n.read ? none : unread}</p>{/if}
 			{#each n.limits as l, i (i)}<p class="muted">{l}</p>{/each}
 		</div>
 	{/each}
