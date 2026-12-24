@@ -9134,6 +9134,311 @@ async fn the_summary_reads_no_picked_range_of_a_result_a_pregnancy_could_judge()
     Ok(())
 }
 
+/// Imports a report of Carmen, collected on `day`, with the job an upload queues. Returns the document and the job.
+async fn imported_by_a_job(
+    a: &App,
+    report_id: &str,
+    day: &str,
+    rows: Vec<ownhealth_core::demo_pdf::LabRow>,
+) -> anyhow::Result<(Uuid, i64)> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
+    ownhealth_ingest_pdf::register();
+    let carmen = a.family.profile("carmen");
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: day,
+        report_id,
+        pages: vec![rows],
+    });
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &pdf)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let new = NewDocument::upload(
+        a.family.household_id,
+        Some(carmen),
+        &sha,
+        "application/pdf",
+        pdf.len() as i64,
+    );
+    let doc = create_document(&mut tx, &new).await?.id;
+    let payload = json!({"document_id": doc, "profile_id": carmen, "filename": "report.pdf"});
+    let job = enqueue(&mut tx, "import.pdf", &payload, EnqueueOptions::default()).await?;
+    tx.commit().await?;
+    let job = job.ok_or_else(|| anyhow::anyhow!("no job was queued"))?;
+    drain(&a.rt.job_context(), "core", 5, Some(&["import.pdf".to_string()])).await?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    Ok((doc, job))
+}
+
+/// The result of `job` as Alex reads it with `scopes`, by its id and in the list, without the document's id.
+async fn job_result(a: &App, scopes: &[&str], job: i64) -> anyhow::Result<Value> {
+    alex_on_carmen(a, scopes).await?;
+    let mut shown = Vec::new();
+    for uri in [format!("/jobs?ids={job}"), "/jobs?limit=200".to_string()] {
+        let (status, body) = a.get("alex", &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let jobs = body["jobs"].as_array().into_iter().flatten();
+        let mut result = jobs
+            .filter(|j| j["id"] == json!(job))
+            .map(|j| j["result"].clone())
+            .next()
+            .unwrap_or_default();
+        if let Some(fields) = result.as_object_mut() {
+            fields.shift_remove("document_id");
+        }
+        shown.push(result);
+    }
+    assert_eq!(shown[0], shown[1], "by id and in the list");
+    Ok(shown.remove(0))
+}
+
+/// Moves `document` to Lucia's profile, as its assign route does.
+async fn move_to_lucia(a: &App, document: Uuid) -> R {
+    let mut tx = a.rt.pool.begin().await?;
+    let (to, by) = (a.family.profile("lucia"), a.family.user("alex"));
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &a.rt.blobs, document, to, by, None).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Issue 621: a finished import counted its matches with an earlier file, and kept telling of them once that file
+/// had moved to another profile. It then reads as the import of the same file with no earlier one.
+#[tokio::test]
+async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
+    let names = ["Glucosa", "Creatinina", "Sodio"];
+    // (the reason, the day and the sample id of the earlier file)
+    for (reason, day, sample) in [
+        ("near_duplicate", "04/05/2026", "LN-621-1"),
+        ("identical_in_earlier_edition", "05/05/2026", "LN-621-2"),
+    ] {
+        let twin = app().await?;
+        let (_, job) = imported_by_a_job(&twin, "LN-621-2", "05/05/2026", day_rows(&names, 0)).await?;
+        let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
+        assert_eq!(expected["accepted"], json!(names.len()), "{reason}: {expected}");
+
+        let a = app().await?;
+        // the same rows on the page, in another order, so that the bytes differ
+        let mut rows = day_rows(&names, 0);
+        if reason == "identical_in_earlier_edition" {
+            rows.reverse();
+        }
+        let (earlier, _) = imported_by_a_job(&a, sample, day, rows).await?;
+        let (_, job) = imported_by_a_job(&a, "LN-621-2", "05/05/2026", day_rows(&names, 0)).await?;
+        let before = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert!(before["reasons"][reason].is_i64(), "{reason}: {before}");
+        assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
+        move_to_lucia(&a, earlier).await?;
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, expected, "{reason}");
+        assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
+    }
+    Ok(())
+}
+
+/// Issue 621: the rows of a report that amend an earlier one still wait once that file has moved. The finished
+/// import counts them, as the review list does, and does not say why.
+#[tokio::test]
+async fn i621_a_finished_import_counts_the_cards_shown_and_no_amendment_of_a_file_that_left() -> R {
+    let names = ["Glucosa", "Creatinina"];
+    let a = app().await?;
+    let (earlier, _) = imported_by_a_job(&a, "LN-621-1", "05/05/2026", day_rows(&names, 0)).await?;
+    sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+        .bind(earlier)
+        .execute(&a.rt.pool)
+        .await?;
+    let (doc, job) = imported_by_a_job(&a, "LN-621-2", "05/05/2026", day_rows(&names, 1)).await?;
+    let before = job_result(&a, &SENSITIVE_READER, job).await?;
+    assert_eq!(before["reasons"]["amended_value"], json!(2), "{before}");
+    move_to_lucia(&a, earlier).await?;
+    let after = job_result(&a, &SENSITIVE_READER, job).await?;
+    let (_, list) = a
+        .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+        .await?;
+    let cards = list["items"].as_array().map_or(0, Vec::len);
+    assert_eq!(after["queued"], json!(cards), "{after} beside {list}");
+    assert_eq!(after["reasons"], json!({}), "{after}");
+    Ok(())
+}
+
+/// Every review place that shows the amendment `item` of `doc` to Alex with `scopes`, as text.
+async fn amendment_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> anyhow::Result<Vec<(String, String)>> {
+    let places = review_places(a, scopes, doc, item).await?;
+    let review = ["list", "list of a document", "item", "export", "agents"];
+    Ok(places
+        .into_iter()
+        .filter(|(place, _)| review.contains(&place.as_str()))
+        .map(|(place, shown)| (place, shown.to_string()))
+        .collect())
+}
+
+/// Issue 621: the card of an amended ordinary result named the earlier file also to a reader who may not open it.
+/// The card stays, without that id, wherever it shows. Who may open both files still gets it.
+#[tokio::test]
+async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R {
+    for (hidden, moved) in [(false, false), (true, false), (false, true)] {
+        let case = format!("earlier file closed {hidden}, moved {moved}");
+        let (a, doc, item, _) = glucose_amendment(hidden.then_some(("99", "current"))).await?;
+        let earlier: Uuid =
+            sqlx::query_scalar("select (payload->>'old_document_id')::uuid from review_item where id = $1")
+                .bind(item)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        if moved {
+            move_to_lucia(&a, earlier).await?;
+        }
+        for (reader, scopes) in [("ordinary", &LAB_READER[..]), ("sensitive", &SENSITIVE_READER[..])] {
+            let opens = !moved && (!hidden || reader == "sensitive");
+            for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
+                if place == "agents" {
+                    assert!(!shown.contains("old_document_id"), "{case}: {reader}: {place}: {shown}");
+                    continue;
+                }
+                assert!(shown.contains(&item.to_string()), "{case}: {reader}: {place}: {shown}");
+                assert_eq!(
+                    shown.contains(&earlier.to_string()),
+                    opens,
+                    "{case}: {reader}: {place}: {shown}"
+                );
+            }
+        }
+        if !moved {
+            alex_on_carmen(&a, &LAB_READER).await?;
+            let (status, body) = a
+                .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+                .await?;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            assert!(!body.to_string().contains(&earlier.to_string()), "{case}: {body}");
+            let (_, accepted) = a.get("alex", &format!("/review/{item}")).await?;
+            assert_eq!(
+                accepted.to_string().contains(&earlier.to_string()),
+                !hidden,
+                "{case}: {accepted}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A final report of one sample after a preliminary one whose glucose waits, provisional, for it. With `twin` the
+/// preliminary report also holds an equal sensitive result, provisional too. Returns the app, the final report,
+/// the ordinary result and the sensitive one.
+async fn final_after_preliminary(twin: bool) -> anyhow::Result<(App, Uuid, Uuid, Option<Uuid>)> {
+    let a = app().await?;
+    ownhealth_ingest_pdf::register();
+    let carmen = a.family.profile("carmen");
+    let earlier = carmen_report_of(&a, "LN-621-3", day_rows(&["Glucosa", "Creatinina"], 1), false).await?;
+    let ordinary: Uuid =
+        sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+            .bind(earlier)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    let mut hidden = None;
+    if twin {
+        // stored with a value of its own first, so that it is not taken for the ordinary one
+        let mut c = a.conn().await?;
+        let id = accepted_result(&mut c, carmen, ("Glucosa", "99"), "2026-05-05", true).await?;
+        drop(c);
+        let mut tx = editing_stored(&a).await?;
+        sqlx::query(
+            "update observation o set document_id = $2, status = 'provisional', value_num = l.value_num, \
+               printed_value = l.printed_value from observation l where o.id = $1 and l.id = $3",
+        )
+        .bind(id)
+        .bind(earlier)
+        .bind(ordinary)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        print_like(&a, id, ordinary).await?;
+        hidden = Some(id);
+    }
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set status = 'provisional' where id = $1")
+        .bind(ordinary)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let names = ["Ferritina", "Glucosa", "Creatinina"];
+    let doc = carmen_report_of(&a, "LN-621-3", day_rows(&names, 1), false).await?;
+    Ok((a, doc, ordinary, hidden))
+}
+
+/// The status, the printed value and the labels of a stored result.
+async fn stored_as(a: &App, result: Uuid) -> anyhow::Result<(String, String, Vec<String>)> {
+    Ok(
+        sqlx::query_as("select status, printed_value, sensitivity from observation where id = $1")
+            .bind(result)
+            .fetch_one(&a.rt.pool)
+            .await?,
+    )
+}
+
+/// A final report confirms the ordinary result it prints again, whether or not an equal sensitive one waits beside
+/// it: a reader of ordinary results is shown the same. The sensitive one waits for who may read it, and neither
+/// decision on it changes the ordinary result.
+#[tokio::test]
+async fn i560_a_final_report_confirms_an_ordinary_result_beside_an_equal_sensitive_one() -> R {
+    let handle = regex::Regex::new(r"doc_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9a-f]{8}")?;
+    let confirmed = ("current".to_string(), "95".to_string(), Vec::new());
+    let mut seen: Vec<Vec<(String, String)>> = Vec::new();
+    for twin in [false, true] {
+        let (a, doc, ordinary, _) = final_after_preliminary(twin).await?;
+        assert_eq!(stored_as(&a, ordinary).await?, confirmed, "sensitive twin {twin}");
+        let mut places = review_places(&a, &LAB_READER, doc, ordinary).await?;
+        let (_, results) = a.get("alex", "/profiles/carmen/observations").await?;
+        places.push(("results".into(), results));
+        let mut shown = Vec::new();
+        for (place, v) in places {
+            let text = ids_and_instants_normalized(&v)?;
+            shown.push((place, handle.replace_all(&text, "<document>").into_owned()));
+        }
+        seen.push(shown);
+    }
+    assert_eq!(
+        seen[0], seen[1],
+        "a reader of ordinary results is told of the sensitive one"
+    );
+
+    for decision in ["accept", "reject"] {
+        let (a, doc, ordinary, hidden) = final_after_preliminary(true).await?;
+        let hidden = hidden.ok_or_else(|| anyhow::anyhow!("no sensitive result"))?;
+        let waiting: Vec<(Uuid, String)> = sqlx::query_as(
+            "select id, status from review_item where document_id = $1 and kind = 'amended_report' \
+             and observation_id = $2",
+        )
+        .bind(doc)
+        .bind(hidden)
+        .fetch_all(&a.rt.pool)
+        .await?;
+        assert_eq!(waiting.len(), 1, "{decision}: {waiting:?}");
+        assert_eq!(waiting[0].1, "open", "{decision}");
+        assert_eq!(stored_as(&a, hidden).await?.0, "provisional", "{decision}");
+        let uri = format!("/review/{}/{decision}", waiting[0].0);
+        let body = json!({"reason": "Not the same"});
+        alex_on_carmen(&a, &LAB_READER).await?;
+        let (status, answer) = a.post("alex", &uri, Some(body.clone())).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{decision}: {answer}");
+        alex_on_carmen(&a, &SENSITIVE_READER).await?;
+        let (status, answer) = a.post("alex", &uri, Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{decision}: {answer}");
+        assert_eq!(stored_as(&a, ordinary).await?, confirmed, "{decision}");
+        let left = if decision == "accept" {
+            "superseded"
+        } else {
+            "provisional"
+        };
+        assert_eq!(stored_as(&a, hidden).await?.0, left, "{decision}");
+    }
+    Ok(())
+}
+
 /// The readers whose card of [`carmen_held_glucose`] shows no range (issue 586), by whether a pregnancy covering
 /// its date is recorded and what Alex may read.
 const HIDDEN_RANGE_CARDS: [(&str, bool, &[&str]); 3] = [
