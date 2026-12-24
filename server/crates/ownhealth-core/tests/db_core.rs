@@ -2057,6 +2057,32 @@ async fn notes_on(conn: &mut PgConnection, body: &str) -> anyhow::Result<Vec<Opt
     )
 }
 
+/// Versions of a note can share a source. It answers for the live one, and when that one is withdrawn for
+/// the withdrawal, never for the version it replaced.
+#[tokio::test]
+async fn a_shared_source_answers_for_the_live_note_then_for_the_withdrawn_one() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let p = family(&mut c).await?.profile("alex");
+    let src = ownhealth_core::provenance::create_src(&mut c, &manual_src()).await?;
+    let mut answers = Vec::new();
+    for status in ["superseded", "retracted", "current"] {
+        sqlx::query(
+            "insert into note (profile_id, kind, author_kind, body, src_id, status) \
+             values ($1, 'note', 'person', 'Synthetic version', $2, $3)",
+        )
+        .bind(p)
+        .bind(&src)
+        .bind(status)
+        .execute(&mut *c)
+        .await?;
+        let resolved = resolve_src(&mut c, &src).await?.expect("the source");
+        answers.push(resolved.facts[0]["status"].clone());
+    }
+    assert_eq!(answers, ["superseded", "retracted", "current"]);
+    Ok(())
+}
+
 /// Every path that replaces a value goes through one writer, so its notes move whichever path it was.
 #[tokio::test]
 async fn a_replaced_value_takes_every_current_note_with_it() -> R {
