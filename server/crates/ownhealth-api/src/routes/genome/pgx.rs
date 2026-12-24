@@ -85,7 +85,9 @@ pub async fn grid(conn: &mut PgConnection, perm: &Permission, gate: &Gate, min_e
         .findings
         .iter()
         .filter(|f| f["category"] == "pgx" || f["category"] == "hla")
-        .filter_map(|f| f["src"].as_str().map(str::to_string))
+        // a box can rest on drug guidance from another source than its call
+        .flat_map(|f| [&f["src"], &f["guidance_src"]])
+        .filter_map(|src| src.as_str().map(str::to_string))
         .collect();
     Ok(Grid {
         rows: pgx_grid(&found, meds.as_ref()),

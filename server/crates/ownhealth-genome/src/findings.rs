@@ -757,6 +757,7 @@ pub fn finding_out(row: &FindingRow) -> Value {
         "drugs": drugs,
         "drug_guidance": guidance,
         "guidance_cpic_version": row.guidance_cpic_version,
+        "guidance_src": row.guidance_src,
         "related_loinc": get(fact, "related_loinc").cloned().unwrap_or_else(|| json!([])),
         "source": {"assay": row.assay, "tool": row.owngenome_version, "sample_id": row.sample_id},
         "prs": prs,
