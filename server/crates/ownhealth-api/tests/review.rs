@@ -7594,6 +7594,10 @@ async fn review_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> anyho
                 )
             });
         }
+        // each test household has a name of its own
+        if let Some(name) = v.pointer_mut("/household/name") {
+            *name = json!("synthetic household");
+        }
         out.push((place.to_string(), json!({"status": status.as_u16(), "body": v})));
     }
     out.push(("agents".into(), mcp_list_pending_documents(a, "alex", "carmen").await?));
@@ -7677,7 +7681,7 @@ async fn i560_a_document_like_a_closed_one_is_told_only_to_who_may_open_that_one
         assert_eq!(with[2].1, missing, "a hidden item answers as a missing one");
         for decision in ["accept", "reject", "dismiss"] {
             let uri = format!("/review/{item}/{decision}");
-            let (status, body) = a.post("alex", &uri, Some(json!({}))).await?;
+            let (status, body) = a.post("alex", &uri, Some(json!({"reason": "Not the same"}))).await?;
             assert_eq!(status, StatusCode::NOT_FOUND, "{decision}: {body}");
         }
         assert_eq!(status_of(&a, item).await?, "open");
@@ -7833,6 +7837,7 @@ async fn i560_an_amendment_reads_the_same_with_and_without_a_sensitive_result() 
         }
         row
     };
+    let handle = regex::Regex::new(r"doc_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9a-f]{8}")?;
     let normalized = |places: &[(String, Value)], item: Uuid| -> anyhow::Result<Vec<(String, String)>> {
         let mut out = Vec::new();
         for (place, shown) in places {
@@ -7841,7 +7846,9 @@ async fn i560_an_amendment_reads_the_same_with_and_without_a_sensitive_result() 
             } else {
                 shown.clone()
             };
-            out.push((place.clone(), ids_and_instants_normalized(&shown)?));
+            // agents get a handle made of the document's id
+            let shown = ids_and_instants_normalized(&shown)?;
+            out.push((place.clone(), handle.replace_all(&shown, "<document>").into_owned()));
         }
         Ok(out)
     };
@@ -7878,9 +7885,12 @@ async fn i560_an_amendment_reads_the_same_with_and_without_a_sensitive_result() 
                 "{case}: {place} names the sensitive result: {shown}"
             );
         }
-        for ((place, with), (_, without)) in normalized(&places, item)?.iter().zip(&control) {
-            assert_eq!(with, without, "{case}: {place} tells of a sensitive result");
-        }
+        let told: Vec<_> = normalized(&places, item)?
+            .into_iter()
+            .zip(&control)
+            .filter(|(with, without)| with != *without)
+            .collect();
+        assert!(told.is_empty(), "{case}: these tell of a sensitive result: {told:#?}");
         for (place, shown) in review_places(&a, &SENSITIVE_READER, doc, item).await? {
             if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
                 assert!(shown.to_string().contains(&hidden), "{case}: {place}: {shown}");
