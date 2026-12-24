@@ -244,19 +244,40 @@ pub async fn check_schema_known(pool: &PgPool) -> Result<()> {
     check_schema_known_on(&mut conn).await
 }
 
-/// Check inside a writer's transaction. Cache the embedded files, never the database's versions.
-pub(crate) async fn check_schema_known_on(conn: &mut PgConnection) -> Result<()> {
-    static MIGRATIONS: std::sync::LazyLock<Result<Vec<Migration>, MigrationError>> = std::sync::LazyLock::new(embedded);
-    let migrations = MIGRATIONS.as_ref().map_err(|e| MigrationError(e.0.clone()))?;
-    let extra = unknown(conn, migrations).await?;
-    if !extra.is_empty() {
-        return Err(MigrationError(format!(
-            "database has migrations this code does not know: {extra:?}; the schema is newer than the code, \
-             refusing to start"
-        ))
-        .into());
+async fn check_schema_known_on(conn: &mut PgConnection) -> Result<()> {
+    let extra = unknown(conn, &embedded()?).await?;
+    if extra.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::SchemaNewer(extra))
     }
-    Ok(())
+}
+
+/// The versions of the migrations built into this binary.
+pub(crate) fn known_versions() -> Result<&'static [i32], MigrationError> {
+    static KNOWN: std::sync::LazyLock<Result<Vec<i32>, MigrationError>> =
+        std::sync::LazyLock::new(|| Ok(embedded()?.iter().map(|m| m.version).collect()));
+    KNOWN.as_deref().map_err(|e| MigrationError(e.0.clone()))
+}
+
+/// Refuse a write to a database a newer version has upgraded: this process does not know what the newer
+/// schema records, so its row could miss a value without anyone being told (#530, #520).
+///
+/// Call it AFTER the write, in the same READ COMMITTED transaction. The write holds its table's lock
+/// until the transaction ends, and a migration that alters that table needs a lock that conflicts with it.
+/// So such a migration either committed before the write, and this read sees it, or it waits for this
+/// transaction. A migration that never touches the table can still commit in between.
+pub async fn refuse_newer_schema(conn: &mut PgConnection) -> Result<()> {
+    let extra: Vec<i32> =
+        sqlx::query_scalar("select version from schema_migrations where version <> all($1) order by version")
+            .bind(known_versions()?)
+            .fetch_all(conn)
+            .await?;
+    if extra.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::SchemaNewer(extra))
+    }
 }
 
 #[cfg(test)]

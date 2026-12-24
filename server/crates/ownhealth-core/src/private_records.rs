@@ -463,6 +463,7 @@ pub async fn correct_directive(
     .bind(&reason)
     .execute(&mut *conn)
     .await?;
+    crate::migrate::refuse_newer_schema(&mut *conn).await?;
 
     let insert_sql = format!(
         "insert into care_directive (profile_id, title, body, directive_status, effective_on, \
@@ -816,6 +817,7 @@ pub async fn correct_cycle_entry(
     .bind(&reason)
     .execute(&mut *conn)
     .await?;
+    crate::migrate::refuse_newer_schema(&mut *conn).await?;
 
     let insert_sql = format!(
         "insert into cycle_entry (profile_id, entry_date, flow, pain, symptoms, note, \

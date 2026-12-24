@@ -64,6 +64,8 @@ pub async fn lock_current(conn: &mut PgConnection, table: &str, row_id: Uuid) ->
     Ok(row)
 }
 
+/// End a version that a new one replaces. Refused when a newer version has upgraded the database: the
+/// new version could miss a column this process does not know (#530).
 pub async fn mark_superseded(conn: &mut PgConnection, table: &str, row_id: Uuid, reason: Option<&str>) -> Result<()> {
     let t = checked(table)?;
     let row = lock_current(&mut *conn, t, row_id).await?;
@@ -80,9 +82,9 @@ pub async fn mark_superseded(conn: &mut PgConnection, table: &str, row_id: Uuid,
     )))
     .bind(row_id)
     .bind(reason)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(())
+    crate::migrate::refuse_newer_schema(conn).await
 }
 
 /// Withdraw a fact (entered in error, deleted by a person). Reason required; nothing is deleted.

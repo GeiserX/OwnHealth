@@ -1328,8 +1328,10 @@ pub async fn commit_observation(
             .and_then(crate::fhir::Received::evidence)
             .filter(|r| r.is_object()),
     )
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
+    // rules a newer version brought (a range for pregnancy, say) did not judge this result (#520)
+    crate::migrate::refuse_newer_schema(conn).await?;
     Ok(Committed { id, src_id })
 }
 

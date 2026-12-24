@@ -297,6 +297,7 @@ async fn decide(
         .bind(old)
         .execute(&mut *tx)
         .await?;
+        ownhealth_core::migrate::refuse_newer_schema(&mut tx).await?;
     }
     let (record, document) = match &evidence {
         Some((t, id)) if t == "document" => (None, Some(*id)),
@@ -499,6 +500,7 @@ async fn put_answers(
             .bind(value.is_none().then_some("cleared"))
             .execute(&mut *tx)
             .await?;
+            ownhealth_core::migrate::refuse_newer_schema(&mut tx).await?;
             ids.push(*old_id);
         }
         if let Some(v) = value {

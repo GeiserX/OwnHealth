@@ -806,6 +806,7 @@ pub async fn correct(conn: &mut PgConnection, original: &StoredDay, value: Optio
             "This day changed after the proposal was made. Read the current value and try again.".into(),
         ));
     }
+    crate::migrate::refuse_newer_schema(&mut *conn).await?;
     Ok(sqlx::query_scalar(
         "insert into wearable_derived_day(profile_id, derivation_id, metric, local_date, statistic, value_numeric,
          unit, sample_count, coverage, quality, source_row, src_id, supersedes, status_reason, starts_at, ends_at,
