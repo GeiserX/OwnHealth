@@ -11,7 +11,8 @@
 		"facts_only": "Coverage limited to alternate calls in the imported facts",
 		"no_visible_changes": "No visible changes in this release.",
 		"empty_history": "No ClinVar changes to show.",
-		"delayed": "New comparisons and alerts are delayed. The changes and alerts so far stay."
+		"delayed": "New comparisons and alerts are delayed. The changes and alerts so far stay.",
+		"delayed_new_file": "If this lasts more than a week, import a newer genome file of the same sample: comparisons start again with it."
 	},
 	"es": {
 		"title": "Estado de comparación con ClinVar",
@@ -25,7 +26,8 @@
 		"facts_only": "Cobertura limitada a las variantes alternativas del archivo importado",
 		"no_visible_changes": "No hay cambios visibles en esta versión.",
 		"empty_history": "No hay cambios de ClinVar que mostrar.",
-		"delayed": "Las comparaciones y las alertas nuevas llevan retraso. Los cambios y las alertas que ya hay se quedan."
+		"delayed": "Las comparaciones y las alertas nuevas llevan retraso. Los cambios y las alertas que ya hay se quedan.",
+		"delayed_new_file": "Si dura más de una semana, importa un archivo genómico más reciente de la misma muestra: con él vuelven a empezar las comparaciones."
 	},
 	"ca": {
 		"title": "Estat de comparació amb ClinVar",
@@ -39,7 +41,8 @@
 		"facts_only": "Cobertura limitada a les variants alternatives del fitxer importat",
 		"no_visible_changes": "No hi ha canvis visibles en aquesta versió.",
 		"empty_history": "No hi ha canvis de ClinVar per mostrar.",
-		"delayed": "Les comparacions i les alertes noves van amb retard. Els canvis i les alertes que ja hi ha es queden."
+		"delayed": "Les comparacions i les alertes noves van amb retard. Els canvis i les alertes que ja hi ha es queden.",
+		"delayed_new_file": "Si dura més d'una setmana, importa un fitxer genòmic més recent de la mateixa mostra: amb ell tornen a començar les comparacions."
 	},
 	"de": {
 		"title": "ClinVar-Vergleichsstatus",
@@ -53,7 +56,8 @@
 		"facts_only": "Abdeckung auf alternative Allele in der importierten Datei begrenzt",
 		"no_visible_changes": "Keine sichtbaren Änderungen in dieser Version.",
 		"empty_history": "Keine anzeigbaren ClinVar-Änderungen.",
-		"delayed": "Neue Vergleiche und Hinweise verzögern sich. Bisherige Änderungen und Hinweise bleiben."
+		"delayed": "Neue Vergleiche und Hinweise verzögern sich. Bisherige Änderungen und Hinweise bleiben.",
+		"delayed_new_file": "Dauert das länger als eine Woche, importiere eine neuere Genomdatei derselben Probe: Damit beginnen die Vergleiche wieder."
 	},
 	"fr": {
 		"title": "État de la comparaison avec ClinVar",
@@ -67,7 +71,8 @@
 		"facts_only": "Couverture limitée aux allèles alternatifs du fichier importé",
 		"no_visible_changes": "Aucun changement visible dans cette version.",
 		"empty_history": "Aucun changement ClinVar à afficher.",
-		"delayed": "Les nouvelles comparaisons et alertes sont retardées. Les changements et alertes existants restent."
+		"delayed": "Les nouvelles comparaisons et alertes sont retardées. Les changements et alertes existants restent.",
+		"delayed_new_file": "Si cela dure plus d'une semaine, importez un fichier génomique plus récent du même échantillon : les comparaisons reprennent avec lui."
 	},
 	"it": {
 		"title": "Stato del confronto con ClinVar",
@@ -81,7 +86,8 @@
 		"facts_only": "Copertura limitata agli alleli alternativi nel file importato",
 		"no_visible_changes": "Nessuna modifica visibile in questa versione.",
 		"empty_history": "Nessuna modifica di ClinVar da mostrare.",
-		"delayed": "I nuovi confronti e avvisi sono in ritardo. Le modifiche e gli avvisi già presenti restano."
+		"delayed": "I nuovi confronti e avvisi sono in ritardo. Le modifiche e gli avvisi già presenti restano.",
+		"delayed_new_file": "Se dura più di una settimana, importa un file genomico più recente dello stesso campione: con quello i confronti ricominciano."
 	},
 	"pt": {
 		"title": "Estado da comparação com o ClinVar",
@@ -95,6 +101,7 @@
 		"facts_only": "Cobertura limitada aos alelos alternativos no ficheiro importado",
 		"no_visible_changes": "Sem alterações visíveis nesta versão.",
 		"empty_history": "Sem alterações do ClinVar para mostrar.",
-		"delayed": "As novas comparações e alertas estão atrasadas. As alterações e os alertas já existentes ficam."
+		"delayed": "As novas comparações e alertas estão atrasadas. As alterações e os alertas já existentes ficam.",
+		"delayed_new_file": "Se durar mais de uma semana, importa um ficheiro genómico mais recente da mesma amostra: com ele as comparações recomeçam."
 	}
 }

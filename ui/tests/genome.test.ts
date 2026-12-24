@@ -1,6 +1,6 @@
 // The Genome screen's PGx gene grid and its chip note, in both languages.
 import { test } from 'node:test';
-import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
+import { dataSize, datasetsWithFiles, waitWords } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
 import { groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { ca } from '../src/lib/i18n/ca.ts';
@@ -331,4 +331,14 @@ test('a minor reads the same words in a gene box whether or not a call is kept b
 	assert.equal(gridCall(box, en), 'assessed · no call in the file');
 	// the note names no number, gene or category
 	for (const lang of ['en', 'es'] as const) assert.doesNotMatch((dict[lang] as Record<string, string>).i2_minor_rule, /\{/);
+});
+
+test('only a genome file that waits says so, and only the current one asks for a newer file', () => {
+	for (const state of ['awaiting_comparison', 'compared', 'failed', 'unsupported'])
+		for (const last_compared_release of [null, '2026-10-05'])
+			for (const lifecycle of ['current', 'superseded']) {
+				const waits = state === 'awaiting_comparison' && last_compared_release !== null;
+				const want = !waits ? [] : lifecycle === 'current' ? ['delayed', 'delayed_new_file'] : ['delayed'];
+				assert.deepEqual(waitWords({ state, last_compared_release, lifecycle }), want, `${state} ${last_compared_release} ${lifecycle}`);
+			}
 });
