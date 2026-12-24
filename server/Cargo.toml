@@ -73,6 +73,7 @@ unicode-normalization = "0.1"
 # hashing and secrets
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.11"
+md-5 = "0.11"
 hmac = "0.13"
 hkdf = "0.13"
 hex = "0.4"
