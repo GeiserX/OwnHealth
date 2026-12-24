@@ -9,6 +9,7 @@
 	import type { DrugCheckView, RecordOut } from '#lib/api/types';
 	import DrugCheckCard from '#lib/components/DrugCheckCard.svelte';
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
+	import MedIdentity from '#lib/components/MedIdentity.svelte';
 	import SourceChip from '#lib/components/SourceChip.svelte';
 	import SupplementsCard from '#lib/components/SupplementsCard.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -19,7 +20,7 @@
 	import { phenotypeText } from '#lib/logic/genome';
 	import { scheduleLine } from '#lib/logic/manual_entry';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, appliesToGene, codeChips, conflictOf, courseDates, decisionOf, decisionReasonOf, drugOf, geneCheck, historyGroups, medicationState, onlyByCode, otherName, pgxFor, replacedReason, uncalledGenes, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, appliesToGene, codeChips, conflictOf, courseDates, decisionOf, decisionReasonOf, drugOf, geneCheck, historyGroups, medicationState, otherName, pgxFor, replacedReason, uncalledGenes, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -151,8 +152,6 @@
 		{:else}
 			{#each current as r (r.id)}
 				{@const chips = codeChips(r.detail)}
-				{@const conflict = conflictOf(r)}
-				{@const coded = onlyByCode(r)}
 				<div class="medrow">
 					<div class="p2row" style="align-items:flex-start;flex-wrap:nowrap">
 						<div style="flex:1;min-width:0">
@@ -165,11 +164,7 @@
 								{s(r, 'dose_text') || s(r, 'schedule_text') || sched(r) ? ' · ' : ''}{#if s(r, 'started')}<span style="white-space:nowrap">{t('med_since')} <span class="num">{s(r, 'started')}</span></span>{:else}<span style="white-space:nowrap">{t('med_start_unknown')}</span>{/if}
 								{#if !badges(r).length && !chips.length}<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />{/if}
 							</div>
-							{#if conflict}
-								<div class="line"><span class="pill p-watch"><i aria-hidden="true"></i>{t('med_id_conflict')}</span> <span class="muted">{tf('med_id_conflict_d', conflictDrugs(conflict))}</span></div>
-							{:else if coded}
-								<div class="muted line">{tf('med_checked_as', { drug: cap(coded) })}</div>
-							{/if}
+							<MedIdentity record={r} />
 							{#if s(r, 'reason_text') || s(r, 'prescriber')}
 								<div class="dim line">
 									{#if s(r, 'reason_text')}{t('med_reason')}: {s(r, 'reason_text')}{/if}

@@ -416,6 +416,8 @@ The profiles the token may read with `read:summary`, each with its age band, rel
 
 Clinical records, observations, appointments and supplement plans of one profile, with their revisions and source citations. Pass `kind` (for example `condition`, `medication`, `observation`), and `id` to read one record with its history; `from` and `to` narrow by date. Each record carries the `id` and `version` that `propose_change` needs. Needs the read scope of the kind: `read:records` for clinical records, `read:labs`, `read:vitals` or `read:wearables` for observations of that category. `limit` and `cursor` page the list.
 
+A `medication` record whose drug the drug table knows has `fields.drug_identity`: the drug that `check_drug` reads it as, by the same rule. When the code is for one drug and the ingredient or name for another, `conflict` names both: `{"drug": "simvastatin", "conflict": {"code_drug": "simvastatin", "text_drug": "warfarin"}}`. Otherwise `conflict` is null. The field is computed from the record, so `propose_change` does not take it.
+
 ### propose_change
 
 Queue a new record (`op: "add"`), a correction (`op: "correct"`, with `target: {id, version}` and only the fields that change) or a retraction (`op: "retract"`) for a person to review. Every call needs `record_kind`, a UUID `request_id` and, on a correction or retraction, a `reason`. A new record needs the fields that kind cannot do without. Nothing changes until a person accepts it in Import & review. Needs `write:propose` and the read scope of the record kind on the profile.

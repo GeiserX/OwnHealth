@@ -188,6 +188,11 @@ async fn a_warning_for_the_drug_of_the_name_survives_a_code_for_another_drug() -
         .cloned()
         .unwrap_or_default();
     assert_eq!(med["pgx"]["gene"], "CYP2C19", "{med}");
+    assert_eq!(
+        med["identity_conflict"],
+        json!({"code_drug": "simvastatin", "text_drug": "clopidogrel"}),
+        "{med}"
+    );
     Ok(())
 }
 

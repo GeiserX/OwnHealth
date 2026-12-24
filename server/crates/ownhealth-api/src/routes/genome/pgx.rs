@@ -16,12 +16,13 @@ use ownhealth_genome::findings::{genes_for_drug_name, pgx_grid};
 use ownhealth_genome::{FindingsQuery, Gate, list_findings_typed};
 use ownhealth_rules::engine::str_of;
 use ownhealth_rules::load_pack;
-use ownhealth_rules::medicine::med_drugs;
+use ownhealth_rules::medicine::{drug_identity, med_drugs};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 /// Gene -> the current medicines (name, kind, src) whose CPIC drug that gene guides. A medicine whose code
-/// and words name different drugs is listed under the genes of both.
+/// and words name different drugs is listed under the genes of both, with the two drugs in
+/// `identity_conflict`.
 async fn meds_by_gene(conn: &mut PgConnection, perm: &Permission) -> Result<BTreeMap<String, Vec<Value>>> {
     let pack = load_pack()?;
     let meds = active_medications(
@@ -41,16 +42,20 @@ async fn meds_by_gene(conn: &mut PgConnection, perm: &Permission) -> Result<BTre
             .flatten()
             .filter(|x| !x.is_empty())
             .collect();
+        let mut row = json!({
+            "name": name.join(" "),
+            "kind": str_of(m, "kind"),
+            "src": str_of(m, "src_id"),
+        });
+        if let Some(conflict) = drug_identity(&pack, m).and_then(|id| id.conflict) {
+            row["identity_conflict"] = json!(conflict);
+        }
         let genes: BTreeSet<String> = med_drugs(&pack, m)
             .iter()
             .flat_map(|drug| genes_for_drug_name(drug))
             .collect();
         for gene in genes {
-            out.entry(gene).or_default().push(json!({
-                "name": name.join(" "),
-                "kind": str_of(m, "kind"),
-                "src": str_of(m, "src_id"),
-            }));
+            out.entry(gene).or_default().push(row.clone());
         }
     }
     Ok(out)

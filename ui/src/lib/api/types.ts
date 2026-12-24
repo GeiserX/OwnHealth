@@ -264,6 +264,8 @@ export interface MedChip {
 	since: IsoDate | null;
 	src: string;
 	pgx: { gene: string; label: string; phenotype: string; level: string | null; text: string } | null;
+	/** Only when the saved code and the words name different drugs; the badge may be for either. */
+	identity_conflict?: DrugIdentity['conflict'];
 }
 
 export interface Dashboard {
@@ -816,7 +818,8 @@ export interface PgxGridRow {
 	/** The coverage of the gene's structural variants (a `<GENE>-SV` target), when the source has one. */
 	sv_coverage: { state: string; reason: string | null } | null;
 	/** null: the reader may not see records. */
-	meds: { name: string; kind: string | null; src: string | null }[] | null;
+	/** `identity_conflict` only when the medicine's code and words name different drugs: it is under the genes of both. */
+	meds: { name: string; kind: string | null; src: string | null; identity_conflict?: DrugIdentity['conflict'] }[] | null;
 	fact_ids: string[];
 	src: string | null;
 }

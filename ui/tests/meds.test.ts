@@ -370,13 +370,29 @@ test('a medicine only its code identifies says which drug it is checked as', () 
 	assert.equal(coded({ name: 'Aldocumar' }, is('simvastatin', 'warfarin')), null, 'a conflict has its own line');
 	assert.equal(coded({ name: 'Zorvexil' }, { drug_identity: null }), null);
 	assert.equal(logic.onlyByCode(rec('b', { name: 'Zocor' }, is('simvastatin'))), null, 'no code');
-	assert.match(source('../src/routes/drug-check/+page.svelte'), /\{:else if coded\}\s*<div class="muted line">\{tf\('med_checked_as', \{ drug: cap\(coded\) \}\)\}/);
+	assert.match(source('../src/lib/components/MedIdentity.svelte'), /\{:else if coded\}\s*<div class="muted line">\{tf\('med_checked_as', \{ drug: cap\(coded\) \}\)\}/);
 	for (const l of LANGS) assert.ok((l.table as Record<string, string>).med_checked_as?.includes('{drug}'), l.code);
+});
+
+test('every card that lists medicines shows which drug each one is, by the one rule', () => {
+	const uses = (path: string, tag: RegExp) => {
+		const src = source(path);
+		assert.match(src, /import MedIdentity from '[^']*MedIdentity\.svelte';/, path);
+		assert.equal(src.match(/<MedIdentity record=\{r\} \/>/g)?.length, 1, path);
+		assert.match(src, tag, path);
+	};
+	uses('../src/routes/drug-check/+page.svelte', /\{#each current as r \(r\.id\)\}[\s\S]*<MedIdentity record=\{r\} \/>/);
+	uses('../src/lib/components/SupplementsCard.svelte', /\{#each rows as r \(r\.id\)\}[\s\S]*<MedIdentity record=\{r\} \/>/);
+	uses('../src/lib/components/RecordsCard.svelte', /\{#if r\.kind === 'medication'\}<MedIdentity record=\{r\} \/>\{\/if\}/);
+	// the dashboard strip and the gene grid can carry a badge or a gene of either drug, so they say it too
+	assert.match(source('../src/routes/+page.svelte'), /\{#if m\.identity_conflict\}<a class="chip" href="\/drug-check">\{t\('med_id_conflict'\)\}<\/a>\{\/if\}/);
+	assert.match(source('../src/routes/genome/+page.svelte'), /m\.identity_conflict \? `\$\{m\.name\} \(\$\{t\('med_id_conflict'\)\}\)` : m\.name/);
 });
 
 test('the row of a medicine in conflict says so in words, naming both drugs and the one the checks use', () => {
 	const page = source('../src/routes/drug-check/+page.svelte');
-	assert.match(page, /\{t\('med_id_conflict'\)\}<\/span> <span class="muted">\{tf\('med_id_conflict_d', conflictDrugs\(conflict\)\)\}/, 'the current row');
+	const line = source('../src/lib/components/MedIdentity.svelte');
+	assert.match(line, /\{#if conflict\}[^\n]*\n[^\n]*\{t\('med_id_conflict'\)\}<\/span> <span class="muted">\{tf\('med_id_conflict_d', \{ code_drug: cap\(conflict\.code_drug\), text_drug: cap\(conflict\.text_drug\) \}\)\}/);
 	assert.match(page, /\{#if conflict\}<span class="muted">· \{t\('med_id_conflict'\)\}: \{tf\('med_id_conflict_h', conflictDrugs\(conflict\)\)\}/, 'the History version');
 	for (const l of LANGS) {
 		const table = l.table as Record<string, string>;
