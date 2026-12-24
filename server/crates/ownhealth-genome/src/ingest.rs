@@ -177,6 +177,7 @@ pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     let persons: BTreeMap<Uuid, RowMode> = persons.into_iter().map(|id| (id, RowMode::Share)).collect();
     lock_profiles(&mut tx, &persons, None).await?;
     let raised = apply_to_stored(&mut tx, None, None).await?;
+    crate::clinvar::unmarked_events(&mut tx).await?;
     tx.commit().await?;
     Ok(raised)
 }
