@@ -270,16 +270,6 @@ async fn opens_documents_of(
         // finding 2)
         ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
-        // it says that the document reads like an earlier one, so each tells what the other holds: it shows
-        // only to who may open both files, as the full export leaves it out too (issue 560)
-        (NEAR_DUPLICATE, document) => match (document, item.ref_id) {
-            (Some(document), Some(earlier)) => {
-                let both = [document, earlier];
-                let open = ownhealth_core::documents::files_open(conn, perm, &both).await?;
-                Ok(both.iter().all(|id| open.contains(id)))
-            }
-            _ => Ok(false),
-        },
         _ => match replaced_result(item) {
             Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,
             None => Ok(true),

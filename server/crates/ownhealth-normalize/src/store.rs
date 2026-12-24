@@ -4638,7 +4638,6 @@ fn repair_reaped<'c>(conn: &'c mut PgConnection, job: &'c Job) -> BoxFuture<'c, 
 pub fn register() {
     tracing::debug!(lane = LANE, "register");
     jobs::register_handler("normalize.rederive", rederive_job);
-    jobs::register_lost_hook("normalize.rederive", repair_reaped);
     register_judge(judge);
 }
 
