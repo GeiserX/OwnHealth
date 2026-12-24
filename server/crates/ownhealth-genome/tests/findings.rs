@@ -1085,3 +1085,63 @@ async fn settling_a_tie_hides_no_result_that_showed() -> R {
     assert_eq!(srcs, [&json!(newer)]);
     Ok(())
 }
+
+/// A guardian reads a child's genome. Of two equal HLA files, the one with the first sample id is kept back by the
+/// minor rule. It settles no tie, lends no text, disagrees with nothing and is not counted: the answer names the
+/// other file only (#596).
+#[tokio::test]
+async fn a_file_kept_back_from_a_guardian_takes_no_part_in_a_tie() -> R {
+    let guardian = Gate::new(false, true);
+    for hidden_says in [true, false] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let lucia = e.profile("lucia");
+        let mut srcs = Vec::new();
+        // the hidden file is the newer import too, so it would win by either order
+        for (sample, present, text) in [("TIE-1", true, "Open text"), ("TIE-0", hidden_says, "Kept back text")] {
+            let state = if present { "alt" } else { "ref" };
+            let value = json!({"marker":"HLA-B*58:01","present":present,"call_state":state});
+            let mut doc = synthetic::lucia_facts();
+            doc["subject"]["sample_id"] = json!(sample);
+            doc["facts"] = json!([hla_b(&value, "high", Some(text))]);
+            e.seed(&mut c, "lucia", &doc, &[]).await?;
+            let src = "select f.src_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+                       where d.sample_id = $1";
+            let src: String = sqlx::query_scalar(src).bind(sample).fetch_one(&mut *c).await?;
+            srcs.push(src);
+        }
+        let (open, hidden) = (&srcs[0], &srcs[1]);
+        if hidden_says {
+            // the control: while both show, the first sample id answers
+            let found = find(&mut c, lucia, &guardian, gene("HLA-B")).await?;
+            assert_eq!(found.findings[0]["src"], json!(hidden));
+        }
+        let kept_back = sqlx::query("update genome_finding set carrier = true where src_id = $1")
+            .bind(hidden)
+            .execute(&mut *c)
+            .await?;
+        assert_eq!(kept_back.rows_affected(), 1);
+
+        let found = find(&mut c, lucia, &guardian, gene("HLA-B")).await?;
+        assert_eq!(found.findings.len(), 1, "hidden says {hidden_says}");
+        let f = &found.findings[0];
+        assert_eq!((&f["src"], &f["guidance_src"]), (&json!(open), &json!(open)), "{f}");
+        assert_eq!(f["n_sources"], 1, "{f}");
+        let calls = ownhealth_genome::hla_positives(&found.hla_rows);
+        assert_eq!(calls.len(), 1, "hidden says {hidden_says}");
+        assert!(!calls[0].1.negative, "the kept back file disagrees with nothing");
+        let drug = pgx_for_drug(&mut c, lucia, "allopurinol", Some(as_of())).await?;
+        let read = format!(
+            "{} {:?} {}",
+            serde_json::to_string(&found)?,
+            found.hla_rows,
+            json!(drug)
+        );
+        assert!(read.contains(open.as_str()) && read.contains("Open text"), "{read}");
+        assert!(
+            !read.contains(hidden.as_str()) && !read.contains("Kept back text"),
+            "{read}"
+        );
+    }
+    Ok(())
+}
