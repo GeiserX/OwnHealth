@@ -39,9 +39,9 @@ use ownhealth_core::review::register_accept_handler;
 use uuid::Uuid;
 
 pub use import::{
-    ImportOptions, Normalizer, OcrPages, OcrRowCheck, add_pending_pages, assign_document_as_system,
-    assign_locked_document, identity_destination, import_ocr, import_pdf, import_pdf_opts, import_pdf_with,
-    use_normalizer,
+    COPY_ROW_UNMATCHED, ImportOptions, Normalizer, OcrPages, OcrRowCheck, add_pending_pages, assign_document_as_system,
+    assign_locked_document, copied_files, identity_destination, import_ocr, import_pdf, import_pdf_opts,
+    import_pdf_with, use_normalizer,
 };
 pub use pages::{decode_image, ground_value, grounding_words, page_words, render_page_png};
 
