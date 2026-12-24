@@ -1,7 +1,7 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
@@ -559,12 +559,39 @@ pub fn matched_observation(check: &Value) -> Option<Uuid> {
     matched_result(check["name"].as_str()?, check["detail"].as_str())
 }
 
+/// What the check of a copy's row says when the original has no result for it. There is none to name: the original
+/// itself is found by [`copied_files`].
+pub const COPY_ROW_UNMATCHED: &str = "the original report has no stored result for this row";
+
+/// The files each of `documents` is a copy of, on any profile of the household: (document, earlier file). The import
+/// keeps no link to them, so they are recognised as it did, by the same page layers (`matching_copies` of the import).
+pub async fn copied_files(conn: &mut PgConnection, documents: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>> {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        // the first page finds the few files to compare in full
+        "select c.id, d.id from document c \
+           join document_page mine on mine.document_id = c.id and mine.page_no = 1 \
+           join document_page theirs on theirs.page_no = 1 and theirs.words_blob = mine.words_blob \
+           join document d on d.id = theirs.document_id and d.household_id = c.household_id and d.id <> c.id \
+             and d.pages = c.pages and d.created_at <= c.created_at \
+         where c.id = any($1) and c.pages > 0 \
+           and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
+                where a.document_id = c.id and b.document_id = d.id \
+                  and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = c.pages",
+    )
+    .bind(documents)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Whether `reader` may be shown a check that speaks of a stored result without naming it. The PDF import wrote
 /// them so before issue 551: a `duplicate` or a `conflict` may be about any result of the analyte within a day
 /// of the held `observation`, so the reader must be allowed to read them all. Where none is left there, and
 /// for an `edition` check, nothing says which result was meant: only a reader of every result of the category
-/// is shown it. That holds for "the original report has no stored result" too, which would otherwise tell by
-/// its absence that there is one.
+/// is shown it. That holds for [`COPY_ROW_UNMATCHED`] too, which would otherwise tell by its absence that there is
+/// one. It shows only while a file with the same pages opens to the reader.
 pub async fn unnamed_match_readable<R: ResultReader>(
     conn: &mut PgConnection,
     reader: &R,
@@ -574,7 +601,26 @@ pub async fn unnamed_match_readable<R: ResultReader>(
     let category = observation["category"].as_str().unwrap_or("laboratory");
     let reads_all = reader.reads_sensitive(ownhealth_core::observations::category_scope(category));
     if check["name"] == "edition" {
-        return Ok(reads_all);
+        if !reads_all || check["detail"] != COPY_ROW_UNMATCHED {
+            return Ok(reads_all);
+        }
+        // the check tells that there was an original: who may open a file with these pages is told, on whichever
+        // profile it is (issue 636)
+        let document = observation["document_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        for (_, original) in copied_files(&mut *conn, document.as_slice()).await? {
+            let here: bool =
+                sqlx::query_scalar("select exists (select 1 from document where id = $1 and profile_id = $2)")
+                    .bind(original)
+                    .bind(reader.profile_id())
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if here || reader.opens_moved_file(&mut *conn, original).await? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     let at = observation["effective_at"].as_str();
     let (Some(group), Some(at)) = (
@@ -605,49 +651,120 @@ pub async fn observations_readable<R: ResultReader>(conn: &mut PgConnection, rea
     Ok(unreadable_observations(conn, reader, ids).await?.is_empty())
 }
 
-/// Those of these results that `reader` may not read ([`observations_readable`]), an unknown one among them.
+/// Those of these results that `reader` may not read ([`observations_readable`]), an unknown one among them. A result
+/// whose file moved to another profile shows only to who may open that file there. A withdrawn one that has lost its
+/// file shows to nobody ([`withdrawn_without_file`]).
 pub async fn unreadable_observations<R: ResultReader>(
     conn: &mut PgConnection,
     reader: &R,
     ids: &[Uuid],
 ) -> Result<HashSet<Uuid>> {
-    if ids.is_empty() {
-        return Ok(HashSet::new());
-    }
-    type Version = (Uuid, Uuid, String, Vec<String>, Option<Uuid>);
-    let versions: Vec<Version> = sqlx::query_as(
-        "with recursive version as ( \
-           select o.id as named, o.id, o.profile_id, o.category, o.sensitivity, \
-             case when d.profile_id is distinct from o.profile_id then d.id end as moved_file \
-           from observation o left join src s on s.id = o.src_id \
-             left join document d on d.id = coalesce(o.document_id, s.document_id) where o.id = any($1) \
-           union select v.named, o.id, o.profile_id, o.category, o.sensitivity, v.moved_file \
-           from observation o join version v on o.supersedes = v.id) \
-         select named, profile_id, category, sensitivity, moved_file from version",
-    )
-    .bind(ids)
-    .fetch_all(&mut *conn)
-    .await?;
-    let known: HashSet<Uuid> = versions.iter().map(|(named, ..)| *named).collect();
-    let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
-    let moved: HashSet<Uuid> = versions.iter().filter_map(|(.., file)| *file).collect();
-    let mut closed = HashSet::new();
-    for file in moved {
-        if !reader.opens_moved_file(&mut *conn, file).await? {
-            closed.insert(file);
+    let lines = result_lines(&mut *conn, ids).await?;
+    let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !lines.contains_key(id)).collect();
+    let mut opens: HashMap<Uuid, bool> = HashMap::new();
+    for (named, line) in lines {
+        let readable = line.iter().filter(|version| version.depth >= 0).all(|version| {
+            version.profile_id == reader.profile_id() && may_compare(reader, &version.category, &version.sensitivity)
+        });
+        if !readable || lost_its_file(&line) {
+            unreadable.insert(named);
+            continue;
+        }
+        let Some(file) = moved_file(&line) else {
+            continue;
+        };
+        let open = match opens.get(&file) {
+            Some(open) => *open,
+            None => {
+                let open = reader.opens_moved_file(&mut *conn, file).await?;
+                opens.insert(file, open);
+                open
+            }
+        };
+        if !open {
+            unreadable.insert(named);
         }
     }
-    unreadable.extend(
-        versions
-            .into_iter()
-            .filter(|(_, profile, category, sensitivity, moved_file)| {
-                moved_file.is_some_and(|file| closed.contains(&file))
-                    || *profile != reader.profile_id()
-                    || !may_compare(reader, category, sensitivity)
-            })
-            .map(|(named, ..)| named),
-    );
     Ok(unreadable)
+}
+
+/// Among these results, the withdrawn ones that came from a file and have lost the link to it. A withdrawn result
+/// stays in the history when its file is deleted, and nothing says any more whether that file had moved to another
+/// profile first. So it counts as one of a file nobody may open (issue 636).
+pub async fn withdrawn_without_file(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+    let lines = result_lines(conn, ids).await?;
+    Ok(lines
+        .into_iter()
+        .filter(|(_, line)| lost_its_file(line))
+        .map(|(named, _)| named)
+        .collect())
+}
+
+/// One version of a result, seen from the version that was asked for.
+#[derive(sqlx::FromRow)]
+struct LineVersion {
+    named: Uuid,
+    /// 0 for the version asked for, above it for the later ones, below it for the earlier ones.
+    depth: i32,
+    profile_id: Uuid,
+    category: String,
+    sensitivity: Vec<String>,
+    withdrawn: bool,
+    from_file: bool,
+    file: Option<Uuid>,
+    /// Whether that file is on another profile now.
+    moved: bool,
+}
+
+/// Every version of each of these results, by the id asked for.
+async fn result_lines(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<LineVersion>>> {
+    let mut lines: HashMap<Uuid, Vec<LineVersion>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(lines);
+    }
+    let versions: Vec<LineVersion> = sqlx::query_as(
+        "with recursive line (named, id, depth) as ( \
+           select id, id, 0 from observation where id = any($1) \
+           union \
+           select line.named, next.id, next.depth from line cross join lateral ( \
+             select o.id, line.depth + 1 as depth from observation o where o.supersedes = line.id and line.depth >= 0 \
+             union all \
+             select o.supersedes, line.depth - 1 from observation o \
+               where o.id = line.id and o.supersedes is not null and line.depth <= 0) next) \
+         select line.named, line.depth, o.profile_id, o.category, o.sensitivity, o.status = 'retracted' as withdrawn, \
+           coalesce(s.kind in ('document_region', 'fhir_import'), false) as from_file, d.id as file, \
+           d.id is not null and d.profile_id is distinct from o.profile_id as moved \
+         from line join observation o on o.id = line.id left join src s on s.id = o.src_id \
+           left join document d on d.id = coalesce(o.document_id, s.document_id) \
+         order by line.named, line.depth",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    for version in versions {
+        lines.entry(version.named).or_default().push(version);
+    }
+    Ok(lines)
+}
+
+/// Whether the result was withdrawn, in the version asked for or a later one.
+fn withdrawn(line: &[LineVersion]) -> bool {
+    line.iter().any(|version| version.depth >= 0 && version.withdrawn)
+}
+
+fn lost_its_file(line: &[LineVersion]) -> bool {
+    withdrawn(line) && line.iter().any(|version| version.from_file) && line.iter().all(|version| version.file.is_none())
+}
+
+/// The file of the version asked for, when it is on another profile now. A withdrawn version without a file of its
+/// own, a correction by hand, has the one of the version it replaced.
+fn moved_file(line: &[LineVersion]) -> Option<Uuid> {
+    let lowest = if withdrawn(line) { i32::MIN } else { 0 };
+    let version = line
+        .iter()
+        .rev()
+        .find(|version| (lowest..=0).contains(&version.depth) && version.file.is_some())?;
+    version.file.filter(|_| version.moved)
 }
 
 fn may_compare<R: ResultReader>(reader: &R, category: &str, sensitivity: &[String]) -> bool {
