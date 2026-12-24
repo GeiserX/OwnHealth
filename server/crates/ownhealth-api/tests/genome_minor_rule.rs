@@ -217,18 +217,23 @@ impl Env {
         Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
     }
 
-    /// The ZIP archive of the person as the guardian gets it: the rows of each file, and what the manifest counts.
-    async fn archive(&self, slug: &str) -> anyhow::Result<Vec<(String, Vec<Value>)>> {
+    /// An export of the person as the guardian gets it, in a session that has just used the passkey.
+    async fn export(&self, slug: &str, fmt: &str) -> anyhow::Result<Vec<u8>> {
         let mut c = self.db.pool.acquire().await?;
         let secret = sessions::create_session(&mut c, self.fam.user("alex"), None, None, "passkey").await?;
         drop(c);
         let req = Request::post(format!("/api/profiles/{slug}/export"))
             .header("cookie", format!("{}={secret}", sessions::COOKIE))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"fmt": "zip"}).to_string()))?;
+            .body(Body::from(json!({"fmt": fmt}).to_string()))?;
         let res = self.app.clone().oneshot(req).await?;
-        assert_eq!(res.status(), StatusCode::OK);
-        let zip = to_bytes(res.into_body(), 1 << 26).await?;
+        assert_eq!(res.status(), StatusCode::OK, "{fmt}");
+        Ok(to_bytes(res.into_body(), 1 << 26).await?.to_vec())
+    }
+
+    /// The ZIP archive of the person: the rows of each file, and what the manifest counts.
+    async fn archive(&self, slug: &str) -> anyhow::Result<Vec<(String, Vec<Value>)>> {
+        let zip = self.export(slug, "zip").await?;
         let mut out = Vec::new();
         for (name, body) in ownhealth_auth::testing::unzip(&zip)? {
             if name.ends_with(".ndjson") {
@@ -1053,9 +1058,7 @@ async fn an_agent_reads_row_counts_only_for_its_own_calls() -> R {
     const EXPORT: &str = "POST /api/profiles/export";
     let e = env().await?;
     for fmt in ["zip", "ips"] {
-        let body = json!({"fmt": fmt, "lang": "en"});
-        let (status, answer) = e.app("alex", Some(body), "/api/profiles/alex/export").await?;
-        assert_eq!(status, StatusCode::OK, "{fmt}: {answer}");
+        assert!(!e.export("alex", fmt).await?.is_empty(), "{fmt}");
     }
     e.old_entries("alex", true).await?;
     // the same tool, called by another agent
