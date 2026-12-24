@@ -40,7 +40,9 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::blocking;
-use crate::sensitive::{acmg_sf_genes, carrier_spans_overlapping, is_sensitive_gene, norm_chrom, sensitive_gene_at};
+use crate::sensitive::{
+    acmg_sf_genes, carrier_spans_overlapping, is_sensitive_gene, norm_chrom, sensitive_gene_at, spans_overlapping,
+};
 use crate::vcf::{MAX_LINE, Record};
 
 const WORDING: &str = include_str!("../../../../data/genome/clinvar_alerts.json");
@@ -461,6 +463,22 @@ pub struct Carried {
     pub gene: Option<String>,
     pub significance: String,
     pub stars: i16,
+    /// The record itself reaches a fixed list of genes ([`reaches_a_list`]).
+    pub listed: bool,
+}
+
+/// Whether a record reaches a gene that the minor rule keeps back: one of all the genes it names, or a place in its
+/// whole extent. Only the record counts, never a finding. An extent that is not clear counts as one that does.
+/// `genes`: as ClinVar writes them, `NAME:number|NAME:number`.
+fn reaches_a_list(chrom: &str, pos: i64, reference: &str, genes: &str) -> bool {
+    let clear = !reference.is_empty() && reference.bytes().all(|b| b"ACGTNacgtn".contains(&b));
+    let last = i64::try_from(reference.len()).ok().and_then(|n| pos.checked_add(n - 1));
+    let (true, Some(last), true) = (clear, last, contig_rank(chrom).is_some()) else {
+        return true;
+    };
+    genes.split('|').any(|g| is_sensitive_gene(g.split(':').next()))
+        || !spans_overlapping(chrom, pos, last).is_empty()
+        || !carrier_spans_overlapping(chrom, pos, last).is_empty()
 }
 
 /// The person's alt alleles in sorted order: (key, trimmed REF, trimmed ALT).
@@ -679,6 +697,7 @@ pub fn carried_records(release: &Path, person: &mut dyn Alleles) -> Result<(Naiv
                     .map(str::to_string),
                 significance: sig.to_string(),
                 stars: stars_of(info(info_col, "CLNREVSTAT").unwrap_or_default()),
+                listed: reaches_a_list(chrom, key.1, reference, info(info_col, "GENEINFO").unwrap_or_default()),
             });
         }
     }
@@ -1021,7 +1040,12 @@ impl<'a> Apart<'a> {
 
     /// The row of a record that counts for the findings that show. A row that only a finding kept back brings, or
     /// names, is not one of theirs. `naming`: [`Apart::naming`] of these rows.
+    ///
+    /// When the calls have the record and only findings that are kept back name it, it is read as if no finding did.
     fn row_shown<'c>(&self, rows: &[&'c Carried], naming: &[&FactSite]) -> Option<&'c Carried> {
+        if self.vcf && naming.iter().all(|s| s.kept_back()) {
+            return pick(rows, |_| Some(2));
+        }
         pick(rows, |c| {
             let place = c.place();
             let named: Vec<&&FactSite> = naming.iter().filter(|s| s.names(c, &place)).collect();
@@ -1220,14 +1244,19 @@ fn unmarked_sql(event: &str) -> String {
 /// of the other age, or a guardian would read one whose mark is missing. An event from before migration 1906 has no
 /// mark and needs none. `minor` is the minor rule for this reader now.
 ///
-/// A guardian also reads no event that only the raw calls bring ([`crate::withdrawal::supported_sql`]). The same line
-/// is missing when a finding that is kept back stands at the variant, and it must not be possible to tell the two apart.
+/// A guardian reads an event that a finding that shows supports ([`crate::withdrawal::supported_sql`]), or one that
+/// names no finding and whose record reaches no fixed list ([`reaches_a_list`]).
 pub fn other_reader_sql(event: &str, minor: bool) -> String {
     let other =
         format!("exists (select 1 from genome_event_reader gr where gr.event_id = {event}.id and gr.minor <> {minor})");
     if minor {
         let supported = crate::withdrawal::supported_sql(event);
-        format!("({other} or {} or not {supported})", unmarked_sql(event))
+        let by_record =
+            format!("exists (select 1 from genome_event_reader gk where gk.event_id = {event}.id and gk.by_record)");
+        format!(
+            "({other} or {} or not ({supported} or {by_record}))",
+            unmarked_sql(event)
+        )
     } else {
         other
     }
@@ -1573,9 +1602,10 @@ async fn store_event(
     .bind(&site.3)
     .fetch_one(&mut *conn)
     .await?;
-    sqlx::query("insert into genome_event_reader (event_id, minor) values ($1, $2)")
+    sqlx::query("insert into genome_event_reader (event_id, minor, by_record) values ($1, $2, $3)")
         .bind(event_id)
         .bind(reader)
+        .bind(t.fact_id.is_none() && !c.listed)
         .execute(&mut *conn)
         .await?;
     Ok(event_id)

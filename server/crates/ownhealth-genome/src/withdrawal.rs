@@ -169,13 +169,16 @@ pub fn supported_sql(event: &str) -> String {
 /// calls VCF: there every compared record is a finding's own variant. With a calls VCF the record may be
 /// any other call in the gene, so the event stays (#514). What a reader may see of it is the reader's gate,
 /// not this filter.
+///
+/// An event for guardians that rests on the record alone rests on no finding, so no withdrawal takes it away.
 pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
     if !on_file {
         return "false".into();
     }
     let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
     format!(
-        "case when {fact} is not null then exists (select 1 from genome_finding gw \
+        "case when exists (select 1 from genome_event_reader gk where gk.event_id = {event}.id and gk.minor and \
+         gk.by_record) then false when {fact} is not null then exists (select 1 from genome_finding gw \
          where gw.dataset_id = {event}.dataset_id and gw.profile_id = {event}.profile_id and gw.fact_id = {fact} \
          and {gw_out}) \
          else exists (select 1 from genome_finding gw where gw.dataset_id = {event}.dataset_id \
