@@ -7558,6 +7558,283 @@ async fn a_sensitive_result_of_the_same_test_leaves_the_amendment_of_an_ordinary
     Ok(())
 }
 
+/// Every place that shows Alex what waits on Carmen's document `doc`, and the review `item`: the list, the
+/// item, the documents and their counts, the agents' list of waiting documents, and the review items of a full
+/// export. `scopes` are Alex's on Carmen, as her guardian (an export needs that).
+async fn review_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> anyhow::Result<Vec<(String, Value)>> {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+    use std::io::{Cursor, Read};
+    let carmen = a.family.profile("carmen");
+    sqlx::query("update profile_grant set role = 'guardian' where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(carmen)
+        .execute(&a.rt.pool)
+        .await?;
+    alex_on_carmen(a, scopes).await?;
+    let mut out = Vec::new();
+    for (place, uri) in [
+        ("list", "/review?profile=carmen".to_string()),
+        (
+            "list of a document",
+            format!("/review?profile=carmen&document_id={doc}"),
+        ),
+        ("item", format!("/review/{item}")),
+        ("document", format!("/documents/{doc}")),
+        ("documents", "/profiles/carmen/documents".to_string()),
+        ("me", "/me".to_string()),
+    ] {
+        let (status, mut v) = a.get("alex", &uri).await?;
+        // items stored in one transaction are listed by id, which differs from run to run
+        if let Some(items) = v.get_mut("items").and_then(Value::as_array_mut) {
+            items.sort_by_key(|item| {
+                (
+                    item["kind"].to_string(),
+                    item["payload"]["observation"]["printed_name"].to_string(),
+                )
+            });
+        }
+        out.push((place.to_string(), json!({"status": status.as_u16(), "body": v})));
+    }
+    out.push(("agents".into(), mcp_list_pending_documents(a, "alex", "carmen").await?));
+
+    let mut c = a.conn().await?;
+    let alex = Principal::session(a.family.user("alex"), a.family.household_id);
+    let reach = ExportReach::of(&effective_permission(&mut c, &alex, carmen).await?);
+    let mut archive = Cursor::new(Vec::new());
+    export_profile_for(&mut c, &a.rt.blobs, carmen, &mut archive, "zip", reach).await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive.into_inner()))?;
+    let mut exported = Vec::new();
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i)?;
+        if file.is_file() && file.name()?.ends_with("review_item.ndjson") {
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            for line in text.lines() {
+                exported.push(serde_json::from_str::<Value>(line)?);
+            }
+        }
+    }
+    exported.sort_by_key(|item| item["id"].to_string());
+    out.push(("export".into(), Value::Array(exported)));
+    Ok(out)
+}
+
+const LAB_READER: [&str; 2] = ["read:summary", "read:labs"];
+const SENSITIVE_READER: [&str; 3] = ["read:summary", "read:labs", "read:sensitive"];
+const SIX_TESTS: [&str; 6] = [
+    "Ferritina",
+    "Glucosa",
+    "Creatinina",
+    "Sodio",
+    "Triglicéridos",
+    "Colesterol total",
+];
+
+/// Two reports of Carmen with the same words but their sample id. With `sensitive`, every result of the
+/// first one is. With `same_day` false the first is of another day, so it is no edition of the second.
+/// Returns (the first, the second, the `near_duplicate` item of the second).
+async fn two_alike(a: &App, sensitive: bool, same_day: bool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+    let labels: &[&str] = if sensitive { &SIX_TESTS } else { &[] };
+    let first = earlier_report(a, "LN-560-1", &SIX_TESTS, labels, true).await?;
+    if !same_day {
+        sqlx::query("update document set collected_at = collected_at - interval '1 day' where id = $1")
+            .bind(first)
+            .execute(&a.rt.pool)
+            .await?;
+    }
+    let second = carmen_report_of(a, "LN-560-2", day_rows(&SIX_TESTS, 0), false).await?;
+    let filed: Vec<(Uuid, Option<Uuid>)> =
+        sqlx::query_as("select id, ref_id from review_item where document_id = $1 and kind = 'near_duplicate'")
+            .bind(second)
+            .fetch_all(&a.rt.pool)
+            .await?;
+    assert_eq!(filed.len(), 1, "sensitive {sensitive}, same day {same_day}: {filed:?}");
+    assert_eq!(filed[0].1, Some(first));
+    Ok((first, second, filed[0].0))
+}
+
+/// Issue 560: "probably the same as an earlier document" tells what the earlier document holds. When that one
+/// holds sensitive results its file is closed to a reader without read:sensitive, and so is the item, in every
+/// place. It is filed all the same, so nothing that reader is shown changes with it.
+#[tokio::test]
+async fn i560_a_document_like_a_closed_one_is_told_only_to_who_may_open_that_one() -> R {
+    for same_day in [true, false] {
+        let a = app().await?;
+        let (first, second, item) = two_alike(&a, true, same_day).await?;
+        let with = review_places(&a, &LAB_READER, second, item).await?;
+        assert_eq!(
+            a.get("alex", &format!("/documents/{first}/file")).await?.0,
+            StatusCode::FORBIDDEN
+        );
+        for (place, shown) in &with {
+            assert!(
+                !shown.to_string().contains("near_duplicate"),
+                "same day {same_day}: {place} tells that the document is like a closed one: {shown}"
+            );
+        }
+        let missing = json!({"status": 404, "body": a.get("alex", &format!("/review/{}", Uuid::new_v4())).await?.1});
+        assert_eq!(with[2].1, missing, "a hidden item answers as a missing one");
+        let (status, _) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // who may open the earlier file is told, in every place that lists the item
+        let told = review_places(&a, &SENSITIVE_READER, second, item).await?;
+        for (place, shown) in &told {
+            if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
+                let shown = shown.to_string();
+                assert!(
+                    shown.contains("near_duplicate") && shown.contains(&first.to_string()),
+                    "same day {same_day}: {place}: {shown}"
+                );
+            }
+        }
+        let (_, list) = a.get("alex", "/review?profile=carmen").await?;
+        assert_eq!(list["open_by_kind"]["near_duplicate"], json!(1), "{list}");
+
+        // the reader who is not told is shown the very same without the item
+        sqlx::query("delete from review_item where id = $1")
+            .bind(item)
+            .execute(&a.rt.pool)
+            .await?;
+        sqlx::query("update document set near_duplicate_of = null where id = $1")
+            .bind(second)
+            .execute(&a.rt.pool)
+            .await?;
+        let without = review_places(&a, &LAB_READER, second, item).await?;
+        for ((place, with), (_, without)) in with.iter().zip(&without) {
+            assert_eq!(
+                ids_and_instants_normalized(with)?,
+                ids_and_instants_normalized(without)?,
+                "same day {same_day}: {place} tells of a hidden item"
+            );
+        }
+    }
+
+    // the control: an earlier document that reader may open
+    let a = app().await?;
+    let (first, second, item) = two_alike(&a, false, false).await?;
+    for (place, shown) in review_places(&a, &LAB_READER, second, item).await? {
+        if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
+            assert!(shown.to_string().contains(&first.to_string()), "{place}: {shown}");
+        }
+    }
+    let (status, body) = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+/// The amendment of Carmen's glucose by a second report of the day, with a sensitive glucose result (value,
+/// status) in the first report or without one. Returns the app, the second report, the item and that result.
+async fn glucose_amendment(hidden: Option<(&str, &str)>) -> anyhow::Result<(App, Uuid, Uuid, Option<Uuid>)> {
+    let a = app().await?;
+    let first = earlier_report(&a, "LN-560-1", &["Glucosa", "Creatinina"], &[], false).await?;
+    let mut stored = None;
+    if let Some((value, status)) = hidden {
+        let ordinary: Uuid =
+            sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+                .bind(first)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let mut c = a.conn().await?;
+        let carmen = a.family.profile("carmen");
+        let id = accepted_result(&mut c, carmen, ("Glucosa", value), "2026-05-05", true).await?;
+        drop(c);
+        let mut tx = editing_stored(&a).await?;
+        sqlx::query("update observation set document_id = $2, status = $3 where id = $1")
+            .bind(id)
+            .bind(first)
+            .bind(status)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        print_like(&a, id, ordinary).await?;
+        stored = Some(id);
+    }
+    let names = ["Ferritina", "Glucosa", "Creatinina"];
+    let second = carmen_report_of(&a, "LN-560-2", day_rows(&names, 1), false).await?;
+    let item: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'amended_report' \
+         and payload->'observation'->>'printed_name' = 'Glucosa'",
+    )
+    .bind(second)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    Ok((a, second, item, stored))
+}
+
+/// Issue 560: the card of an amended ordinary result keeps a check for each sensitive result of the same test
+/// too. A reader without read:sensitive is shown the very card, list, counts and export of a report that
+/// has none; who may read the sensitive one is told of it.
+#[tokio::test]
+async fn i560_an_amendment_reads_the_same_with_and_without_a_sensitive_result() -> R {
+    // what an export shows of the item; the link to its earlier report is empty when that file is closed
+    let exported = |places: &[(String, Value)], item: Uuid| -> Value {
+        let items = places.last().and_then(|(_, items)| items.as_array());
+        let row = items.into_iter().flatten().find(|row| row["id"] == json!(item));
+        let mut row = row.cloned().unwrap_or(Value::Null);
+        if let Some(payload) = row["payload"].as_object_mut() {
+            payload.shift_remove("old_document_id");
+        }
+        row
+    };
+    let normalized = |places: &[(String, Value)], item: Uuid| -> anyhow::Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for (place, shown) in places {
+            let shown = if place == "export" {
+                exported(places, item)
+            } else {
+                shown.clone()
+            };
+            out.push((place.clone(), ids_and_instants_normalized(&shown)?));
+        }
+        Ok(out)
+    };
+    let (a, doc, item, _) = glucose_amendment(None).await?;
+    let control = review_places(&a, &LAB_READER, doc, item).await?;
+    let control = normalized(&control, item)?;
+    let shown = |place: &str, of: &[(String, String)]| -> String {
+        of.iter()
+            .find(|(name, _)| name == place)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default()
+    };
+    assert!(shown("item", &control).contains("amended_report"), "{control:?}");
+    assert!(shown("export", &control).contains("amended_report"), "{control:?}");
+
+    // the second report prints 95
+    for (value, status) in [("99", "current"), ("95", "current"), ("95", "provisional")] {
+        let case = format!("{value} {status}");
+        let (a, doc, item, hidden) = glucose_amendment(Some((value, status))).await?;
+        let hidden = hidden.map(|id| id.to_string()).unwrap_or_default();
+        let stored: Value = sqlx::query_scalar("select payload->'stored_matches' from review_item where id = $1")
+            .bind(item)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert!(
+            stored.to_string().contains(&hidden),
+            "{case}: the import keeps the check: {stored}"
+        );
+
+        let places = review_places(&a, &LAB_READER, doc, item).await?;
+        for (place, shown) in &places {
+            assert!(
+                !shown.to_string().contains(&hidden),
+                "{case}: {place} names the sensitive result: {shown}"
+            );
+        }
+        for ((place, with), (_, without)) in normalized(&places, item)?.iter().zip(&control) {
+            assert_eq!(with, without, "{case}: {place} tells of a sensitive result");
+        }
+        for (place, shown) in review_places(&a, &SENSITIVE_READER, doc, item).await? {
+            if ["list", "list of a document", "item", "export"].contains(&place.as_str()) {
+                assert!(shown.to_string().contains(&hidden), "{case}: {place}: {shown}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Issue 551: the rows dated again by a chosen date order name the results they match, as the import does.
 #[tokio::test]
 async fn a_row_dated_again_names_every_result_it_matches() -> R {
