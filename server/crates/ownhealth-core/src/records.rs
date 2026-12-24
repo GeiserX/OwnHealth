@@ -879,6 +879,11 @@ pub async fn supersede_record_with_decision(
     let table = new.table();
     // One transaction (a savepoint inside the caller's), as in `supersede_observation`.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+    // and the other way round the two wait for each other until the server aborts one.
+    if !crate::access::lock_profile_for_key_share(&mut tx, new.common().profile_id).await? {
+        return Err(Error::NotFound("No such record.".into()));
+    }
     // The writer lock comes before the row lock, as an archive batch takes them: the other way round
     // the two wait for each other until the server aborts one.
     crate::lock_set::lock_record_writers(&mut tx, new.common().profile_id, &[table]).await?;
