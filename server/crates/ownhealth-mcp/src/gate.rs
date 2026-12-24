@@ -375,7 +375,8 @@ pub(crate) async fn hidden_reasons_for(
 
     // a current row has no later version
     let replaced = "case when status <> 'current' then id end";
-    let rows: Vec<(String, Uuid, String, Vec<String>, Option<Uuid>)> = sqlx::query_as(AssertSqlSafe(format!(
+    type Cited = (String, Uuid, String, Vec<String>, Option<Uuid>);
+    let rows: Vec<Cited> = sqlx::query_as(AssertSqlSafe(format!(
         "select src_id, profile_id, category, sensitivity, {replaced} from observation where src_id = any($1)"
     )))
     .bind(&ids)
