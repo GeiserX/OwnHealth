@@ -330,7 +330,8 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
             "action": action,
             "tool": tool,
             "result_kind": result_kind,
-            "rows_out": rows_out,
+            // a person's export counts every row in it, those hidden from this agent too (#625)
+            "rows_out": rows_out.filter(|_| via != "export"),
             "withheld": withheld,
         });
         if minor {

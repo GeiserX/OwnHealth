@@ -1041,6 +1041,35 @@ async fn the_log_of_a_deleted_person_shows_no_count_of_genome_results() -> R {
     Ok(())
 }
 
+/// Issue 625: the count of a person's export has the rows in it that are hidden from an agent too. The agent's
+/// view of the log leaves it out. The page keeps it, and so does the agent's view of an entry about its own read.
+#[tokio::test]
+async fn an_agent_reads_no_row_count_of_a_person_s_export() -> R {
+    const EXPORT: &str = "POST /api/profiles/export";
+    let e = env().await?;
+    for fmt in ["zip", "ips"] {
+        let body = json!({"fmt": fmt, "lang": "en"});
+        let (status, answer) = e.app("alex", Some(body), "/api/profiles/alex/export").await?;
+        assert_eq!(status, StatusCode::OK, "{fmt}: {answer}");
+    }
+    e.old_entries("alex", false).await?;
+    let log = e.log("alex").await?;
+    let counts = |at: usize, tool: &str| -> Vec<Value> {
+        let entries = log[at].1.as_array().into_iter().flatten();
+        entries
+            .filter(|x| x["tool"] == tool)
+            .map(|x| x["rows_out"].clone())
+            .collect()
+    };
+    let page = counts(0, EXPORT);
+    assert_eq!(page.len(), 2, "{page:?}");
+    assert!(page.iter().all(Value::is_number), "{page:?}");
+    assert!(page.iter().any(|n| n.as_i64() > Some(0)), "{page:?}");
+    assert_eq!(counts(2, EXPORT), [Value::Null, Value::Null]);
+    assert_eq!(counts(2, "get_labs"), [json!(4)]);
+    Ok(())
+}
+
 /// An agent opens a source by its id alone. Whether the minor rule applies follows the household's own age of
 /// majority there too.
 #[tokio::test]
