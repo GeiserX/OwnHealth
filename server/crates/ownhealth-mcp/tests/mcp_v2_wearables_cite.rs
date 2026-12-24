@@ -1153,3 +1153,43 @@ async fn a_result_with_a_hidden_source_leaves_no_trace_in_an_answer() -> R {
     }
     Ok(())
 }
+
+/// The date is the one of the day as the person lived it. West of Greenwich the last hours of a day are
+/// already on the next date in UTC. A hidden import must not change which of the two an agent is given.
+#[tokio::test]
+async fn the_newest_wearable_day_is_the_persons_day_with_and_without_a_hidden_import() -> R {
+    let w = world().await?;
+    let _ = seed(&w).await?;
+    w.exec("update wearable_sample set tz_offset_min = -300, t = t + interval '13 hours', t_end = t_end + interval '13 hours'")
+        .await?;
+    let pid = w.pid("alex");
+    ownhealth_ingest_structured::wearables::recompute_rollups(&mut *w.conn().await?, pid, None, None).await?;
+    let hours_on_the_next_date: i64 = sqlx::query_scalar(
+        "select count(*) from wearable_rollup where profile_id = $1 and bucket = 'hour' and t >= $2",
+    )
+    .bind(pid)
+    .bind(at(day(1), 0)?)
+    .fetch_one(&w.db.pool)
+    .await?;
+    assert_eq!(hours_on_the_next_date, 1);
+    // the second round: an import that no day rests on is hidden
+    for round in 0..2 {
+        let c = w.connect_real(&w.tok().await?).await?;
+        let list = c.call("list_profiles", json!({})).await?.ok();
+        let given = &list["data"]["profiles"][0]["freshness"]["wearables"];
+        assert_eq!(given, &json!(day(2).to_string()), "round {round}");
+        let read: Value = serde_json::from_str(&c.read_text("ownhealth://profiles").await?)?;
+        let row = read["profiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["slug"] == "alex");
+        let given = row.map(|p| &p["data_freshness"]["wearables"]);
+        assert_eq!(given, Some(&json!(day(2).to_string())), "round {round}");
+        if round == 0 {
+            let _ = export(&w, "src_cite_export_c", 90).await?;
+            detach(&w, "src_cite_export_c").await?;
+        }
+    }
+    Ok(())
+}

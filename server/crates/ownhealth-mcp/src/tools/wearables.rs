@@ -291,16 +291,18 @@ pub(crate) async fn newest_day(
     until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Option<chrono::NaiveDate>, Error> {
     let pid = perm.profile.id;
-    let newest: Option<chrono::NaiveDate> = sqlx::query_scalar(
-        "select max(r.t)::date from wearable_rollup r join wearable_source s on s.id = r.source_id \
-         where r.profile_id = $1 and s.provider = any($2) and ($3::timestamptz is null or r.t <= $3)",
+    // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day
+    let newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "select max(r.t) from wearable_rollup r join wearable_source s on s.id = r.source_id \
+         where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \
+         and ($3::timestamptz is null or r.t <= $3)",
     )
     .bind(pid)
     .bind(ownhealth_core::providers::served_providers())
     .bind(until)
     .fetch_one(&mut *conn)
     .await?;
-    let Some(newest) = newest else {
+    let Some(newest) = newest.map(|t| t.date_naive()) else {
         return Ok(None);
     };
     let cite = Cite::of(&mut *conn, pid, perm, policy, until).await?;
@@ -319,7 +321,7 @@ pub(crate) async fn newest_day(
         let days = w::day_sources(&mut *conn, pid, &metric, &points, &cite.apple).await?;
         let visible = points
             .iter()
-            .filter(|pt| !cite.sources(&days, pt).iter().any(|s| cite.hidden.contains_key(s)))
+            .filter(|pt| gate::why_hidden(cite.sources(&days, pt), &cite.hidden).is_none())
             .map(|pt| pt.t)
             .max();
         seen = seen.max(visible);
