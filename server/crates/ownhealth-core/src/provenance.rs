@@ -422,10 +422,11 @@ pub async fn resolve_sources(conn: &mut PgConnection, src_ids: &[&str]) -> Resul
     }
     let ids: Vec<_> = sources.keys().cloned().collect();
     for table in FACT_TABLES {
-        // a replaced or withdrawn row can share its source with a live one: the live one answers
+        // versions of one fact can share a source: the live one answers, then a withdrawn one, whose reason
+        // the reader needs, and a replaced one last
         let sql = format!(
             "select id, profile_id, status, status_reason, src_id from {table} where src_id = any($1) \
-             order by (status in ('superseded', 'retracted'))"
+             order by case status when 'superseded' then 2 when 'retracted' then 1 else 0 end"
         );
         for row in sqlx::query(AssertSqlSafe(sql)).bind(&ids).fetch_all(&mut *conn).await? {
             let id: &str = row.try_get("src_id")?;
