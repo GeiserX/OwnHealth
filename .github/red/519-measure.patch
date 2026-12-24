@@ -1,0 +1,107 @@
+diff --git a/server/crates/ownhealth-api/tests/health_log.rs b/server/crates/ownhealth-api/tests/health_log.rs
+index f17643a..88ddcc4 100644
+--- a/server/crates/ownhealth-api/tests/health_log.rs
++++ b/server/crates/ownhealth-api/tests/health_log.rs
+@@ -948,3 +948,102 @@ async fn a_pregnancy_edit_and_a_running_rederivation_do_not_wait_for_each_other(
+     assert!(shown.values().all(Value::is_null), "{shown:?}");
+     Ok(())
+ }
++
++/// What one measured import and the edit beside it took.
++struct Measured {
++    /// From the start of the import to its last row, before the commit.
++    read: Duration,
++    /// From the start of the import to the end of its commit.
++    committed: Duration,
++    /// When the edit was sent, from the start of the import.
++    sent: Duration,
++    /// How long the edit took.
++    edit: Duration,
++}
++
++/// Import `rows` results of a profile with a pregnancy and add a pregnancy once the import has begun
++/// to store them. `locked` puts back the triggers of migration 1880, which migration 1900 dropped.
++async fn measure_edit_beside_import(rows: usize, locked: bool) -> anyhow::Result<Measured> {
++    ownhealth_ingest_structured::register();
++    let a = app().await?;
++    make_alex_a_woman(&a).await?;
++    if locked {
++        sqlx::raw_sql(include_str!("../../../../migrations/1880_pregnancy_rederive.sql"))
++            .execute(&a.rt.pool)
++            .await?;
++    }
++    let (st, first) = post(&a, "alex", PREGNANCIES, json!({"start_on": "2026-03-01"})).await?;
++    assert_eq!(st, StatusCode::CREATED, "{first}");
++    let days: Vec<NaiveDate> = ymd("2015-01-01")?.iter_days().take(rows).collect();
++    let doc = stored_file(&a, "measure", &lab_file("measure", &days, None)).await?;
++
++    let (mut import, importer) = transaction(&a.rt.pool).await?;
++    let blobs = a.rt.blobs.clone();
++    let started = std::time::Instant::now();
++    let importing = tokio::spawn(async move {
++        let summary = ownhealth_ingest_structured::fhir::import_fhir(&mut import, &blobs, doc).await?;
++        let read = started.elapsed();
++        import.commit().await?;
++        anyhow::Ok((summary.accepted, read, started.elapsed()))
++    });
++    // the import has stored its first result
++    tokio::time::timeout(Duration::from_secs(60), async {
++        loop {
++            let storing: bool = sqlx::query_scalar(
++                "select exists (select 1 from pg_locks where pid = $1 and mode = 'RowExclusiveLock' \
++                 and relation = 'observation'::regclass)",
++            )
++            .bind(importer)
++            .fetch_one(&a.rt.pool)
++            .await?;
++            if storing {
++                return Ok::<_, sqlx::Error>(());
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .context("the import stored nothing")??;
++    let sent = started.elapsed();
++    let (st, added) = post(&a, "alex", PREGNANCIES, json!({"start_on": "2013-01-01"})).await?;
++    let edit = started.elapsed().saturating_sub(sent);
++    assert_eq!(st, StatusCode::CREATED, "{added}");
++    let (accepted, read, committed) = importing.await??;
++    assert_eq!(usize::try_from(accepted)?, rows);
++    Ok(Measured {
++        read,
++        committed,
++        sent,
++        edit,
++    })
++}
++
++/// Issue 519, measured: how long a pregnancy edit takes beside an import of 200, 1000 and 3000 results,
++/// as the server is and with the lock of migration 1880 back. Run by hand with `--ignored --nocapture`;
++/// `OH_MEASURE_ROWS=200,1000` picks other sizes.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++#[ignore = "a measurement, run by hand"]
++async fn measure_a_pregnancy_edit_beside_a_large_import() -> R {
++    let sizes = std::env::var("OH_MEASURE_ROWS").unwrap_or_else(|_| "200,1000,3000".into());
++    println!("rows | 1880 lock | import ms | edit sent at ms | import left ms | edit took ms");
++    for size in sizes.split(',') {
++        let rows: usize = size.trim().parse()?;
++        for locked in [false, true] {
++            let m = measure_edit_beside_import(rows, locked).await?;
++            println!(
++                "{rows} | {locked} | {} | {} | {} | {}",
++                m.committed.as_millis(),
++                m.sent.as_millis(),
++                m.committed.saturating_sub(m.sent).as_millis(),
++                m.edit.as_millis()
++            );
++            let ended = m.sent + m.edit;
++            if locked {
++                assert!(ended >= m.read, "{rows}: with the lock the edit did not wait");
++            } else {
++                assert!(ended < m.read, "{rows}: without the lock the edit waited");
++            }
++        }
++    }
++    Ok(())
++}
