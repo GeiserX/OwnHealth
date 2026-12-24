@@ -251,8 +251,13 @@ pub(crate) async fn apply_to_stored(
             }
         }
     }
-    let sensitive_events = events_of(&mut *conn, &sensitive).await?;
-    let carrier_events = events_of(&mut *conn, &carrier).await?;
+    let raised: Vec<Uuid> = sensitive.iter().chain(&carrier).copied().collect();
+    let left = crate::clinvar::left_to_shown(&mut *conn, &raised).await?;
+    let mut sensitive_events = events_of(&mut *conn, &sensitive).await?;
+    let mut carrier_events = events_of(&mut *conn, &carrier).await?;
+    for events in [&mut sensitive_events, &mut carrier_events] {
+        events.retain(|e| left.iter().all(|(line, _)| line != e));
+    }
     // review items before findings, the order a retraction takes them in: another process may be serving
     crate::clinvar::withhold_alerts(&mut *conn, &sensitive_events, false).await?;
     crate::clinvar::withhold_alerts(&mut *conn, &carrier_events, true).await?;
@@ -281,6 +286,13 @@ pub(crate) async fn apply_to_stored(
         if !ids.is_empty() {
             sqlx::query(sql).bind(ids).execute(&mut *conn).await?;
         }
+    }
+    for (line, now) in left {
+        sqlx::query("update genome_event set old = old || $2 where id = $1")
+            .bind(line)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(sensitive.iter().chain(&carrier).collect::<HashSet<_>>().len())
 }
