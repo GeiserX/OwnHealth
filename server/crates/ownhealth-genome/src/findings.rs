@@ -253,6 +253,21 @@ pub async fn rows_withdrawn(conn: &mut PgConnection, profile_id: Uuid) -> Result
     Ok(one_spelling(rows))
 }
 
+/// The current rows of every finding that has a withdrawal, in force or restored, ungated.
+pub(crate) async fn rows_ever_withdrawn(conn: &mut PgConnection, profile_id: Uuid) -> Result<Vec<FindingRow>> {
+    let sql = format!(
+        "{FINDING_COLUMNS} and {} and exists (select 1 from genome_finding_withdrawal w \
+         where w.profile_id = f.profile_id and w.fact_id = f.fact_id)",
+        visible_sql("f", "$2")
+    );
+    let rows = sqlx::query_as::<_, FindingRow>(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(None::<DateTime<Utc>>)
+        .fetch_all(conn)
+        .await?;
+    Ok(one_spelling(rows))
+}
+
 /// One `genome_dataset` row with its raw-file pointers as hex.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DatasetRow {

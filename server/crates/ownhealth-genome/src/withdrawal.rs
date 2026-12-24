@@ -6,6 +6,8 @@
 //! couple screen, variant lookups' `cited_by_findings`, the summary and MCP. The page lists it apart,
 //! with its reason, and the person can restore it. Both acts are audited by the caller.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use ownhealth_core::lock_set::{RowMode, lock_profile};
 use ownhealth_core::{Error, Result};
@@ -13,7 +15,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use crate::findings::{FindingRow, dedupe, finding_out, rows_withdrawn, visible_rows};
+use crate::findings::{FindingRow, dedupe, finding_out, rows_ever_withdrawn, rows_withdrawn, visible_rows};
 use crate::sensitive::norm_chrom_sql;
 
 /// The longest reason kept, in characters (the cap of every free-text field of the facts file).
@@ -465,9 +467,30 @@ fn listed(r: &FindingRow, id: Uuid, reason: &str, at: &DateTime<Utc>) -> Value {
     })
 }
 
+/// The row that speaks for each finding, as on the page. For a `minor` the withheld rows are left out before the
+/// effective source is chosen, so a hidden copy of a finding changes nothing.
+fn effective(mut rows: Vec<FindingRow>, minor: bool, withheld: impl Fn(&FindingRow) -> bool) -> Vec<FindingRow> {
+    if minor {
+        rows.retain(|r| !withheld(r));
+    }
+    dedupe(rows)
+}
+
+/// The findings with a withdrawal, in force or restored, that this reader sees: by the choice [`list_withdrawn`]
+/// makes. The ZIP export holds the withdrawals of these.
+pub async fn shown_facts(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    minor: bool,
+    withheld: impl Fn(&FindingRow) -> bool,
+) -> Result<HashSet<String>> {
+    let rows = rows_ever_withdrawn(conn, profile_id).await?;
+    let shown = effective(rows, minor, &withheld).into_iter().filter(|r| !withheld(r));
+    Ok(shown.map(|r| r.fact_id).collect())
+}
+
 /// The profile's findings withdrawn now, newest withdrawal first, each once. Rows the gate withholds
-/// (`withheld`: sensitive or the minor rule) are counted, not listed. For a `minor` they are left out before
-/// the effective source is chosen, so a hidden copy of a finding changes nothing.
+/// (`withheld`: sensitive or the minor rule) are counted, not listed. [`effective`] picks the row of each.
 pub async fn list_withdrawn(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -481,11 +504,7 @@ pub async fn list_withdrawn(
     .bind(profile_id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut rows = rows_withdrawn(&mut *conn, profile_id).await?;
-    if minor {
-        rows.retain(|r| !withheld(r));
-    }
-    let rows = dedupe(rows);
+    let rows = effective(rows_withdrawn(&mut *conn, profile_id).await?, minor, &withheld);
     let mut out = Vec::new();
     let mut hidden = 0;
     for (id, fact_id, reason, at) in &reasons {

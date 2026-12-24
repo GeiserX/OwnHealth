@@ -2425,3 +2425,158 @@ async fn an_older_line_comes_back_the_same_whatever_is_kept_back_since() -> R {
     }
     Ok(())
 }
+
+impl Env {
+    /// One more genome file of the person with the same results: its dataset.
+    async fn one_more_file(&self, slug: &str, mut doc: Value) -> anyhow::Result<Uuid> {
+        doc["subject"]["sample_id"] = json!("ANOTHER");
+        let mut c = self.db.pool.acquire().await?;
+        let (house, person) = (self.fam.household_id, self.fam.profile(slug));
+        let (file, _) =
+            synthetic::seed_genome(&mut c, &self.rt.blobs, house, person, &doc, &[], "another.json", None).await?;
+        Ok(
+            sqlx::query_scalar("select id from genome_dataset where document_id = $1")
+                .bind(file)
+                .fetch_one(&mut *c)
+                .await?,
+        )
+    }
+
+    /// The withdrawals of the archive (the finding, the reason, whether it was restored), and the findings that the
+    /// app lists as withdrawn to the same reader.
+    async fn withdrawals(&self, slug: &str) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+        let (status, page) = self
+            .app("alex", None, &format!("/api/profiles/{slug}/genome/withdrawn"))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let listed = page["items"].as_array().into_iter().flatten();
+        let name = "ownhealth/genome_finding_withdrawal.ndjson";
+        let files = self.archive(slug).await?;
+        let rows = files.iter().filter(|(n, _)| n == name).flat_map(|(_, rows)| rows);
+        Ok((
+            rows.map(|r| json!([r["fact_id"], r["reason"], !r["restored_at"].is_null()]))
+                .collect(),
+            listed.map(|f| f["fact_id"].clone()).collect(),
+        ))
+    }
+
+    /// The finding of `gene` in the synthetic file, and the datasets that hold it, the oldest first.
+    async fn copies(&self, slug: &str, gene: &str) -> anyhow::Result<(String, Vec<Uuid>)> {
+        let rows: Vec<(String, Uuid)> = sqlx::query_as(
+            "select f.fact_id, f.dataset_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+             where f.profile_id = $1 and f.gene = $2 order by d.imported_at",
+        )
+        .bind(self.fam.profile(slug))
+        .bind(gene)
+        .fetch_all(&self.db.pool)
+        .await?;
+        let fact = rows.first().map(|r| r.0.clone()).unwrap_or_default();
+        assert!(!fact.is_empty() && rows.iter().all(|r| r.0 == fact), "{rows:?}");
+        Ok((fact, rows.into_iter().map(|r| r.1).collect()))
+    }
+
+    async fn flag(&self, column: &str, fact: &str, dataset: Uuid) -> R {
+        let sql = format!("update genome_finding set {column} = true where fact_id = $1 and dataset_id = $2");
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(fact)
+            .bind(dataset)
+            .execute(&self.db.pool)
+            .await?;
+        assert_eq!(done.rows_affected(), 1);
+        Ok(())
+    }
+}
+
+/// Issue 598: a finding that shows is in a second file too, and that copy is kept back. The archive holds its
+/// withdrawal as it does without the second file, before and after the finding is restored.
+#[tokio::test]
+async fn a_withdrawal_is_in_the_archive_whatever_copy_another_file_keeps_back() -> R {
+    // the copy that is kept back: none (one file), the older one, the newer one
+    for hidden in [None, Some(0), Some(1)] {
+        let e = env().await?;
+        e.child(false).await?;
+        if hidden.is_some() {
+            let mut doc = synthetic::lucia_facts();
+            if let Some(facts) = doc["facts"].as_array_mut() {
+                facts.retain(|f| f["gene"] == "TPMT");
+            }
+            e.one_more_file("lucia", doc).await?;
+        }
+        let (fact, copies) = e.copies("lucia", "TPMT").await?;
+        assert_eq!(copies.len(), if hidden.is_some() { 2 } else { 1 });
+        if let Some(i) = hidden {
+            e.flag("carrier", &fact, copies[i]).await?;
+        }
+        let lucia = e.fam.profile("lucia");
+        let mut c = e.db.pool.acquire().await?;
+        withdrawal::withdraw(&mut c, lucia, &fact, "a made-up reason", None).await?;
+        let (archive, listed) = e.withdrawals("lucia").await?;
+        assert_eq!(listed, [json!(fact)], "the app, copy kept back: {hidden:?}");
+        assert_eq!(
+            archive,
+            [json!([fact, "a made-up reason", false])],
+            "the archive, copy kept back: {hidden:?}"
+        );
+
+        let open: Uuid = sqlx::query_scalar("select id from genome_finding_withdrawal where fact_id = $1")
+            .bind(&fact)
+            .fetch_one(&mut *c)
+            .await?;
+        withdrawal::restore(&mut c, lucia, &fact, open, None).await?;
+        let (archive, listed) = e.withdrawals("lucia").await?;
+        assert!(listed.is_empty(), "restored: {listed:?}");
+        assert_eq!(
+            archive,
+            [json!([fact, "a made-up reason", true])],
+            "restored, copy kept back: {hidden:?}"
+        );
+
+        // kept back in every file: the withdrawal stays out
+        for (i, dataset) in copies.iter().enumerate() {
+            if hidden != Some(i) {
+                e.flag("carrier", &fact, *dataset).await?;
+            }
+        }
+        withdrawal::withdraw(&mut c, lucia, &fact, "a made-up reason", None).await?;
+        let (archive, listed) = e.withdrawals("lucia").await?;
+        assert!(listed.is_empty() && archive.is_empty(), "{listed:?} {archive:?}");
+    }
+    Ok(())
+}
+
+/// An adult whose switch for sensitive results is off: the newer copy of a finding speaks for it in the app, so it
+/// decides about the archive too.
+#[tokio::test]
+async fn the_archive_of_an_adult_holds_the_withdrawals_that_the_app_lists() -> R {
+    // how many files hold the finding, the copy that is sensitive (0 is the older), and whether the app lists it
+    for (files, sensitive, shows) in [
+        (1, None, true),
+        (1, Some(0), false),
+        (2, None, true),
+        (2, Some(0), true),
+        (2, Some(1), false),
+    ] {
+        let case = format!("{files} files, sensitive copy {sensitive:?}");
+        let e = env().await?;
+        let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+        let doc = synthetic::alex_facts();
+        let mut c = e.db.pool.acquire().await?;
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &doc, &[], "first.json", None).await?;
+        if files == 2 {
+            e.one_more_file("alex", doc).await?;
+        }
+        e.switch("alex", false).await?;
+        let (fact, copies) = e.copies("alex", "CYP2C19").await?;
+        assert_eq!(copies.len(), files, "{case}");
+        if let Some(i) = sensitive {
+            e.flag("sensitive", &fact, copies[i]).await?;
+        }
+        withdrawal::withdraw(&mut c, alex, &fact, "a made-up reason", None).await?;
+        let (archive, listed) = e.withdrawals("alex").await?;
+        let archived: Vec<Value> = archive.iter().map(|r| r[0].clone()).collect();
+        let expected = if shows { vec![json!(fact)] } else { vec![] };
+        assert_eq!(listed, expected, "the app: {case}");
+        assert_eq!(archived, expected, "the archive: {case}");
+    }
+    Ok(())
+}

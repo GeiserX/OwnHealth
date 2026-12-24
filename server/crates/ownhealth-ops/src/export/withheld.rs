@@ -18,6 +18,7 @@ use ownhealth_core::observations::{CATEGORIES, category_scope};
 use ownhealth_core::review::MCP_CHANGE_KIND;
 use ownhealth_core::{Result, documents, family, health_log};
 use ownhealth_genome::clinvar::other_reader_sql;
+use ownhealth_genome::withdrawal;
 use ownhealth_ingest_structured::fhir::mapping;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -64,6 +65,8 @@ pub(super) struct Withheld {
     references: HashSet<String>,
     /// The genome fact ids (`f_…`) of the hidden findings.
     facts: HashSet<String>,
+    /// Those of `facts` whose withdrawal stays out: no other copy of the finding speaks for it to this reader.
+    withdrawals: HashSet<String>,
     /// The row ids of the hidden findings and ClinVar changes, and the sources that only findings cite.
     genome: HashSet<String>,
     reach: Option<ExportReach>,
@@ -233,6 +236,10 @@ impl Withheld {
             .fetch_all(&mut *conn)
             .await?;
             out.facts = facts.into_iter().collect();
+            // a finding can be in two files and be kept back in one only (#598)
+            let shown =
+                withdrawal::shown_facts(&mut *conn, profile, reach.minor, |row| reach.hides_finding(row)).await?;
+            out.withdrawals = out.facts.difference(&shown).cloned().collect();
         }
         // a family link says a relative exists
         let links: Vec<(Uuid, String)> = sqlx::query_as(
@@ -614,7 +621,7 @@ impl Withheld {
         };
         match table {
             "audit_event" if self.audit_traces(&row, reach) => return None,
-            "genome_finding_withdrawal" if row["fact_id"].as_str().is_some_and(|id| self.facts.contains(id)) => {
+            "genome_finding_withdrawal" if row["fact_id"].as_str().is_some_and(|id| self.withdrawals.contains(id)) => {
                 return None;
             }
             // how many facts the rules left out as sensitive

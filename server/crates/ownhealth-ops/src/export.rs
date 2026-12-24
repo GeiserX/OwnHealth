@@ -595,6 +595,15 @@ impl ExportReach {
         }
     }
 
+    /// [`ExportReach::hidden_genome`] for one finding.
+    fn hides_finding(self, row: &ownhealth_genome::findings::FindingRow) -> bool {
+        if self.minor {
+            row.sensitive || row.adult_onset || row.carrier
+        } else {
+            row.sensitive && !self.sensitive_genome
+        }
+    }
+
     /// Whether the caller may know how many sensitive facts a read left out. The minor rule decides about a
     /// minor's genome findings (`shown_for_a_minor`).
     fn counts_sensitive(self) -> bool {
