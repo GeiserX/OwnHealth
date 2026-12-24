@@ -1,0 +1,2 @@
+set -uo pipefail; cd server; export CARGO_TERM_COLOR=never
+cargo test --locked --no-fail-fast -p ownhealth --test clinvar_upgrade -p ownhealth-ops --test backup_minor_rule --test export_sensitive --test upgrade_fixtures --test upgrade_ranges -p ownhealth-mcp --test genome_withdrawal > /tmp/a.log 2>&1; a=$?; grep -E "^test .*FAILED|panicked|left:|right:|^error|^Error|test result" -A3 /tmp/a.log | cut -c1-900; exit $a
