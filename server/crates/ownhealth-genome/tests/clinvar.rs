@@ -3369,6 +3369,8 @@ struct World {
     gene: Option<&'static str>,
     /// A and B are at two variants outside every list of genes.
     unlisted: bool,
+    /// Only a finding that shows supports a change: the fixed lists alone do not.
+    strict: bool,
 }
 
 impl World {
@@ -3434,6 +3436,14 @@ async fn live(names: &[&'static str], steps: &[Step]) -> anyhow::Result<Vec<Read
     live_in(World::default(), names, steps).await
 }
 
+/// The rule without the fixed lists, on what is stored.
+async fn strict(c: &mut PgConnection) -> R {
+    sqlx::query("update genome_event_reader set by_record = false")
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
 /// Live through `steps`, and read after each one. Every release is compared a second time, which must change nothing.
 async fn live_in(w: World, names: &[&'static str], steps: &[Step]) -> anyhow::Result<Vec<Read>> {
     let e = env().await?;
@@ -3480,6 +3490,9 @@ async fn live_in(w: World, names: &[&'static str], steps: &[Step]) -> anyhow::Re
                 let name = format!("202610{day:02}");
                 let release = write_release(e.dir.path(), &format!("{name}.vcf"), &name, &rows, false)?;
                 clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+                if w.strict {
+                    strict(&mut c).await?;
+                }
                 let first = read(&mut c, lucia).await?;
                 let again = clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
                 assert!(
@@ -4307,6 +4320,7 @@ async fn a_record_with_two_rows(vcf: bool) -> R {
                 backwards,
                 gene: None,
                 unlisted: false,
+                strict: false,
             };
             let what = format!("{what}, {w:?}");
             let minor = paired_in(w, &what, &both, steps).await?;
@@ -4541,6 +4555,7 @@ async fn a_guardian_reads_only_a_change_that_a_finding_that_shows_supports() -> 
                     backwards,
                     gene: Some("SYNTH3"),
                     unlisted: true,
+                    strict: true,
                     ..World::default()
                 };
                 for (with, without) in [(&["A", "B"][..], &["A"][..]), (&["B"], &[])] {
@@ -4584,6 +4599,227 @@ async fn a_guardian_reads_only_a_change_that_a_finding_that_shows_supports() -> 
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Two rules on the same stored changes. V: only a finding that shows supports a change. K: V, or the record alone
+/// reaches no fixed list. The table has what each rule is expected to give.
+#[tokio::test]
+async fn two_rules_on_the_same_changes() -> R {
+    use ownhealth_genome::sensitive::spans_overlapping;
+    const IN_SPAN: (&str, i64, &str, &str) = ("13", 32_340_000, "C", "T");
+    let start = spans_overlapping("13", IN_SPAN.1, IN_SPAN.1)
+        .first()
+        .map_or(0, |s| s.start);
+    let (deleted, reach) = ("CT".repeat(10), start - 10);
+    let into: (&str, i64, &str, &str) = ("13", reach, &deleted, "C");
+    let two_sites = |second: Value| {
+        let mut fact = synth("SYNTH3", SYNTH, None);
+        fact["condition"]["inheritance"] = json!("AR");
+        if let Some(sites) = fact["variants"].as_array_mut() {
+            sites.push(second);
+        }
+        fact
+    };
+    let panel_site = synth("HFE", PAIR_ONE, None)["variants"][0].clone();
+    let brca2 = |at| {
+        let mut fact = synth("BRCA2", at, None);
+        fact["sensitivity"] = json!({"level": "sensitive"});
+        fact
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum How {
+        AsRead,
+        /// The stored flag is from a list that has changed since.
+        Flagged,
+        Withdrawn,
+    }
+    use How::{AsRead, Flagged, Withdrawn};
+    let mut on_panel = synth("HFE", PAIR_ONE, None);
+    on_panel["condition"]["inheritance"] = json!("AR");
+    let by_name = synth("DPYD", SYNTH, None);
+    type Shape<'a> = (
+        &'a str,
+        Value,
+        How,
+        (&'a str, i64, &'a str, &'a str),
+        &'a str,
+        bool,
+        bool,
+    );
+    let shapes: Vec<Shape> = vec![
+        ("s01", by_name.clone(), AsRead, SYNTH, "SYNTH3", true, true),
+        ("s02", by_name.clone(), AsRead, SYNTH, "DPYD", true, false),
+        ("s03", by_name.clone(), AsRead, SYNTH, "SYNTH3:1|DPYD", true, false),
+        ("s04", by_name.clone(), AsRead, SYNTH, "", true, true),
+        ("s05", by_name.clone(), AsRead, SYNTH, "LOC100000000", true, true),
+        ("s06", by_name.clone(), AsRead, SYNTH, "SYNTH3:1|BRCA2", false, false),
+        ("s07", two_sites(panel_site), AsRead, SYNTH, "SYNTH3", true, true),
+        (
+            "s08",
+            synth("SYNTH3", SYNTH, None),
+            Flagged,
+            SYNTH,
+            "SYNTH3",
+            true,
+            true,
+        ),
+        ("s09", by_name, Withdrawn, SYNTH, "SYNTH3", true, true),
+        ("s10", brca2(IN_SPAN), AsRead, IN_SPAN, "SYNTH3", false, false),
+        ("s11", brca2(into), AsRead, into, "SYNTH3", false, false),
+        ("s12", on_panel, AsRead, PAIR_ONE, "SYNTH3", false, false),
+    ];
+    let mut wrong = Vec::new();
+    for (what, hidden, how, at, genes, k_tells, named_tells) in shapes {
+        let mut of: Vec<[(usize, usize); 4]> = Vec::new();
+        for has in [true, false] {
+            let e = env().await?;
+            let mut c = e.conn().await?;
+            let lucia = e.profile("lucia");
+            let own = made_up("pgx", ("4", 1_000_800, "C", "T"), None);
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = if has { json!([own, hidden]) } else { json!([own]) };
+            let calls = [VcfRow::new(&format!("chr{}", at.0), at.1, at.2, at.3, "0/1")];
+            let files = [("calls_vcf".to_string(), write_vcf("LR-01.vcf.gz", &calls, "LR-01")?)];
+            let owner = ownhealth_core::blobs::BlobOwner::Reference;
+            let (doc, attached) = synthetic::with_files(&doc, &e.blobs, owner, &files)?;
+            e.seed(&mut c, "lucia", &doc, &attached)
+                .await
+                .map_err(|err| anyhow::anyhow!("{what}: {err}"))?;
+            if has && how == Flagged {
+                sqlx::query("update genome_finding set carrier = true where profile_id = $1 and fact_id = $2")
+                    .bind(lucia)
+                    .bind(hidden["id"].as_str())
+                    .execute(&mut *c)
+                    .await?;
+            }
+            if has {
+                let kept: bool = sqlx::query_scalar(
+                    "select sensitive or adult_onset or carrier from genome_finding where profile_id = $1 and fact_id = $2",
+                )
+                .bind(lucia)
+                .bind(hidden["id"].as_str())
+                .fetch_one(&mut *c)
+                .await?;
+                assert!(kept, "{what}: the finding is not hidden");
+            }
+            if has && how == Withdrawn {
+                let id = hidden["id"].as_str().unwrap_or_default();
+                ownhealth_genome::withdrawal::withdraw(&mut c, lucia, id, "a lab artefact", None).await?;
+            }
+            for (day, class) in [("20261001", BLB), ("20261002", PLP), ("20261003", VUS)] {
+                let row = cv(at, 900040, class, MULTI, genes);
+                let release = write_release(e.dir.path(), &format!("{day}.vcf"), day, &[row], false)?;
+                clinvar::diff_release(&e.db.pool, &e.blobs, &release).await?;
+            }
+            let count = |r: Read| (r.entries.len(), r.alerts.len());
+            let k = count(read(&mut c, lucia).await?);
+            // the control: without any gate the person without the finding has the changes
+            sqlx::query("update profile set birth_date = '1990-01-01' where id = $1")
+                .bind(lucia)
+                .execute(&mut *c)
+                .await?;
+            let adult = count(read(&mut c, lucia).await?);
+            sqlx::query("update profile set birth_date = (now() - interval '8 years')::date where id = $1")
+                .bind(lucia)
+                .execute(&mut *c)
+                .await?;
+            if genes
+                .split(['|', ':'])
+                .any(|g| ownhealth_genome::sensitive::is_carrier_gene(Some(g)))
+            {
+                strict(&mut c).await?;
+            }
+            let named = count(read(&mut c, lucia).await?);
+            strict(&mut c).await?;
+            let v = count(read(&mut c, lucia).await?);
+            of.push([v, k, named, adult]);
+        }
+        let ([v, k, named, _], [v0, k0, named0, adult0]) = (of[0], of[1]);
+        println!(
+            "SHAPE {what} | V {v:?} {v0:?} | K {k:?} {k0:?} | K and names {named:?} {named0:?} | adult {adult0:?}"
+        );
+        for (rule, a, b, tells) in [
+            ("V", v, v0, false),
+            ("K", k, k0, k_tells),
+            ("K and names", named, named0, named_tells),
+        ] {
+            // the two changes of the record, a rise and a fall, are there without a hidden finding
+            let expected = if tells { ((0, 0), (2, 2)) } else { ((0, 0), (0, 0)) };
+            if (a, b) != expected {
+                wrong.push(format!("{what}, {rule}: {a:?} {b:?}"));
+            }
+        }
+        if adult0.0 < 2 {
+            wrong.push(format!("{what}: the control has {adult0:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Not a rule yet, a look at a change told before a restore.
+#[tokio::test]
+async fn look_at_a_change_told_before_a_restore() -> R {
+    let old = OldApp { places: true };
+    let told = [Release(PAIR_ONE, BLB), Away("D"), Release(PAIR_ONE, PLP)];
+    let end = [Release(PAIR_ONE, PLP), Release(PAIR_ONE, PLP), Release(PAIR_ONE, VUS)];
+    let orders: [(&str, &[Step]); 6] = [
+        ("shows again, next release", &[Back("D")]),
+        ("next release, shows again", &[Release(PAIR_ONE, PLP), Back("D")]),
+        ("shows again, upgrade", &[Back("D"), old]),
+        ("upgrade, shows again", &[old, Back("D")]),
+        (
+            "upgrade, next release, shows again",
+            &[old, Release(PAIR_ONE, PLP), Back("D")],
+        ),
+        (
+            "all alerts dismissed, shows again, upgrade",
+            &[Dismissed, Back("D"), old],
+        ),
+    ];
+    let w = World {
+        gene: Some("HFE"),
+        ..World::default()
+    };
+    for (what, middle) in orders {
+        let steps = [&told[..], middle, &end[..]].concat();
+        let mut of_age = vec![Grown];
+        of_age.extend(&steps);
+        for (who, steps) in [("guardian", steps), ("of age", of_age)] {
+            for (n, r) in live_in(w, &["C", "D"], &steps).await?.iter().enumerate() {
+                println!(
+                    "LOOK {what} | {who} | {n} {:?} | {:?} | alerts {}",
+                    steps[n],
+                    in_short(r),
+                    r.alerts.len()
+                );
+            }
+        }
+    }
+    // an older app stored no places, and the record moves to another variant just then
+    let w = World {
+        vcf: true,
+        gene: Some("SYNTH3"),
+        unlisted: true,
+        strict: true,
+        ..World::default()
+    };
+    let steps = [
+        Release(TWO, PLP),
+        Release(ONE, PLP),
+        OldApp { places: false },
+        Release(ONE, PLP),
+    ];
+    for names in [&["A", "B"][..], &["A"][..]] {
+        for (n, r) in live_in(w, names, &steps).await?.iter().enumerate() {
+            println!(
+                "LOOK moved | {names:?} | {n} | {:?} | alerts {}",
+                in_short(r),
+                r.alerts.len()
+            );
         }
     }
     Ok(())
