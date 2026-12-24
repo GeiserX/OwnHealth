@@ -1193,3 +1193,35 @@ async fn the_newest_wearable_day_is_the_persons_day_with_and_without_a_hidden_im
     }
     Ok(())
 }
+
+/// The same date without any hidden import, for a person west and east of Greenwich. Each measurement of the
+/// newest day is made on that day by the person's own clock, whatever the date is in UTC.
+#[tokio::test]
+async fn the_newest_wearable_day_follows_the_persons_clock_west_and_east() -> R {
+    // minutes from UTC, how far the noon samples of `seed` move, and the date of the newest one in UTC
+    for (case, offset, shift, utc_date) in [
+        ("west, 20:00", -300, "13 hours", day(1)),
+        ("east, 20:00", 600, "-2 hours", day(2)),
+        ("east, 05:00", 600, "-17 hours", day(3)),
+    ] {
+        let w = world().await?;
+        let _ = seed(&w).await?;
+        w.exec(&format!(
+            "update wearable_sample set tz_offset_min = {offset}, t = t + interval '{shift}', \
+             t_end = t_end + interval '{shift}'"
+        ))
+        .await?;
+        let pid = w.pid("alex");
+        ownhealth_ingest_structured::wearables::recompute_rollups(&mut *w.conn().await?, pid, None, None).await?;
+        let newest: DateTime<Utc> = sqlx::query_scalar("select max(t) from wearable_sample where profile_id = $1")
+            .bind(pid)
+            .fetch_one(&w.db.pool)
+            .await?;
+        assert_eq!(newest.date_naive(), utc_date, "{case}");
+        let c = w.connect_real(&w.tok().await?).await?;
+        let list = c.call("list_profiles", json!({})).await?.ok();
+        let given = &list["data"]["profiles"][0]["freshness"]["wearables"];
+        assert_eq!(given, &json!(day(2).to_string()), "{case}");
+    }
+    Ok(())
+}
