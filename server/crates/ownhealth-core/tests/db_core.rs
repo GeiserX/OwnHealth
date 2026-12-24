@@ -2292,6 +2292,11 @@ async fn a_note_saved_while_a_correction_waits_brings_its_document_before_the_va
     sqlx::query(hold).bind(first.id).execute(&mut *reader).await?;
 
     let mut correction = db.pool.begin().await?;
+    // what the caller wrote before stays when the correction lets its own locks go and starts over
+    sqlx::query("insert into note (profile_id, kind, author_kind, body) values ($1, 'note', 'person', 'Synthetic earlier write')")
+        .bind(p)
+        .execute(&mut *correction)
+        .await?;
     let correcting = correct_observation(
         &mut correction,
         &previous,
@@ -2314,7 +2319,7 @@ async fn a_note_saved_while_a_correction_waits_brings_its_document_before_the_va
             .await?;
         reader.commit().await?;
         until_blocked_by(pool, holder).await?;
-        // what a retraction takes after its document
+        // what a retraction takes after its document: the waiting correction has let the value go
         sqlx::query("select id from observation where id = $1 for update")
             .bind(first.id)
             .execute(&mut *retraction)
@@ -2334,6 +2339,7 @@ async fn a_note_saved_while_a_correction_waits_brings_its_document_before_the_va
     .fetch_all(&mut *c)
     .await?;
     assert_eq!(quotes, [quoted], "the moved note keeps its quote");
+    assert_eq!(notes_on(&mut c, "Synthetic earlier write").await?, [None]);
     Ok(())
 }
 
