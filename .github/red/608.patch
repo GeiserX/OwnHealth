@@ -1,0 +1,60 @@
+diff --git a/server/crates/ownhealth-core/src/care_plans.rs b/server/crates/ownhealth-core/src/care_plans.rs
+index 134448c6..2972e112 100644
+--- a/server/crates/ownhealth-core/src/care_plans.rs
++++ b/server/crates/ownhealth-core/src/care_plans.rs
+@@ -425,11 +425,6 @@ pub async fn supersede_appointment(
+     // One transaction (a savepoint inside the caller's) that takes the record-writer lock before the
+     // row lock, as an archive batch takes them: the other way round the two wait for each other.
+     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+-    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+-    // and the other way round the two wait for each other until the server aborts one.
+-    if !crate::access::lock_profile_for_key_share(&mut tx, input.profile_id).await? {
+-        return Err(Error::NotFound("No such appointment.".into()));
+-    }
+     crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &[APPOINTMENT_TABLE]).await?;
+     let prev = lifecycle::lock_current(&mut tx, APPOINTMENT_TABLE, previous_id).await?;
+     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
+@@ -590,11 +585,6 @@ pub async fn supersede_supplement_plan(
+     // One transaction (a savepoint inside the caller's) that takes the record-writer lock before the
+     // row lock, as an archive batch takes them: the other way round the two wait for each other.
+     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+-    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+-    // and the other way round the two wait for each other until the server aborts one.
+-    if !crate::access::lock_profile_for_key_share(&mut tx, input.profile_id).await? {
+-        return Err(Error::NotFound("No such supplement plan.".into()));
+-    }
+     crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &[SUPPLEMENT_PLAN_TABLE]).await?;
+     let prev = lifecycle::lock_current(&mut tx, SUPPLEMENT_PLAN_TABLE, previous_id).await?;
+     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
+diff --git a/server/crates/ownhealth-core/src/health_log/mod.rs b/server/crates/ownhealth-core/src/health_log/mod.rs
+index fed46b53..bbf6f5b1 100644
+--- a/server/crates/ownhealth-core/src/health_log/mod.rs
++++ b/server/crates/ownhealth-core/src/health_log/mod.rs
+@@ -680,11 +680,6 @@ pub async fn correct(
+     // Also protect callers using a bare connection. A rejected link or failed insert must
+     // leave the predecessor current. Inside an existing transaction this is a savepoint.
+     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+-    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+-    // and the other way round the two wait for each other until the server aborts one.
+-    if !crate::access::lock_profile_for_key_share(&mut tx, profile_id).await? {
+-        return Err(Error::NotFound(format!("No such {}.", spec.kind.replace('_', " "))));
+-    }
+     let previous = lifecycle::lock_current(&mut tx, spec.table, previous_id).await?;
+     if link_id(&previous, "profile_id") != Some(profile_id) {
+         return Err(Error::Lifecycle(format!("{} belongs to another profile", spec.kind)));
+diff --git a/server/crates/ownhealth-core/src/records.rs b/server/crates/ownhealth-core/src/records.rs
+index f5ef6169..f268d7a6 100644
+--- a/server/crates/ownhealth-core/src/records.rs
++++ b/server/crates/ownhealth-core/src/records.rs
+@@ -879,11 +879,6 @@ pub async fn supersede_record_with_decision(
+     let table = new.table();
+     // One transaction (a savepoint inside the caller's), as in `supersede_observation`.
+     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+-    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+-    // and the other way round the two wait for each other until the server aborts one.
+-    if !crate::access::lock_profile_for_key_share(&mut tx, new.common().profile_id).await? {
+-        return Err(Error::NotFound("No such record.".into()));
+-    }
+     // The writer lock comes before the row lock, as an archive batch takes them: the other way round
+     // the two wait for each other until the server aborts one.
+     crate::lock_set::lock_record_writers(&mut tx, new.common().profile_id, &[table]).await?;
