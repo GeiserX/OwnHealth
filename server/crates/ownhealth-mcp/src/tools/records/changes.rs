@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use ownhealth_core::access::Permission;
+use ownhealth_core::lock_set::lock_record_writers;
 use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, EffectiveTiming, Observation, ObservationIn, SENSITIVITY, category_scope,
     commit_observation, correct_observation, get_observation_for_profile, retract_observation,
@@ -1050,7 +1051,12 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     if let Some(old) = target(conn, proposer, draft).await? {
         let table = match old {
             Target::Observation(_) => "observation",
-            Target::Clinical { .. } => records::table_of(&draft.record_kind)?,
+            Target::Clinical { .. } => {
+                let table = records::table_of(&draft.record_kind)?;
+                // the writers' turn before the row, as a person's correction takes them
+                lock_record_writers(conn, proposer.permission.profile.id, &[table]).await?;
+                table
+            }
         };
         let sql = format!("select id from {table} where id = $1 for update");
         sqlx::query(AssertSqlSafe(sql))

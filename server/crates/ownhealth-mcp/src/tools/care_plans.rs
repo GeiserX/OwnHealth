@@ -17,6 +17,7 @@ use ownhealth_core::care_plans::{
     self as cp, APPOINTMENT_STATUSES, AppointmentIn, CarePlanKind, CarePlanOptions, MAX_PREP_LEN, MAX_TEXT_LEN,
     SUPPLEMENT_DECISIONS, SUPPLEMENT_PLAN_ALWAYS_REQUIRES_REVIEW, SupplementPlanIn,
 };
+use ownhealth_core::lock_set::lock_record_writers;
 use ownhealth_core::observations::SENSITIVITY;
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, McpChange};
@@ -861,6 +862,8 @@ async fn apply_appointment(
     change: &McpChange,
 ) -> ToolResult<AppliedChange> {
     if let Some((id, _)) = appointment_target(&mut *conn, &ctx.proposer, &change.draft).await? {
+        // the writers' turn before the row, as a person's correction takes them
+        lock_record_writers(&mut *conn, ctx.proposer.permission.profile.id, &["appointment"]).await?;
         sqlx::query("select id from appointment where id = $1 for update")
             .bind(id)
             .execute(&mut *conn)
@@ -1220,6 +1223,8 @@ async fn apply_supplement_plan(
     change: &McpChange,
 ) -> ToolResult<AppliedChange> {
     if let Some((id, _)) = supplement_plan_target(&mut *conn, &ctx.proposer, &change.draft).await? {
+        // the writers' turn before the row, as a person's correction takes them
+        lock_record_writers(&mut *conn, ctx.proposer.permission.profile.id, &["supplement_plan"]).await?;
         sqlx::query("select id from supplement_plan where id = $1 for update")
             .bind(id)
             .execute(&mut *conn)

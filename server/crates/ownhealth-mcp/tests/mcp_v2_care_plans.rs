@@ -9,7 +9,7 @@ use ownhealth_core::care_plans::{
     get_supplement_plan, supersede_appointment, supersede_supplement_plan,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
 use ownhealth_mcp::tools::{Fail, change};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -2387,5 +2387,89 @@ async fn every_record_stamp_feeds_the_current_view_floor() -> R {
         missing,
         ["appointment.recorded_at UPDATE", "appointment.superseded_at UPDATE"]
     );
+    Ok(())
+}
+
+/// A person corrects a record while an agent's change to the same record is accepted.
+/// The change is stored, and the correction then hears that the record is no longer the current one. The
+/// two never wait for each other, which ends one of them with a database error.
+#[tokio::test]
+async fn accepting_a_change_and_correcting_the_same_record_do_not_wait_for_each_other() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let owner = Principal::session(w.user("alex"), w.family.household_id);
+    let mcp = w.connect(&w.token(Tok::default()).await?).await?;
+    let src = SrcRef::New(manual(pid));
+    let mut faults = Vec::new();
+    for kind in ["appointment", "supplement_plan", "visit", "medication"] {
+        let clinical = matches!(kind, "visit" | "medication");
+        let table = CARE_LINKS
+            .iter()
+            .find(|(_, linked, ..)| *linked == kind)
+            .map_or(kind, |(.., table)| *table);
+        let id = if clinical {
+            seed_link(&w, "alex", kind, false).await?
+        } else {
+            seed_care_row(&mut *w.conn().await?, pid, kind, care_fields(kind), &src)
+                .await?
+                .id
+        };
+        let patch = match kind {
+            "visit" => json!({"reason_text": "Synthetic reason"}),
+            "medication" => json!({"dose_text": "Synthetic dose"}),
+            _ => unrelated_patch(kind),
+        };
+        let proposal = proposed_id(&mcp, care_correct(kind, &care_target(&mcp, kind, id).await?, patch)).await?;
+
+        // both requests meet at the record, the accepted change first
+        let mut busy = w.db.pool.begin().await?;
+        let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *busy)
+            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select 1 from {table} where id = $1 for update"
+        )))
+        .bind(id)
+        .execute(&mut *busy)
+        .await?;
+        let mut tx = w.db.pool.begin().await?;
+        let accepting: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut accepted = Box::pin(async {
+            let ids = change::accept_queued(&mut tx, &w.rt, &owner, proposal, None)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            tx.commit().await?;
+            anyhow::Ok(ids)
+        });
+        until_it_waits(&w, holder, accepted.as_mut(), kind).await?;
+        let mut corrected = Box::pin(async {
+            let mut tx = w.db.pool.begin().await?;
+            if clinical {
+                let mut fields = match kind {
+                    "visit" => json!({"class": "AMB", "period_start": "2026-10-01T10:00:00Z"}),
+                    _ => json!({"name": "Synthetic course by hand", "med_status": "active"}),
+                };
+                fields["profile_id"] = json!(pid);
+                let record = RecordIn::from_json(kind, fields)?;
+                supersede_record(&mut tx, id, &record, &src, "person", "Synthetic").await?;
+            } else {
+                supersede_fixture(&mut tx, kind, pid, id, care_fields(kind), &src).await?;
+            }
+            tx.commit().await?;
+            anyhow::Ok(())
+        });
+        until_it_waits(&w, accepting, corrected.as_mut(), kind).await?;
+        busy.rollback().await?;
+        let (accepted, corrected) = tokio::join!(accepted, corrected);
+        let told = corrected.as_ref().is_err_and(
+            |e| matches!(e.downcast_ref(), Some(ownhealth_core::Error::Lifecycle(why)) if why.contains("superseded")),
+        );
+        if accepted.is_err() || !told {
+            faults.push(format!("{kind}: accepted {accepted:?}, corrected {corrected:?}"));
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
     Ok(())
 }
