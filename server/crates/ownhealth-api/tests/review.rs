@@ -10008,3 +10008,66 @@ async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// Scratch only: the time of the job list, 200 finished jobs over 100 reports of 300 held rows each.
+#[tokio::test]
+async fn i621_cost_of_the_job_list() -> R {
+    let a = app().await?;
+    let day = "05/05/2026";
+    imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
+    let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&SIX_TESTS, 0)).await?;
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("create temp table copies as select n, gen_random_uuid() as id from generate_series(1, 100) n")
+        .execute(&mut *tx)
+        .await?;
+    let docs = sqlx::query(
+        "insert into document select (jsonb_populate_record(d, jsonb_build_object('id', c.id, 'blob_sha256', \
+           '\\x' || encode(sha256(c.id::text::bytea), 'hex')))).* from document d, copies c where d.id = $1",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(docs.rows_affected(), 100);
+    let items = sqlx::query(
+        "insert into review_item select (jsonb_populate_record(i, jsonb_build_object('id', gen_random_uuid(), \
+           'document_id', c.id))).* from review_item i, copies c, generate_series(1, 50) \
+         where i.document_id = $1 and i.kind = 'candidate_row'",
+    )
+    .bind(doc)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(items.rows_affected(), 30_000);
+    let jobs = sqlx::query(
+        "insert into job (kind, payload, state, result, finished_at) \
+         select j.kind, j.payload || jsonb_build_object('document_id', c.id), 'done', \
+           j.result || jsonb_build_object('document_id', c.id), now() \
+         from job j, copies c, generate_series(1, 2) where j.id = $1",
+    )
+    .bind(job)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(jobs.rows_affected(), 200);
+    tx.commit().await?;
+    sqlx::query("analyze").execute(&a.rt.pool).await?;
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    let newest: Vec<i64> = sqlx::query_scalar("select id from job order by id desc limit 3")
+        .fetch_all(&a.rt.pool)
+        .await?;
+    let polled = format!("/jobs?ids={},{},{}", newest[0], newest[1], newest[2]);
+    for uri in ["/jobs?limit=200", "/jobs", polled.as_str()] {
+        let mut took = Vec::new();
+        for _ in 0..12 {
+            let start = std::time::Instant::now();
+            let (status, body) = a.get("alex", uri).await?;
+            took.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["jobs"][0]["result"]["reasons"]["duplicate"],
+                json!(SIX_TESTS.len())
+            );
+        }
+        took.sort_by(f64::total_cmp);
+        println!("COST {uri}: median {:.1} ms, slowest {:.1} ms", took[6], took[11]);
+    }
+    Ok(())
+}

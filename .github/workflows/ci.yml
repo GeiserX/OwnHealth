@@ -36,7 +36,7 @@ jobs:
           - part: checks
             run: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings
           - part: new
-            run: cargo test -p ownhealth-api --test review --locked --no-fail-fast -- i621_ i560_ sensitive
+            run: cargo test -p ownhealth-api --test review --locked --no-fail-fast -- --nocapture i621_ i560_ sensitive
           - part: crates
             run: cargo test -p ownhealth-core -p ownhealth-normalize -p ownhealth-ingest-pdf --locked --no-fail-fast
           - part: mcp
