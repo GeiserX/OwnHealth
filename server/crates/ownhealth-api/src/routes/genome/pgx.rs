@@ -81,14 +81,27 @@ pub async fn grid(conn: &mut PgConnection, perm: &Permission, gate: &Gate, min_e
     } else {
         None
     };
-    // the HLA rows of every file too: the grid decides each marker over them
+    // a positive marker can come from a file that no finding names, and so can the result that contradicts it
+    let mut hla_srcs: Vec<&Value> = Vec::new();
+    for (marker, call) in ownhealth_genome::hla_positives(&found.hla_rows) {
+        let Some(row) = call.row else { continue };
+        let gene = row["gene"].as_str().unwrap_or_default();
+        hla_srcs.push(&row["src"]);
+        hla_srcs.extend(
+            found
+                .hla_rows
+                .iter()
+                .filter(|r| ownhealth_genome::hla_call([*r], gene, &marker).negative)
+                .map(|r| &r["src"]),
+        );
+    }
     let call_srcs = found
         .findings
         .iter()
-        .chain(&found.hla_rows)
         .filter(|f| f["category"] == "pgx" || f["category"] == "hla")
         // a box can rest on drug guidance from another source than its call
         .flat_map(|f| [&f["src"], &f["guidance_src"]])
+        .chain(hla_srcs)
         .filter_map(|src| src.as_str().map(str::to_string))
         .collect();
     Ok(Grid {

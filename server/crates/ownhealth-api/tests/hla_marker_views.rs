@@ -58,6 +58,8 @@ struct Views {
     audited: Vec<String>,
     /// The source of the stored row that says `present: true`.
     positive: Option<String>,
+    /// The sources of the stored rows that say `present: false` of [`OWN`].
+    negatives: Vec<String>,
 }
 
 impl Views {
@@ -108,6 +110,12 @@ async fn views(slug: &str, files: &[Vec<Value>], ticked: bool) -> anyhow::Result
     let positive = sqlx::query_scalar("select src_id from genome_finding where fact #>> '{value,present}' = 'true'")
         .fetch_optional(&mut *c)
         .await?;
+    let negatives = sqlx::query_scalar(
+        "select src_id from genome_finding where fact #>> '{value,present}' = 'false' and fact #>> '{value,marker}' = $1",
+    )
+    .bind(OWN)
+    .fetch_all(&mut *c)
+    .await?;
     let day = chrono::Utc::now().date_naive();
     let home = ownhealth_rules::dashboard(&mut c, who, day, "en", &all_scopes()).await?;
     let opts = ownhealth_rules::summary::Options {
@@ -140,6 +148,7 @@ async fn views(slug: &str, files: &[Vec<Value>], ticked: bool) -> anyhow::Result
         summary: sheet["genome"].clone(),
         audited: audited.unwrap_or_default(),
         positive,
+        negatives,
     })
 }
 
@@ -197,6 +206,10 @@ async fn the_grid_shows_a_positive_marker() -> R {
         let audited = v.positive.as_ref().is_some_and(|s| v.audited.contains(s));
         if !audited {
             wrong.push(format!("{}: the source is not audited", case.name));
+        }
+        // the box shows both results then
+        if case.conflict && (v.negatives.is_empty() || !v.negatives.iter().all(|s| v.audited.contains(s))) {
+            wrong.push(format!("{}: the other result is not audited", case.name));
         }
     }
     assert!(wrong.is_empty(), "the box does not show {OWN}: {wrong:#?}");
