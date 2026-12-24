@@ -147,6 +147,14 @@ async fn the_short_answer_names_the_marker_of_every_hla_row() -> R {
                 "confidence": {"level": "medium", "basis": "synthetic"},
                 "sensitivity": {"level": "normal"},
             }));
+            f.push(json!({
+                "id": fact_id("pgx", "HLA-C", "HLA-C"), "category": "pgx", "gene": "HLA-C",
+                "value": {"phenotype": "*06:02 positive", "call_state": "alt"},
+                "summary": "Made up.",
+                "evidence": {"level": "E2", "native": "synthetic"},
+                "confidence": {"level": "medium", "basis": "synthetic"},
+                "sensitivity": {"level": "normal"},
+            }));
         }
         synthetic::seed_genome(
             &mut c,
@@ -189,6 +197,15 @@ async fn the_short_answer_names_the_marker_of_every_hla_row() -> R {
     assert_eq!(row["category"], "pgx", "{env}");
     assert_eq!(row["value"]["marker"]["text"], "HLA-A*31:01", "{env}");
     assert_eq!(row["value"]["present"], true, "{env}");
+
+    // a row that names its marker only in the phenotype has no empty value
+    let env = c
+        .call_tool("get_genome_findings", json!({"profile": "alex", "gene": "HLA-C"}))
+        .await?
+        .ok();
+    let row = &env["data"]["findings"][0];
+    assert_eq!(row["gene"], "HLA-C", "{env}");
+    assert!(row.get("value").is_none(), "{row}");
 
     // only an HLA row carries it
     let env = c

@@ -103,7 +103,8 @@ fn hla_result(f: &Map<String, Value>) -> Option<Value> {
         .into_iter()
         .filter_map(|k| Some((k.to_string(), wrap_strings(value.get(k)?))))
         .collect();
-    Some(Value::Object(named))
+    // a row that gives its result only as a phenotype has neither
+    (!named.is_empty()).then_some(Value::Object(named))
 }
 
 fn findings_schema() -> Value {

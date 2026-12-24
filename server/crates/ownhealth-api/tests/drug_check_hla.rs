@@ -2251,13 +2251,21 @@ async fn a_result_without_a_marker_takes_no_text_for_another_result() -> R {
             // the list keeps the file's own text, which it shows with its label
             let (found, told) = e.listed().await?;
             assert_eq!(found["guidance_src"], json!(a), "{what} {found}");
-            for (answer, _) in &told {
+            // the box of the gene on the page shows every positive marker, and says when the files disagree on one
+            let (page, page_audit) = &told[0];
+            let in_box = case == "another marker";
+            let behind_box = in_box || case == "the opposite result";
+            assert_eq!(page.contains(&b), in_box, "{what} {page}");
+            assert!(page_audit.contains(&a), "{page_audit:?} {what}");
+            assert_eq!(page_audit.contains(&b), behind_box, "{page_audit:?} {what}");
+            assert!(!page.contains("Other text"), "{what} {page}");
+            for (answer, _) in &told[1..] {
                 assert!(
                     !answer.contains(&b) && !answer.contains("Other text"),
                     "{what} {answer}"
                 );
             }
-            for audit in audits.iter().chain(told.iter().map(|(_, srcs)| srcs)) {
+            for audit in audits.iter().chain(told[1..].iter().map(|(_, srcs)| srcs)) {
                 assert!(audit.contains(&a) && !audit.contains(&b), "{audit:?} {what}");
             }
         }

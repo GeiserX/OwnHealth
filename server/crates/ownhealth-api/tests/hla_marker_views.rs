@@ -145,7 +145,8 @@ async fn views_of(slug: &str, files: &[(String, Vec<Value>)], ticked: bool) -> a
     let sheet = ownhealth_rules::summary::build(&mut c, who, &all_scopes(), &opts).await?;
     drop(c);
     let person = Principal::session(fam.user("alex"), fam.household_id);
-    let page = genome::overview(&rt, &person, slug, None)
+    // the table shows down to E2, and the grid still reads down to E3
+    let page = genome::overview(&rt, &person, slug, Some("E2"))
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let grid = page["pgx_grid"]
