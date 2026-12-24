@@ -1670,9 +1670,10 @@ pub async fn lock_mcp_change_documents(
 }
 
 /// The documents a correction of `observation` names in the version it stores: the one the result came
-/// from, those that cite it, and those quoted by the notes that move with it. The insert checks them, and that check waits for a move or a retraction
-/// of the document, which in turn waits for the result to withdraw it. So a correction takes them before
-/// the result's row (step 3 before step 9); one that waited then reads the row as the move left it.
+/// from, those that cite it, and those the notes that move with it quote or came from. The insert checks
+/// them, and that check waits for a move or a retraction of the document, which in turn waits for the
+/// result to withdraw it. So a correction takes them before the result's row (step 3 before step 9); one
+/// that waited then reads the row as the move left it.
 pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
     let documents: Vec<Uuid> = sqlx::query_scalar(
         "select document_id from observation where id = $1 and document_id is not null \
@@ -1680,7 +1681,11 @@ pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uui
          union select q.document_id from observation o \
          join note n on n.profile_id = o.profile_id and n.attach_to = o.src_id and n.status = 'current' \
          join note_quote q on q.note_id = n.id \
-         where o.id = $1 and q.document_id is not null",
+         where o.id = $1 and q.document_id is not null \
+         union select s.document_id from observation o \
+         join note n on n.profile_id = o.profile_id and n.attach_to = o.src_id and n.status = 'current' \
+         join src s on s.id = n.src_id \
+         where o.id = $1 and s.document_id is not null",
     )
     .bind(observation)
     .fetch_all(&mut *conn)

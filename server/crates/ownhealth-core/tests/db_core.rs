@@ -2265,7 +2265,7 @@ async fn migration_1909_keeps_one_note_of_each_copied_pair() -> R {
         .await?;
         let want = if retired { "superseded" } else { "current" };
         assert_eq!((status.as_str(), stamped, linked), (want, retired, false), "note {n}");
-        let moved = retired.then_some("moved to the value that replaced this one");
+        let moved = retired.then_some("superseded");
         assert_eq!(reason.as_deref(), moved, "note {n}");
     }
     Ok(())

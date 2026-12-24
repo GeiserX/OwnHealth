@@ -27,7 +27,7 @@ with recursive version as (
   join observation o on o.supersedes = v.observation_id and o.profile_id = v.profile_id
 )
 update note original
-set status = 'superseded', status_reason = 'moved to the value that replaced this one',
+set status = 'superseded', status_reason = 'superseded',
     superseded_at = clock_timestamp()
 where original.status = 'current' and original.kind = 'journal'
   and exists (

@@ -1374,41 +1374,30 @@ async fn redact_linked_handles(conn: &mut PgConnection, perm: &Permission, rows:
 }
 
 /// Drop the source of a value the caller may not see. A note follows its value ([`move_value_notes`]), also
-/// to a version with labels its reader has no access to: neither the source of that version nor the reason
-/// the older note gives for the move may say that it exists.
+/// to a version with labels its reader has no access to, and the source of that version would say that it
+/// exists.
 async fn redact_hidden_values(conn: &mut PgConnection, perm: &Permission, rows: &mut [NoteRow]) -> Result<()> {
-    let moved: Vec<Uuid> = rows
-        .iter()
-        .filter(|r| r.status_reason.as_deref() == Some(MOVED_WITH_VALUE))
-        .map(|r| r.id)
-        .collect();
-    // the older note -> the value its next version is on
-    let mut next: HashMap<Uuid, String> = HashMap::new();
-    if !moved.is_empty() {
-        let found: Vec<(Uuid, String)> = sqlx::query_as(
-            "select supersedes, attach_to from note \
-             where profile_id = $1 and supersedes = any($2) and attach_to is not null",
-        )
-        .bind(perm.profile.id)
-        .bind(&moved)
-        .fetch_all(&mut *conn)
-        .await?;
-        next.extend(found);
+    let srcs: Vec<&str> = rows.iter().filter_map(|r| r.attach_to.as_deref()).collect();
+    let hidden = hidden_values(conn, perm, &srcs).await?;
+    for r in rows {
+        if r.attach_to.as_ref().is_some_and(|src| hidden.contains(src)) {
+            r.attach_to = None;
+        }
     }
-    let srcs: Vec<&str> = rows
-        .iter()
-        .filter_map(|r| r.attach_to.as_deref())
-        .chain(next.values().map(String::as_str))
-        .collect();
+    Ok(())
+}
+
+/// Those of `srcs` that only results with labels the caller has no access to cite.
+async fn hidden_values(conn: &mut PgConnection, perm: &Permission, srcs: &[&str]) -> Result<HashSet<String>> {
     if srcs.is_empty() {
-        return Ok(());
+        return Ok(HashSet::new());
     }
     let values: Vec<(String, String, bool)> = sqlx::query_as(
         "select distinct src_id, category, cardinality(sensitivity) > 0 from observation \
          where profile_id = $1 and src_id = any($2)",
     )
     .bind(perm.profile.id)
-    .bind(&srcs)
+    .bind(srcs)
     .fetch_all(&mut *conn)
     .await?;
     let (closed, open): (Vec<_>, Vec<_>) = values
@@ -1416,20 +1405,32 @@ async fn redact_hidden_values(conn: &mut PgConnection, perm: &Permission, rows: 
         // gate: labels, a result's own labels
         .partition(|(_, category, labelled)| *labelled && !perm.may_read_sensitive(category_scope(category)));
     let open: HashSet<String> = open.into_iter().map(|(src, ..)| src).collect();
-    let hidden: HashSet<String> = closed
+    Ok(closed
         .into_iter()
         .map(|(src, ..)| src)
         .filter(|src| !open.contains(src))
-        .collect();
-    for r in rows {
-        if r.attach_to.as_ref().is_some_and(|src| hidden.contains(src)) {
-            r.attach_to = None;
-        }
-        if next.get(&r.id).is_some_and(|src| hidden.contains(src)) {
-            r.status_reason = None;
-        }
-    }
-    Ok(())
+        .collect())
+}
+
+/// The value the current note of a kind with one version per profile is on, when the writer can read the
+/// note and not that value: they were shown no value, so a new version that names none keeps this one.
+async fn unseen_singleton_value(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    kind: &str,
+) -> Result<Option<(Uuid, String)>> {
+    let sql = format!("select {NOTE_COLS} from note where profile_id = $1 and kind = $2 and status = 'current'");
+    let head: Option<NoteRow> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(perm.profile.id)
+        .bind(kind)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(head) = head.filter(|row| readable_note(&perm.own_only(), row)) else {
+        return Ok(None);
+    };
+    let Some(src) = head.attach_to else { return Ok(None) };
+    let hidden = hidden_values(conn, perm, &[src.as_str()]).await?;
+    Ok(hidden.contains(&src).then_some((head.id, src)))
 }
 
 #[derive(sqlx::FromRow)]
@@ -1866,11 +1867,20 @@ pub async fn add_note(
     let mut tx = sqlx::Connection::begin(conn).await?;
     let conn: &mut PgConnection = &mut tx;
     lock_quote_profile(&mut *conn, perm.profile.id, &input.quotes).await?;
+    // read before any note is locked, because the value is locked first; checked again below
+    let unseen = if singleton && input.attach_to.is_none() {
+        unseen_singleton_value(&mut *conn, perm, &input.kind).await?
+    } else {
+        None
+    };
     let attach_to = lock_note_value(
         &mut *conn,
         perm.profile.id,
         Some(perm),
-        input.attach_to.as_deref(),
+        input
+            .attach_to
+            .as_deref()
+            .or(unseen.as_ref().map(|(_, src)| src.as_str())),
         &input.quotes,
     )
     .await?;
@@ -1897,6 +1907,12 @@ pub async fn add_note(
             (None, _) if !may_start_singleton(perm) => return Err(singleton_needs_sensitive(&input.kind)),
             (None, None) => {}
             _ => return Err(changed_singleton(&input.kind)),
+        }
+        // another version took its place, or its value moved, between the read and the lock
+        if let Some((read, _)) = &unseen
+            && previous.as_ref().map(|row| row.id) != Some(*read)
+        {
+            return Err(changed_singleton(&input.kind));
         }
     }
     let links = revision_links(
@@ -2138,9 +2154,10 @@ pub async fn retract_note(conn: &mut PgConnection, perm: &Permission, note_id: U
     lifecycle::retract(&mut *conn, "note", note_id, &reason).await
 }
 
-/// Why a note stopped being current when its value was replaced: the next version of the note is on the
-/// new value. Migration 1909 writes the same reason.
-const MOVED_WITH_VALUE: &str = "moved to the value that replaced this one";
+/// Why a note stopped being current when its value was replaced. It is the reason of any new version, so it
+/// does not say that the value has another one, which its reader may not be allowed to know. Migration 1909
+/// writes the same reason.
+const MOVED_WITH_VALUE: &str = "superseded";
 
 /// One version of a result a note can be written on.
 #[derive(sqlx::FromRow)]
@@ -2352,10 +2369,10 @@ pub(crate) async fn move_value_notes(
     .fetch_one(&mut *conn)
     .await?;
     for (id, note_src) in notes {
-        // Keep other facts' restrictions on their sources. A note that shared the old
-        // observation's source needs a distinct citation once its attachment changes.
+        // The moved note gets a source of its own. The old one stays with the older version, and with any
+        // other fact that cites it, so it answers for a replaced note and the new one for a current note.
         let note_src = match note_src {
-            Some(id) if id == old_src => {
+            Some(id) => {
                 let stored = get_src(conn, &id)
                     .await?
                     .ok_or_else(|| Error::NotFound("No such source.".into()))?;
@@ -2363,7 +2380,7 @@ pub(crate) async fn move_value_notes(
                 source.id = None;
                 Some(create_src(conn, &source).await?)
             }
-            source => source,
+            None => None,
         };
         // before the insert: a kind with one current version per profile allows no second one
         if !shared {

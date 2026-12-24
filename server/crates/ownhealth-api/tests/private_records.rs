@@ -6758,6 +6758,15 @@ async fn a_note_moved_to_a_hidden_version_does_not_give_it_away() -> R {
     )
     .await?;
     assert_eq!(s, StatusCode::CREATED, "{note}");
+    let (s, state) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/notes",
+        Some(json!({"kind": "current_state", "body": "Synthetic state", "attach_to": old.src_id})),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{state}");
     let new = supersede_observation(
         &mut c,
         old.id,
@@ -6771,8 +6780,11 @@ async fn a_note_moved_to_a_hidden_version_does_not_give_it_away() -> R {
     drop(c);
     assert_eq!(
         current_notes(&a).await?,
-        [("Synthetic remark".to_owned(), Some(new.src_id.clone()))],
-        "the note moved"
+        [
+            ("Synthetic remark".to_owned(), Some(new.src_id.clone())),
+            ("Synthetic state".to_owned(), Some(new.src_id.clone())),
+        ],
+        "the notes moved"
     );
     let as_sam = |uri: String| {
         let a = &a;
@@ -6784,6 +6796,12 @@ async fn a_note_moved_to_a_hidden_version_does_not_give_it_away() -> R {
     let read = as_sam(format!("/profiles/alex/notes/{moved}")).await?;
     let first = as_sam(format!("/profiles/alex/notes/{}", id_of(&note))).await?;
     let history = as_sam(format!("/profiles/alex/notes/{moved}/history")).await?;
+    // the source of the current note answers for a current note, the first one for a replaced note
+    let source = |answer: &Value| text_of(answer, "src").context("src");
+    let now_src = as_sam(format!("/sources/{}", source(&read.1)?)).await?;
+    let first_src = as_sam(format!("/sources/{}", source(&note)?)).await?;
+    assert_eq!(now_src.1["status"], "current", "{}", now_src.1);
+    assert_eq!(first_src.1["status"], "superseded", "{}", first_src.1);
     let edit = json!({"kind": "note", "body": "Synthetic remark, edited", "reason": "Synthetic"});
     let edited = change_note(&a, "sam", &moved, "correct", edit).await?;
     assert_eq!(edited.0, StatusCode::CREATED, "{}", edited.1);
@@ -6791,22 +6809,36 @@ async fn a_note_moved_to_a_hidden_version_does_not_give_it_away() -> R {
         new.src_id.clone(),
         new.id.to_string(),
         "mental_health".to_owned(),
-        "moved to the value".to_owned(),
+        "moved to".to_owned(),
     ];
     for (label, answer) in [
-        ("the list", &list.1),
-        ("the moved note", &read.1),
-        ("the note as first written", &first.1),
-        ("its history", &history.1),
-        ("the edit", &edited.1),
+        ("the list", &list),
+        ("the moved note", &read),
+        ("the note as first written", &first),
+        ("its history", &history),
+        ("its source", &now_src),
+        ("its first source", &first_src),
     ] {
-        assert_clean(label, answer, &secrets);
+        assert_eq!(answer.0, StatusCode::OK, "{label}: {}", answer.1);
+        assert_clean(label, &answer.1, &secrets);
     }
+    assert_clean("the edit", &edited.1, &secrets);
+    // Sam sees no value on the state either, and a new version of it that names none stays where it was
+    let states = as_sam("/profiles/alex/notes?kind=current_state".into()).await?;
+    assert_eq!(states.1["items"][0]["attach_to"], Value::Null, "{}", states.1);
+    let next = json!({"kind": "current_state", "body": "Synthetic state, edited",
+                      "supersedes": states.1["items"][0]["id"]});
+    let (s, next) = req_as(&a, "sam", Method::POST, "/profiles/alex/notes", Some(next)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{next}");
+    assert_clean("the next state", &next, &secrets);
     // Alex can read the new version, so Alex sees where the note is; and the edit stayed on it
     let on_new = Some(new.src_id);
     assert_eq!(
         current_notes(&a).await?,
-        [("Synthetic remark, edited".to_owned(), on_new.clone())]
+        [
+            ("Synthetic remark, edited".to_owned(), on_new.clone()),
+            ("Synthetic state, edited".to_owned(), on_new.clone()),
+        ]
     );
     assert_eq!(listed_notes(&a, "kind=note").await?, [(id_of(&edited.1), on_new)]);
     Ok(())
