@@ -1578,15 +1578,8 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
         .has("read:summary")
         .then(|| v2_contract::profile_source(&call.rt.settings.secret_key, call.principal, perm.profile.id));
     let ids = collect_src_ids(&data);
-    let hidden = gate::hidden_v2_reasons(
-        &mut *call.conn,
-        &perm,
-        policy,
-        &ids,
-        profile_source.as_deref(),
-        call.withdrawn_at(),
-    )
-    .await?;
+    let at = call.withdrawn_at();
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, profile_source.as_deref(), at).await?;
     Ok(gate::prune_v2(data, &hidden, withheld))
 }
 
