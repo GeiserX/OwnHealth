@@ -206,9 +206,18 @@ impl Withheld {
         // and an import can still wait or have failed.
         let opens_genome = reach.genome_switch && reach.genome_files_granted && !reach.minor;
         let opens_others = reach.cycle && reach.sensitive_labs && reach.sensitive_records && reach.wearables.1;
+        let files: Vec<(Uuid, String)> =
+            sqlx::query_as("select id, encode(blob_sha256, 'hex') from document where profile_id = $1")
+                .bind(profile)
+                .fetch_all(&mut *conn)
+                .await?;
         if reach.reads_all_sensitive() && reach.genome_files {
-            // nothing is closed but a genome import that brought no data
-            out.digests = documents::UploadDigests::load(&mut *conn, profile, [], opens_genome, opens_others).await?;
+            // only the originals of the cycle history can be closed here, and a genome import that brought no data
+            let files = files
+                .into_iter()
+                .map(|(id, digest)| (digest, !hidden.contains(&id.to_string())));
+            out.digests =
+                documents::UploadDigests::load(&mut *conn, profile, files, opens_genome, opens_others).await?;
             return Ok(out);
         }
         out.reach = Some(reach);
@@ -323,11 +332,6 @@ impl Withheld {
             hidden.hide(id.clone());
         }
         out.documents = Self::closed_documents(&mut *conn, profile, reach).await?;
-        let files: Vec<(Uuid, String)> =
-            sqlx::query_as("select id, encode(blob_sha256, 'hex') from document where profile_id = $1")
-                .bind(profile)
-                .fetch_all(&mut *conn)
-                .await?;
         let mut open = HashSet::new();
         let mut digests = Vec::new();
         for (id, digest) in files {
