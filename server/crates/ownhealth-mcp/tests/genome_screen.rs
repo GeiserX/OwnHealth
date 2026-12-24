@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use ownhealth_genome::synthetic;
+use ownhealth_genome::{fact_id, synthetic};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -112,5 +112,71 @@ async fn an_agent_reads_stale_the_prs_code_and_the_chip_ppv_note() -> R {
         brca2["chip_note"],
         json!({"code": "chip_rare_unconfirmed", "ppv_pct": 16, "cite": "https://pubmed.ncbi.nlm.nih.gov/33589468/"})
     );
+    Ok(())
+}
+
+/// The short answer names the marker of each HLA row: DQ2.5 and DQ8 share the gene, and nothing else in the row
+/// tells the positive from the negative.
+#[tokio::test]
+async fn the_short_answer_names_the_marker_of_every_hla_row() -> R {
+    let w = world().await?;
+    {
+        let mut c = w.conn().await?;
+        let mut alex = synthetic::alex_facts();
+        for (marker, present) in [("HLA-DQ2.5", true), ("HLA-DQ8", false)] {
+            let fact = json!({
+                "id": fact_id("hla", "HLA-DQB1", marker), "category": "hla", "gene": "HLA-DQB1",
+                "value": {"alleles": ["HLA-DQA1*05:01", "HLA-DQB1*02:01"], "marker": marker, "present": present,
+                          "call_state": if present { "alt" } else { "ref" }},
+                "summary": format!("{marker} (synthetic)."),
+                "evidence": {"level": "E2", "native": "synthetic"},
+                "confidence": {"level": "medium", "basis": "synthetic"},
+                "sensitivity": {"level": "normal"},
+            });
+            if let Some(f) = alex["facts"].as_array_mut() {
+                f.push(fact);
+            }
+        }
+        synthetic::seed_genome(
+            &mut c,
+            &w.rt.blobs,
+            w.family.household_id,
+            w.pid("alex"),
+            &alex,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+    }
+    let c = w.connect_real(&w.tok().await?).await?;
+    let env = c
+        .call_tool("get_genome_findings", json!({"profile": "alex", "gene": "HLA-DQB1"}))
+        .await?
+        .ok();
+    let rows = env["data"]["findings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 2, "{env}");
+    for (marker, present) in [("HLA-DQ2.5", true), ("HLA-DQ8", false)] {
+        let row = rows
+            .iter()
+            .find(|r| r["value"]["marker"]["text"] == marker)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(row["value"]["present"], present, "{marker}: {env}");
+        assert_eq!(row["value"]["marker"]["trust"], "untrusted_text", "{row}");
+        assert!(
+            row["value"].get("alleles").is_none(),
+            "the typing stays in the full answer: {row}"
+        );
+    }
+
+    // only an HLA row carries it
+    let env = c
+        .call_tool("get_genome_findings", json!({"profile": "alex", "gene": "CYP2C19"}))
+        .await?
+        .ok();
+    let cyp = &env["data"]["findings"][0];
+    assert_eq!(cyp["gene"], "CYP2C19", "{env}");
+    assert!(cyp.get("value").is_none(), "{cyp}");
     Ok(())
 }

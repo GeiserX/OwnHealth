@@ -8,7 +8,7 @@ mod common;
 use chrono::NaiveDate;
 use common::{R, env, fact_mut};
 use ownhealth_genome::findings::{CpicChange, PgxReleases, Release, RerunStep, pgx_grid};
-use ownhealth_genome::{FindingsQuery, Gate, list_findings_typed, pgx_for_drug, synthetic};
+use ownhealth_genome::{FindingsQuery, Gate, fact_id, list_findings_typed, pgx_for_drug, synthetic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -338,6 +338,73 @@ async fn the_grid_answers_every_cpic_gene_with_its_call_or_why_not() -> R {
     assert_eq!(row("CYP2C19")["sv_coverage"], Value::Null);
     // without read:records the meds are withheld, not empty
     assert_eq!(pgx_grid(&found, None)[0]["meds"], Value::Null);
+    Ok(())
+}
+
+/// An HLA result about a disease (coeliac DQ2.5, B*27) imports and is listed, but it changes no CPIC guidance:
+/// it gets no pharmacogene box, frames none, and no PharmCAT release makes it stale. A drug marker still does all
+/// three.
+#[tokio::test]
+async fn an_hla_result_about_a_disease_is_no_pharmacogene_call() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let hla = |gene: &str, marker: &str, alleles: Value| {
+        json!({
+            "id": fact_id("hla", gene, marker), "category": "hla", "gene": gene,
+            "value": {"alleles": alleles, "marker": marker, "present": true, "call_state": "alt"},
+            "summary": format!("{marker} detected (synthetic)."),
+            "evidence": {"level": "E2", "native": "synthetic"},
+            "confidence": {"level": "medium", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        })
+    };
+    let mut facts = synthetic::alex_facts();
+    facts["provenance"]["db_versions"]["pharmcat"] = json!("3.1.0");
+    let disease = ["HLA-DQ2.5", "HLA-C*06:02", "HLA-DRB1*15:01", "HLA-B*27:05"];
+    if let Some(f) = facts["facts"].as_array_mut() {
+        f.push(hla("HLA-DQB1", disease[0], json!(["HLA-DQA1*05:01", "HLA-DQB1*02:01"])));
+        f.push(hla("HLA-C", disease[1], json!(["HLA-C*06:02", "HLA-C*07:01"])));
+        f.push(hla("HLA-DRB1", disease[2], json!(["HLA-DRB1*15:01", "HLA-DRB1*03:01"])));
+        f.push(hla("HLA-B", disease[3], json!(["HLA-B*27:05", "HLA-B*44:02"])));
+    }
+    e.seed(&mut c, "alex", &facts, &[]).await?;
+    let mut found = list_findings_typed(&mut c, e.profile("alex"), &Gate::new(false, false), &e4()).await?;
+    let listed = |marker: &str| {
+        found
+            .findings
+            .iter()
+            .find(|f| f["value"]["marker"] == marker)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for marker in disease {
+        let f = listed(marker);
+        assert_eq!(f["value"]["present"], true, "{marker} is listed: {f}");
+        assert_eq!(f["stale"], Value::Null, "{marker}: {f}");
+    }
+    assert!(listed("HLA-B*58:01")["stale"].is_object(), "a drug marker still ages");
+
+    let grid = pgx_grid(&found, None);
+    let genes: Vec<&str> = grid.iter().filter_map(|r| r["gene"].as_str()).collect();
+    for gene in ["HLA-DQB1", "HLA-C", "HLA-DRB1"] {
+        assert!(!genes.contains(&gene), "{gene} is no pharmacogene: {genes:?}");
+    }
+    let hla_b = |grid: &[Value]| grid.iter().find(|r| r["gene"] == "HLA-B").cloned().unwrap_or_default();
+    let row = hla_b(&grid);
+    assert_eq!(
+        row["markers"],
+        json!([{"marker": "HLA-B*58:01", "present": false}]),
+        "{row}"
+    );
+    assert_eq!(row["actionable"], false, "B*27:05 changes no CPIC guidance: {row}");
+
+    // the control: the drug marker itself, once present, frames the box
+    for f in &mut found.findings {
+        if f["value"]["marker"] == "HLA-B*58:01" {
+            f["value"]["present"] = json!(true);
+        }
+    }
+    assert_eq!(hla_b(&pgx_grid(&found, None))["actionable"], true);
     Ok(())
 }
 

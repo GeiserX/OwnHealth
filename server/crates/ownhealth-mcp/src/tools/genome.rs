@@ -90,6 +90,20 @@ fn full(f: &Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
+/// What an HLA row tested and whether it is there. A gene has one row per tested allele or haplotype, and only
+/// the marker tells them apart.
+fn hla_result(f: &Map<String, Value>) -> Option<Value> {
+    if f.get("category").and_then(Value::as_str) != Some("hla") {
+        return None;
+    }
+    let value = f.get("value")?.as_object()?;
+    let named: Map<String, Value> = ["marker", "present"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_string(), wrap_strings(value.get(k)?))))
+        .collect();
+    Some(Value::Object(named))
+}
+
 fn findings_schema() -> Value {
     json!({
         "type": "object",
@@ -194,6 +208,9 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
                     if let Some(v) = f.get(k) {
                         m.insert(k.into(), v.clone());
                     }
+                }
+                if let Some(v) = hla_result(f) {
+                    m.insert("value".into(), v);
                 }
                 Value::Object(m)
             })

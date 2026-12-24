@@ -4,7 +4,7 @@ import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
 import { groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
+import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, structuralText, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (lang: 'en' | 'es') => (k: string) => (dict[lang] as Record<string, string>)[k] ?? k;
 const en = tr('en');
@@ -238,6 +238,21 @@ test('two datasets with the same limitation show it once, so the keyed list neve
 	assert.equal(lines.length, 2);
 	assert.equal(new Set(lines).size, lines.length);
 	assert.equal(lines[1], 'Free text');
+});
+
+test('a structural variant says what it is and where, and a sequence change says nothing here', () => {
+	const del = { sv_type: 'DEL', chrom: 'chr5', pos: 70951940, end: 70952100, copy_number: 1 };
+	assert.equal(structuralText(del), 'DEL · chr5:70951940-70952100 · CN 1');
+	assert.equal(structuralText({ ...del, copy_number: 0 }), 'DEL · chr5:70951940-70952100 · CN 0');
+	assert.equal(structuralText({ ...del, copy_number: undefined }), 'DEL · chr5:70951940-70952100');
+	assert.equal(structuralText({ chrom: 'chr7', pos: 117559590 }), null);
+});
+
+test('an unknown zygosity shows the condition alone, never a code', () => {
+	const tf = (k: string) => k;
+	const f = { category: 'carrier', call_state: 'alt', condition: { name: 'Spinal muscular atrophy' } };
+	assert.equal(resultCell({ ...f, zygosity: 'unknown' }, en, tf), 'Spinal muscular atrophy');
+	assert.equal(resultCell({ ...f, zygosity: 'het' }, en, tf), 'heterozygous · Spinal muscular atrophy');
 });
 
 test('a withdrawal closes only the draft it submitted', () => {

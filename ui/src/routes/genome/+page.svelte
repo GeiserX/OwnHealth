@@ -17,7 +17,7 @@
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { dataSize, datasetsWithFiles, draftAfterSubmit, genomeEmpty, genomeQuery, gridCall, groupHla, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
+	import { dataSize, datasetsWithFiles, draftAfterSubmit, genomeEmpty, genomeQuery, gridCall, groupHla, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, structuralText, svNote, type HlaMarker } from '#lib/logic/genome';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import { reinterpText } from '#lib/logic/inbox';
@@ -171,7 +171,7 @@
 		if (f.category === 'prs') return String(v(f, 'pgs_id') ?? '');
 		if (f.hla_markers) return f.hla_markers.map((m) => m.marker).join(', ');
 		if (f.category === 'hla') return String(v(f, 'marker') ?? '');
-		const ids = f.variants?.length ? f.variants.map((x) => x.rsid).filter(Boolean) : [f.rsid];
+		const ids = f.variants?.length ? f.variants.flatMap((x) => [x.rsid, structuralText(x)]).filter(Boolean) : [f.rsid];
 		return [ids.join(', '), f.hgvs].filter(Boolean).join(' · ');
 	}
 	const resultCell = (f: GenomeFindingFull) => resultCellOf(f, t, tf);

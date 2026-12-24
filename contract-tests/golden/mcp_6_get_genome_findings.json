@@ -105,6 +105,19 @@
             }
           ]
         },
+        "value": {
+          "|": [
+            "absent",
+            {
+              "marker": {
+                "origin": "=genome_facts",
+                "text": "string",
+                "trust": "=untrusted_text"
+              },
+              "present": "bool"
+            }
+          ]
+        },
         "verification": "=provisional",
         "zygosity": {
           "|": [

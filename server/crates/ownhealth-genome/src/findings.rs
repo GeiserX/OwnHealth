@@ -487,13 +487,57 @@ impl PgxReleases {
     }
 }
 
-/// A PGx or HLA call's `stale` on `on` (null when no newer release is known, or for any other
-/// category). CPIC guides HLA-A and HLA-B like any pharmacogene, so their calls age the same way.
+/// The HLA alleles CPIC ties to a medicine (`HLA-B*58:01`): the snapshot keys a recommendation by
+/// `*58:01 positive`.
+static CPIC_HLA_MARKERS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let snap: Value = serde_json::from_str(CPIC_SNAPSHOT).unwrap_or_default();
+    let mut out = HashSet::new();
+    for r in snap["recommendations"].as_array().into_iter().flatten() {
+        for (gene, key) in r["lookupkey"].as_object().into_iter().flatten() {
+            let allele = key
+                .as_str()
+                .and_then(|k| k.strip_suffix(" positive").or_else(|| k.strip_suffix(" negative")));
+            if let Some(allele) = allele.filter(|_| gene.starts_with("HLA-")) {
+                out.insert(format!("{gene}{allele}"));
+            }
+        }
+    }
+    out
+});
+
+/// Whether a PGx or HLA finding is about a medicine. An HLA result can be about a disease instead (HLA-DQ2.5 and
+/// coeliac disease, HLA-B*27): it changes no CPIC guidance, and no CPIC or PharmCAT release makes it old. An HLA
+/// marker is about a medicine when its finding brings drug guidance, or when CPIC ties the allele to one. On a
+/// CPIC gene, a marker that cannot be read counts as one, so that no drug result is lost.
+fn about_a_medicine(category: &str, gene: &str, value: &Value, guidance: &Value) -> bool {
+    if category != "hla" || guidance.as_array().is_some_and(|g| !g.is_empty()) {
+        return true;
+    }
+    let gene = gene.to_uppercase();
+    if !CPIC_GUIDELINE_GENES.contains(&gene.as_str()) {
+        return false;
+    }
+    let Some(named) = value["marker"].as_str().and_then(|m| crate::read_part(&gene, m)) else {
+        return true;
+    };
+    // `HLA-B*58` can still be `HLA-B*58:01`
+    CPIC_HLA_MARKERS.iter().any(|m| {
+        m.strip_prefix(named.canonical.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    })
+}
+
+/// A PGx or HLA call's `stale` on `on` (null when no newer release is known, for an HLA result about no
+/// medicine, or for any other category). CPIC guides HLA-A and HLA-B like any pharmacogene, so their calls age
+/// the same way.
 fn stale_of(row: &FindingRow, on: NaiveDate) -> Value {
     if row.category != "pgx" && row.category != "hla" {
         return Value::Null;
     }
     let gene = row.gene.as_deref().unwrap_or_default();
+    if !about_a_medicine(&row.category, gene, &row.fact.0["value"], &row.fact.0["drug_guidance"]) {
+        return Value::Null;
+    }
     PgxReleases::shipped()
         .stale(gene, &row.db_versions.0, on)
         .unwrap_or(Value::Null)
@@ -1602,9 +1646,9 @@ pub fn genes_for_drug_name(name: &str) -> Vec<String> {
 }
 
 /// One row per CPIC gene (the snapshot's, the coverage map's `cpic` panel, and any other gene with a
-/// PGx or HLA finding), alphabetical: the call, or why there is none (`not_assessed` with the
-/// coverage state and reason, or `not_in_coverage_map`; `withheld` for a hidden PGx or HLA call), whether it is stale, and the
-/// current medicines it touches. A `<GENE>-SV` coverage target is that gene's structural variants:
+/// PGx finding or an HLA finding about a medicine), alphabetical: the call, or why there is none (`not_assessed`
+/// with the coverage state and reason, or `not_in_coverage_map`; `withheld` for a hidden PGx or HLA call), whether
+/// it is stale, and the current medicines it touches. A `<GENE>-SV` coverage target is that gene's structural variants:
 /// it is no box of its own and goes out as the gene's `sv_coverage`. `meds` is gene -> medicines from
 /// the person's records; None when the reader may not see records.
 ///
@@ -1613,12 +1657,18 @@ pub fn genes_for_drug_name(name: &str) -> Vec<String> {
 /// absent.
 pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -> Vec<Value> {
     let upper = |v: &Value| v.as_str().unwrap_or_default().to_uppercase();
+    let for_a_drug = |f: &Value| {
+        let text = |k: &str| f[k].as_str().unwrap_or_default();
+        about_a_medicine(text("category"), text("gene"), &f["value"], &f["drug_guidance"])
+    };
     let calls: Vec<&Value> = found
         .findings
         .iter()
         .filter(|f| f["category"] == "pgx" || f["category"] == "hla")
+        .filter(|f| for_a_drug(f))
         .collect();
-    let positives = crate::hla_positives(&found.hla_rows);
+    let mut positives = crate::hla_positives(&found.hla_rows);
+    positives.retain(|(_, c)| c.row.is_some_and(for_a_drug));
     let mut genes = cpic_genes();
     let cpic_panel = found
         .coverage

@@ -770,7 +770,8 @@ export interface GenomeFindingFull extends Omit<GenomeFinding, 'call_state'> {
 	sensitive: boolean;
 	confirm_clinically: boolean;
 	limitations: UntrustedText[];
-	variants: { rsid: string | null; call_state: CallState; gt: string | null; zygosity: string | null }[];
+	/** `sv_type`, `end` and `copy_number` come with a structural variant only. */
+	variants: { rsid: string | null; call_state: CallState; gt: string | null; zygosity: string | null; chrom?: string; pos?: number; end?: number; sv_type?: string; copy_number?: number }[];
 	source: { assay: string; tool: string; sample_id: string | null } | null;
 	/** A PGx call made against an older CPIC or PharmCAT release (null when current). */
 	stale?: PgxStale | null;

@@ -125,6 +125,13 @@ export function datasetsWithFiles<T extends { files: unknown[]; inputs: unknown[
 	return (datasets ?? []).filter((d) => d.files.length > 0 || d.inputs.length > 0);
 }
 
+/** What a structural variant is and where: "DEL · chr5:70951940-70952100 · CN 1". Null for a sequence change. */
+export function structuralText(x: { sv_type?: string | null; chrom?: string | null; pos?: number | null; end?: number | null; copy_number?: number | null }): string | null {
+	if (!x.sv_type) return null;
+	const place = x.chrom && x.pos != null ? `${x.chrom}:${x.pos}${x.end != null ? '-' + x.end : ''}` : null;
+	return [x.sv_type, place, x.copy_number != null ? `CN ${x.copy_number}` : null].filter(Boolean).join(' · ');
+}
+
 /** The result cell of one finding. A refused PRS, and a finding whose site was not read, say so before anything the fact carries. */
 export function resultCell(f: ResultRow, t: T, tf: TF): string {
 	const v = (k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
@@ -134,7 +141,7 @@ export function resultCell(f: ResultRow, t: T, tf: TF): string {
 	if (f.category === 'prs') return tf('i2_prs_pct', { p: String(v('percentile') ?? '—'), pop: String(v('most_similar_pop') ?? '') });
 	if (f.category === 'hla') return `${(v('alleles') as string[] | undefined)?.join(' · ') ?? ''} · ${v('marker')} ${markerWord(v('present'), t)}`;
 	if (f.category === 'trait') return `${v('trait') ?? ''} ${v('call') ?? ''}`.trim();
-	return [f.zygosity ? t('i2_zyg_' + f.zygosity) : null, f.condition?.name].filter(Boolean).join(' · ');
+	return [f.zygosity && f.zygosity !== 'unknown' ? t('i2_zyg_' + f.zygosity) : null, f.condition?.name].filter(Boolean).join(' · ');
 }
 
 /** The parts of the overview the empty state reads. */
