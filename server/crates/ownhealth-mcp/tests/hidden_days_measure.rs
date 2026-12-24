@@ -24,13 +24,15 @@ fn noon(ago: i64) -> anyhow::Result<DateTime<Utc>> {
 /// An import with one sample a day of every metric the rules and the calculators read.
 async fn import(w: &World, src: &str, age_min: i32, ago: &[i64], values: &[(&str, f32)]) -> R {
     let pid = w.pid("alex");
+    // a stored file, so the ZIP can carry it
+    let sha = w.rt.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, src.as_bytes())?;
     let doc: Uuid = sqlx::query_scalar(
         "insert into document (household_id, profile_id, blob_sha256, mime, size_bytes) \
-         values ($1, $2, decode(md5($3), 'hex'), 'application/zip', 1) returning id",
+         values ($1, $2, decode($3, 'hex'), 'application/zip', 1) returning id",
     )
     .bind(w.family.household_id)
     .bind(pid)
-    .bind(src)
+    .bind(&sha)
     .fetch_one(&w.db.pool)
     .await?;
     sqlx::query(
