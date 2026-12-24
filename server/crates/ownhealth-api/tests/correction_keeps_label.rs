@@ -55,6 +55,7 @@ async fn list(who: &mut Client, path: &str) -> anyhow::Result<String> {
     Ok(r.json.to_string())
 }
 
+/// A null is refused, so it changes nothing: the correction after it still finds the first version current.
 #[tokio::test]
 async fn a_correction_without_the_field_keeps_the_label() -> R {
     let env = Env::new(true).await?;
@@ -65,7 +66,10 @@ async fn a_correction_without_the_field_keeps_the_label() -> R {
         let base = format!("/api/profiles/alex/records/{kind}");
         let old = write(&mut alex, &base, &with_labels(before, json!(["mental_health"]))).await?;
         let id = old["id"].as_str().unwrap_or_default();
-        let new = write(&mut alex, &format!("{base}/{id}/correct"), &after).await?;
+        let correct = format!("{base}/{id}/correct");
+        let r = alex.post(&correct, &with_labels(after.clone(), Value::Null)).await?;
+        assert_eq!(r.status, 422, "{kind}: null is no list of labels: {:?}", r.json);
+        let new = write(&mut alex, &correct, &after).await?;
         assert!(new.to_string().contains(AFTER), "{kind}: {new}");
         if new["detail"]["sensitivity"] != json!(["mental_health"]) {
             lost.push(format!("{kind}: stored with {}", new["detail"]["sensitivity"]));
