@@ -443,6 +443,34 @@ fn derived_key(row: &Value) -> Value {
     row["id"].clone()
 }
 
+fn reads_derived(args: &Map<String, Value>) -> bool {
+    args.get("view").and_then(Value::as_str) == Some("derived")
+        || args.contains_key("derived_series")
+        || args.contains_key("statistic")
+}
+
+/// Wait for an import or a correction still stamping a series this call reads. Each stamps under the exclusive
+/// side of its lock and commits before letting go, so what the call's cutoff admits is visible to a snapshot
+/// taken after this. The cutoff must be read in the transaction that waits: one read after the locks are free
+/// could admit a series stamped in between that the snapshot does not hold, and a later page would list it.
+pub(super) async fn wait_for_writers(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    args: &Map<String, Value>,
+) -> ToolResult<()> {
+    if !reads_derived(args) {
+        return Ok(());
+    }
+    dw::lock_catalogue(&mut *conn, perm.profile.id, false).await?;
+    let series = args.get("derived_series").and_then(Value::as_str);
+    if let Some(id) = series.and_then(|s| s.parse::<Uuid>().ok())
+        && !dw::derivations(&mut *conn, perm, Some(id)).await?.is_empty()
+    {
+        dw::wait_for_correction(conn, id).await?;
+    }
+    Ok(())
+}
+
 async fn derived_read(
     call: &mut Call<'_>,
     view: &str,
@@ -459,9 +487,6 @@ async fn derived_read(
     let statistic = call.arg_str("statistic").map(str::to_owned);
     let now = call.as_of.at_utc();
     let limit = v2::collection_limit(&call.args);
-    // Wait for an import still stamping a series: it stamps under the exclusive side and commits before
-    // letting go, so a series a cutoff admits was visible to every page read at that cutoff.
-    dw::lock_catalogue(&mut *call.conn, perm.profile.id, false).await?;
     let mut available = dw::derivations(call.conn, &perm, selected).await?;
     available.retain(|d| now.is_none_or(|end| d.created_at <= end));
     if view == "derived" && selected.is_none() && statistic.is_none() {
@@ -508,7 +533,7 @@ async fn derived_read(
         .into());
     }
     let d = available.pop().ok_or_else(super::source::unknown)?;
-    let mut rows = dw::series(call.conn, d.id, metric, &statistic, from, to, now).await?;
+    let mut rows = dw::read_series(call.conn, d.id, metric, &statistic, from, to, now).await?;
     let mut data = Map::from_iter([("view".into(), json!("series")), ("metric".into(), json!(metric))]);
     if !dw::terms_allow(w::Reader::Shared, &d.providers) {
         data.insert("items".into(), json!([]));
@@ -551,7 +576,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
     if metric.as_deref().is_some_and(|m| w::metric_info(m).is_none()) {
         return Err(v2::bad_input_at("metric", "is not a metric OwnHealth keeps", Some(&metrics)).into());
     }
-    if view == "derived" || call.args.contains_key("derived_series") || call.args.contains_key("statistic") {
+    if reads_derived(&call.args) {
         return derived_read(call, &view, metric.as_deref(), from, to).await;
     }
     if view == "series" && metric.is_none() {
