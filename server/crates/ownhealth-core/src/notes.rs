@@ -311,14 +311,6 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
     if let Some(attach_to) = &input.attach_to {
         check_no_nul("attach_to", attach_to)?;
     }
-    // The one current-state note or narrative is about the person. Written on a record, it could be hidden
-    // from a writer who may start one, and the conflict they get would tell that it exists.
-    if SINGLETON_KINDS.contains(&input.kind.as_str()) && attachment(input.attach_to.as_deref()).is_some() {
-        return Err(Error::Invalid(format!(
-            "attach_to is not allowed on {} notes.",
-            SINGLETON_KINDS.join(" and ")
-        )));
-    }
     if input.body.trim().is_empty() {
         return Err(Error::Invalid("note body must not be blank.".into()));
     }
@@ -527,6 +519,19 @@ async fn still_noted(conn: &mut PgConnection, perm: &Permission, closed: &[&str]
         })
         .map(|src| (*src).to_owned())
         .collect())
+}
+
+/// Refuse to put a singleton note on a record. The one current-state note or narrative is about the person.
+/// On a record it could be hidden from a writer who may start one, and the conflict they get would tell that
+/// it exists. An older one that has a record keeps it, and stays editable for who sees it.
+fn check_attachable(kind: &str, attach_to: Option<&str>) -> Result<()> {
+    if SINGLETON_KINDS.contains(&kind) && attachment(attach_to).is_some() {
+        return Err(Error::Invalid(format!(
+            "attach_to is not allowed on {} notes.",
+            SINGLETON_KINDS.join(" and ")
+        )));
+    }
+    Ok(())
 }
 
 /// Whether the caller may open the record a note is written on ([`open_attachments`]).
@@ -2005,6 +2010,7 @@ pub async fn add_note(
     }
     let (title, sensitivity, relative_ids) = validate_note_input(input, false)?;
     validate_sources(&input.sources)?;
+    check_attachable(&input.kind, input.attach_to.as_deref())?;
     // gate: labels, the note's own labels
     if !sensitivity.is_empty() {
         require_sensitive_write(perm, &input.kind)?;
@@ -2180,6 +2186,9 @@ pub async fn correct_note(
     }
     if old.kind != input.kind {
         return Err(Error::Invalid("note kind cannot change on correction.".into()));
+    }
+    if input.attach_to != old.attach_to {
+        check_attachable(&input.kind, input.attach_to.as_deref())?;
     }
     if input.attach_to.is_some()
         && !attachment_opens(&mut *conn, perm, gate, input.attach_to.as_deref(), SourceUse::Write).await?
