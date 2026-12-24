@@ -361,9 +361,7 @@ async fn show_held_match<R: ResultReader>(
             .iter()
             .filter(|check| stored.is_none() || crate::matched_observation(check).is_none());
         for check in stored.into_iter().flatten().chain(unnamed) {
-            if match_readable(&mut *conn, reader, observation, check).await? {
-                shown.push(check.clone());
-            }
+            shown.push(check.clone());
         }
         if stored.is_none()
             && let Some(all) = all
