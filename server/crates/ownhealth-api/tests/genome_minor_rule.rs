@@ -12,10 +12,11 @@ use ownhealth_core::access::{Principal, all_scopes, set_grant};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo::{Family, create_rivera_family};
-use ownhealth_core::documents::{NewDocument, create_document, import_transfer};
+use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document, import_transfer};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{fact_id, synthetic, withdrawal};
+use ownhealth_ops::export::{ExportReach, export_profile_for};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt;
@@ -2812,6 +2813,62 @@ async fn the_log_hides_the_files_of_a_genome_import_at_every_stage() -> R {
         // the import of one person says nothing of the same bytes sent for another
         assert_eq!(e.uploads("lucia").await?, [json!(uploaded)], "import {state}");
     }
+    Ok(())
+}
+
+/// Without the cycle history a reader still sees the digest of every document they may open, in the log and in the
+/// archive. The original of the cycle import stays hidden.
+#[tokio::test]
+async fn the_log_shows_an_open_file_to_a_reader_without_the_cycle_history() -> R {
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let mut c = e.db.pool.acquire().await?;
+    let mut uploaded = Vec::new();
+    for (name, doc_type) in [("report.txt", "lab_report"), ("days.csv", CYCLE_DOC_TYPE)] {
+        let sha = e.rt.blobs.put_bytes(BlobOwner::Profile(alex), name.as_bytes())?;
+        let document = NewDocument {
+            filename: Some(name),
+            doc_type: Some(doc_type),
+            ..NewDocument::upload(house, Some(alex), &sha, "text/plain", 10)
+        };
+        create_document(&mut c, &document).await?;
+        uploaded.push(sha);
+    }
+    uploaded.push("5e".repeat(32)); // a device archive, which becomes no document
+    e.upload("alex", &uploaded).await?;
+    assert_eq!(e.uploads("alex").await?, [json!(uploaded)], "every scope");
+
+    let only_report = [json!([uploaded[0], "", ""])];
+    let mut scopes = all_scopes();
+    scopes.remove("read:sensitive");
+    set_grant(&mut c, e.fam.user("alex"), alex, "owner", Some(&scopes), None, None).await?;
+    assert_eq!(
+        e.uploads("alex").await?,
+        only_report,
+        "a grant without the cycle history"
+    );
+
+    // No grant opens everything but the cycle history, since the key of the history is the one of sensitive records.
+    // The exporter takes any reach, so it must not depend on that.
+    let reach = ExportReach {
+        cycle: false,
+        cycle_cgm: false,
+        ..ExportReach::FULL
+    };
+    let mut zip = std::io::Cursor::new(Vec::new());
+    export_profile_for(&mut c, &e.rt.blobs, alex, &mut zip, "zip", reach).await?;
+    let mut logged = Vec::new();
+    for (name, body) in ownhealth_auth::testing::unzip(&zip.into_inner())? {
+        if name == "ownhealth/audit_event.ndjson" {
+            for line in String::from_utf8(body)?.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                if row["resource_type"] == "upload" {
+                    logged.push(row["resource_ids"].clone());
+                }
+            }
+        }
+    }
+    assert_eq!(logged, only_report, "an archive of everything but the cycle history");
     Ok(())
 }
 
