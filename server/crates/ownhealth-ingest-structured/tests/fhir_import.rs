@@ -1555,8 +1555,8 @@ async fn an_update_from_the_source_keeps_the_label_of_a_relative() -> R {
     Ok(())
 }
 
-/// The update brings a label of its own, and the reviewer's edits say there is none: both labels stay. Only a
-/// correction of the stored record takes one off.
+/// The update brings a label of its own, which joins that of the record. A reviewer's edit can take the new label off,
+/// but not the one of the stored record: only a correction does that.
 #[tokio::test]
 async fn an_update_from_the_source_adds_its_label_to_those_of_the_record() -> R {
     let resource = ips_resource("alex-rivera-htn")?;
