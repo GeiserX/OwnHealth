@@ -924,16 +924,17 @@ mod tests {
     /// would tell that there is one.
     #[test]
     fn a_hidden_document_keeps_the_entry_of_its_accepted_upload() {
+        let closed = Uuid::from_u128(7);
         let mut hidden = ProfileIds::default();
-        hidden.hide("closed".into());
+        hidden.hide(closed.to_string());
         let names = |action: &str, ids: Value| {
             let entry = json!({"action": action, "resource_type": "import_transfer", "resource_ids": ids});
             Withheld::default().entry_names_other(&entry, &hidden)
         };
-        assert!(!names("mcp_change_apply", json!(["upload", "proposal", "closed", "9"])));
+        assert!(!names("mcp_change_apply", json!(["upload", "proposal", closed, "9"])));
         assert!(!names("mcp_change_apply", json!(["upload", "proposal"])));
-        assert!(names("mcp_change_apply", json!(["upload", "closed"])));
-        assert!(names("import_status", json!(["upload", "proposal", "closed"])));
+        assert!(names("mcp_change_apply", json!(["upload", closed])));
+        assert!(names("import_status", json!(["upload", "proposal", closed])));
     }
 
     #[test]
