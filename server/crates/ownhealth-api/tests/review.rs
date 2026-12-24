@@ -9414,6 +9414,17 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
             "{edit:?}: {after} beside {list}"
         );
         if edit.is_none() {
+            for item in list["items"].as_array().into_iter().flatten() {
+                let id = item["id"].as_str().unwrap_or_default();
+                let (status, card) = a.get("alex", &format!("/review/{id}")).await?;
+                assert_eq!(status, StatusCode::OK, "{card}");
+                for shown in [item, &card] {
+                    let reasons = shown["reasons"].as_array().cloned();
+                    let reasons = reasons.ok_or_else(|| anyhow::anyhow!("no reasons: {shown}"))?;
+                    assert!(!reasons.contains(&json!("duplicate")), "tells of a match: {shown}");
+                    assert_eq!(told_matches(shown), Vec::<Value>::new(), "tells of a match: {shown}");
+                }
+            }
             for check in &checks {
                 let result = ownhealth_normalize::matched_observation(check).unwrap_or_default();
                 assert!(
