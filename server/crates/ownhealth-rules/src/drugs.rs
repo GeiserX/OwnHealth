@@ -51,6 +51,12 @@ fn own_text(key: &str, lang: &str) -> Result<String> {
         .ok_or_else(|| Error::Invalid(format!("check_drug.yaml: no {lang} text for {key}")))
 }
 
+/// The sentence that says the files disagree on `markers`, here, on the medication badge and on the doctor summary.
+pub(crate) fn conflict_text(markers: &str, lang: &str) -> Result<String> {
+    let lang = ownhealth_core::langs::lang_or_default(lang);
+    Ok(own_text("drug.lim.conflict", lang)?.replace("{markers}", markers))
+}
+
 /// A DPWG entry of a fact's drug_guidance, kept only when it quotes text for the finding's own
 /// (genotype) phenotype. The file is untrusted: its url is kept only as an https URL and its level
 /// only as a short code, so neither carries free text past the quote's untrusted wrapper.
@@ -355,7 +361,7 @@ fn med_label(m: &Map<String, Value>) -> String {
 }
 
 /// The HLA marker CPIC ties to this drug, per gene: the snapshot keys a recommendation by `*58:01 positive`.
-fn hla_markers(snap: &Value, drug_id: &str) -> BTreeMap<String, BTreeSet<String>> {
+pub(crate) fn hla_markers(snap: &Value, drug_id: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for r in arr(snap, "recommendations").filter(|r| str_of(r, "drugid") == Some(drug_id)) {
         for (gene, key) in r.get("lookupkey").and_then(Value::as_object).into_iter().flatten() {
@@ -369,67 +375,6 @@ fn hla_markers(snap: &Value, drug_id: &str) -> BTreeMap<String, BTreeSet<String>
         }
     }
     out
-}
-
-#[derive(Default)]
-struct MarkerCall<'a> {
-    row: Option<&'a Value>,
-    positive: bool,
-    negative: bool,
-    ambiguous: bool,
-    unknown: bool,
-}
-
-/// Decide the requested marker across all visible sources. Rank only within
-/// a result, breaking equal-confidence ties by a stable source identifier.
-fn marker_call<'a>(rows: &'a [Value], gene: &str, marker: &str) -> MarkerCall<'a> {
-    let mut call = MarkerCall::default();
-    let mut best = None;
-    for row in rows
-        .iter()
-        .filter(|r| r["gene"] == gene && matches!(r["category"].as_str(), Some("hla" | "pgx")))
-    {
-        use ownhealth_genome::HlaEvidence;
-        let positive = match ownhealth_genome::hla_evidence(
-            gene,
-            marker,
-            &row["value"],
-            row["call_state"].as_str(),
-            row["phenotype"].as_str(),
-            row["diplotype"].as_str(),
-        ) {
-            HlaEvidence::Different => continue,
-            HlaEvidence::NoCall => {
-                call.unknown = true;
-                continue;
-            }
-            HlaEvidence::Ambiguous => {
-                call.ambiguous = true;
-                continue;
-            }
-            HlaEvidence::Positive => true,
-            HlaEvidence::Negative => false,
-        };
-        call.positive |= positive;
-        call.negative |= !positive;
-        let confidence = row["confidence"].as_str().unwrap_or_default();
-        if !positive && !matches!(confidence, "high" | "medium") {
-            continue;
-        }
-        let rank = ownhealth_genome::CONFIDENCE
-            .iter()
-            .position(|&c| c == confidence)
-            .unwrap_or(usize::MAX);
-        let key = (!positive, rank, row["src"].as_str(), row["fact_id"].as_str());
-        if best.is_none_or(|old| key < old) {
-            best = Some(key);
-            call.row = Some(row);
-        }
-    }
-    if call.ambiguous && !call.positive {
-        call.row = None;
-    }
-    call
 }
 
 #[derive(serde::Deserialize)]
@@ -633,7 +578,7 @@ pub async fn check_drug(
             for gene in &genes {
                 let results: Vec<(&Value, Finding)> = if let Some(marker) = markers.get(gene).and_then(BTreeSet::first)
                 {
-                    let call = marker_call(&raws, gene, marker);
+                    let call = ownhealth_genome::hla_call(&raws, gene, marker);
                     let Some(raw) = call.row else {
                         let line = if call.ambiguous || (call.unknown && !call.negative) {
                             own_text("drug.na.hla_unknown", lang)?.replace("{marker}", marker)
@@ -1277,7 +1222,7 @@ pub async fn check_drug(
         limitations.push(own_text("drug.lim.cyp_conflict", lang)?);
     }
     if !disagree.is_empty() {
-        limitations.push(own_text("drug.lim.conflict", lang)?.replace("{markers}", &disagree.join(", ")));
+        limitations.push(conflict_text(&disagree.join(", "), lang)?);
     }
     if !pgx_disagree.is_empty() {
         limitations.push(own_text("drug.lim.pgx_conflict", lang)?.replace("{genes}", &pgx_disagree.join(", ")));

@@ -1071,6 +1071,11 @@ pub struct Findings {
     /// the gene grid never reads them as "no finding".
     #[serde(skip)]
     pub withheld_genes: Vec<String>,
+    /// Every PGx or HLA row of an HLA gene that passes the gate and the evidence level, one for each file. In
+    /// `findings` one row stands for each fact id, so a negative there can hide a positive of another file, or a
+    /// marker that shares the id. `hla_call` decides over these. The filters on gene and category leave them alone.
+    #[serde(skip)]
+    pub hla_rows: Vec<Value>,
 }
 
 /// Gated findings, strongest evidence first. `min_evidence` is the weakest level included (E2 shows
@@ -1135,6 +1140,11 @@ pub async fn collect_findings(
     // Keep the locked counts, but never merge a hidden source into a visible one.
     let may_quote = |r: &FindingRow| ids.contains(&r.dataset_id) && withheld_reason(r, gate).is_none() && !below(r);
     let stored = visible_rows(&mut *conn, profile_id, known_at).await?;
+    let hla: Vec<FindingRow> = stored
+        .iter()
+        .filter(|&r| is_hla(r) && matches!(r.category.as_str(), "pgx" | "hla") && may_quote(r))
+        .cloned()
+        .collect();
     let rows = if q.for_backup {
         // the order before #561: a hidden or retracted copy can win here, and then the finding does not show
         let mut rows = dedupe_with(stored, may_quote, quotable);
@@ -1191,16 +1201,20 @@ pub async fn collect_findings(
     }
     shown.sort_by_key(sort_key);
     let on = day_of(q.as_of);
-    result.findings = shown
-        .iter()
-        .map(|r| {
-            let mut f = finding_out(r);
-            if let Some(o) = f.as_object_mut() {
-                o.insert("n_sources".into(), json!(r.n_sources));
-                o.insert("stale".into(), stale_of(r, on));
-            }
-            f
-        })
+    let finding = |r: &FindingRow| {
+        let mut f = finding_out(r);
+        if let Some(o) = f.as_object_mut() {
+            o.insert("n_sources".into(), json!(r.n_sources));
+            o.insert("stale".into(), stale_of(r, on));
+        }
+        f
+    };
+    result.findings = shown.iter().map(finding).collect();
+    // each row on its own: the dedupe of one row only drops the guidance that is for another result
+    result.hla_rows = hla
+        .into_iter()
+        .flat_map(|r| dedupe(vec![r]))
+        .map(|r| finding(&r))
         .collect();
 
     let ds_ids: Vec<Uuid> = datasets.iter().map(|d| d.id).collect();
@@ -1593,6 +1607,10 @@ pub fn genes_for_drug_name(name: &str) -> Vec<String> {
 /// current medicines it touches. A `<GENE>-SV` coverage target is that gene's structural variants:
 /// it is no box of its own and goes out as the gene's `sv_coverage`. `meds` is gene -> medicines from
 /// the person's records; None when the reader may not see records.
+///
+/// An HLA gene is decided marker by marker over every visible file, as the drug check does (`hla_call`): a positive
+/// marker always shows and frames the box, and a marker on which the files disagree is listed as present and as
+/// absent.
 pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -> Vec<Value> {
     let upper = |v: &Value| v.as_str().unwrap_or_default().to_uppercase();
     let calls: Vec<&Value> = found
@@ -1600,13 +1618,21 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
         .iter()
         .filter(|f| f["category"] == "pgx" || f["category"] == "hla")
         .collect();
+    let positives = crate::hla_positives(&found.hla_rows);
     let mut genes = cpic_genes();
     let cpic_panel = found
         .coverage
         .iter()
         .filter(|c| c["scope"] == "gene" && c["panel"] == "cpic" && !upper(&c["target"]).ends_with("-SV"))
         .map(|c| &c["target"]);
-    for g in calls.iter().map(|f| &f["gene"]).chain(cpic_panel).map(upper) {
+    let positive_genes = positives.iter().filter_map(|(_, c)| c.row).map(|r| &r["gene"]);
+    for g in calls
+        .iter()
+        .map(|f| &f["gene"])
+        .chain(positive_genes)
+        .chain(cpic_panel)
+        .map(upper)
+    {
         if !g.is_empty() && !genes.contains(&g) {
             genes.push(g);
         }
@@ -1616,11 +1642,21 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
         .into_iter()
         .map(|gene| {
             let rows: Vec<&&Value> = calls.iter().filter(|f| upper(&f["gene"]) == gene).collect();
-            let hits: Vec<&&Value> = rows
+            let mut hits: Vec<&Value> = rows
                 .iter()
-                .copied()
+                .map(|f| **f)
                 .filter(|f| !is_unread(f["call_state"].as_str()))
                 .collect();
+            let is_hla = gene.starts_with("HLA-");
+            let present: Vec<&(String, crate::HlaCall)> = positives
+                .iter()
+                .filter(|(_, c)| c.row.is_some_and(|r| upper(&r["gene"]) == gene))
+                .collect();
+            for row in present.iter().filter_map(|(_, c)| c.row) {
+                if !hits.iter().any(|h| h["id"] == row["id"] && h["src"] == row["src"]) {
+                    hits.push(row);
+                }
+            }
             let cov = found.coverage.iter().find(|c| upper(&c["target"]) == gene);
             let coverage = match cov {
                 Some(c) => json!({"state": c["state"], "reason": c["reason"]}),
@@ -1639,7 +1675,12 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
                 "stale": null, "coverage": coverage, "sv_coverage": sv_coverage, "meds": meds, "fact_ids": [],
                 "src": null,
             });
-            let status = if let Some(first) = hits.iter().find(|f| f["category"] == "pgx").or(hits.first()) {
+            let first = present
+                .iter()
+                .find_map(|(_, c)| c.row)
+                .or_else(|| hits.iter().copied().find(|f| f["category"] == "pgx"))
+                .or_else(|| hits.first().copied());
+            let status = if let Some(first) = first {
                 for k in [
                     "diplotype",
                     "phenotype",
@@ -1652,29 +1693,68 @@ pub fn pgx_grid(found: &Findings, meds: Option<&BTreeMap<String, Vec<Value>>>) -
                 ] {
                     row[k] = first[k].clone();
                 }
-                if first["category"] == "hla" && first["diplotype"].is_null() {
+                // a phenotype that the marker or the call state of its own row contradicts is no positive
+                if is_hla
+                    && present.is_empty()
+                    && first["phenotype"]
+                        .as_str()
+                        .is_some_and(|p| p.trim().to_lowercase().ends_with("positive"))
+                {
+                    row["phenotype"] = Value::Null;
+                }
+                if (is_hla || first["category"] == "hla") && first["diplotype"].is_null() {
                     row["diplotype"] = first["value"]["alleles"].as_array().map_or(Value::Null, |a| {
                         json!(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("/"))
                     });
                 }
-                let markers: Vec<&&&Value> = hits
+                let named: Vec<&Value> = hits
                     .iter()
-                    .filter(|f| f["category"] == "hla" && f["value"]["marker"].is_string())
+                    .copied()
+                    .filter(|f| (is_hla || f["category"] == "hla") && f["value"]["marker"].is_string())
                     .collect();
-                row["markers"] = json!(
-                    markers
-                        .iter()
-                        .map(|f| json!({"marker": f["value"]["marker"], "present": f["value"]["present"]}))
-                        .collect::<Vec<_>>()
-                );
+                let mut markers: Vec<Value> = Vec::new();
+                for (marker, call) in &present {
+                    markers.push(json!({"marker": marker, "present": true}));
+                    if call.negative {
+                        markers.push(json!({"marker": marker, "present": false}));
+                    }
+                }
+                for f in &named {
+                    let marker = &f["value"]["marker"];
+                    let canonical = marker
+                        .as_str()
+                        .and_then(|m| crate::normalize_hla_marker(&gene, m))
+                        .map(|m| m.canonical);
+                    if present.iter().any(|(m, _)| canonical.as_ref() == Some(m)) {
+                        continue;
+                    }
+                    // the file says present, but its own typing or call state does not agree: not known
+                    let stated = &f["value"]["present"];
+                    let stated = if is_hla && *stated == true { &Value::Null } else { stated };
+                    let entry = json!({"marker": marker, "present": stated});
+                    if !markers.contains(&entry) {
+                        markers.push(entry);
+                    }
+                }
+                row["markers"] = json!(markers);
                 // the box shows every marker: it is stale when the call or any marker it shows is
                 if row["stale"].is_null()
-                    && let Some(s) = markers.iter().map(|f| &f["stale"]).find(|s| !s.is_null())
+                    && let Some(s) = named.iter().map(|f| &f["stale"]).find(|s| !s.is_null())
                 {
                     row["stale"] = s.clone();
                 }
-                row["actionable"] = json!(hits.iter().any(|f| actionable_call(f)));
-                row["fact_ids"] = json!(hits.iter().map(|f| f["id"].clone()).collect::<Vec<_>>());
+                row["actionable"] = json!(if is_hla {
+                    !present.is_empty()
+                } else {
+                    hits.iter().any(|f| actionable_call(f))
+                });
+                let mut fact_ids = vec![&first["id"]];
+                for f in &hits {
+                    if !fact_ids.contains(&&f["id"]) {
+                        fact_ids.push(&f["id"]);
+                    }
+                }
+                row["fact_ids"] = json!(fact_ids);
                 "found"
             } else if found.withheld_genes.contains(&gene) {
                 row["coverage"] = Value::Null;

@@ -381,6 +381,8 @@ pub struct Evaluation {
     pub corrections: Vec<Value>,
     pub freshness: Map<String, Value>,
     pub findings: Vec<Finding>,
+    /// The visible rows that decide the HLA markers (`genome::hla_rows`).
+    pub hla_rows: Vec<Value>,
     pub genome_withheld_sensitive: i64,
     pub genome_withheld_minor: i64,
     pub genome_assay: Option<Map<String, Value>>,
@@ -1311,6 +1313,7 @@ async fn evaluate_as(
         corrections: Vec::new(),
         freshness: Map::new(),
         findings: Vec::new(),
+        hla_rows: Vec::new(),
         genome_withheld_sensitive: 0,
         genome_withheld_minor: 0,
         genome_assay: None,
@@ -1345,6 +1348,7 @@ async fn evaluate_as(
         .and_then(Value::as_array)
         .map(|a| a.iter().map(Finding::from_value).collect())
         .unwrap_or_default();
+    ev.hla_rows = genome::hla_rows(&findings_obj).to_vec();
     ev.genome_withheld_sensitive = findings_obj
         .get("withheld_sensitive")
         .and_then(Value::as_i64)

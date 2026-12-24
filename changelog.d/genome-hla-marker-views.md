@@ -1,0 +1,3 @@
+### Fixed
+
+- **A positive HLA marker shows in every view.** The gene grid, the medication badge on the home page and the doctor summary could leave out a positive HLA marker: when the file gave no phenotype, when it filed the marker as a PGx result, or when a second file had a negative or another marker of the same gene. The three views now decide each marker as the drug check does. When two files disagree on a marker, they show the positive and say that the files disagree. A badge now looks only at the marker CPIC ties to that medicine. Check the home page and print the doctor summary again if you take abacavir, allopurinol, carbamazepine or phenytoin (#574).

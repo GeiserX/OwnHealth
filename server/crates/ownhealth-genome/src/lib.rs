@@ -19,6 +19,8 @@ pub mod synthetic;
 pub mod vcf;
 pub mod withdrawal;
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
@@ -324,6 +326,93 @@ pub fn hla_label_fits(marker: &str, positive: bool, label: Option<&str>) -> bool
         HlaEvidence::Negative => !positive,
         _ => false,
     }
+}
+
+/// What the visible rows of a gene say of one HLA marker.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HlaCall<'a> {
+    /// The row that answers. A positive one when there is any.
+    pub row: Option<&'a Value>,
+    pub positive: bool,
+    pub negative: bool,
+    pub ambiguous: bool,
+    pub unknown: bool,
+}
+
+/// Decide one marker across all visible sources: the one rule of the drug check, the gene grid, the medication
+/// badge and the doctor summary. Rank only within a result, breaking equal-confidence ties by a stable source
+/// identifier.
+pub fn hla_call<'a>(rows: impl IntoIterator<Item = &'a Value>, gene: &str, marker: &str) -> HlaCall<'a> {
+    let mut call = HlaCall::default();
+    let mut best = None;
+    for row in rows
+        .into_iter()
+        .filter(|r| r["gene"] == gene && matches!(r["category"].as_str(), Some("hla" | "pgx")))
+    {
+        let positive = match hla_evidence(
+            gene,
+            marker,
+            &row["value"],
+            row["call_state"].as_str(),
+            row["phenotype"].as_str(),
+            row["diplotype"].as_str(),
+        ) {
+            HlaEvidence::Different => continue,
+            HlaEvidence::NoCall => {
+                call.unknown = true;
+                continue;
+            }
+            HlaEvidence::Ambiguous => {
+                call.ambiguous = true;
+                continue;
+            }
+            HlaEvidence::Positive => true,
+            HlaEvidence::Negative => false,
+        };
+        call.positive |= positive;
+        call.negative |= !positive;
+        let confidence = row["confidence"].as_str().unwrap_or_default();
+        if !positive && !matches!(confidence, "high" | "medium") {
+            continue;
+        }
+        let rank = CONFIDENCE.iter().position(|&c| c == confidence).unwrap_or(usize::MAX);
+        let id = row["fact_id"].as_str().or_else(|| row["id"].as_str());
+        let key = (!positive, rank, row["src"].as_str(), id);
+        if best.is_none_or(|old| key < old) {
+            best = Some(key);
+            call.row = Some(row);
+        }
+    }
+    if call.ambiguous && !call.positive {
+        call.row = None;
+    }
+    call
+}
+
+/// The positive markers of the HLA genes in `rows`, in order, each with its call. A marker counts when a row names
+/// it, in `value.marker` or in a phenotype such as "*58:01 positive".
+pub fn hla_positives(rows: &[Value]) -> Vec<(String, HlaCall<'_>)> {
+    let mut named: BTreeSet<(&str, String)> = BTreeSet::new();
+    for r in rows {
+        let Some(gene) = r["gene"].as_str().filter(|g| g.starts_with("HLA-")) else {
+            continue;
+        };
+        let label = r["phenotype"].as_str().or_else(|| r["value"]["phenotype"].as_str());
+        let label = label.unwrap_or_default().trim().to_ascii_lowercase();
+        for name in [r["value"]["marker"].as_str(), label.strip_suffix(" positive")]
+            .into_iter()
+            .flatten()
+        {
+            named.extend(normalize_hla_marker(gene, name).map(|m| (gene, m.canonical)));
+        }
+    }
+    named
+        .into_iter()
+        .filter_map(|(gene, marker)| {
+            let call = hla_call(rows, gene, &marker);
+            call.positive.then_some((marker, call))
+        })
+        .collect()
 }
 
 pub const CATEGORIES: [&str; 9] = [

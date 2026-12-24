@@ -8,12 +8,14 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::{SubsecRound, Utc};
 use ownhealth_core::access::Scopes;
 use ownhealth_core::{Result, langs};
+use ownhealth_genome::{hla_call, hla_positives};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::drugs::{conflict_text, hla_markers};
 use crate::engine::{Evaluation, Marker, casefold, iso, med_drug, parse_date, str_of};
 use crate::num::{self, num, to_f64};
 use crate::pack::{P, Pack, cpic_snapshot, int, text, truthy};
@@ -509,6 +511,7 @@ pub async fn build_dashboard(
     let genome_ok = scopes.contains("read:genome");
     let on_file = if genome_ok { &ev.findings[..] } else { &[] };
     let findings: Vec<_> = on_file.iter().filter(|f| !f.unread()).collect();
+    let hla_rows = if genome_ok { &ev.hla_rows[..] } else { &[] };
     let snap = cpic_snapshot()?;
     let pairs: Vec<&Map<String, Value>> = snap
         .get("pairs")
@@ -527,6 +530,40 @@ pub async fn build_dashboard(
                 .filter(|p| key.is_some() && str_of(p, "drugname") == key.as_deref())
             {
                 let gene = str_of(pair, "genesymbol");
+                // an HLA gene has a result for each marker: the one CPIC ties to this medicine decides, as in the
+                // drug check
+                if let Some(gene) = gene.filter(|g| g.starts_with("HLA-")) {
+                    let marker = str_of(pair, "drugid")
+                        .and_then(|id| hla_markers(snap, id).remove(gene))
+                        .and_then(|markers| markers.into_iter().next());
+                    let Some(marker) = marker else { continue };
+                    let call = hla_call(hla_rows, gene, &marker);
+                    let Some(row) = call.row.filter(|_| call.positive) else {
+                        continue;
+                    };
+                    let mut badge_text = pack.text(
+                        "pgx.badge",
+                        lang,
+                        &[
+                            ("gene", P::from(&marker)),
+                            ("phenotype", P::from(crate::phenotype::words("positive", lang))),
+                            ("level", P::from(pair.get("cpiclevel").map(text).unwrap_or_default())),
+                        ],
+                    )?;
+                    if call.negative {
+                        badge_text = format!("{badge_text}. {}", conflict_text(&marker, lang)?);
+                    }
+                    let phenotype = format!("{marker} positive");
+                    badge = json!({
+                        "gene": gene,
+                        "label": crate::phenotype::words(&phenotype, lang),
+                        "phenotype": phenotype,
+                        "level": pair.get("cpiclevel"),
+                        "text": badge_text,
+                        "src": row.get("src"),
+                    });
+                    break;
+                }
                 let hit = findings.iter().find(|f| f.gene.as_deref() == gene);
                 if let Some(f) = hit
                     && actionable_phenotype(f.phenotype.as_deref())
@@ -561,10 +598,16 @@ pub async fn build_dashboard(
     // the minor rule shows no number here: it would say that a child has a hidden result
     let hidden = ev.genome_withheld_sensitive;
     let any_withheld = hidden != 0;
-    if genome_ok && (!on_file.is_empty() || any_withheld) {
+    let hla = hla_positives(hla_rows);
+    if genome_ok && (!on_file.is_empty() || !hla.is_empty() || any_withheld) {
+        let is_hla = |gene: Option<&str>| gene.is_some_and(|g| g.starts_with("HLA-"));
         let pgx: Vec<_> = findings
             .iter()
-            .filter(|f| f.category.as_deref() == Some("pgx") && actionable_phenotype(f.phenotype.as_deref()))
+            .filter(|f| {
+                f.category.as_deref() == Some("pgx")
+                    && !is_hla(f.gene.as_deref())
+                    && actionable_phenotype(f.phenotype.as_deref())
+            })
             .collect();
         let carriers = findings
             .iter()
@@ -587,13 +630,17 @@ pub async fn build_dashboard(
             })
             .collect();
         chips.extend(
+            hla.iter()
+                .map(|(marker, _)| crate::phenotype::words(&format!("{marker} positive"), lang)),
+        );
+        chips.extend(
             findings
                 .iter()
                 .filter(|f| f.category.as_deref() == Some("risk_marker") && f.call_state.as_deref() == Some("alt"))
                 .map(|f| join(&[f.gene.as_deref(), f.rsid.as_deref()])),
         );
         let summary = [
-            ("pgx", pgx.len() as i64),
+            ("pgx", (pgx.len() + hla.len()) as i64),
             ("carrier", carriers as i64),
             ("hidden", hidden),
         ]

@@ -81,9 +81,11 @@ pub async fn grid(conn: &mut PgConnection, perm: &Permission, gate: &Gate, min_e
     } else {
         None
     };
+    // the HLA rows of every file too: the grid decides each marker over them
     let call_srcs = found
         .findings
         .iter()
+        .chain(&found.hla_rows)
         .filter(|f| f["category"] == "pgx" || f["category"] == "hla")
         .filter_map(|f| f["src"].as_str().map(str::to_string))
         .collect();

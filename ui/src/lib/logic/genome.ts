@@ -84,7 +84,8 @@ export function gridCall(r: GridRow, t: T, minor = false): string {
 		if (r.coverage?.state === 'partial') return coverageText('partial', why, t);
 		return why === 'not_in_coverage_map' ? t('gen_grid_not_in_map') : coverageText('not_assessed', why, t);
 	}
-	if (r.markers.length && !r.phenotype) {
+	// the phenotype names one marker at most, so a box with more of them lists each one
+	if (r.markers.length && (!r.phenotype || r.markers.length > 1)) {
 		return r.markers.map((m) => `${m.marker.replace(/^HLA-/, '')} ${markerWord(m.present, t)}`).join(' · ');
 	}
 	return [r.diplotype, phenotypeText(r.phenotype, t)].filter(Boolean).join(' · ') || '—';

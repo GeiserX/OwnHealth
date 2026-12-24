@@ -98,6 +98,16 @@ test('an HLA marker whose presence the file does not state reads unknown, never 
 	assert.equal(gridCall(r, es), 'B*58:01 no determinado · B*15:02 ausente');
 });
 
+test('a box with several HLA markers lists each one, whatever phenotype its call names', () => {
+	const markers = [{ marker: 'HLA-B*58:01', present: true }, { marker: 'HLA-B*57:01', present: false }];
+	assert.equal(gridCall(row({ phenotype: 'HLA-B*58:01 positive', markers }), en), 'B*58:01 present · B*57:01 absent');
+	// two files that disagree on one marker
+	const both = [{ marker: 'HLA-B*58:01', present: true }, { marker: 'HLA-B*58:01', present: false }];
+	assert.equal(gridCall(row({ phenotype: 'HLA-B*58:01 positive', markers: both }), en), 'B*58:01 present · B*58:01 absent');
+	// one marker: the phenotype says it
+	assert.equal(gridCall(row({ phenotype: 'HLA-B*58:01 positive', markers: markers.slice(0, 1) }), en), 'HLA-B*58:01 positive');
+});
+
 test('the finding table reads an unstated HLA marker as not determined too', () => {
 	const tf = (k: string) => en(k);
 	const hla = (present: unknown) => ({ category: 'hla', value: { alleles: ['HLA-B*07:02'], marker: 'HLA-B*58:01', present } });

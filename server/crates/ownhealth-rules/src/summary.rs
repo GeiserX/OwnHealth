@@ -12,7 +12,8 @@
 //!   measured";
 //! - procedures done on or before the date are listed newest first, as vaccines are;
 //! - flags come ranked from the status renderer, so the order and the wording are the status page's;
-//! - genome rows are the actionable PGx findings, plus the sensitive findings only when the owner
+//! - genome rows are the actionable PGx findings, with one row for each positive HLA marker, plus the
+//!   sensitive findings only when the owner
 //!   ticked them for this print and the caller may see them (`sensitive_open`), never for a minor;
 //! - a domain the caller cannot read is left out and named in `withheld.by_scope`;
 //! - `slots` (calculators, due items, family) are named and empty until the slices that fill them.
@@ -27,7 +28,7 @@ use ownhealth_core::access::{Principal, Scopes};
 use ownhealth_core::issuer::{DocIssuer, src_label_shown};
 use ownhealth_core::records::list_records;
 use ownhealth_core::{Error, Result};
-use ownhealth_genome::{FindingsQuery, Gate};
+use ownhealth_genome::{CATEGORIES, hla_call, hla_positives};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -394,23 +395,46 @@ fn decision(m: &Map<String, Value>, l: &Map<String, Value>, as_of: NaiveDate) ->
     }
 }
 
-/// Genome rows: actionable PGx, and sensitive findings when the gate let them through; none whose site was
-/// not read. The title
+/// Where a genome row goes: the order of the findings (evidence, category, gene).
+fn genome_order(f: &Value) -> (&str, usize, String) {
+    let category = f["category"].as_str().unwrap_or_default();
+    (
+        f["evidence"].as_str().unwrap_or_default(),
+        CATEGORIES.iter().position(|c| *c == category).unwrap_or(99),
+        f["gene"].as_str().unwrap_or_default().to_uppercase(),
+    )
+}
+
+/// Genome rows: actionable PGx, one row for each positive HLA marker, and sensitive findings when the gate let them
+/// through; none whose site was not read. The title
 /// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term.
-fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Value> {
-    findings
+///
+/// The HLA markers are decided over every visible file, as in the drug check. When the files disagree on one, its
+/// row says so.
+fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Result<Vec<Value>> {
+    let hla = crate::genome::hla_rows(findings);
+    let positives = hla_positives(hla);
+    let gene_of = |marker: &str| marker.split('*').next().unwrap_or_default().to_string();
+    let says = |f: &Value, marker: &str| hla_call([f], &gene_of(marker), marker).positive;
+    let kept: Vec<&Value> = findings
         .get("findings")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_object)
-        .filter(|f| !ownhealth_genome::is_unread(str_of(f, "call_state")))
-        .filter(|f| {
-            let pgx =
-                matches!(str_of(f, "category"), Some("pgx" | "hla")) && actionable_phenotype(str_of(f, "phenotype"));
+        // the row of its marker stands for it
+        .filter(|f| !positives.iter().any(|(marker, _)| says(f, marker)))
+        .collect();
+    let mut out: Vec<(&Value, Value)> = kept
+        .into_iter()
+        .filter_map(|f| f.as_object().map(|m| (f, m)))
+        .filter(|(_, f)| !ownhealth_genome::is_unread(str_of(f, "call_state")))
+        .filter(|(_, f)| {
+            let pgx = matches!(str_of(f, "category"), Some("pgx" | "hla"))
+                && !str_of(f, "gene").is_some_and(|g| g.starts_with("HLA-"))
+                && actionable_phenotype(str_of(f, "phenotype"));
             pgx || f.get("sensitive").is_some_and(truthy)
         })
-        .map(|f| {
+        .map(|(at, f)| {
             let title = str_of(f, "title").map(str::to_string).unwrap_or_else(|| {
                 ["gene", "diplotype", "phenotype"]
                     .iter()
@@ -435,7 +459,7 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Valu
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
             let sensitive = f.get("sensitive").is_some_and(truthy);
-            json!({
+            let row = json!({
                 "title": title,
                 "category": f.get("category"),
                 "drugs": drugs,
@@ -443,9 +467,52 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Valu
                 "sensitive": sensitive,
                 "note": if sensitive { json!(label(l, "sensitive")) } else { Value::Null },
                 "src": f.get("src"),
-            })
+            });
+            (at, row)
         })
-        .collect()
+        .collect();
+    for (marker, call) in &positives {
+        let Some(f) = call.row else { continue };
+        let term = crate::phenotype::words(&format!("{marker} positive"), lang);
+        // the marker names the gene
+        let title = match f["diplotype"].as_str().filter(|d| !d.is_empty()) {
+            Some(typing) => format!("{typing} · {term}"),
+            None => term,
+        };
+        // the medicines of every file that reads this marker as positive
+        let mut drugs: Vec<&str> = Vec::new();
+        for d in hla
+            .iter()
+            .filter(|r| says(r, marker))
+            .filter_map(|r| r["drugs"].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !drugs.contains(&d) {
+                drugs.push(d);
+            }
+        }
+        let sensitive = truthy(&f["sensitive"]);
+        let mut notes: Vec<String> = Vec::new();
+        if call.negative {
+            notes.push(crate::drugs::conflict_text(marker, lang)?);
+        }
+        if sensitive {
+            notes.push(label(l, "sensitive"));
+        }
+        let row = json!({
+            "title": title,
+            "category": f["category"],
+            "drugs": drugs,
+            "evidence": f["evidence"],
+            "sensitive": sensitive,
+            "note": if notes.is_empty() { Value::Null } else { json!(notes.join(" · ")) },
+            "src": f["src"],
+        });
+        let at = out.iter().position(|(o, _)| genome_order(o) > genome_order(f));
+        out.insert(at.unwrap_or(out.len()), (f, row));
+    }
+    Ok(out.into_iter().map(|(_, row)| row).collect())
 }
 
 fn src_list(v: &Value) -> Vec<String> {
@@ -907,16 +974,11 @@ pub async fn read_for(
     let (mut w_sensitive, mut w_minor) = (0, 0);
     if genome_ok {
         let findings = if opts.sensitive_open && !ev.minor {
-            let q = FindingsQuery {
-                min_evidence: Some("E2"),
-                as_of: Some(opts.as_of),
-                ..FindingsQuery::default()
-            };
-            ownhealth_genome::list_findings(&mut *conn, profile_id, &Gate::new(true, false), &q).await?
+            crate::genome::list_findings_sensitive(&mut *conn, profile_id, opts.as_of).await?
         } else {
             crate::genome::list_findings(&mut *conn, profile_id, ev.minor, opts.as_of, false).await?
         };
-        genome = genome_rows(&findings, &l, lang);
+        genome = genome_rows(&findings, &l, lang)?;
         w_sensitive = findings["withheld_sensitive"].as_i64().unwrap_or(0);
         w_minor = findings["withheld_minor"].as_i64().unwrap_or(0);
     }
@@ -1033,11 +1095,11 @@ mod tests {
         }]});
         let l = Map::new();
         assert_eq!(
-            genome_rows(&findings, &l, "es")[0]["title"],
+            genome_rows(&findings, &l, "es").expect("rows")[0]["title"],
             "CYP2C19 *1/*17 Metabolizador rápido"
         );
         assert_eq!(
-            genome_rows(&findings, &l, "en")[0]["title"],
+            genome_rows(&findings, &l, "en").expect("rows")[0]["title"],
             "CYP2C19 *1/*17 Rapid Metabolizer"
         );
     }

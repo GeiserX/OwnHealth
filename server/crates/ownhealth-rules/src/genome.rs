@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use chrono::NaiveDate;
 use futures::future::BoxFuture;
 use ownhealth_core::Result;
-use ownhealth_genome::{FindingsQuery, Gate};
+use ownhealth_genome::{FindingsQuery, Gate, list_findings_typed};
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -53,7 +53,7 @@ fn installed() -> Option<Arc<dyn GenomeSource>> {
 }
 
 /// `genome.list_findings(gate=Gate(include_sensitive=False, minor=minor), min_evidence="E2", as_of=...)`.
-/// `for_backup`: see [`FindingsQuery::for_backup`].
+/// `for_backup`: see [`FindingsQuery::for_backup`]. The answer also holds the rows that [`hla_rows`] reads.
 pub async fn list_findings(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -65,14 +65,42 @@ pub async fn list_findings(
     if let Some(s) = installed() {
         return s.list_findings(conn, profile_id, minor, as_of).await;
     }
-    let gate = Gate::new(false, minor);
+    read_findings(conn, profile_id, &Gate::new(false, minor), as_of, for_backup).await
+}
+
+/// The same with the sensitive findings, for a print on which the owner ticked them. Never for a minor.
+pub async fn list_findings_sensitive(conn: &mut PgConnection, profile_id: Uuid, as_of: NaiveDate) -> Result<Value> {
+    read_findings(conn, profile_id, &Gate::new(true, false), as_of, false).await
+}
+
+async fn read_findings(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    gate: &Gate,
+    as_of: NaiveDate,
+    for_backup: bool,
+) -> Result<Value> {
     let q = FindingsQuery {
         min_evidence: Some("E2"),
         as_of: Some(as_of),
         for_backup,
         ..FindingsQuery::default()
     };
-    ownhealth_genome::list_findings(conn, profile_id, &gate, &q).await
+    let mut found = list_findings_typed(conn, profile_id, gate, &q).await?;
+    let rows = std::mem::take(&mut found.hla_rows);
+    let mut out = serde_json::to_value(found)?;
+    out["hla_rows"] = Value::Array(rows);
+    Ok(out)
+}
+
+/// The visible rows that decide the HLA markers, one for each file (`ownhealth_genome::Findings::hla_rows`). An
+/// answer without them, as a stand-in gives, is decided over its findings.
+pub fn hla_rows(found: &Value) -> &[Value] {
+    found
+        .get("hla_rows")
+        .or_else(|| found.get("findings"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 pub async fn pgx_for_drug(
