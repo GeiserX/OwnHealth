@@ -176,12 +176,13 @@ fn dpyd(category: &str, pos: i64, reference: &str, alt: &str) -> Value {
 /// A child's file as an app before migration 1906 left it. The finding that shows was told Pathogenic, then withdrawn
 /// and restored. In between, the hidden finding had the record as Benign, and that is the class on file. Returns
 /// what the guardian is told of the next release, where ClinVar names `gene`, and the number of alerts of it for a
-/// person of age.
+/// person of age. Without a calls file (`calls`) the dataset waits, and nothing on file changes.
 async fn next_release_after(
     old_app: impl Fn(i32) -> bool,
     sites: bool,
     hidden: bool,
     gene: &str,
+    calls: bool,
 ) -> anyhow::Result<(Vec<Value>, i64)> {
     ownhealth::register_lanes();
     let db = TestDb::empty().await?;
@@ -197,7 +198,17 @@ async fn next_release_after(
     let other = dpyd("carrier", 97_515_787, "A", "C");
     let mut doc = synthetic::lucia_facts();
     doc["facts"] = if hidden { json!([shown, other]) } else { json!([shown]) };
-    synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &doc, &[], "g.json", None).await?;
+    let sample = doc["subject"]["sample_id"].as_str().unwrap_or_default().to_string();
+    let called = [(97_450_058, "C", "T"), (97_515_787, "A", "C")]
+        .map(|(pos, r, a)| synthetic::VcfRow::new("chr1", pos, r, a, "0/1"));
+    let mut files = Vec::new();
+    if calls {
+        let name = format!("{sample}.vcf.gz");
+        files.push(("calls_vcf".to_string(), synthetic::write_vcf(&name, &called, &sample)?));
+    }
+    let owner = ownhealth_core::blobs::BlobOwner::Reference;
+    let (doc, attached) = synthetic::with_files(&doc, &blobs, owner, &files)?;
+    synthetic::seed_genome(&mut c, &blobs, fam.household_id, lucia, &doc, &attached, "g.json", None).await?;
     let dataset: Uuid = sqlx::query_scalar("update genome_dataset set clinvar_compared = '2026-10-02' returning id")
         .fetch_one(&mut *c)
         .await?;
@@ -215,10 +226,13 @@ async fn next_release_after(
     let plp = json!({"class": "plp", "significance": "Pathogenic", "stars": 2});
     let blb = json!({"class": "blb", "significance": "Benign", "stars": 2});
     let mut told = vec![("upgraded_to_plp", false, json!({}), &plp, "2026-10-01")];
+    // without the hidden finding only the raw calls can bring the record, and no finding is named
+    let mut was = plp.clone();
     if hidden {
-        let mut was = plp.clone();
         was["fact_id"] = other["id"].clone();
-        told.push(("downgraded_from_plp", true, was, &blb, "2026-10-02"));
+    }
+    if hidden || calls {
+        told.push(("downgraded_from_plp", hidden, was, &blb, "2026-10-02"));
         sqlx::query(
             "insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars) \
              values ($1, '2026-10-02', 900040, 'DPYD', 'Benign', 2)",
@@ -239,13 +253,25 @@ async fn next_release_after(
             .execute(&mut *c)
             .await?;
     }
+    // the guardian dismissed the alert of the first change and has not seen to the other one
+    sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, ref_table, ref_id, reasons, payload, status) \
+         select $1, e.profile_id, 'genome_reinterpretation', 'genome_event', e.id, '{clinvar_change}', \
+         jsonb_build_object('event_id', e.id, 'withheld', false, 'release_to', e.release_to), \
+         case when e.release_to = '2026-10-01' then 'dismissed' else 'open' end from genome_event e",
+    )
+    .bind(fam.household_id)
+    .execute(&mut *c)
+    .await?;
     if old.iter().any(|m| m.version == NAMES_FINDING) {
         for (fact, carrier) in [(&shown, false), (&other, true)] {
-            sqlx::query("update genome_event set fact_id = $1 where carrier = $2")
-                .bind(fact["id"].as_str())
-                .bind(carrier)
-                .execute(&mut *c)
-                .await?;
+            sqlx::query(
+                "update genome_event set fact_id = $1 where carrier = $2 and (carrier or release_to = '2026-10-01')",
+            )
+            .bind(fact["id"].as_str())
+            .bind(carrier)
+            .execute(&mut *c)
+            .await?;
         }
     }
     if sites {
@@ -257,12 +283,18 @@ async fn next_release_after(
             .execute(&mut *c)
             .await?;
         }
-        sqlx::query("update genome_event set pos = 97450058, ref_allele = 'C', alt_allele = 'T' where not carrier")
+        sqlx::query("update genome_event set pos = 97450058, ref_allele = 'C', alt_allele = 'T' where release_to = '2026-10-01'")
             .execute(&mut *c)
             .await?;
     }
     let mut kept = Vec::new();
-    for table in ["genome_event", "clinvar_carried", "genome_finding", "genome_dataset"] {
+    for table in [
+        "genome_event",
+        "clinvar_carried",
+        "genome_finding",
+        "genome_dataset",
+        "review_item",
+    ] {
         kept.push((table, rows(&mut c, table).await?));
     }
     drop(c);
@@ -297,6 +329,16 @@ async fn next_release_after(
         );
     }
 
+    let last = dir.path().join("last.vcf");
+    std::fs::write(
+        &last,
+        format!(
+            "{}1\t97515787\t900040\tA\tC\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,_no_conflicts;\
+             CLNSIG=Benign;GENEINFO=DPYD:1806\n",
+            HEAD.replace("20261005", "20261002")
+        ),
+    )?;
+    synthetic::publish(&last)?;
     let release = dir.path().join("next.vcf");
     std::fs::write(
         &release,
@@ -306,8 +348,39 @@ async fn next_release_after(
             HEAD.replace("20261005", "20261003")
         ),
     )?;
-    let report = ownhealth_genome::clinvar::diff_release(&pool, &blobs, &release).await?;
-    assert_eq!(report.datasets.len(), 1, "{report:?}");
+    let mut on_file = Vec::new();
+    for table in ["genome_event", "clinvar_carried", "review_item"] {
+        on_file.push((table, rows(&mut c, table).await?));
+    }
+    // a second try without a calls file is no other one
+    for _ in 0..if calls { 1 } else { 2 } {
+        let report = ownhealth_genome::clinvar::diff_release(&pool, &blobs, &release).await?;
+        assert_eq!(report.datasets.len(), 1, "{report:?}");
+        let waits = (!calls).then_some("waiting_for_older_release");
+        assert_eq!(report.datasets[0].skipped, waits, "{report:?}");
+    }
+    if !calls {
+        for (table, was) in &on_file {
+            assert_eq!(&rows(&mut c, table).await?, was, "{table}: the dataset waits");
+        }
+        let compared: (String, String) =
+            sqlx::query_as("select clinvar_compared::text, clinvar_state from genome_dataset where id = $1")
+                .bind(dataset)
+                .fetch_one(&mut *c)
+                .await?;
+        assert_eq!(compared, ("2026-10-02".to_string(), "awaiting_comparison".to_string()));
+        let of_age: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from genome_event e where not {}",
+            ownhealth_genome::clinvar::other_reader_sql("e", false)
+        )))
+        .fetch_one(&mut *c)
+        .await?;
+        assert_eq!(
+            usize::try_from(of_age)?,
+            on_file[0].1.len(),
+            "the person of age reads each line"
+        );
+    }
     let told = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select jsonb_build_array(e.release_from, e.release_to, e.kind, e.old, e.new, e.alerted, e.fact_id) \
          from genome_event e where e.profile_id = $1 and not (e.sensitive or e.adult_onset or e.carrier) and not {} \
@@ -350,8 +423,8 @@ async fn the_first_comparison_after_the_upgrade_takes_nothing_from_a_hidden_find
         ("the last release", released, false),
     ];
     for (what, old_app, sites) in paths {
-        let (with, _) = next_release_after(old_app, sites, true, "DPYD").await?;
-        let (alone, _) = next_release_after(old_app, sites, false, "DPYD").await?;
+        let (with, _) = next_release_after(old_app, sites, true, "DPYD", true).await?;
+        let (alone, _) = next_release_after(old_app, sites, false, "DPYD", true).await?;
         assert_eq!(with, alone, "{what}");
         // the last release did not say whose the first line is, so no guardian reads it
         let older = usize::from(what != "the last release");
@@ -363,9 +436,31 @@ async fn the_first_comparison_after_the_upgrade_takes_nothing_from_a_hidden_find
         );
         // a gene that alerts on any change is a sensitive one: no guardian reads it, and the person of age has the alert
         for hidden in [true, false] {
-            let (told, of_age) = next_release_after(old_app, sites, hidden, "BRCA2").await?;
+            let (told, of_age) = next_release_after(old_app, sites, hidden, "BRCA2", true).await?;
             assert_eq!((told.len(), of_age), (older, 1), "{what}, hidden {hidden}: {told:?}");
         }
+    }
+    Ok(())
+}
+
+/// Without a calls file nothing says yet which finding an older line is of, so the dataset waits (#600). Every line and
+/// alert is still on file as it was, and the person of age reads them. The guardian reads the first line only if the older
+/// app named its finding, and the same with and without a hidden one. A second try tells nothing.
+#[tokio::test]
+async fn an_upgrade_without_a_calls_file_waits_and_loses_nothing() -> anyhow::Result<()> {
+    let before = |v: i32| v < APART;
+    let released = |v: i32| v <= LAST_RELEASE || SEED_NEEDS.contains(&v);
+    type OldApp = fn(i32) -> bool;
+    let paths: [(&str, OldApp, bool, usize); 3] = [
+        ("before 1906", before, true, 1),
+        ("before 1906, without places", before, false, 1),
+        ("the last release", released, false, 0),
+    ];
+    for (what, old_app, sites, read) in paths {
+        let (with, new) = next_release_after(old_app, sites, true, "DPYD", false).await?;
+        let (alone, none) = next_release_after(old_app, sites, false, "DPYD", false).await?;
+        assert_eq!(with, alone, "{what}");
+        assert_eq!((with.len(), new, none), (read, 0, 0), "{what}: {with:?}");
     }
     Ok(())
 }
