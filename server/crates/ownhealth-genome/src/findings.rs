@@ -12,6 +12,7 @@
 //! re-run; a PRS outside its validated coverage or ancestry loses its percentile (`prs` says why);
 //! a rare P/LP typed on a chip carries `chip_note` with the PPV figure and its source.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -121,6 +122,9 @@ pub struct FindingRow {
     /// Set by the dedupe: the source that the quoted guidance comes from.
     #[sqlx(skip)]
     pub guidance_src: Option<String>,
+    /// Set by the dedupe: the other rows that can lend guidance to this result, the best first.
+    #[sqlx(skip)]
+    pub other_guidance: Vec<FindingRow>,
 }
 
 impl FindingRow {
@@ -934,9 +938,8 @@ fn dedupe_with(
         let mut r = winner.clone();
         r.n_sources = group.len();
         // a text that can be quoted for this result first, then the newest CPIC version
-        // on a tie the winning call's own guidance (Python's max keeps the
-        // first maximal element)
-        let mut source: Option<(usize, (u8, String, bool))> = None;
+        // on a tie the winning call's own guidance, then the first of the group
+        let mut sources: Vec<(usize, (u8, String, bool))> = Vec::new();
         let fitting = |e: &Value| if label_fits(winner, e) { rank_entry(e) } else { 0 };
         for (i, g) in group.iter().enumerate() {
             if !visible(g)
@@ -945,12 +948,11 @@ fn dedupe_with(
             {
                 continue;
             }
-            let k = (guidance_rank(g, fitting), g.cpic_version(), i == bi);
-            if source.as_ref().is_none_or(|(_, cur)| k > *cur) {
-                source = Some((i, k));
-            }
+            sources.push((i, (guidance_rank(g, fitting), g.cpic_version(), i == bi)));
         }
-        if let Some((si, _)) = &source {
+        sources.sort_by(|(_, a), (_, b)| b.cmp(a));
+        r.other_guidance = sources.iter().skip(1).map(|(i, _)| group[*i].clone()).collect();
+        if let Some((si, _)) = sources.first() {
             if *si != bi
                 && let (Some(obj), Some(dg)) = (r.fact.0.as_object_mut(), group[*si].fact.0.get("drug_guidance"))
             {
@@ -1454,25 +1456,33 @@ pub fn drug_rows(
 
 /// The row whose guidance for a drug an HLA row quotes: among `rows`, the newest CPIC version with an entry that
 /// fits the same marker and result (genomics.md 4). It never changes which row answers. The other genes went
-/// through [`dedupe_with`], which picks their guidance.
-fn guidance_row<'a>(r: &'a FindingRow, rows: &[&'a FindingRow], rank: impl Fn(&Value) -> u8) -> &'a FindingRow {
+/// through [`dedupe_with`], which picks their guidance. With it come the other rows that can lend guidance, the best
+/// first: the drug check can refuse a text for a reason that is not known here (#595).
+fn guidance_rows<'a>(
+    r: &'a FindingRow,
+    rows: &[&'a FindingRow],
+    rank: impl Fn(&Value) -> u8,
+) -> (&'a FindingRow, Vec<&'a FindingRow>) {
     let Some((marker, positive)) = is_hla(r).then(|| marker_result(r)).flatten() else {
-        return r;
+        return (r, r.other_guidance.iter().collect());
     };
     let quotes = |o: &FindingRow| guidance_rank(o, |g| if label_fits(r, g) { rank(g) } else { 0 });
-    rows.iter()
+    let mut sources: Vec<&FindingRow> = rows
+        .iter()
         .copied()
         .filter(|o| marker_result(o).is_some_and(|(m, p)| m == marker && p == positive) && quotes(o) > 0)
-        .max_by_key(|o| {
-            (
-                quotes(o),
-                o.cpic_version(),
-                o.src_id == r.src_id,
-                o.imported_at,
-                o.src_id.clone(),
-            )
-        })
-        .unwrap_or(r)
+        .collect();
+    sources.sort_by_cached_key(|o| {
+        Reverse((
+            quotes(o),
+            o.cpic_version(),
+            o.src_id == r.src_id,
+            o.imported_at,
+            o.src_id.clone(),
+        ))
+    });
+    let mut sources = sources.into_iter();
+    (sources.next().unwrap_or(r), sources.collect())
 }
 
 /// PGx (and HLA) findings relevant to one drug: one entry per gene CPIC ties to the drug (from
@@ -1481,6 +1491,8 @@ fn guidance_row<'a>(r: &'a FindingRow, rows: &[&'a FindingRow], rank: impl Fn(&V
 /// row is unknown, never a negative. A row that was not read is `not_assessed` too, with its `call_state`.
 /// Sensitive findings are never returned here, and neither is one the minor rule withholds: its gene reads
 /// `not_assessed`, as a gene without a row does.
+/// `guidance` comes from the file named in `guidance_src`; `other_guidance` holds the same three fields for each other
+/// file that can lend guidance to the result, the best first.
 pub async fn pgx_for_drug_with(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1547,13 +1559,28 @@ pub async fn pgx_for_drug_with(
         }
         for &r in &hits {
             let f = finding_out(r);
-            let source = guidance_row(r, &hits, rank);
-            let guidance: Vec<Value> = finding_out(source)["drug_guidance"]
-                .as_array()
+            let (source, others) = guidance_rows(r, &hits, rank);
+            let guidance_of = |o: &FindingRow| -> Vec<Value> {
+                finding_out(o)["drug_guidance"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
+                    .cloned()
+                    .collect()
+            };
+            let guidance = guidance_of(source);
+            let other_guidance: Vec<Value> = others
                 .into_iter()
-                .flatten()
-                .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
-                .cloned()
+                .map(|o| (o, guidance_of(o)))
+                .filter(|(_, guidance)| !guidance.is_empty())
+                .map(|(o, guidance)| {
+                    json!({
+                        "guidance": guidance,
+                        "guidance_cpic_version": Some(o.cpic_version()).filter(|v| !v.is_empty()),
+                        "guidance_src": o.src_id,
+                    })
+                })
                 .collect();
             let quoted_version = if is_hla(r) && !guidance.is_empty() {
                 json!(Some(source.cpic_version()).filter(|v| !v.is_empty()))
@@ -1578,6 +1605,7 @@ pub async fn pgx_for_drug_with(
                 "guidance": guidance,
                 "guidance_cpic_version": quoted_version,
                 "guidance_src": source.guidance_src.as_ref().unwrap_or(&source.src_id),
+                "other_guidance": other_guidance,
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],
@@ -1779,6 +1807,7 @@ mod tests {
             n_sources: 1,
             guidance_cpic_version: None,
             guidance_src: None,
+            other_guidance: Vec::new(),
         };
         let out = finding_out(&row);
         assert_eq!(out["drugs"], json!(["tacrolimus", "voriconazole"]));

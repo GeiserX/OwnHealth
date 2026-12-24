@@ -611,7 +611,8 @@ pub async fn check_drug(
     let mut pgx = Vec::new();
     let mut findings: Vec<(String, Finding)> = Vec::new();
     // DPWG rows of each kept finding's own drug_guidance (the genome crate keeps only this drug's), by the
-    // finding's place in `findings`, and the source of their text
+    // finding's place in `findings`, and the source of their text. The files that can lend a text follow each other,
+    // the best first
     let mut file_guidance = Vec::new();
     let mut dpwg = BTreeSet::new();
     let mut negative_marker = false;
@@ -691,13 +692,16 @@ pub async fn check_drug(
                     results
                 };
                 for (raw, f) in results {
-                    for d in raw["guidance"].as_array().into_iter().flatten() {
-                        if d["source"] == "DPWG" {
-                            file_guidance.push((
-                                findings.len(),
-                                d.clone(),
-                                raw["guidance_src"].as_str().map(str::to_string),
-                            ));
+                    let others = raw["other_guidance"].as_array().into_iter().flatten();
+                    for file in std::iter::once(raw).chain(others) {
+                        for d in file["guidance"].as_array().into_iter().flatten() {
+                            if d["source"] == "DPWG" {
+                                file_guidance.push((
+                                    findings.len(),
+                                    d.clone(),
+                                    file["guidance_src"].as_str().map(str::to_string),
+                                ));
+                            }
                         }
                     }
                     pgx.push(json!({
@@ -1115,6 +1119,7 @@ pub async fn check_drug(
                 (held.contains(&at) && !quoted.contains_key(&at)) || (normal(at) && others.any(|o| !normal(o)))
             })
             .collect();
+        let mut quoted_file: HashMap<usize, &Option<String>> = HashMap::new();
         for (at, entry, text_src) in &file_guidance {
             let (gene, f) = &findings[*at];
             let mut phenotype = f.phenotype.as_deref();
@@ -1131,6 +1136,10 @@ pub async fn check_drug(
             let Some(d) = dpwg_row(gene, phenotype, entry) else {
                 continue;
             };
+            // only the first file with a text that passes these checks is quoted
+            if *quoted_file.entry(*at).or_insert(text_src) != text_src {
+                continue;
+            }
             if waits.contains(at) {
                 held_dpwg.insert(*at);
                 continue;
