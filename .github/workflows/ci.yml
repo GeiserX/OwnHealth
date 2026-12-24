@@ -83,4 +83,4 @@ jobs:
           cache-dependency-glob: server/crates/ownhealth-mcp/tests/py/mcp_client.py.lock
       - run: mkdir -p static # the UI build is embedded only in release builds; tests serve their own
       - name: Red proof (fix reverted)
-        run: cargo test -p ownhealth-normalize -p ownhealth-api --test db --test review --locked --no-fail-fast -- i584_ i560_a_document_like i560_an_amendment_reads
+        run: cargo test -p ownhealth-normalize -p ownhealth-api --test db --test review --locked --no-fail-fast -- i584_ i560_a_document_like i560_a_near_duplicate_of i560_an_amendment_reads
