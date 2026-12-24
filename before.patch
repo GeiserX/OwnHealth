@@ -1,5 +1,5 @@
 diff --git a/server/crates/ownhealth-api/src/routes/imports.rs b/server/crates/ownhealth-api/src/routes/imports.rs
-index 24364d99..e9f98d2d 100644
+index 8d6c2531..e9f98d2d 100644
 --- a/server/crates/ownhealth-api/src/routes/imports.rs
 +++ b/server/crates/ownhealth-api/src/routes/imports.rs
 @@ -22,8 +22,7 @@
@@ -20,7 +20,7 @@ index 24364d99..e9f98d2d 100644
  use tokio::io::AsyncWriteExt;
  use uuid::Uuid;
  
-@@ -436,185 +434,6 @@ fn withhold(j: &mut Value) {
+@@ -436,186 +434,6 @@ fn withhold(j: &mut Value) {
      j["last_error"] = Value::Null;
  }
  
@@ -132,16 +132,17 @@ index 24364d99..e9f98d2d 100644
 -        }
 -    }
 -    // The results the checks name, reduced in the database: an import can hold hundreds of rows. The id ends the
--    // detail, as `ownhealth_normalize::matched_result` reads it; the checks from before issue 551 name none.
+-    // detail, as `ownhealth_normalize::matched_result` reads it; the checks from before issue 551 name none,
+-    // and one without a detail counts as such.
 -    let checks: Vec<(Uuid, Vec<Uuid>, bool, bool)> = sqlx::query_as(
 -        "select document, coalesce(array_agg(id::uuid) filter (where named), '{}'), \
 -                bool_or(not named and copy), bool_or(not named and not copy) \
 -         from (select document, id, copy, coalesce(pg_input_is_valid(id, 'uuid'), false) as named \
--               from (select distinct i.document_id as document, right(rtrim(detail, ')'), 36) as id, \
--                            detail is not distinct from $2 as copy \
--                     from review_item i, jsonb_array_elements_text(jsonb_path_query_array(i.payload, \
+-               from (select distinct i.document_id as document, right(rtrim(told.detail, ')'), 36) as id, \
+-                            told.detail is not distinct from $2 as copy \
+-                     from review_item i, jsonb_to_recordset(jsonb_path_query_array(i.payload, \
 -                         '$.*[*] ? (@.ok == false && (@.name == \"duplicate\" || @.name == \"conflict\" \
--                             || @.name == \"edition\")).detail')) detail \
+-                             || @.name == \"edition\"))')) told(detail text) \
 -                     where i.document_id = any($1) and i.kind in ('candidate_row', 'amended_report')) told) told \
 -         group by document",
 -    )
@@ -206,7 +207,7 @@ index 24364d99..e9f98d2d 100644
  /// Import jobs of the caller's profiles, newest first; `ids=1,2,3` to poll specific ones.
  ///
  /// A job's filename names its upload, its error can quote it, and its result can count health data, so
-@@ -626,8 +445,6 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
+@@ -627,8 +445,6 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
  ///   review list hides). A job whose document is gone, or is on a profile the caller cannot read with
  ///   that scope, shows none of them; so does a PDF job that names no document. A structured job whose
  ///   document does not exist yet shows its filename and error with read:records on its profile.
@@ -215,7 +216,7 @@ index 24364d99..e9f98d2d 100644
  /// - a [`WEARABLE_JOBS`] job: read:wearables on its profile; a DICOM import: read:records.
  ///
  /// A response that shows a job's filename, error or result writes one read audit row per profile it
-@@ -671,36 +488,6 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
+@@ -672,36 +488,6 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
          .iter()
          .map(|r| row_to_json(r).map(Value::Object))
          .collect::<Result<Vec<_>, _>>()?;
@@ -252,7 +253,7 @@ index 24364d99..e9f98d2d 100644
      // Audit, by profile, every job whose filename, error or result goes out.
      let mut read_jobs = BTreeMap::<_, Vec<_>>::new();
      for j in &mut jobs {
-@@ -712,7 +499,6 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
+@@ -713,7 +499,6 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
          let kind = j["kind"].as_str().unwrap_or_default();
          let wearable = WEARABLE_JOBS.contains(&kind);
          let dicom = kind == ownhealth_imaging::import::JOB;
@@ -260,7 +261,7 @@ index 24364d99..e9f98d2d 100644
          if let Some(perm) = permission {
              perm.record_read(if wearable { &["read:wearables"] } else { &[] });
          }
-@@ -762,27 +548,6 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
+@@ -763,27 +548,6 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                          perm.record_read(&[scope]);
                          if !perm.may_read_sensitive(scope) {
                              j["result"] = Value::Null;
