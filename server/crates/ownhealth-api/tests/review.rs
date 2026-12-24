@@ -9352,10 +9352,16 @@ async fn i621_an_amendment_with_an_unreadable_id_hides_only_its_own_matches() ->
 
 /// Issue 621: rows held because another sample's report holds the same results are counted for who may open that
 /// report. Each check names its result, and the count is settled by those names: a check that names none, as the
-/// imports before issue 551 wrote them, hides the count.
+/// imports before issue 551 wrote them, or that has no detail at all, hides the count.
 #[tokio::test]
 async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_result() -> R {
-    for unnamed in [false, true] {
+    // what one check becomes, or nothing: the earlier file moves then
+    for edit in [
+        None,
+        Some((r#" \([0-9a-f-]{36}\)""#, "\"")),
+        Some((r#""detail": "[^"]*[0-9a-f-]{36}\)?""#, r#""detail": null"#)),
+        Some((r#""detail": "[^"]*[0-9a-f-]{36}\)?", "#, "")),
+    ] {
         let a = app().await?;
         let day = "05/05/2026";
         let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
@@ -9372,15 +9378,19 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
         }
         let before = job_result(&a, &SENSITIVE_READER, job).await?;
         assert_eq!(before["reasons"]["duplicate"], json!(SIX_TESTS.len()), "{before}");
-        if unnamed {
-            sqlx::query(
+        if let Some((detail, instead)) = edit {
+            let edited = sqlx::query(
                 "update review_item set payload = \
-                 regexp_replace(payload::text, ' \\([0-9a-f-]{36}\\)\"', '\"', 'g')::jsonb \
-                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1)",
+                 regexp_replace(payload::text, $2, $3, 'g')::jsonb \
+                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1) \
+                   and payload::text ~ $2",
             )
             .bind(doc)
+            .bind(detail)
+            .bind(instead)
             .execute(&a.rt.pool)
             .await?;
+            assert_eq!(edited.rows_affected(), 1, "{detail}");
         } else {
             move_to_lucia(&a, earlier).await?;
             let both = job_result(&a, &SENSITIVE_READER, job).await?;
@@ -9392,7 +9402,7 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
             alex_leaves_lucia(&a).await?;
         }
         let after = job_result(&a, &SENSITIVE_READER, job).await?;
-        assert_eq!(after["reasons"].get("duplicate"), None, "unnamed {unnamed}: {after}");
+        assert_eq!(after["reasons"].get("duplicate"), None, "{edit:?}: {after}");
         let (_, list) = a
             .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
             .await?;
@@ -9401,9 +9411,9 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
         assert_eq!(
             (&after["queued"], cards),
             (&json!(SIX_TESTS.len()), SIX_TESTS.len()),
-            "unnamed {unnamed}: {after} beside {list}"
+            "{edit:?}: {after} beside {list}"
         );
-        if !unnamed {
+        if edit.is_none() {
             for check in &checks {
                 let result = ownhealth_normalize::matched_observation(check).unwrap_or_default();
                 assert!(
