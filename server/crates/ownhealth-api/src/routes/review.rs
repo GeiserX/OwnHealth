@@ -72,7 +72,7 @@ pub fn router() -> Router<Runtime> {
 async fn recheck(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<String>) -> R<Json<Value>> {
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
-    let item = lock_changeable_item(&mut tx, &caller.0, item_id).await?;
+    let item = lock_changeable_item(&mut tx, &caller.0, item_id, None).await?;
     let permission = review_permission(&mut tx, &caller.0, item.profile_id.ok_or_else(no_item)?)
         .await?
         .own_only();
@@ -202,12 +202,7 @@ async fn item_out(
         let Some(alert) = alert_shown(conn, item, &perm.profile).await? else {
             return Ok(None);
         };
-        told = Some(ReviewItem {
-            payload: alert.payload,
-            document_id: alert.document_id,
-            created_at: alert.created_at,
-            ..item.clone()
-        });
+        told = Some(alert.item(item));
     }
     let item = told.as_ref().unwrap_or(item);
     let mut full = serde_json::to_value(item).map_err(Error::from)?;
@@ -607,38 +602,49 @@ async fn document_reader<'p>(
     )
 }
 
-/// The alerts of `query` that tell of another change than the one they were raised for, each with the day of that
-/// change and in the order of those days. Only a minor has such alerts ([`alert_shown`]).
+/// The alerts of `query` that the scan of the stored items would put in another place or leave out, each with the day of
+/// the change it tells of and in the order of those days: one that tells of another change than the one it was raised
+/// for, or that ended for this reader and is on file as open ([`alert_shown`]). With them, the ids that the scan has to
+/// leave out.
 async fn moved_alerts(
     conn: &mut PgConnection,
     query: &ItemQuery,
     by_profile: &HashMap<Uuid, &Permission>,
-) -> R<Vec<ReviewItem>> {
+) -> R<(Vec<(DateTime<Utc>, ReviewItem)>, HashSet<Uuid>)> {
+    let wanted = query.status.as_deref();
     let alerts = ItemQuery {
         kind: Some(ALERT_KIND.into()),
+        // one that ended is on file as open
+        status: query.status.clone().filter(|status| status != "dismissed"),
         ..query.clone()
     };
     let mut scan = Scan::new(alerts, &[]);
-    let mut moved = Vec::new();
+    let (mut moved, mut elsewhere) = (Vec::new(), HashSet::new());
     loop {
         let batch = scan.next(&mut *conn).await?;
         if batch.is_empty() {
             break;
         }
-        for mut item in batch {
+        for item in batch {
             let Some(perm) = item.profile_id.and_then(|pid| by_profile.get(&pid)) else {
                 continue;
             };
-            if let Some(alert) = alert_shown(&mut *conn, &item, &perm.profile).await?
-                && alert.created_at != item.created_at
-            {
-                item.created_at = alert.created_at;
-                moved.push(item);
+            let stored = wanted.is_none_or(|status| status == item.status);
+            let Some(alert) = alert_shown(&mut *conn, &item, &perm.profile).await? else {
+                continue;
+            };
+            let listed = wanted.is_none_or(|status| status == alert.status);
+            if listed == stored && (!listed || alert.created_at == item.created_at) {
+                continue;
+            }
+            elsewhere.insert(item.id);
+            if listed {
+                moved.push((alert.created_at, item));
             }
         }
     }
-    moved.sort_by_key(|i| (i.created_at, i.id));
-    Ok(moved)
+    moved.sort_by_key(|(day, i)| (*day, i.id));
+    Ok((moved, elsewhere))
 }
 
 /// The items of a batch that name this file as they show ([`shown_document`]).
@@ -804,12 +810,39 @@ async fn clear<'a>(conn: &mut PgConnection, principal: &Principal, item: &'a Rev
     Ok(review::Cleared::checked(item))
 }
 
-/// Check access before waiting on any locks, then authorize the version the decision will use.
-async fn lock_changeable_item(conn: &mut PgConnection, principal: &Principal, item_id: Uuid) -> R<ReviewItem> {
+/// Check access before waiting on any locks, then authorize the version the decision will use. The decision takes an
+/// item whose status is `wanted`; None for a request that decides nothing.
+async fn lock_changeable_item(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    item_id: Uuid,
+    wanted: Option<&str>,
+) -> R<ReviewItem> {
     let found = review::get_item(conn, item_id).await?;
     let hint = check(conn, principal, found, ReviewAccess::Change).await?;
     let locked = review_locks::lock_review_item(conn, hint, Decision::Change).await?;
-    check(conn, principal, locked, ReviewAccess::Change).await
+    let item = check(conn, principal, locked, ReviewAccess::Change).await?;
+    if let Some(wanted) = wanted {
+        still_stands(conn, principal, &item, wanted).await?;
+    }
+    Ok(item)
+}
+
+/// An alert that ended for this reader while it is on file as open ([`alert_shown`]) takes no decision. The answer is the
+/// one that an item with the state this reader sees gives.
+async fn still_stands(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem, wanted: &str) -> R<()> {
+    if item.kind != ALERT_KIND {
+        return Ok(());
+    }
+    let Some(profile_id) = item.profile_id else {
+        return Ok(());
+    };
+    let perm = profile_permission(conn, principal, profile_id).await?;
+    let shown = alert_shown(conn, item, &perm.profile).await?.ok_or_else(no_item)?;
+    if shown.status != item.status {
+        return Err(Error::Review(format!("review item {} is {}, not {wanted}", item.id, shown.status)).into());
+    }
+    Ok(())
 }
 
 /// The document a decision reads rows from, when the caller may change it: `action` on its profile and
@@ -899,22 +932,23 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         ..ItemQuery::default()
     };
     // An alert that tells of another change than its own stands at the day of that change, before the pages are cut.
-    let mut moved = match kind {
-        Some(other) if !other.is_empty() && other != ALERT_KIND => Vec::new(),
+    let (mut moved, moved_ids) = match kind {
+        Some(other) if !other.is_empty() && other != ALERT_KIND => Default::default(),
         _ => moved_alerts(&mut tx, &query, &by_profile).await?,
     };
-    let moved_ids: HashSet<Uuid> = moved.iter().map(|i| i.id).collect();
     let mut scan = Scan::new(query, &kinds);
     while filter_readable && (page.len() as i64) < limit {
         let mut batch = scan.next(&mut tx).await?;
         let due = match batch.last() {
-            Some(last) => moved.partition_point(|i| (i.created_at, i.id) <= (last.created_at, last.id)),
+            Some(last) => moved.partition_point(|(day, i)| (*day, i.id) <= (last.created_at, last.id)),
             None if moved.is_empty() => break,
             None => moved.len(),
         };
         batch.retain(|i| !moved_ids.contains(&i.id));
+        let mut batch: Vec<_> = batch.into_iter().map(|i| (i.created_at, i)).collect();
         batch.extend(moved.drain(..due));
-        batch.sort_by_key(|i| (i.created_at, i.id));
+        batch.sort_by_key(|(day, i)| (*day, i.id));
+        let batch: Vec<ReviewItem> = batch.into_iter().map(|(_, i)| i).collect();
         let batch = match document_id {
             Some(wanted) => naming_document(&mut tx, batch, wanted, &by_profile).await?,
             None => batch,
@@ -1155,6 +1189,7 @@ async fn accept(
         }
         Some(item) if item.kind != "document_identity" && item.kind != review::MCP_CHANGE_KIND => {
             let item = check(&mut tx, principal, Some(item), ReviewAccess::Accept).await?;
+            still_stands(&mut tx, principal, &item, "open").await?;
             review_locks::lock_review_item(&mut tx, item, Decision::Accept(edits.as_ref())).await?
         }
         found => found,
@@ -1404,7 +1439,7 @@ async fn reject(
     e.done()?;
     let reason = reason.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
-    let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    let item = lock_changeable_item(&mut tx, principal, item_id, Some("open")).await?;
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
@@ -1416,7 +1451,7 @@ async fn reopen(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<S
     let principal = &caller.0;
     let item_id = uuid_path("item_id", &item_id)?;
     let mut tx = rt.pool.begin().await?;
-    let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    let item = lock_changeable_item(&mut tx, principal, item_id, Some("rejected")).await?;
     review::reopen(&mut tx, item_id, principal.user_id.unwrap_or_default()).await?;
     audit(&mut tx, principal, &item, "review_reopen").await?;
     tx.commit().await?;
@@ -1442,7 +1477,7 @@ async fn dismiss(
         }
     };
     let mut tx = rt.pool.begin().await?;
-    let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    let item = lock_changeable_item(&mut tx, principal, item_id, Some("open")).await?;
     review::dismiss(
         &mut tx,
         item_id,

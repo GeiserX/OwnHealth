@@ -1,0 +1,1 @@
+bash mn.sh here ce092f8319d747fddc1bd2ef2235c91cfe730c2e 806fec7f619e9592c2cac6bd9cc3bbe03afc62fc
