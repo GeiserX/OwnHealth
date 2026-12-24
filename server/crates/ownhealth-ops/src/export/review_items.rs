@@ -104,9 +104,22 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
         Some(payload) if kind == intake::ADOPT => {
             relative_shows(conn, caller, payload.get("suggested_ancestor_id")).await?
         }
+        // it asks to replace a result, and shows to who may read that one, as the review list does
+        Some(payload) if kind == "amended_report" => {
+            result_shows(conn, caller, payload.get("old_observation_id")).await?
+        }
+        Some(payload) if kind == "candidate_row" => result_shows(conn, caller, payload.get("supersedes")).await?,
         _ => true,
     };
     Ok(shows.then_some(item))
+}
+
+/// Whether the caller reads the result an item would replace, when it names one.
+async fn result_shows(conn: &mut PgConnection, caller: &Caller<'_>, old: Option<&Value>) -> Result<bool> {
+    let Some(old) = old.and_then(Value::as_str).and_then(|id| id.parse::<Uuid>().ok()) else {
+        return Ok(true);
+    };
+    ownhealth_normalize::observations_readable(conn, caller, &[old]).await
 }
 
 /// The entries of a re-derivation that name only results this caller reads as the re-derivation did
