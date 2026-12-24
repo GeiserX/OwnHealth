@@ -2425,3 +2425,497 @@ async fn an_older_line_comes_back_the_same_whatever_is_kept_back_since() -> R {
     }
     Ok(())
 }
+
+/// What happens to a child's genome files, by their number.
+#[derive(Clone, Copy, Debug)]
+enum Do {
+    Retract(usize),
+    /// The same bytes are uploaded again: the file is active, and its results stay retracted.
+    Upload(usize),
+    /// A newer file of the same sample.
+    Newer(usize),
+    /// The person withdraws the result that the change is told of.
+    Withdraw,
+    /// The guardian decides on the alert.
+    Decide(&'static str),
+}
+
+/// A child with genome files whose results are the same. A ClinVar change is told in the files of `shows`, the older one
+/// first. With `kept_back`, the last file has the same change for a result that is kept back, and `raised` says whether
+/// the one alert was raised for that one. Every file is on file in both cases.
+struct Files {
+    e: Env,
+    docs: Vec<Value>,
+    /// The id and the name of what a reader can be told of.
+    names: Vec<(String, String)>,
+    /// The times that a reader can be told, and what they are of.
+    times: Vec<(chrono::DateTime<chrono::Utc>, String)>,
+    files: Vec<Uuid>,
+}
+
+impl Files {
+    async fn new(shows: usize, kept_back: Option<bool>) -> anyhow::Result<Files> {
+        let e = env().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        let mut f = Files {
+            docs: Vec::new(),
+            names: vec![(e.fam.user("alex").to_string(), "alex".into())],
+            times: Vec::new(),
+            files: Vec::new(),
+            e,
+        };
+        let raised_for = if kept_back == Some(true) { shows } else { 0 };
+        for n in 0..=shows {
+            let mut doc = synthetic::lucia_facts();
+            doc["subject"]["sample_id"] = json!(format!("FILE{n}"));
+            let mut c = f.e.db.pool.acquire().await?;
+            let name = format!("{n}.json");
+            let (file, _) = synthetic::seed_genome(&mut c, &f.e.rt.blobs, house, lucia, &doc, &[], &name, None).await?;
+            f.docs.push(doc);
+            f.files.push(file);
+            f.names.push((file.to_string(), format!("file {n}")));
+            if n == shows && kept_back.is_none() {
+                continue;
+            }
+            // the change that the alert was raised for is the oldest one
+            let hours = if n == raised_for { 9 } else { 8 - i32::try_from(n)? };
+            let (event, at): (Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+                "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+                 carrier, old, new, release_from, release_to, alerted, fact_id, created_at) select d.profile_id, d.id, \
+                 999001, 'significance_changed', 'TPMT', false, false, $2, '{}', '{\"class\": \"plp\", \"stars\": 2}', \
+                 '2026-10-05', '2026-10-12', true, (select f.fact_id from genome_finding f where f.dataset_id = d.id \
+                 and f.gene = 'TPMT' limit 1), now() - make_interval(hours => $3) from genome_dataset d \
+                 where d.document_id = $1 returning id, created_at",
+            )
+            .bind(file)
+            .bind(n == shows)
+            .bind(hours)
+            .fetch_one(&mut *c)
+            .await?;
+            f.names.push((event.to_string(), format!("change {n}")));
+            f.times.push((at, format!("the day of change {n}")));
+            drop(c);
+            if n == raised_for {
+                let alert = f.e.alert(event, n == shows).await?;
+                f.names.push((alert.to_string(), "alert".into()));
+            }
+        }
+        sqlx::query("update review_item r set created_at = g.created_at from genome_event g where g.id = r.ref_id")
+            .execute(&f.e.db.pool)
+            .await?;
+        Ok(f)
+    }
+
+    fn alert(&self) -> &str {
+        self.names.iter().find(|n| n.1 == "alert").map_or("", |n| n.0.as_str())
+    }
+
+    async fn step(&mut self, step: Do) -> R {
+        let lucia = self.e.fam.profile("lucia");
+        match step {
+            Do::Retract(n) => {
+                let uri = format!("/api/documents/{}/retract", self.files[n]);
+                let (status, said) = self.e.app("alex", Some(json!({"reason": "made up"})), &uri).await?;
+                assert_eq!(status, StatusCode::OK, "{said}");
+                let at = sqlx::query_scalar(
+                    "select ts from audit_event where tool = 'POST /api/documents/{id}/retract' \
+                     order by id desc limit 1",
+                )
+                .fetch_one(&self.e.db.pool)
+                .await?;
+                self.times.push((at, format!("when file {n} was retracted")));
+            }
+            Do::Upload(n) => {
+                let mut c = self.e.db.pool.acquire().await?;
+                let (house, name) = (self.e.fam.household_id, format!("{n}.json"));
+                let blobs = &self.e.rt.blobs;
+                let (file, _) =
+                    synthetic::seed_genome(&mut c, blobs, house, lucia, &self.docs[n], &[], &name, None).await?;
+                assert_eq!(file, self.files[n]);
+                let active: bool = sqlx::query_scalar("select status = 'active' from document where id = $1")
+                    .bind(file)
+                    .fetch_one(&mut *c)
+                    .await?;
+                assert!(active, "the file is back");
+            }
+            Do::Newer(n) => {
+                let mut doc = self.docs[n].clone();
+                doc["provenance"]["generated_utc"] = json!("2026-10-20T00:00:00Z");
+                let mut c = self.e.db.pool.acquire().await?;
+                let (house, name) = (self.e.fam.household_id, format!("newer {n}.json"));
+                let blobs = &self.e.rt.blobs;
+                let (file, _) = synthetic::seed_genome(&mut c, blobs, house, lucia, &doc, &[], &name, None).await?;
+                assert_ne!(file, self.files[n]);
+                self.names.push((file.to_string(), format!("newer file {n}")));
+                let left: String = sqlx::query_scalar("select status from genome_dataset where document_id = $1")
+                    .bind(self.files[n])
+                    .fetch_one(&mut *c)
+                    .await?;
+                assert_eq!(left, "superseded");
+            }
+            Do::Withdraw => {
+                let mut c = self.e.db.pool.acquire().await?;
+                let id = self.docs[0]["facts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|f| f["gene"] == "TPMT");
+                let id = id.and_then(|f| f["id"].as_str()).unwrap_or_default();
+                withdrawal::withdraw(&mut c, lucia, id, "a made-up reason", None).await?;
+            }
+            Do::Decide(what) => {
+                let uri = format!("/api/review/{}/{what}", self.alert());
+                let (status, said) = self.e.app("alex", Some(json!({"reason": "by hand"})), &uri).await?;
+                assert_eq!(status, StatusCode::OK, "{said}");
+            }
+        }
+        Ok(())
+    }
+
+    /// `v` with a name in place of each id and time that is known. What is not known reads as `id` and `time`.
+    fn named(&self, v: &Value) -> anyhow::Result<Value> {
+        let mut text = v.to_string();
+        for (id, name) in &self.names {
+            text = text.replace(id, name);
+        }
+        let time = Regex::new("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,}(Z|[+-][0-9:]{5})")?;
+        let text = time.replace_all(&text, |at: &regex::Captures<'_>| {
+            let at = chrono::DateTime::parse_from_rfc3339(&at[0]).ok();
+            let known = self.times.iter().find(|(t, _)| at.is_some_and(|at| at == *t));
+            known.map_or("time", |(_, name)| name).to_string()
+        });
+        let id = Regex::new("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{64}|src_[0-9a-z_]+")?;
+        Ok(serde_json::from_str(&id.replace_all(&text, "id"))?)
+    }
+
+    /// The alerts in one inbox as (status, file, change, why): what a guardian or a person of age reads first.
+    async fn inbox(&self, status: &str) -> anyhow::Result<Vec<String>> {
+        let uri = format!("/api/review?status={status}&profile=lucia&kind=genome_reinterpretation");
+        let (code, list) = self.e.app("alex", None, &uri).await?;
+        assert_eq!(code, StatusCode::OK, "{list}");
+        let list = self.named(&list)?;
+        let text = |v: &Value| v.as_str().unwrap_or("-").to_string();
+        let line = |i: &Value| {
+            let words = if i["payload"]["withheld"] == true {
+                "withheld, "
+            } else {
+                ""
+            };
+            format!(
+                "{} {}: {words}{}",
+                text(&i["status"]),
+                text(&i["document_id"]),
+                text(&i["decision_reason"])
+            )
+        };
+        Ok(list["items"].as_array().into_iter().flatten().map(line).collect())
+    }
+
+    /// The changes on the page and those in the archive.
+    async fn lines(&self) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let ids = |rows: Option<&Vec<Value>>| -> Vec<String> {
+            let ids = rows.into_iter().flatten().filter_map(|r| r["id"].as_str());
+            ids.map(String::from).collect()
+        };
+        let (status, page) = self.e.app("alex", None, "/api/profiles/lucia/genome/events").await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = ids(self.named(&page)?["events"].as_array());
+        let mut kept = Vec::new();
+        for (file, rows) in self.e.archive("lucia").await? {
+            if file.contains("genome_event.") {
+                kept = ids(self.named(&json!(rows))?.as_array());
+            }
+        }
+        Ok((page, kept))
+    }
+
+    /// Everything a guardian reads of the alert: each inbox, the alert by its id, the lists, counts, agent tools and the
+    /// archive, and what each decision answers.
+    async fn read(&self) -> anyhow::Result<Vec<(String, Value)>> {
+        let mut out = Vec::new();
+        let mut uris: Vec<String> = ["open", "dismissed", "rejected", "accepted", ""]
+            .iter()
+            .map(|status| format!("/api/review?status={status}&profile=lucia"))
+            .collect();
+        for file in &self.files {
+            uris.push(format!("/api/review?status=dismissed&profile=lucia&document_id={file}"));
+        }
+        for offset in 0..3 {
+            uris.push(format!(
+                "/api/review?status=dismissed&profile=lucia&limit=1&offset={offset}"
+            ));
+        }
+        uris.push(format!("/api/review/{}", self.alert()));
+        for uri in uris {
+            let (status, said) = self.e.app("alex", None, &uri).await?;
+            out.push((
+                self.named(&json!(uri))?.to_string(),
+                self.named(&json!([status.as_u16(), said]))?,
+            ));
+        }
+        let archive = self.e.archive("lucia").await?;
+        for (file, rows) in &archive {
+            if ["review_item", "genome_event"].iter().any(|t| file.contains(t)) || file == "export-manifest.json" {
+                out.push((format!("archive {file}, named"), self.named(&json!(rows))?));
+            }
+        }
+        out.extend(compared(&self.e.told().await?));
+        // an open alert takes a decision, and a rejected one opens again
+        let (open, rejected) = (self.inbox("open").await?, self.inbox("rejected").await?);
+        for what in ["accept", "dismiss", "reject", "recheck", "reopen"] {
+            let uri = format!("/api/review/{}/{what}", self.alert());
+            if if what == "reopen" {
+                rejected.is_empty()
+            } else {
+                open.is_empty()
+            } {
+                let (status, said) = self.e.app("alex", Some(json!({"reason": "late"})), &uri).await?;
+                assert!(!status.is_success(), "{what}: {said}");
+                out.push((what.to_string(), self.named(&json!([status.as_u16(), said]))?));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The files, what happens to them, and the alert that the guardians read then.
+type Story = (&'static str, usize, &'static [Do], &'static [&'static str]);
+
+const STORIES: [Story; 13] = [
+    (
+        "the file is retracted",
+        1,
+        &[Do::Retract(0)],
+        &["dismissed file 0: document retracted"],
+    ),
+    (
+        "the file, then the other one",
+        1,
+        &[Do::Retract(0), Do::Retract(1)],
+        &["dismissed file 0: document retracted"],
+    ),
+    (
+        "the other one, then the file",
+        1,
+        &[Do::Retract(1), Do::Retract(0)],
+        &["dismissed file 0: document retracted"],
+    ),
+    (
+        "the file comes back",
+        1,
+        &[Do::Retract(0), Do::Upload(0)],
+        &["dismissed file 0: document retracted"],
+    ),
+    ("withdrawn before", 1, &[Do::Withdraw, Do::Retract(0)], &[]),
+    (
+        "dismissed by hand before",
+        1,
+        &[Do::Decide("dismiss"), Do::Retract(0)],
+        &["dismissed file 0: by hand"],
+    ),
+    (
+        "rejected by hand before",
+        1,
+        &[Do::Decide("reject"), Do::Retract(0)],
+        &["rejected file 0: by hand"],
+    ),
+    ("a newer file of the sample", 1, &[Do::Newer(0)], &["open file 0: -"]),
+    (
+        "a newer file, then the old one goes",
+        1,
+        &[Do::Newer(0), Do::Retract(0)],
+        &["dismissed file 0: document retracted"],
+    ),
+    (
+        "a newer file, then the other one goes",
+        1,
+        &[Do::Newer(0), Do::Retract(1)],
+        &["open file 0: -"],
+    ),
+    (
+        "a newer file, the old one goes and comes back",
+        1,
+        &[Do::Newer(0), Do::Retract(0), Do::Upload(0)],
+        &["dismissed file 0: document retracted"],
+    ),
+    ("another file shows it too", 2, &[Do::Retract(0)], &["open file 1: -"]),
+    (
+        "both files that show it",
+        2,
+        &[Do::Retract(0), Do::Retract(1)],
+        &["dismissed file 1: document retracted"],
+    ),
+];
+
+/// Two children have the same files, and in one of them a result that is kept back has the same ClinVar change. A genome
+/// file is retracted, comes back or is replaced. The guardians read the same alert everywhere, whichever change it was
+/// raised for: its status, day, words and file, and what a decision answers (#597). It ended with the file, and nothing
+/// says that it stands on.
+#[tokio::test]
+async fn an_alert_ends_with_its_file_whatever_is_kept_back() -> R {
+    for (what, shows, steps, expected) in STORIES {
+        let mut read = Vec::new();
+        for kept_back in [None, Some(false), Some(true)] {
+            let mut f = Files::new(shows, kept_back).await?;
+            for step in steps {
+                f.step(*step).await?;
+            }
+            let mut inbox = Vec::new();
+            for status in ["open", "dismissed", "rejected"] {
+                inbox.extend(f.inbox(status).await?);
+            }
+            assert_eq!(inbox, expected, "{what}, {kept_back:?}");
+            // the line of a retracted file stays in the archive, and the page has it again once the file is back
+            let (page, archive) = f.lines().await?;
+            let withdrawn = steps.iter().any(|step| matches!(step, Do::Withdraw));
+            assert_eq!(
+                archive.contains(&"change 0".to_string()),
+                !withdrawn,
+                "{what}: {archive:?}"
+            );
+            let gone = steps.iter().rev().find_map(|step| match step {
+                Do::Retract(0) => Some(true),
+                Do::Upload(0) => Some(false),
+                _ => None,
+            });
+            assert_eq!(
+                page.contains(&"change 0".to_string()),
+                gone != Some(true),
+                "{what}: {page:?}"
+            );
+            read.push((kept_back, f.read().await?));
+        }
+        let (_, alone) = &read[0];
+        for (kept_back, with) in &read[1..] {
+            assert_eq!(with.len(), alone.len(), "{what}, {kept_back:?}");
+            let differ: Vec<String> = with.iter().zip(alone).flat_map(|(a, b)| only_in_one(a, b)).collect();
+            assert_eq!(differ, Vec::<String>::new(), "{what}, {kept_back:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A guardian rejected the alert, its file was retracted, and the guardian takes the decision back. The answer is what
+/// the inbox shows from then on: dismissed with the file. With the file still there it is open again (#597).
+#[tokio::test]
+async fn an_alert_that_opens_again_after_its_file_is_gone_says_that_it_is_dismissed() -> R {
+    for kept_back in [None, Some(false), Some(true)] {
+        for (gone, says, inbox) in [
+            (true, "dismissed", "dismissed file 0: document retracted"),
+            (false, "open", "open file 0: -"),
+        ] {
+            let what = format!("{kept_back:?}, retracted {gone}");
+            let mut f = Files::new(1, kept_back).await?;
+            f.step(Do::Decide("reject")).await?;
+            if gone {
+                f.step(Do::Retract(0)).await?;
+            }
+            let uri = format!("/api/review/{}/reopen", f.alert());
+            let (status, said) = f.e.app("alex", Some(json!({})), &uri).await?;
+            assert_eq!(status, StatusCode::OK, "{what}: {said}");
+            assert_eq!(said["status"], says, "{what}: the answer");
+            assert_eq!(f.inbox("rejected").await?, Vec::<String>::new(), "{what}");
+            assert_eq!(f.inbox(says).await?, [inbox], "{what}: the inbox");
+        }
+    }
+    Ok(())
+}
+
+/// The alert that ended for the guardians is still on file as open for the change that is kept back, with nothing deleted.
+/// The person reads it once they are of age (#597).
+#[tokio::test]
+async fn an_alert_that_ended_for_the_guardians_is_open_when_the_person_is_of_age() -> R {
+    for raised in [false, true] {
+        let mut f = Files::new(1, Some(raised)).await?;
+        f.step(Do::Retract(0)).await?;
+        assert_eq!(f.inbox("open").await?, Vec::<String>::new());
+        f.e.born("lucia", 30).await?;
+        assert_eq!(f.inbox("open").await?.len(), 1, "raised for it: {raised}");
+        assert_eq!(f.inbox("dismissed").await?, Vec::<String>::new());
+        let uri = format!("/api/review/{}/dismiss", f.alert());
+        let (status, said) = f.e.app("alex", Some(json!({"reason": "seen"})), &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+    Ok(())
+}
+
+/// The file of an alert is retracted, and a new file of the person has the same change of the same release. The guardians
+/// get an alert for it, as if nothing was kept back: the one that ended does not stand for it, although it is on file as
+/// open (#597).
+#[tokio::test]
+async fn a_new_file_after_a_retraction_has_its_own_alert() -> R {
+    let mut read = Vec::new();
+    for hidden in [false, true] {
+        let e = env().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        let file = async |name: &str, facts: Value| -> anyhow::Result<Uuid> {
+            let mut doc = synthetic::lucia_facts();
+            doc["subject"]["sample_id"] = json!(name);
+            doc["facts"] = facts;
+            let mut c = e.db.pool.acquire().await?;
+            let named = format!("{name}.json");
+            let (id, _) = synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], &named, None).await?;
+            Ok(id)
+        };
+        let first = file("FIRST", json!([dpyd("pgx", A)])).await?;
+        let kept_back = if hidden { json!([dpyd("carrier", A)]) } else { json!([]) };
+        file("SECOND", kept_back).await?;
+        for (day, class) in [(1, "Benign"), (8, "Pathogenic")] {
+            let release = weekly(e._dir.path(), day, &[("A", 900_040, class)])?;
+            ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &release).await?;
+        }
+        assert_eq!(e.alerts("lucia").await?, [CHANGED], "hidden {hidden}");
+        let uri = format!("/api/documents/{first}/retract");
+        let (status, said) = e.app("alex", Some(json!({"reason": "made up"})), &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert_eq!(e.alerts("lucia").await?, Vec::<String>::new(), "hidden {hidden}");
+        let third = file("THIRD", json!([dpyd("pgx", A)])).await?;
+        let release = weekly(e._dir.path(), 8, &[("A", 900_040, "Pathogenic")])?;
+        ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &release).await?;
+        assert_eq!(e.alerts("lucia").await?, [CHANGED], "hidden {hidden}");
+        let mut lists = Vec::new();
+        for (status, document) in [("open", third), ("dismissed", first)] {
+            let uri = format!("/api/review?status={status}&profile=lucia&kind=genome_reinterpretation");
+            let (_, list) = e.app("alex", None, &uri).await?;
+            assert_eq!(
+                list["items"].as_array().map(Vec::len),
+                Some(1),
+                "hidden {hidden}, {status}: {list}"
+            );
+            assert_eq!(
+                list["items"][0]["document_id"],
+                json!(document),
+                "hidden {hidden}, {status}: {list}"
+            );
+            lists.push(stored_words(list));
+        }
+        read.push((lists, compared(&e.told().await?)));
+    }
+    assert_eq!(read[0].0, read[1].0);
+    let differ: Vec<String> = read[0]
+        .1
+        .iter()
+        .zip(&read[1].1)
+        .flat_map(|(a, b)| only_in_one(a, b))
+        .collect();
+    // the file with nothing in it has one result more, and only the archive of the files says so
+    assert_eq!(differ, Vec::<String>::new());
+    Ok(())
+}
+
+/// A file is on file as retracted, and no log says when or by whom. Nothing says then how its alert ended, so an open
+/// one does not show, whatever is kept back (#597).
+#[tokio::test]
+async fn no_open_alert_rests_on_a_file_that_is_retracted() -> R {
+    for kept_back in [None, Some(false), Some(true)] {
+        let f = Files::new(1, kept_back).await?;
+        assert_eq!(f.inbox("open").await?, ["open file 0: -"], "{kept_back:?}");
+        sqlx::query("update document set status = 'retracted' where id = $1")
+            .bind(f.files[0])
+            .execute(&f.e.db.pool)
+            .await?;
+        assert_eq!(f.inbox("").await?, Vec::<String>::new(), "{kept_back:?}");
+        assert_eq!(f.e.alerts("lucia").await?, Vec::<String>::new(), "{kept_back:?}");
+    }
+    Ok(())
+}
