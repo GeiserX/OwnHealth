@@ -28,6 +28,7 @@ use ownhealth_core::{Error, Runtime};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
 
 use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{ToolError, collect_src_ids, count_facts, dumps, py_float, query_hash, z_time};
@@ -289,8 +290,11 @@ async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) 
     Ok(json!({"profiles": items}))
 }
 
-async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value, Error> {
+/// `token`: the caller's own. The counts of an entry can include rows that are hidden from this agent, so it sees them
+/// only for its own calls (#625). A person still sees every count on the page.
+async fn access_log(conn: &mut PgConnection, perm: &Permission, token: Option<Uuid>) -> Result<Value, Error> {
     type Row = (
+        bool,
         DateTime<Utc>,
         String,
         Option<String>,
@@ -307,17 +311,19 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
     let minor = perm.profile.is_minor(ownhealth_core::access::today(), aom);
     // a trace of the cycle history shows only to a token that reads it on this profile
     let sql = format!(
-        "select ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld, resource_type from {} \
+        "select coalesce(token_id = $3, false), ts, actor_kind, client, via, action, tool, result_kind, rows_out, \
+         withheld, resource_type from {} \
          where profile_id = $1 and ts > now() - interval '30 days' order by id desc limit 200",
         ownhealth_core::cycle_reach::audit_rows_sql("e", "$2")
     );
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(perm.profile.id)
         .bind(ownhealth_core::cycle_reach::readers(std::slice::from_ref(perm)))
+        .bind(token)
         .fetch_all(&mut *conn)
         .await?;
     let mut entries = Vec::new();
-    for (ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld, about) in rows {
+    for (own, ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld, about) in rows {
         let client = match client.as_deref().filter(|c| !c.is_empty()) {
             Some(c) => untrusted(Some(c), "person_note")?,
             None => Value::Null,
@@ -330,9 +336,8 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
             "action": action,
             "tool": tool,
             "result_kind": result_kind,
-            // a person's export counts every row in it, those hidden from this agent too (#625)
-            "rows_out": rows_out.filter(|_| via != "export"),
-            "withheld": withheld,
+            "rows_out": rows_out.filter(|_| own),
+            "withheld": withheld.filter(|_| own),
         });
         if minor {
             ownhealth_core::audit::show_for_a_minor(&mut entry, about.as_deref());
@@ -503,7 +508,7 @@ async fn read_in(
             if perm.role != "owner" && perm.role != "guardian" {
                 return Err(tool_err("scope_missing", "owner or guardian only"));
             }
-            content = egress.personal(access_log(&mut *conn, &perm).await?);
+            content = egress.personal(access_log(&mut *conn, &perm, principal.token_id).await?);
         } else if what == "calculators" {
             if !perm.has("read:labs") {
                 return Err(tool_err("scope_missing", "needs read:labs"));

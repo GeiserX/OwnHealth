@@ -307,8 +307,13 @@ impl Env {
             ids.extend([hidden_id("APOE"), hidden_id("CFTR")]);
         }
         let (rows, n) = (i32::try_from(ids.len())?, 2 * i32::from(hidden));
+        // the token that reads the log, for the calls of an agent
+        let token: Uuid = sqlx::query_scalar("select id from api_token limit 1")
+            .fetch_one(&mut *c)
+            .await?;
         let entry = |via: &str, tool: &str, withheld: Value| AuditEvent {
             actor_id: Some(self.fam.user("alex")),
+            token_id: (via == "mcp").then_some(token),
             tool: Some(tool.into()),
             profile_id: Some(self.fam.profile(slug)),
             rows_out: Some(4),
@@ -375,8 +380,8 @@ impl Env {
             let mut n = 0;
             for entry in list.filter_map(Value::as_object_mut) {
                 n += 1;
-                for time in ["ts", "first_ts", "last_ts"] {
-                    entry.shift_remove(time);
+                for other in ["ts", "first_ts", "last_ts", "token_id"] {
+                    entry.shift_remove(other);
                 }
                 for ids in ["resource_ids", "src_ids"] {
                     if let Some(ids) = entry.get_mut(ids) {
@@ -980,8 +985,8 @@ async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
         assert_eq!(json!(told), if counts { all } else { none }, "{who}: {on_the_page}");
         assert_eq!(on_the_page["resource_type"], "genome_finding");
         let to_an_agent = entry(&log, 2, page);
-        let rows = if counts { json!(3) } else { Value::Null };
-        assert_eq!(to_an_agent["rows_out"], rows, "{who}: {to_an_agent}");
+        assert_eq!(to_an_agent["tool"], page);
+        assert_eq!(to_an_agent["rows_out"], Value::Null, "{who}: {to_an_agent}");
         // an entry about other data keeps its count, without what the rule kept back
         for at in [0, 2] {
             let labs = entry(&log, at, "get_labs");
@@ -1041,10 +1046,10 @@ async fn the_log_of_a_deleted_person_shows_no_count_of_genome_results() -> R {
     Ok(())
 }
 
-/// Issue 625: the count of a person's export has the rows in it that are hidden from an agent too. The agent's
-/// view of the log leaves it out. The page keeps it, and so does the agent's view of an entry about its own read.
+/// Issue 625: a count in the log can have rows in it that are hidden from an agent, such as those of a person's export
+/// or of what another agent read. The agent's view shows the counts of its own calls only. The page keeps them all.
 #[tokio::test]
-async fn an_agent_reads_no_row_count_of_a_person_s_export() -> R {
+async fn an_agent_reads_row_counts_only_for_its_own_calls() -> R {
     const EXPORT: &str = "POST /api/profiles/export";
     let e = env().await?;
     for fmt in ["zip", "ips"] {
@@ -1052,21 +1057,45 @@ async fn an_agent_reads_no_row_count_of_a_person_s_export() -> R {
         let (status, answer) = e.app("alex", Some(body), "/api/profiles/alex/export").await?;
         assert_eq!(status, StatusCode::OK, "{fmt}: {answer}");
     }
-    e.old_entries("alex", false).await?;
+    e.old_entries("alex", true).await?;
+    // the same tool, called by another agent
+    let other = AuditEvent {
+        actor_id: Some(e.fam.user("alex")),
+        token_id: Some(Uuid::new_v4()),
+        tool: Some("get_labs".into()),
+        profile_id: Some(e.fam.profile("alex")),
+        rows_out: Some(7),
+        withheld: Some(json!({"sensitive": 5})),
+        ..AuditEvent::new("token", "mcp", "read")
+    };
+    let mut c = e.db.pool.acquire().await?;
+    write_audit(&mut c, &other).await?;
+    drop(c);
     let log = e.log("alex").await?;
-    let counts = |at: usize, tool: &str| -> Vec<Value> {
+    let told = |at: usize, tool: &str| -> Vec<(Value, Value)> {
         let entries = log[at].1.as_array().into_iter().flatten();
         entries
             .filter(|x| x["tool"] == tool)
-            .map(|x| x["rows_out"].clone())
+            .map(|x| (x["rows_out"].clone(), x["withheld"].clone()))
             .collect()
     };
-    let page = counts(0, EXPORT);
+    let nothing = || (Value::Null, Value::Null);
+    let genome = "GET /api/profiles/{p}/genome";
+    let page = told(0, EXPORT);
     assert_eq!(page.len(), 2, "{page:?}");
-    assert!(page.iter().all(Value::is_number), "{page:?}");
-    assert!(page.iter().any(|n| n.as_i64() > Some(0)), "{page:?}");
-    assert_eq!(counts(2, EXPORT), [Value::Null, Value::Null]);
-    assert_eq!(counts(2, "get_labs"), [json!(4)]);
+    assert!(page.iter().all(|(rows, _)| rows.is_number()), "{page:?}");
+    assert!(page.iter().any(|(rows, _)| rows.as_i64() > Some(0)), "{page:?}");
+    assert_eq!(told(2, EXPORT), [nothing(), nothing()]);
+    assert_eq!(told(0, genome)[0].0, 3);
+    assert_eq!(told(2, genome), [nothing()]);
+    // the newest first
+    let own = (
+        json!(4),
+        json!({"sensitive": 2, "by_scope": ["notes"], "minor_rule": 2}),
+    );
+    let foreign = (json!(7), json!({"sensitive": 5}));
+    assert_eq!(told(0, "get_labs"), [foreign, own.clone()]);
+    assert_eq!(told(2, "get_labs"), [nothing(), own]);
     Ok(())
 }
 
