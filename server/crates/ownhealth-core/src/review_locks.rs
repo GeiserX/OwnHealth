@@ -1697,7 +1697,9 @@ async fn correction_documents(conn: &mut PgConnection, observation: Uuid) -> Res
 ///
 /// A note saved while the correction waits for the result can name one more document. Every note writer
 /// takes the result first (`notes::lock_note_value`), so once the result is held no other note can come:
-/// the documents are read again then, and a new one lets every lock go and starts over.
+/// the documents are read again then, and a new one starts over. Each try is a savepoint, so its rollback
+/// frees the locks of that try and keeps what the caller wrote before. After [`MAX_LOCK_ATTEMPTS`] tries
+/// the correction is refused as a conflict (HTTP 409) and nothing is saved.
 pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
     let mut documents = correction_documents(&mut *conn, observation).await?;
     for _ in 0..MAX_LOCK_ATTEMPTS {

@@ -6944,3 +6944,123 @@ async fn a_correction_that_waits_for_an_edit_moves_the_edited_text() -> R {
     );
     Ok(())
 }
+
+/// Save a note on `src` that quotes a new document of Alex's, and return the document.
+async fn quoting_note(a: &App, src: &str, n: i32) -> anyhow::Result<Uuid> {
+    let (profile, page) = (a.family.profile("alex"), format!("src_synthetic_page_{n}"));
+    let mut tx = a.rt.pool.begin().await?;
+    let document: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, flags) \
+         values ($1, $2, decode($3, 'hex'), 'synthetic.pdf', 'application/pdf', 3, '{}') returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(profile)
+    .bind(ownhealth_core::ids::token_hex(32))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into src (id, profile_id, kind, document_id, page_no, actor_kind) \
+         values ($1, $2, 'document_region', $3, 1, 'system')",
+    )
+    .bind(&page)
+    .bind(profile)
+    .bind(document)
+    .execute(&mut *tx)
+    .await?;
+    let note: Uuid = sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, attach_to, body, src_id) \
+         values ($1, 'note', 'person', $2, $3, $2) returning id",
+    )
+    .bind(profile)
+    .bind(src)
+    .bind(format!("Synthetic quoting note {n}"))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into note_quote (note_id, position, src_id, document_id, page_no, quoted_text) \
+         values ($1, 0, $2, $3, 1, 'Synthetic')",
+    )
+    .bind(note)
+    .bind(&page)
+    .bind(document)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(document)
+}
+
+/// A transaction that holds the row `sql` locks, which must be free, and its backend.
+async fn holding(
+    a: &App,
+    sql: &'static str,
+    id: Uuid,
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    let mut tx = a.rt.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(sql).bind(id).fetch_one(&mut *tx).await?;
+    Ok((tx, pid))
+}
+
+/// A correction starts over when a note with another document arrives while it waits, and lets the value go
+/// each time. After three tries it is refused as a conflict that can be sent again, and nothing is saved.
+#[tokio::test]
+async fn a_correction_that_meets_a_new_note_on_every_try_is_refused_and_saves_nothing() -> R {
+    let value_shared = "select id from observation where id = $1 for share nowait";
+    let document_taken = "select id from document where id = $1 for update nowait";
+
+    let a = app().await?;
+    let first = typed_value(&a, "42", json!({})).await?;
+    let (value, src) = (Uuid::parse_str(&id_of(&first))?, text_of(&first, "src").context("src")?);
+    let stored = "select count(*), count(*) filter (where status = 'current') from observation where profile_id = $1";
+    let before: (i64, i64) = sqlx::query_as(stored)
+        .bind(a.family.profile("alex"))
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut holder = Some(holding(&a, value_shared, value).await?);
+    let correction = json!({"name": "Synthetic followed marker", "value": "43", "unit": "mg/dL",
+                            "effective_at": "2026-03-02T08:30:00+01:00", "corrects": value, "reason": "typo"});
+    let uri = "/profiles/alex/manual-observations";
+    let correcting = req_as(&a, "alex", Method::POST, uri, Some(correction));
+    let notes = async {
+        for n in 0..3 {
+            let (held, pid) = holder.take().context("the value is held")?;
+            wait_for_blocked_query(&a.rt.pool, pid, "select id from observation where id = $1 for update").await?;
+            let document = quoting_note(&a, &src, n).await?;
+            if n == 2 {
+                held.commit().await?;
+                break;
+            }
+            // the next try waits for the document, and holds the value no more
+            let (gate, gate_pid) = holding(&a, document_taken, document).await?;
+            held.commit().await?;
+            wait_for_blocked_query(&a.rt.pool, gate_pid, "").await?;
+            holder = Some(holding(&a, value_shared, value).await?);
+            gate.commit().await?;
+        }
+        anyhow::Ok(())
+    };
+    let limit = std::time::Duration::from_secs(120);
+    let (refused, notes) = tokio::time::timeout(limit, async { tokio::join!(correcting, notes) }).await?;
+    notes?;
+    let (s, refused) = refused?;
+    assert_eq!(s, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.to_string().contains("Try again"), "{refused}");
+    let after: (i64, i64) = sqlx::query_as(stored)
+        .bind(a.family.profile("alex"))
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(after, before, "no version is stored and the value is still current");
+    let on = |src: &str| -> Vec<(String, Option<String>)> {
+        (0..3)
+            .map(|n| (format!("Synthetic quoting note {n}"), Some(src.to_owned())))
+            .collect()
+    };
+    assert_eq!(current_notes(&a).await?, on(&src), "each note is still on the value");
+
+    // sent again, it goes through and takes the three notes with it
+    let fixed = corrected_value(&a, &first, "43").await?;
+    assert_eq!(current_notes(&a).await?, on(&text_of(&fixed, "src").context("src")?));
+    Ok(())
+}
