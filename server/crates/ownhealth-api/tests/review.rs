@@ -8030,6 +8030,43 @@ async fn an_edit_is_refused_when_the_card_starts_or_stops_hiding_the_range() -> 
     Ok(())
 }
 
+/// Issue 586, decided: an edit that does not say the range shown is taken on the card as it is when the edit comes.
+/// Alex saw 70 - 100, a pregnancy recorded since hides it, and the one limit typed then stands alone. The same edit
+/// with the range seen is refused.
+#[tokio::test]
+async fn a_limit_typed_without_the_range_shown_stands_alone_once_the_card_hides_it() -> R {
+    for told in [false, true] {
+        let a = app().await?;
+        let item = carmen_held_glucose(&a).await?;
+        alex_on_carmen(&a, &["read:summary", "read:labs", "read:records", "read:sensitive"]).await?;
+        let seen = range_on_card(&a, item).await?;
+        assert_eq!(
+            [&seen["ref_low"], &seen["ref_high"]].map(|limit| limit.as_str().and_then(|l| l.parse::<f64>().ok())),
+            [Some(70.0), Some(100.0)],
+            "{seen}"
+        );
+        carmen_pregnancy(&a).await?;
+        let mut edits = json!({"ref_high": "90"});
+        if told {
+            edits["shown_range"] = seen;
+        }
+        let (s, answer) = accept_edited(&a, item, &edits).await?;
+        if told {
+            assert_eq!(s, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(status_of(&a, item).await?, "open");
+            continue;
+        }
+        assert_eq!(s, StatusCode::OK, "{answer}");
+        let (low, high, _) = stored_range(&a, item).await?;
+        assert_eq!(
+            (low, high),
+            (None, Some(90.0)),
+            "the limit seen before is not merged in"
+        );
+    }
+    Ok(())
+}
+
 /// Issue 586: a reviewer without read:sensitive is answered the same whether or not a pregnancy is recorded, also
 /// when their limit contradicts one the card hides, and no answer has a limit of the hidden range.
 #[tokio::test]
