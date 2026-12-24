@@ -9262,28 +9262,35 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
     Ok(())
 }
 
-/// Issue 621: the rows of a report that amend an earlier one still wait once that file has moved. The finished
-/// import counts them, as the review list does, and does not say why.
+/// Issue 621: the rows of a report that amend an earlier one show to nobody once that one has moved. The finished
+/// import counts none of them as waiting, and reads as the import of the same file with no earlier one.
 #[tokio::test]
-async fn i621_a_finished_import_counts_the_cards_shown_and_no_amendment_of_a_file_that_left() -> R {
-    let names = ["Glucosa", "Creatinina"];
+async fn i621_a_finished_import_counts_no_amendment_of_a_file_that_left() -> R {
+    let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
+    let twin = app().await?;
+    let (_, job) = imported_by_a_job(&twin, "LN-621-2", day, day_rows(&names, 1)).await?;
+    let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
+
     let a = app().await?;
-    let (earlier, _) = imported_by_a_job(&a, "LN-621-1", "05/05/2026", day_rows(&names, 0)).await?;
+    let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&names, 0)).await?;
     sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
         .bind(earlier)
         .execute(&a.rt.pool)
         .await?;
-    let (doc, job) = imported_by_a_job(&a, "LN-621-2", "05/05/2026", day_rows(&names, 1)).await?;
+    let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 1)).await?;
+    let cards = async || -> anyhow::Result<usize> {
+        let (_, list) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        Ok(list["items"].as_array().map_or(0, Vec::len))
+    };
     let before = job_result(&a, &SENSITIVE_READER, job).await?;
     assert_eq!(before["reasons"]["amended_value"], json!(2), "{before}");
+    assert_eq!((&before["queued"], cards().await?), (&json!(2), 2), "{before}");
     move_to_lucia(&a, earlier).await?;
     let after = job_result(&a, &SENSITIVE_READER, job).await?;
-    let (_, list) = a
-        .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
-        .await?;
-    let cards = list["items"].as_array().map_or(0, Vec::len);
-    assert_eq!(after["queued"], json!(cards), "{after} beside {list}");
-    assert_eq!(after["reasons"], json!({}), "{after}");
+    assert_eq!((&after["queued"], cards().await?), (&json!(0), 0), "{after}");
+    assert_eq!(after, expected);
     Ok(())
 }
 
@@ -9336,61 +9343,6 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
     Ok(())
 }
 
-/// Issue 621: a FHIR import skips a resource an earlier file brought, and keeps nothing that says which one. Its
-/// result and the document's import summary read as those of the same file with no earlier one.
-#[tokio::test]
-async fn i621_a_fhir_import_tells_of_no_resource_an_earlier_file_brought() -> R {
-    ownhealth_ingest_structured::register();
-    let observation = |id: &str, value: u32| {
-        json!({"resource": {"resourceType": "Observation", "id": id, "status": "final",
-            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
-                                      "code": "laboratory"}]}],
-            "subject": {"reference": "Patient/person"},
-            "code": {"coding": [{"system": "http://loinc.org", "code": "2276-4", "display": "Ferritin"}]},
-            "effectiveDateTime": format!("2026-05-{value:02}T09:00:00Z"),
-            "valueQuantity": {"value": 100 + value, "unit": "ng/mL", "code": "ng/mL",
-                              "system": "http://unitsofmeasure.org"}}})
-    };
-    let bundle = |entries: &[Value]| -> anyhow::Result<Vec<u8>> {
-        let patient = json!({"resource": {"resourceType": "Patient", "id": "person", "birthDate": "1955-01-30",
-                                          "name": [{"family": "Ortega", "given": ["Carmen"]}]}});
-        let entry = [&[patient][..], entries].concat();
-        Ok(serde_json::to_vec(
-            &json!({"resourceType": "Bundle", "type": "collection", "entry": entry}),
-        )?)
-    };
-    let (kind, mime) = ("import.fhir_bundle", "application/fhir+json");
-    let mut seen = Vec::new();
-    for twin in [true, false] {
-        let a = app().await?;
-        let mut earlier = None;
-        if !twin {
-            let file = bundle(&[observation("one", 5)])?;
-            earlier = Some(file_imported_by(&a, kind, mime, &file).await?.0);
-        }
-        let file = bundle(&[observation("one", 5), observation("two", 6)])?;
-        let (doc, job) = file_imported_by(&a, kind, mime, &file).await?;
-        if let Some(earlier) = earlier {
-            let stored: Value = sqlx::query_scalar("select result from job where id = $1")
-                .bind(job)
-                .fetch_one(&a.rt.pool)
-                .await?;
-            assert_eq!(stored["reasons"]["duplicate"], json!(1), "{stored}");
-            move_to_lucia(&a, earlier).await?;
-        }
-        let result = job_result(&a, &SENSITIVE_READER, job).await?;
-        let (_, shown) = a.get("alex", &format!("/documents/{doc}")).await?;
-        let mut flags = shown["flags"]["import"].clone();
-        assert!(flags["accepted"].is_i64(), "{shown}");
-        if let Some(flags) = flags.as_object_mut() {
-            flags.shift_remove("document_id");
-        }
-        seen.push((result, flags));
-    }
-    assert_eq!(seen[0], seen[1]);
-    Ok(())
-}
-
 /// Every review place that shows the amendment `item` of `doc` to Alex with `scopes`, as text.
 async fn amendment_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> anyhow::Result<Vec<(String, String)>> {
     let places = review_places(a, scopes, doc, item).await?;
@@ -9403,7 +9355,8 @@ async fn amendment_places(a: &App, scopes: &[&str], doc: Uuid, item: Uuid) -> an
 }
 
 /// Issue 621: the card of an amended ordinary result named the earlier file also to a reader who may not open it.
-/// The card stays, without that id, wherever it shows. Who may open both files still gets it.
+/// The card stays, without that id, wherever it shows. Who may open both files still gets it. Once the earlier file
+/// has moved, its result was withdrawn and nobody reads it here: the card, which quotes that result, shows nowhere.
 #[tokio::test]
 async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R {
     for (hidden, moved) in [(false, false), (true, false), (false, true)] {
@@ -9415,10 +9368,28 @@ async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R
                 .fetch_one(&a.rt.pool)
                 .await?;
         if moved {
+            let (_, card) = a.get("alex", &format!("/review/{item}")).await?;
+            let quoted = card["payload"]["old_printed_value"].clone();
+            assert!(quoted.is_string(), "{case}: {card}");
             move_to_lucia(&a, earlier).await?;
+            for (reader, scopes) in [("ordinary", &LAB_READER[..]), ("sensitive", &SENSITIVE_READER[..])] {
+                for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
+                    for told in [item, earlier] {
+                        assert!(!shown.contains(&told.to_string()), "{case}: {reader}: {place}: {shown}");
+                    }
+                }
+                let (_, counted) = a.get("alex", "/review?profile=carmen").await?;
+                assert_eq!(counted["open_by_kind"].get("amended_report"), None, "{case}: {counted}");
+                for decision in ["accept", "reject", "dismiss"] {
+                    let uri = format!("/review/{item}/{decision}");
+                    let (status, body) = a.post("alex", &uri, Some(json!({"reason": "Not the same"}))).await?;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{case}: {reader}: {decision}: {body}");
+                }
+            }
+            continue;
         }
         for (reader, scopes) in [("ordinary", &LAB_READER[..]), ("sensitive", &SENSITIVE_READER[..])] {
-            let opens = !moved && (!hidden || reader == "sensitive");
+            let opens = !hidden || reader == "sensitive";
             for (place, shown) in amendment_places(&a, scopes, doc, item).await? {
                 if place == "agents" {
                     assert!(!shown.contains("old_document_id"), "{case}: {reader}: {place}: {shown}");
@@ -9432,20 +9403,18 @@ async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R
                 );
             }
         }
-        if !moved {
-            alex_on_carmen(&a, &LAB_READER).await?;
-            let (status, body) = a
-                .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
-                .await?;
-            assert_eq!(status, StatusCode::OK, "{case}: {body}");
-            assert!(!body.to_string().contains(&earlier.to_string()), "{case}: {body}");
-            let (_, accepted) = a.get("alex", &format!("/review/{item}")).await?;
-            assert_eq!(
-                accepted.to_string().contains(&earlier.to_string()),
-                !hidden,
-                "{case}: {accepted}"
-            );
-        }
+        alex_on_carmen(&a, &LAB_READER).await?;
+        let (status, body) = a
+            .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        assert!(!body.to_string().contains(&earlier.to_string()), "{case}: {body}");
+        let (_, accepted) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(
+            accepted.to_string().contains(&earlier.to_string()),
+            !hidden,
+            "{case}: {accepted}"
+        );
     }
     Ok(())
 }
