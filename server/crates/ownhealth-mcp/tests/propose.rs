@@ -1138,8 +1138,8 @@ async fn a_repeated_medication_proposal_names_only_the_record_its_review_changes
         repeated.get("matched").is_none(),
         "it names a record its review does not change: {repeated}"
     );
-    // the control: a new call with the same content moves the open proposal to the other record
-    let new = proposed(&c, &stop(name), Uuid::new_v4()).await?;
+    // the control: a call with the same content and no request id moves the open proposal to the other
+    let new = told(&c.call_tool("propose", stop(name)).await?.ok());
     assert_eq!(item(&w, &handle).await?["payload"]["match_id"], json!(other));
     assert!(
         new["matched"].is_object() && new["matched"] != first["matched"],
