@@ -1,13 +1,16 @@
 diff --git a/server/crates/ownhealth-mcp/src/tools/wearables.rs b/server/crates/ownhealth-mcp/src/tools/wearables.rs
-index 9f582194..f32d7717 100644
+index c301d732..2f5f0380 100644
 --- a/server/crates/ownhealth-mcp/src/tools/wearables.rs
 +++ b/server/crates/ownhealth-mcp/src/tools/wearables.rs
-@@ -293,7 +293,7 @@ pub(crate) async fn newest_day(
-     let pid = perm.profile.id;
-     // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day. A day is
-     // stored as its date at midnight UTC, and east of Greenwich it began up to 14 hours before that
--    let last_start = until.map(|t| t + chrono::Duration::hours(14));
-+    let last_start = until.map(|t| t + chrono::Duration::hours(0));
+@@ -297,10 +297,7 @@ pub(crate) async fn newest_day(
      let newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
          "select max(r.t) from wearable_rollup r join wearable_source s on s.id = r.source_id \
           where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \
+-         and ($3::timestamptz is null or r.t <= $3 or (r.t <= $3 + interval '14 hours' and exists ( \
+-           select 1 from wearable_sample w where w.profile_id = r.profile_id and w.metric = r.metric \
+-           and w.source_id = r.source_id and w.t <= $3 and w.t > r.t - interval '2 days' \
+-           and coalesce(w.t_end, w.t) + make_interval(mins => coalesce(w.tz_offset_min, 0)) >= r.t)))",
++         and ($3::timestamptz is null or r.t <= $3)",
+     )
+     .bind(pid)
+     .bind(ownhealth_core::providers::served_providers())
