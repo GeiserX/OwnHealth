@@ -312,44 +312,113 @@ async fn quarantine_routes_list_release_and_delete() -> R {
     Ok(())
 }
 
-/// Issue 599: the size of an attachment that became a file shows only to a person who may open that file. One that
-/// still waits in the inbox shows its size to everyone who manages the inbox.
+impl support::Client {
+    /// What the list of mail says of the sizes of the attachments of `q`.
+    async fn sizes(&mut self, q: Uuid) -> anyhow::Result<Vec<Value>> {
+        let all = self.get("/api/inboxes/quarantine?status=all").await?.json;
+        let item = all.as_array().into_iter().flatten().find(|i| i["id"] == json!(q));
+        let item = item.ok_or_else(|| anyhow::anyhow!("not listed: {all}"))?;
+        let attachments = item["attachments"].as_array().into_iter().flatten();
+        Ok(attachments.map(|a| a["size"].clone()).collect())
+    }
+
+    /// The files that the release of `q` into `profile` created.
+    async fn release(&mut self, q: Uuid, profile: Uuid) -> anyhow::Result<Vec<Value>> {
+        let path = format!("/api/inboxes/quarantine/{q}/release");
+        let r = self.post(&path, &json!({"profile_id": profile})).await?;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+        Ok(r.json["document_ids"].as_array().cloned().unwrap_or_default())
+    }
+
+    async fn opens(&mut self, file: &Value) -> anyhow::Result<bool> {
+        let path = format!("/api/documents/{}/file", file.as_str().unwrap_or_default());
+        Ok(self.get(&path).await?.status == StatusCode::OK)
+    }
+}
+
+/// A held mail with these attachments.
+async fn hold_files(env: &Env, source: Uuid, id: &str, files: &[&Vec<u8>]) -> anyhow::Result<Uuid> {
+    let id = format!("{id}@clinica-norte.example");
+    let mut mail = Mail::new(&id, "citas@clinica-norte.example");
+    for file in files {
+        mail = mail.attach("informe.pdf", "application/pdf", file.to_vec());
+    }
+    hold(env, source, &mail.build()).await
+}
+
+/// Issue 599: the size of an attachment of a released mail shows only when the release made a file of it that the
+/// reader may open. A mail that waits shows its sizes to everyone who manages the inbox.
 #[tokio::test]
-async fn an_attachment_that_became_a_closed_file_shows_no_size() -> R {
+async fn a_released_mail_shows_the_size_only_of_the_open_files_it_created() -> R {
     let env = env().await?;
     let source = mailbox(&env, 1).await?;
     let pdf = fixture("labslips/injection/inj-metadata.pdf")?;
     let size = json!(pdf.len());
-    let mail = |id: &str| {
-        Mail::new(id, "citas@clinica-norte.example")
-            .attach("informe.pdf", "application/pdf", pdf.clone())
-            .build()
-    };
-    let released = hold(&env, source, &mail("one@clinica-norte.example")).await?;
-    let waiting = hold(&env, source, &mail("two@clinica-norte.example")).await?;
+    let first = hold_files(&env, source, "first", &[&pdf]).await?;
+    let again = hold_files(&env, source, "again", &[&pdf]).await?;
+    let waiting = hold_files(&env, source, "waiting", &[&pdf]).await?;
     // both manage the inbox; Alex may not open the files of Sam
     let mut sam = env.as_user(env.user("sam")).await?;
     let mut alex = env.as_user(env.user("alex")).await?;
-    let path = format!("/api/inboxes/quarantine/{released}/release");
-    let r = sam.post(&path, &json!({"profile_id": env.profile("sam")})).await?;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
-    let file = r.json["document_ids"][0].as_str().unwrap_or_default().to_string();
+    let created = sam.release(first, env.profile("sam")).await?;
+    assert_eq!(created.len(), 1);
+    let known = sam.release(again, env.profile("sam")).await?;
+    assert!(known.is_empty(), "the file was already stored: {known:?}");
 
     for (reader, opens) in [(&mut sam, true), (&mut alex, false)] {
-        let r = reader.get(&format!("/api/documents/{file}/file")).await?;
-        assert_eq!(r.status == StatusCode::OK, opens, "the file route: {}", r.status);
-        let all = reader.get("/api/inboxes/quarantine?status=all").await?.json;
-        let attachment = |q: Uuid| {
-            let item = all.as_array().into_iter().flatten().find(|i| i["id"] == json!(q));
-            item.map(|i| i["attachments"][0].clone()).unwrap_or_default()
-        };
-        for q in [released, waiting] {
-            assert_eq!(attachment(q)["filename"]["text"], "informe.pdf", "{all}");
-        }
-        assert_eq!(attachment(waiting)["size"], size, "still waits, opens {opens}");
+        assert_eq!(reader.opens(&created[0]).await?, opens, "the file route");
         let shown = if opens { size.clone() } else { Value::Null };
-        assert_eq!(attachment(released)["size"], shown, "became a file, opens {opens}");
+        assert_eq!(reader.sizes(first).await?, [shown], "created, opens {opens}");
+        assert_eq!(
+            reader.sizes(again).await?,
+            [Value::Null],
+            "already stored, opens {opens}"
+        );
+        assert_eq!(reader.sizes(waiting).await?, [size.clone()], "waits, opens {opens}");
     }
+    // who may open the file still finds its size in the details
+    let path = format!("/api/documents/{}", created[0].as_str().unwrap_or_default());
+    assert_eq!(sam.get(&path).await?.json["size_bytes"], size);
+    Ok(())
+}
+
+/// Issue 599: two attachments of one size say as much of each other. When one of them is a file that the reader may not
+/// open, or was stored before the release, neither size shows.
+#[tokio::test]
+async fn two_attachments_of_one_size_show_it_only_when_both_files_open() -> R {
+    let env = env().await?;
+    let source = mailbox(&env, 1).await?;
+    let pdf = fixture("labslips/injection/inj-metadata.pdf")?;
+    let ending = |byte: u8| [pdf.as_slice(), &[byte]].concat();
+    let (a, b, c) = (ending(b' '), ending(b'\n'), ending(b'\r'));
+    let size = json!(a.len());
+    let two = hold_files(&env, source, "two", &[&a, &b]).await?;
+    let known = hold_files(&env, source, "known", &[&a, &c]).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let files = alex.release(two, env.profile("alex")).await?;
+    assert_eq!(files.len(), 2);
+    assert_eq!(alex.sizes(two).await?, [size.clone(), size], "both open");
+
+    let new = alex.release(known, env.profile("alex")).await?;
+    assert_eq!(new.len(), 1, "one was already stored");
+    assert!(alex.opens(&new[0]).await?);
+    assert_eq!(
+        alex.sizes(known).await?,
+        [Value::Null, Value::Null],
+        "one already stored"
+    );
+
+    // one of the two is a genome file now, and the switch for sensitive results is off
+    sqlx::query("update document set doc_type = 'genomics' where id = $1::uuid")
+        .bind(files[1].as_str())
+        .execute(env.pool())
+        .await?;
+    sqlx::query("update profile set genome_sensitive_ui = false where id = $1")
+        .bind(env.profile("alex"))
+        .execute(env.pool())
+        .await?;
+    assert!(alex.opens(&files[0]).await? && !alex.opens(&files[1]).await?);
+    assert_eq!(alex.sizes(two).await?, [Value::Null, Value::Null], "one closed");
     Ok(())
 }
 

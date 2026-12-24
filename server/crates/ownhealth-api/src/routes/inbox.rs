@@ -15,7 +15,7 @@
 //! | `POST /senders/{id}/pdf-passwords` | `{password, label?}` (sealed; never returned) -> `{id, unlocked_document_ids}`: the sender's locked PDFs waiting in review are tried again |
 //! | `DELETE /pdf-passwords/{id}` | one password rule |
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -120,32 +120,51 @@ fn untrusted(text: Option<&str>, origin: &str) -> Value {
     }
 }
 
-/// The files these items became that the caller may not open, each with its size: the size of such a file is not shown
-/// (#599). A mail that still waits became no file.
-async fn closed_files(conn: &mut PgConnection, p: &Principal, items: &[QuarantineItem]) -> R<HashMap<Uuid, i64>> {
+/// The files that the releases of these items created: the size of each, and whether the caller may open it.
+async fn released_files(
+    conn: &mut PgConnection,
+    p: &Principal,
+    items: &[QuarantineItem],
+) -> R<HashMap<Uuid, (i64, bool)>> {
     let ids: Vec<Uuid> = items
         .iter()
         .flat_map(|q| q.released_document_ids.iter().flatten().copied())
         .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let files: Vec<(Uuid, i64)> = sqlx::query_as("select id, size_bytes from document where id = any($1)")
         .bind(&ids)
         .fetch_all(&mut *conn)
         .await?;
-    let mut closed: HashMap<Uuid, i64> = files.into_iter().collect();
-    if !closed.is_empty() {
-        for perm in accessible_profiles(&mut *conn, p).await? {
-            for id in files_open(&mut *conn, &perm, &ids).await? {
-                closed.remove(&id);
-            }
-        }
+    let mut open = HashSet::new();
+    for perm in accessible_profiles(&mut *conn, p).await? {
+        open.extend(files_open(&mut *conn, &perm, &ids).await?);
     }
-    Ok(closed)
+    Ok(files
+        .into_iter()
+        .map(|(id, size)| (id, (size, open.contains(&id))))
+        .collect())
 }
 
-fn item_out(q: &QuarantineItem, closed: &HashMap<Uuid, i64>) -> Value {
-    let became = q.released_document_ids.iter().flatten();
-    let hidden: Vec<i64> = became.filter_map(|id| closed.get(id).copied()).collect();
-    let shown = |size: &&Value| !size.as_i64().is_some_and(|size| hidden.contains(&size));
+/// Whether the size of one attachment shows (#599). It does while the mail waits. Once it is released, only when each
+/// attachment of that size became a file the caller may open: a release records nothing about an attachment that was
+/// already stored as a file, so any other size could be the one of a closed file.
+fn shows_size(q: &QuarantineItem, files: &HashMap<Uuid, (i64, bool)>, size: Option<i64>) -> bool {
+    if q.status != "released" {
+        return true;
+    }
+    let became = q.released_document_ids.iter().flatten().filter_map(|id| files.get(id));
+    let same: Vec<bool> = became
+        .filter(|(s, _)| Some(*s) == size)
+        .map(|(_, open)| *open)
+        .collect();
+    let attached = q.attachments.as_array().into_iter().flatten();
+    let alike = attached.filter(|a| a["size"].as_i64() == size).count();
+    same.iter().all(|open| *open) && same.len() >= alike
+}
+
+fn item_out(q: &QuarantineItem, files: &HashMap<Uuid, (i64, bool)>) -> Value {
     let attachments: Vec<Value> = q
         .attachments
         .as_array()
@@ -153,7 +172,7 @@ fn item_out(q: &QuarantineItem, closed: &HashMap<Uuid, i64>) -> Value {
             a.iter()
                 .map(|f| {
                     json!({"filename": untrusted(f.get("filename").and_then(Value::as_str), "filename"),
-                           "mime": f.get("mime"), "size": f.get("size").filter(shown)})
+                           "mime": f.get("mime"), "size": f.get("size").filter(|size| shows_size(q, files, size.as_i64()))})
                 })
                 .collect()
         })
@@ -181,8 +200,8 @@ async fn list_quarantine(State(rt): State<Runtime>, Caller(p): Caller, Query(q):
         _ => return Err(Error::Invalid("status is held, released, deleted or all".into()).into()),
     };
     let items = quarantine::list_items(&mut conn, household, status, q.limit.unwrap_or(100)).await?;
-    let closed = closed_files(&mut conn, &p, &items).await?;
-    ok(Value::Array(items.iter().map(|q| item_out(q, &closed)).collect()))
+    let files = released_files(&mut conn, &p, &items).await?;
+    ok(Value::Array(items.iter().map(|q| item_out(q, &files)).collect()))
 }
 
 #[derive(Deserialize)]
