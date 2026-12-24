@@ -6792,8 +6792,8 @@ async fn a_note_moved_to_a_hidden_version_does_not_give_it_away() -> R {
     };
     let list = as_sam("/profiles/alex/notes?kind=note".into()).await?;
     let moved = id_of(&list.1["items"][0]);
-    assert_eq!(list.1["items"][0]["body"], note["body"], "{}", list.1);
     let read = as_sam(format!("/profiles/alex/notes/{moved}")).await?;
+    assert_eq!(read.1["body"], note["body"], "{}", read.1);
     let first = as_sam(format!("/profiles/alex/notes/{}", id_of(&note))).await?;
     let history = as_sam(format!("/profiles/alex/notes/{moved}/history")).await?;
     // the source of the current note answers for a current note, the first one for a replaced note
