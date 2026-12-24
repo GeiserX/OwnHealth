@@ -2065,8 +2065,9 @@ async fn a_note_on_a_withheld_finding_leaves_no_trace_in_an_export_of_a_minor() 
         .bind(e.pid)
         .fetch_one(&mut *c)
         .await?;
-    let finding = json!({"dataset_id": dataset, "fact_id": "f_00000000000000aa", "category": "risk",
-        "gene": "GENESYNTH", "evidence": "E1", "confidence": "high", "adult_onset": true, "fact": {}});
+    let finding = json!({"dataset_id": dataset, "fact_id": "f_00000000000000aa", "category": "risk_marker",
+        "gene": "GENESYNTH", "evidence": "E1", "confidence": "high", "sensitive": false,
+        "adult_onset": true, "carrier": false, "fact": {}});
     let finding = e.row(&mut c, "genome_finding", finding).await?;
     let src: String = sqlx::query_scalar("select src_id from genome_finding where id = $1")
         .bind(finding)
