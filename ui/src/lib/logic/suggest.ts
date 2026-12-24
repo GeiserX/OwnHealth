@@ -1,6 +1,8 @@
 // What the top-bar search suggests while the person types: the views whose name matches, then the
 // profile's own biomarkers, medicines and documents that match, and always a last row that runs the
 // search as Enter always did. Each row is a link, so a suggestion never changes data.
+import { drugOf, type Identified } from './meds.ts';
+
 export type SuggestKind = 'view' | 'marker' | 'med' | 'doc' | 'all';
 export interface Suggestion {
 	/** Stable across answers, so the chosen row stays chosen when results arrive or reorder. */
@@ -42,16 +44,17 @@ export function markerSuggestions(items: { name: string; alias_group: string; da
 		.map(([group, o]) => ({ id: `marker:${group}`, kind: 'marker', label: o.name, hint: o.date, href: `/biomarkers?code=${encodeURIComponent(group)}` }));
 }
 
-/** The medicines and supplements on record whose name matches; each opens the drug check for it. */
-export function medSuggestions(records: { title: string; detail: Record<string, unknown> }[], term: string): Suggestion[] {
+/** The medicines and supplements on record whose name, ingredient or drug matches; each opens the drug check for its drug. */
+export function medSuggestions(records: Identified[], term: string): Suggestion[] {
 	const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 	const seen = new Set<string>();
 	const out: Suggestion[] = [];
 	for (const r of records) {
 		const name = text(r.detail.name) ?? r.title;
-		if (!(matches(name, term) || matches(text(r.detail.ingredient) ?? '', term)) || seen.has(norm(name))) continue;
+		const drug = drugOf(r);
+		if (![name, text(r.detail.ingredient) ?? '', drug].some((x) => matches(x, term)) || seen.has(norm(name))) continue;
 		seen.add(norm(name));
-		out.push({ id: `med:${norm(name)}`, kind: 'med', label: name, href: `/drug-check?drug=${encodeURIComponent(text(r.detail.ingredient) ?? name)}` });
+		out.push({ id: `med:${norm(name)}`, kind: 'med', label: name, href: `/drug-check?drug=${encodeURIComponent(drug)}` });
 	}
 	return out.sort((a, b) => a.label.localeCompare(b.label)).slice(0, PER_KIND);
 }

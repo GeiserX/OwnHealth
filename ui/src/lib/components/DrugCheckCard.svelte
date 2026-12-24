@@ -66,7 +66,7 @@
 		const near = Array.isArray(d.suggestions) ? d.suggestions.filter((x): x is string => typeof x === 'string') : [];
 		return { n, near };
 	});
-	const relTone = (r: string): 'watch' | 'info' | 'stale' => (r.startsWith('inhibitor') || r.startsWith('inducer') ? 'watch' : r === 'same_drug' ? 'info' : 'stale');
+	const relTone = (r: string): 'watch' | 'info' | 'stale' => (r.startsWith('inhibitor') || r.startsWith('inducer') || r === 'identity_conflict' ? 'watch' : r === 'same_drug' ? 'info' : 'stale');
 	const EXAMPLES = ['clopidogrel', 'codeine', 'warfarin', 'simvastatin'];
 	// The answer names a lab value by its date; the chip opens the source, which shows the lab and page.
 	const labSrc = (l: DrugCheckView['relevant_labs'][number]) => l.date ?? '—';
@@ -215,7 +215,10 @@
 								{#each c.current_medications_relevant as m (m.src + m.name)}
 									<tr>
 										<td style="white-space:nowrap"><b>{m.name}</b>{#if m.kind === 'supplement'}<div style="margin-top:3px"><span class="chip">{t('med_supplement')}</span></div>{/if}</td>
-										<td><StatusChip status={relTone(m.relation)} label={m.relation_text} /></td>
+										<td>
+											<StatusChip status={relTone(m.relation)} label={m.relation_text} />
+											{#if m.identity_conflict}<div class="muted" style="font-size:12px;margin-top:3px">{m.identity_conflict.text}</div>{/if}
+										</td>
 										<td class="muted" style="font-size:12px">
 											{#if m.since}<span style="white-space:nowrap">{t('i2_since')} <span class="num">{m.since}</span></span>{/if}
 											<span style="white-space:nowrap;margin-left:{m.since ? '6px' : '0'}"><SourceChip label={m.kind === 'supplement' ? '' : 'Rx'} name={m.name} src={m.src} onopen={openSource} /></span>

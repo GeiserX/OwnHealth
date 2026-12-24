@@ -117,6 +117,7 @@ const SOURCES: &[(&str, Source)] = &[
     ("derived_wearables", |_| Box::pin(async { dict_words("wd_") })),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
+    ("medicine_identity", |_| Box::pin(async { dict_words("med_id_") })),
     ("search_suggestions", |_| Box::pin(async { dict_words("sg_") })),
     ("review_select_all_scope", |_| {
         Box::pin(async { dict_words("i2_sa_more") })

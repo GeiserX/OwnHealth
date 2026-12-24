@@ -1,4 +1,4 @@
-import type { Lifecycle } from '#lib/api/types';
+import type { DrugIdentity, Lifecycle } from '#lib/api/types';
 
 /** The parts of a medication RecordOut these helpers read. */
 export interface MedRecord {
@@ -9,9 +9,35 @@ export interface MedRecord {
 	status_reason: string | null;
 	supersedes: string | null;
 	recorded_at: string;
+	drug_identity?: DrugIdentity | null;
 }
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
+
+/** What identifies a medicine: the server's answer, and the words on the record. */
+export type Identified = Pick<MedRecord, 'title' | 'detail' | 'drug_identity'>;
+
+/**
+ * The drug to ask about for a medicine, the one rule for every screen: the drug the server says the record
+ * is (its saved code first), else its ingredient, its name or its title when the drug table knows none of them.
+ */
+export function drugOf(r: Identified): string {
+	return (str(r.drug_identity?.drug) ?? str(r.detail.ingredient) ?? str(r.detail.name) ?? r.title).trim();
+}
+
+/** The two drugs of a record whose saved code and words differ (the checks use the code), else null. */
+export function conflictOf(r: Identified): DrugIdentity['conflict'] {
+	return r.drug_identity?.conflict ?? null;
+}
+
+/** The name a medicine is shown under: a brand or a combination keeps its own, whatever drug it is. */
+const nameOf = (r: Identified): string => str(r.detail.name) ?? r.title;
+
+/** The name of a History version when it is not its group's title, so the row can show it; else null. */
+export function otherName(r: Identified, title: string): string | null {
+	const name = nameOf(r);
+	return name.trim().toLowerCase() === title.trim().toLowerCase() ? null : name;
+}
 
 type MedicationState = 'active' | 'stopped' | 'on_hold' | 'later' | 'superseded' | 'retracted';
 
@@ -38,19 +64,35 @@ export interface MedGroup<T extends MedRecord = MedRecord> {
 	current: boolean;
 	/**
 	 * Why a medicine not taken today is not current, from its newest live version: stopped, on hold, starts
-	 * later, or retracted when no version is live. Null when current, or when every version was corrected
-	 * into another medicine.
+	 * later, or retracted when no version is live. Null when current, or when every version was replaced by
+	 * one that is not in the list.
 	 */
 	state: Exclude<MedicationState, 'active' | 'superseded'> | null;
 	/** Newest course first; corrected and retracted versions sit with their medicine. */
 	entries: T[];
 }
 
-/** Every version of every medicine, one group per ingredient (else name): current medicines first. */
+/**
+ * Every version of every medicine, one group per drug (`drugOf`): current medicines first. A replaced
+ * version goes where its newest correction goes, so a corrected name or code never splits a medicine. A
+ * record whose code and words name different drugs joins the group of neither: it is grouped by that pair.
+ */
 export function historyGroups<T extends MedRecord>(records: T[], today: string): MedGroup<T>[] {
+	const correction = new Map<string, T>();
+	for (const r of records) if (r.supersedes) correction.set(r.supersedes, r);
+	const newest = (r: T): T => {
+		const seen = new Set<string>();
+		for (let next: T | undefined = r; next && !seen.has(next.id); next = correction.get(next.id)) {
+			seen.add(next.id);
+			r = next;
+		}
+		return r;
+	};
 	const byKey = new Map<string, T[]>();
 	for (const r of records) {
-		const key = (str(r.detail.ingredient) ?? str(r.detail.name) ?? r.title).trim().toLowerCase();
+		const last = newest(r);
+		const conflict = conflictOf(last);
+		const key = conflict ? `conflict:${conflict.code_drug}|${conflict.text_drug}` : drugOf(last).toLowerCase();
 		byKey.set(key, [...(byKey.get(key) ?? []), r]);
 	}
 	const since = (r: MedRecord) => str(r.detail.started) ?? '';
@@ -60,7 +102,9 @@ export function historyGroups<T extends MedRecord>(records: T[], today: string):
 		const state = states.includes('active')
 			? 'active'
 			: states.find((s) => s !== 'superseded' && s !== 'retracted') ?? (states.includes('retracted') ? 'retracted' : null);
-		return { key, title: str(entries[0].detail.name) ?? entries[0].title, current: state === 'active', state: state === 'active' ? null : state, entries };
+		// never the name of a version that was corrected or retracted, while another one stands
+		const named = entries.find((e) => e.status !== 'superseded' && e.status !== 'retracted') ?? entries[0];
+		return { key, title: nameOf(named), current: state === 'active', state: state === 'active' ? null : state, entries };
 	});
 	return groups.sort((a, b) => Number(b.current) - Number(a.current) || since(b.entries[0]).localeCompare(since(a.entries[0])) || a.title.localeCompare(b.title));
 }

@@ -466,6 +466,13 @@ export interface WearablesSummary {
 	devices: { source_id: number; provider: string; device: string | null; device_id: string | null; last_sample: IsoDateTime | null; coverage_pct: number }[];
 }
 
+/** The drug the checks read a medicine as, by its CPIC name (lower case, English). */
+export interface DrugIdentity {
+	drug: string;
+	/** The saved code names one drug and the ingredient or name another; the code decides. */
+	conflict: { code_drug: string; text_drug: string } | null;
+}
+
 export interface RecordOut {
 	id: Uuid;
 	kind: 'condition' | 'medication' | 'allergy' | 'immunization' | 'procedure' | 'visit';
@@ -479,6 +486,8 @@ export interface RecordOut {
 	recorded_at: IsoDateTime;
 	/** A medicine or supplement: its label photos (document ids), newest first. */
 	labels?: Uuid[];
+	/** A medicine or supplement: null when the drug table knows neither its code nor its words. */
+	drug_identity?: DrugIdentity | null;
 }
 
 // ---------------------------------------------------------- lane H: timeline ----
@@ -944,7 +953,17 @@ export interface DrugCheckView {
 		usual_dose_not_quoted?: boolean;
 	}[];
 	phenoconversion: { gene: string; by: string; inhibitor_strength: string; computed: boolean; functional_phenotype: string | null; rule: string | null; src: string; text: string }[];
-	current_medications_relevant: { name: string; kind: 'medication' | 'supplement'; since: IsoDate | null; relation: string; relation_text: string; src: string }[];
+	current_medications_relevant: {
+		name: string;
+		kind: 'medication' | 'supplement';
+		since: IsoDate | null;
+		/** 'identity_conflict': the words name this drug, or an inhibitor for it, and the code another drug. */
+		relation: string;
+		relation_text: string;
+		src: string;
+		/** Set when the saved code and the words name different drugs; `text` says it in the answer's language. */
+		identity_conflict: { code_drug: string; text_drug: string; text: string } | null;
+	}[];
 	relevant_labs: {
 		name: string;
 		alias_group: string;

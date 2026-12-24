@@ -100,8 +100,8 @@
 	let saved = $state(0);
 
 	// A medicine typed by hand gets the drug table's code when the person keeps the match the form
-	// offers. The code is saved on the record and goes out with it; the drug check still finds a medicine
-	// by its ingredient or name. Asked a moment after typing stops; a supplement, or a name that already
+	// offers. The code is saved on the record and goes out with it; the checks read it before
+	// the ingredient and the name. Asked a moment after typing stops; a supplement, or a name that already
 	// has its code, is not asked about.
 	let medMatch = $state<{ for: string; name: string; code_system: string; code: string } | null>(null);
 	let useMedCode = $state(true);

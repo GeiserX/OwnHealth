@@ -14,12 +14,12 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
-	import { Loader, tf } from '#lib/components/pages1/util.svelte';
+	import { Loader, cap, tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
 	import { scheduleLine } from '#lib/logic/manual_entry';
 	import { isActionable } from '#lib/logic/health';
-	import { DECISION_RECORDED, appliesToGene, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, uncalledGenes, type PgxViews } from '#lib/logic/meds';
+	import { DECISION_RECORDED, appliesToGene, codeChips, conflictOf, courseDates, decisionOf, decisionReasonOf, drugOf, geneCheck, historyGroups, medicationState, otherName, pgxFor, replacedReason, uncalledGenes, type PgxViews } from '#lib/logic/meds';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -71,8 +71,8 @@
 	const s = (r: RecordOut, k: string) => (typeof r.detail[k] === 'string' && (r.detail[k] as string).trim() ? (r.detail[k] as string) : null);
 	// the structured days and times (a medicine's schedule) read beside the free-text schedule
 	const sched = (r: RecordOut) => scheduleLine(r.detail.schedule, t);
-	// The name the drug check resolves: the ingredient when the record has one.
-	const drugOf = (r: RecordOut) => s(r, 'ingredient') ?? s(r, 'name') ?? r.title;
+	// Both drugs of a record whose saved code and words differ, for the texts that name them.
+	const conflictDrugs = (c: NonNullable<ReturnType<typeof conflictOf>>) => ({ code_drug: cap(c.code_drug), text_drug: cap(c.text_drug) });
 
 	// One drug check per current medicine, for its PGx badges. A drug the check does not know is kept
 	// apart from a check that failed, so its row can say "not assessed" instead of showing nothing;
@@ -151,6 +151,7 @@
 		{:else}
 			{#each current as r (r.id)}
 				{@const chips = codeChips(r.detail)}
+				{@const conflict = conflictOf(r)}
 				<div class="medrow">
 					<div class="p2row" style="align-items:flex-start;flex-wrap:nowrap">
 						<div style="flex:1;min-width:0">
@@ -163,6 +164,9 @@
 								{s(r, 'dose_text') || s(r, 'schedule_text') || sched(r) ? ' · ' : ''}{#if s(r, 'started')}<span style="white-space:nowrap">{t('med_since')} <span class="num">{s(r, 'started')}</span></span>{:else}<span style="white-space:nowrap">{t('med_start_unknown')}</span>{/if}
 								{#if !badges(r).length && !chips.length}<SourceChip label="" name={r.title} src={r.src} onopen={openSource} />{/if}
 							</div>
+							{#if conflict}
+								<div class="line"><span class="pill p-watch"><i aria-hidden="true"></i>{t('med_id_conflict')}</span> <span class="muted">{tf('med_id_conflict_d', conflictDrugs(conflict))}</span></div>
+							{/if}
 							{#if s(r, 'reason_text') || s(r, 'prescriber')}
 								<div class="dim line">
 									{#if s(r, 'reason_text')}{t('med_reason')}: {s(r, 'reason_text')}{/if}
@@ -223,10 +227,15 @@
 						{#each g.entries as e (e.id)}
 							{@const c = courseDates(e)}
 							{@const state = medicationState(e, today)}
+							{@const other = otherName(e, g.title)}
+							{@const conflict = conflictOf(e)}
 							<li class:old={e.status !== 'current'}>
 								<!-- a replaced version's end is the version that replaced it, so it shows only its start -->
 								<span class="num" style="white-space:nowrap">{c.start ?? t('med_start_unknown')}{#if c.end}{' '}→ {c.end === 'ongoing' ? t('med_ongoing') : c.end === 'unknown' ? t('med_end_unknown') : c.end}{/if}</span>
+								<!-- one drug can stand under several names: a version keeps its own when it is not the title -->
+								{#if other}<span>· {other}</span>{/if}
 								{#if state !== 'active'}<span class="muted">· {t('med_st_' + state)}</span>{/if}
+								{#if conflict}<span class="muted">· {t('med_id_conflict')}: {tf('med_id_conflict_h', conflictDrugs(conflict))}</span>{/if}
 								{#if s(e, 'strength') || s(e, 'dose_text') || s(e, 'schedule_text') || sched(e)}<span class="muted">· {[s(e, 'strength'), s(e, 'dose_text'), s(e, 'schedule_text'), sched(e)].filter(Boolean).join(' · ')}</span>{/if}
 								{#if s(e, 'reason_text')}<span class="muted">· {t('med_reason')}: {s(e, 'reason_text')}</span>{/if}
 								{#if decisionOf(e.detail)}<span class="muted"

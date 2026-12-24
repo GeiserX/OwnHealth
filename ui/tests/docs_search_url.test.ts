@@ -32,9 +32,11 @@ test('the top bar opens every term target with no term in the address; the term 
 	const to = searchNav(row.href);
 	assert.equal(to.url, '/documents');
 	assert.deepEqual(to.state, { q: 'ferritin lab' });
-	// so does a medicine row: the drug check is asked about its ingredient
+	// so does a medicine row: the drug check is asked about the drug the record is, else its ingredient
 	const [med] = medSuggestions([{ title: 'Plavix', detail: { name: 'Plavix', ingredient: 'clopidogrel' } }], 'plav');
 	assert.deepEqual(searchNav(med.href), { url: '/drug-check', state: { drug: 'clopidogrel' } });
+	const [coded] = medSuggestions([{ title: 'Zorvexil', detail: { name: 'Zorvexil' }, drug_identity: { drug: 'clopidogrel', conflict: null } }], 'zorv');
+	assert.deepEqual(searchNav(coded.href), { url: '/drug-check', state: { drug: 'clopidogrel' } });
 });
 
 test('every other target opens as before, with nothing in page state', () => {

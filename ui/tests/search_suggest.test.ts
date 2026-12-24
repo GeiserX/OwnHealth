@@ -36,6 +36,16 @@ test('medicines match by name or ingredient, once each, and open the drug check'
 	assert.deepEqual(rows, [{ id: 'med:plavix', kind: 'med', label: 'Plavix', href: '/drug-check?drug=clopidogrel' }]);
 });
 
+test('a medicine opens the drug check for the drug its record is, and is found by it', () => {
+	const coded = { title: 'Zorvexil', detail: { name: 'Zorvexil', ingredient: 'zorvexilum' }, drug_identity: { drug: 'clopidogrel', conflict: null } };
+	for (const term of ['zorvexil', 'zorvexilum', 'clopi'])
+		assert.deepEqual(medSuggestions([coded], term), [{ id: 'med:zorvexil', kind: 'med', label: 'Zorvexil', href: '/drug-check?drug=clopidogrel' }], term);
+	assert.deepEqual(medSuggestions([coded], 'warfarin'), []);
+	// no identity: the ingredient, then the name, as before
+	const [plain] = medSuggestions([{ title: 'Zorvexil', detail: { name: 'Zorvexil' }, drug_identity: null }], 'zorv');
+	assert.equal(plain.href, '/drug-check?drug=Zorvexil');
+});
+
 test('views match by their label; documents open the list searched for the term', () => {
 	const views = [{ path: '/biomarkers', label: 'Biomarkers' }, { path: '/genome', label: 'Genome' }];
 	assert.deepEqual(viewSuggestions(views, 'geno').map((v) => v.href), ['/genome']);

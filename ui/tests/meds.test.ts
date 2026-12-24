@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { appliesToGene, speaksOf, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, uncalledGenes, type MedRecord } from '../src/lib/logic/meds.ts';
+import * as logic from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -290,4 +291,98 @@ test('a drug with a result for only some of its CPIC genes names the others as n
 	// the row shows them beside the badges
 	const src = readFileSync(new URL('../src/routes/drug-check/+page.svelte', import.meta.url), 'utf8');
 	assert.match(src, /\{#each uncalledGenes\(view\(r\)\) as gene \(gene\)\}[^\n]*med_pgx_na/);
+});
+
+// #525: the server says which drug a record is (`drug_identity`), and the page has one rule for it.
+const is = (drug: string, text_drug?: string): Partial<MedRecord> => ({ drug_identity: { drug, conflict: text_drug ? { code_drug: drug, text_drug } : null } });
+const source = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
+const grouped = (rows: MedRecord[]) => historyGroups(rows, '2026-11-10').map((g) => [g.title, g.entries.map((e) => e.id)]);
+
+test('a medicine known only by its code is asked about as the coded drug', () => {
+	assert.equal(typeof logic.drugOf, 'function', 'meds.ts says which drug to ask about');
+	const coded = rec('z', { name: 'Zorvexil', code_system: 'rxnorm', code: '32968' }, is('clopidogrel'));
+	assert.equal(logic.drugOf(coded), 'clopidogrel');
+	assert.equal(logic.drugOf({ ...coded, detail: { ...coded.detail, ingredient: 'zorvexilum' } }), 'clopidogrel', 'before the ingredient');
+	// the gene check is keyed by the same drug, so its row is no longer "not assessed"
+	const views = { slug: 'alex', views: { clopidogrel: { pgx: [{ gene: 'CYP2C19' }], drug: { genes: ['CYP2C19'] } } }, missing: ['Zorvexil'] };
+	assert.equal(geneCheck(views, 'alex', logic.drugOf(coded), 'medication'), 'checked');
+});
+
+test('a medicine with no identity is asked about by its ingredient, then its name, then its title', () => {
+	assert.equal(typeof logic.drugOf, 'function', 'meds.ts says which drug to ask about');
+	for (const none of [{ drug_identity: null }, {}]) {
+		assert.equal(logic.drugOf(rec('a', { name: 'Zorvexil', ingredient: 'zorvexilum' }, none)), 'zorvexilum');
+		assert.equal(logic.drugOf(rec('b', { name: ' Zorvexil ', ingredient: ' ' }, none)), 'Zorvexil');
+		assert.equal(logic.drugOf(rec('c', {}, { title: 'Zorvexil 5 mg', ...none })), 'Zorvexil 5 mg');
+	}
+});
+
+test('one drug under two names is one History group, and each version keeps its own name', () => {
+	const brand = rec('brand', { name: 'Zocor', started: '2024-01-01', stopped: '2025-01-01', med_status: 'stopped' }, is('simvastatin'));
+	const combo = rec('combo', { name: 'Simvastatin / Synthetic B', started: '2025-06-01' }, is('simvastatin'));
+	assert.deepEqual(grouped([brand, combo]), [['Simvastatin / Synthetic B', ['combo', 'brand']]]);
+	assert.equal(typeof logic.otherName, 'function');
+	assert.equal(logic.otherName(brand, 'Simvastatin / Synthetic B'), 'Zocor');
+	assert.equal(logic.otherName(brand, 'zocor '), null, 'the title is not said twice');
+	assert.match(source('../src/routes/drug-check/+page.svelte'), /\{#if other\}<span>· \{other\}<\/span>\{\/if\}/);
+});
+
+test('medicines and supplements with no identity group by their words, as before', () => {
+	const rows = [
+		rec('a', { name: 'Vitamin D3', kind: 'supplement', started: '2025-01-01' }, { drug_identity: null }),
+		rec('b', { name: 'vitamin d3 ', kind: 'supplement', started: '2024-01-01' }, { drug_identity: null }),
+		rec('c', { name: 'Zorvexil', started: '2023-01-01' }, { drug_identity: null })
+	];
+	assert.deepEqual(grouped(rows), [['Vitamin D3', ['a', 'b']], ['Zorvexil', ['c']]]);
+});
+
+test('a corrected version stays with its correction, under the corrected name', () => {
+	// the first version has a wrong name and a later start, so it sorts first: it still does not name the group
+	const first = rec('v1', { name: 'Zorvexol', started: '2026-05-01' }, { status: 'superseded', drug_identity: null });
+	const second = rec('v2', { name: 'Zorvexil', started: '2026-03-01' }, { status: 'superseded', supersedes: 'v1', drug_identity: null });
+	const third = rec('v3', { name: 'Clopidogrel', started: '2026-03-01' }, { supersedes: 'v2', recorded_at: '2026-11-02T10:00:00Z', ...is('clopidogrel') });
+	assert.deepEqual(grouped([first, second, third]), [['Clopidogrel', ['v1', 'v3', 'v2']]]);
+	// a link that turns back on itself does not hang the page
+	assert.equal(grouped([rec('x', { name: 'X' }, { supersedes: 'y' }), rec('y', { name: 'Y' }, { supersedes: 'x' })]).flatMap(([, ids]) => ids).length, 2);
+});
+
+test('a record whose code and name differ joins the group of neither drug', () => {
+	const rows = [
+		rec('s', { name: 'Simvastatin', started: '2026-03-01' }, is('simvastatin')),
+		rec('w', { name: 'Warfarin', started: '2026-02-01' }, is('warfarin')),
+		rec('x', { name: 'Aldocumar', ingredient: 'warfarin', started: '2026-01-01' }, is('simvastatin', 'warfarin'))
+	];
+	assert.deepEqual(historyGroups(rows.slice(1), '2026-11-10').map((g) => g.entries.length), [1, 1], 'not with the drug of its words');
+	assert.deepEqual(grouped(rows), [['Simvastatin', ['s']], ['Warfarin', ['w']], ['Aldocumar', ['x']]]);
+	assert.equal(typeof logic.conflictOf, 'function');
+	assert.deepEqual(logic.conflictOf(rows[2]), { code_drug: 'simvastatin', text_drug: 'warfarin' });
+	assert.equal(logic.drugOf(rows[2]), 'simvastatin', 'the check uses the code');
+	assert.equal(logic.conflictOf(rows[0]), null);
+	assert.equal(logic.conflictOf(rec('n', { name: 'N' })), null);
+});
+
+test('the row of a medicine in conflict says so in words, naming both drugs and the one the checks use', () => {
+	const page = source('../src/routes/drug-check/+page.svelte');
+	assert.match(page, /\{t\('med_id_conflict'\)\}<\/span> <span class="muted">\{tf\('med_id_conflict_d', conflictDrugs\(conflict\)\)\}/, 'the current row');
+	assert.match(page, /\{#if conflict\}<span class="muted">· \{t\('med_id_conflict'\)\}: \{tf\('med_id_conflict_h', conflictDrugs\(conflict\)\)\}/, 'the History version');
+	for (const l of LANGS) {
+		const table = l.table as Record<string, string>;
+		assert.ok(table.med_id_conflict?.trim(), l.code);
+		assert.equal(table.med_id_conflict_d.match(/\{code_drug\}/g)?.length, 2, `${l.code}: the drug of the code, and again as the one in use`);
+		for (const k of ['med_id_conflict_d', 'med_id_conflict_h']) for (const d of ['{code_drug}', '{text_drug}']) assert.ok(table[k].includes(d), `${l.code} ${k} ${d}`);
+	}
+});
+
+test('the drug check shows the conflict text on its medication row and knows the new relation', () => {
+	const card = source('../src/lib/components/DrugCheckCard.svelte');
+	assert.match(card, /\{#if m\.identity_conflict\}<div [^>]*>\{m\.identity_conflict\.text\}<\/div>\{\/if\}/);
+	assert.match(card, /r === 'identity_conflict' \? 'watch'/);
+});
+
+test('every use of a medicine on the page goes through the one rule', () => {
+	const page = source('../src/routes/drug-check/+page.svelte');
+	assert.match(page, /import \{[^}]*\bdrugOf\b[^}]*\} from '#lib\/logic\/meds';/);
+	assert.doesNotMatch(page, /const drugOf|'ingredient'/, 'no second rule on the page');
+	assert.match(page, /!== 'supplement'\)\.map\(drugOf\)/);
+	assert.equal(page.match(/(?:pgxFor|geneCheck)\(pgx\.data, prof\?\.slug, drugOf\(r\), r\.detail\.kind\)/g)?.length, 3);
 });
