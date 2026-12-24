@@ -110,38 +110,60 @@ pub fn withdrawn_event_sql(event: &str, param: &str, on_file: bool) -> String {
         return "false".into();
     }
     let fact = format!("coalesce({event}.fact_id, {event}.old ->> 'fact_id')");
+    // whether the variant `v` of a finding is at the site `ks`, by the comparison's trim_alleles normalisation
+    let site_is = |v: &str, ks: &str| {
+        format!(
+            "exists (select 1 from (select \
+               upper(btrim(coalesce({v} ->> 'ref', ''))) as vr, \
+               upper(btrim(coalesce({v} ->> 'alt', ''))) as va, \
+               upper(btrim({ks}.ref_allele)) as kr, \
+               upper(btrim({ks}.alt_allele)) as ka) raw_a \
+             cross join lateral (select \
+               (select max(n) from generate_series(0, greatest(0, least(length(raw_a.vr), length(raw_a.va)) - 1)) as n \
+                where right(raw_a.vr, n) = right(raw_a.va, n)) as vk, \
+               (select max(n) from generate_series(0, greatest(0, least(length(raw_a.kr), length(raw_a.ka)) - 1)) as n \
+                where right(raw_a.kr, n) = right(raw_a.ka, n)) as kk) trim_k \
+             where {v_chrom} = {ks_chrom} \
+             and coalesce({v} ->> 'pos', '') ~ '^[0-9]+$' and ({v} ->> 'pos')::bigint = {ks}.pos \
+             and left(raw_a.vr, length(raw_a.vr) - trim_k.vk) = left(raw_a.kr, length(raw_a.kr) - trim_k.kk) \
+             and left(raw_a.va, length(raw_a.va) - trim_k.vk) = left(raw_a.ka, length(raw_a.ka) - trim_k.kk))",
+            v_chrom = norm_chrom_sql(&format!("coalesce({v} ->> 'chrom', '')")),
+            ks_chrom = norm_chrom_sql(&format!("{ks}.chrom")),
+        )
+    };
+    // Without a calls VCF a stored row is there because of the findings at its site: an event that shows takes
+    // its site only from a row of a finding that shows.
+    let brought = |shows: &str| {
+        format!(
+            "exists (select 1 from genome_finding gb cross join lateral jsonb_array_elements(case when \
+             jsonb_typeof(gb.fact -> 'variants') = 'array' then gb.fact -> 'variants' else '[]'::jsonb end) bv \
+             where gb.dataset_id = {event}.dataset_id and gb.status in ('current', 'superseded') \
+             and {shows} (gb.sensitive or gb.adult_onset or gb.carrier) \
+             and coalesce(bv -> 'genotype' ->> 'call_state', '') = 'alt' and {at})",
+            at = site_is("bv", "k"),
+        )
+    };
+    let own_row = format!(
+        "({event}.sensitive or {event}.adult_onset or {event}.carrier \
+         or exists (select 1 from genome_dataset gd where gd.id = {event}.dataset_id and gd.vcf_blob is not null) \
+         or {} or not {})",
+        brought("not"),
+        brought("")
+    );
     let known_sites = format!(
         "(select {event}.chrom, {event}.pos, {event}.ref_allele, {event}.alt_allele \
          where {event}.chrom is not null and {event}.pos is not null \
          and {event}.ref_allele is not null and {event}.alt_allele is not null \
          union all \
-         select chrom, pos, ref_allele, alt_allele from clinvar_carried \
-         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
-         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null \
-         union all \
-         select chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline \
-         where {event}.pos is null and dataset_id = {event}.dataset_id and variation_id = {event}.variation_id \
-         and chrom is not null and pos is not null and ref_allele is not null and alt_allele is not null)"
+         select k.chrom, k.pos, k.ref_allele, k.alt_allele from ( \
+           select dataset_id, variation_id, chrom, pos, ref_allele, alt_allele from clinvar_carried \
+           union all \
+           select dataset_id, variation_id, chrom, pos, ref_allele, alt_allele from clinvar_withdrawn_baseline) k \
+         where {event}.pos is null and k.dataset_id = {event}.dataset_id and k.variation_id = {event}.variation_id \
+         and k.chrom is not null and k.pos is not null and k.ref_allele is not null and k.alt_allele is not null \
+         and {own_row})"
     );
-    let site_match = format!(
-        "exists (select 1 from {known_sites} ks \
-         cross join lateral (select \
-           upper(btrim(coalesce(v ->> 'ref', ''))) as vr, \
-           upper(btrim(coalesce(v ->> 'alt', ''))) as va, \
-           upper(btrim(ks.ref_allele)) as kr, \
-           upper(btrim(ks.alt_allele)) as ka) raw_a \
-         cross join lateral (select \
-           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.vr), length(raw_a.va)) - 1)) as n \
-            where right(raw_a.vr, n) = right(raw_a.va, n)) as vk, \
-           (select max(n) from generate_series(0, greatest(0, least(length(raw_a.kr), length(raw_a.ka)) - 1)) as n \
-            where right(raw_a.kr, n) = right(raw_a.ka, n)) as kk) trim_k \
-         where {v_chrom} = {ks_chrom} \
-         and coalesce(v ->> 'pos', '') ~ '^[0-9]+$' and (v ->> 'pos')::bigint = ks.pos \
-         and left(raw_a.vr, length(raw_a.vr) - trim_k.vk) = left(raw_a.kr, length(raw_a.kr) - trim_k.kk) \
-         and left(raw_a.va, length(raw_a.va) - trim_k.vk) = left(raw_a.ka, length(raw_a.ka) - trim_k.kk))",
-        v_chrom = norm_chrom_sql("coalesce(v ->> 'chrom', '')"),
-        ks_chrom = norm_chrom_sql("ks.chrom"),
-    );
+    let site_match = format!("exists (select 1 from {known_sites} ks where {})", site_is("v", "ks"));
     let cites = |f: &str| {
         // When a site for the event is known (its own, or, without one, its variation_id's in this dataset's
         // clinvar_carried or clinvar_withdrawn_baseline), require a verified site-and-allele match
