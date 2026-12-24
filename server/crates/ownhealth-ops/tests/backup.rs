@@ -2560,3 +2560,55 @@ async fn a_closed_profile_keeps_a_newer_keyring_key_on_restore() -> R {
     );
     Ok(())
 }
+
+/// Issue 614: a backup holds the link of a second copy to a sensitive result, and the restored instance keeps
+/// that copy closed.
+#[tokio::test]
+async fn i614_a_copy_linked_to_a_sensitive_result_is_closed_after_a_restore() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+    let l = live().await?;
+    let mut tx = l.db.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(l.alex)
+        .fetch_one(&mut *tx)
+        .await?;
+    let body = b"Synthetic second copy";
+    let sha = BlobStore::for_settings(&l.settings)?.put_bytes(BlobOwner::Reference, body)?;
+    let new = NewDocument::upload(household, Some(l.alex), &sha, "text/plain", body.len() as i64);
+    let copy = create_document(&mut tx, &new).await?.id;
+    let sensitive: Uuid = sqlx::query_scalar(
+        "update observation set sensitivity = '{mental_health}' where id = ( \
+             select id from observation where profile_id = $1 and status = 'current' order by id limit 1) returning id",
+    )
+    .bind(l.alex)
+    .fetch_one(&mut *tx)
+    .await?;
+    let src = SrcIn {
+        profile_id: Some(l.alex),
+        document_id: Some(copy),
+        import_ref: Some("synthetic/1".into()),
+        ..SrcIn::new("fhir_import")
+    };
+    let src = create_src(&mut tx, &src).await?;
+    sqlx::query("insert into observation_link (observation_id, src_id, document_id) values ($1, $2, $3)")
+        .bind(sensitive)
+        .bind(src)
+        .bind(copy)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let archive = ownhealth_ops::backup(&l.settings, &l.dir.path().join("linked").join("staging")).await?;
+    let (db, fresh) = fresh(&l).await?;
+    let report = ownhealth_ops::restore(&fresh, &archive).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    let closed = "select id from document where oh_document_is_sensitive(id) order by id";
+    let before: Vec<Uuid> = sqlx::query_scalar(closed).fetch_all(&l.db.pool).await?;
+    let after: Vec<Uuid> = sqlx::query_scalar(closed).fetch_all(&db.pool).await?;
+    assert!(after.contains(&copy), "the copy is open after a restore");
+    assert_eq!(before, after);
+    Ok(())
+}

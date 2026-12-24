@@ -1980,3 +1980,59 @@ async fn an_item_about_an_ordinary_shared_relative_stays_in_an_export() -> R {
     assert!(!items.contains(&ancestor.to_string()), "{items}");
     Ok(())
 }
+
+/// Issue 614: a device file that only cites a sensitive result of another file follows it. It stays out for a
+/// caller without the wearables scope, by the document of the link or of its source, and one that cites an
+/// ordinary result stays in.
+#[tokio::test]
+async fn i614_a_device_file_linked_to_a_sensitive_result_needs_its_own_scope() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let original = e.device_file(&mut c, "original.txt").await?;
+    for (name, labels, by_source_only) in [
+        ("cites-ordinary.txt", &[][..], false),
+        ("cites-sensitive.txt", &["sexual_health"][..], false),
+        ("source-cites-sensitive.txt", &["sexual_health"][..], true),
+    ] {
+        let copy = e.device_file(&mut c, name).await?;
+        let row = json!({
+            "id": Uuid::new_v4(), "category": "activity", "source_kind": "device", "printed_name": name,
+            "alias_group": name, "printed_value": "1", "derivation_version": "test", "document_id": original,
+            "effective_at": "2026-05-01T10:00:00Z", "accepted_by": "person", "sensitivity": labels,
+            "status": "current", "recorded_at": "2026-05-02T10:00:00Z",
+            "fhir": {"resourceType": "Observation", "code": {"text": name}},
+        });
+        let id = e.row(&mut c, "observation", row).await?;
+        let src = e.src_of(&mut c, copy).await?;
+        sqlx::query("insert into observation_link (observation_id, src_id, document_id) values ($1, $2, $3)")
+            .bind(id)
+            .bind(src)
+            .bind((!by_source_only).then_some(copy))
+            .execute(&mut *c)
+            .await?;
+    }
+    drop(c);
+    let bytes = |name: &str| format!("Synthetic device bytes {name}.");
+    let no_wearables = e.guardian(&["read:summary", "read:records", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_wearables).await?);
+    assert!(
+        all.contains(&bytes("cites-ordinary.txt")),
+        "an ordinary result closes nothing"
+    );
+    for closed in ["original.txt", "cites-sensitive.txt", "source-cites-sensitive.txt"] {
+        assert!(!all.contains(&bytes(closed)), "{closed} is in the export");
+    }
+    let reads = e
+        .guardian(&["read:summary", "read:records", "read:wearables", "read:sensitive"])
+        .await?;
+    let all = text(&e.archive(reads).await?);
+    for name in [
+        "original.txt",
+        "cites-ordinary.txt",
+        "cites-sensitive.txt",
+        "source-cites-sensitive.txt",
+    ] {
+        assert!(all.contains(&bytes(name)), "{name} is missing for who may read it");
+    }
+    Ok(())
+}
