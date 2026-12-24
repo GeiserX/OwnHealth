@@ -458,10 +458,12 @@ fn tells_of_matches(result: &Value) -> bool {
 }
 
 /// Takes the matches with an earlier file out of an import's counts, which then read as if that file had never
-/// been there: the `linked` rows, stored as one more source of a result, count as accepted. With `near` the "probably
-/// the same" item goes too, and with `rows` the matches of single rows.
-fn leave_out_matches(result: &mut Value, near: bool, rows: bool, linked: i64) {
+/// been there. With `near` the "probably the same" item goes. With `rows` the matches of single rows go: the linked
+/// ones, stored as one more source of a result, count as accepted, and so do the `hidden` amendments, whose cards
+/// no longer show.
+fn leave_out_matches(result: &mut Value, near: bool, rows: bool, hidden: i64) {
     let near_items = counted(result, "near_duplicate");
+    let linked = result["skipped"].as_i64().unwrap_or(0);
     let Some(fields) = result.as_object_mut() else {
         return;
     };
@@ -476,21 +478,15 @@ fn leave_out_matches(result: &mut Value, near: bool, rows: bool, linked: i64) {
         add("queued", -near_items);
     }
     if rows {
-        add("accepted", linked);
+        add("accepted", linked + hidden);
         add("skipped", -linked);
+        add("queued", -hidden);
     }
     if let Some(reasons) = fields.get_mut("reasons").and_then(Value::as_object_mut) {
         reasons.retain(|reason, _| {
             !(near && reason == "near_duplicate" || rows && MATCH_REASONS.contains(&reason.as_str()))
         });
     }
-}
-
-/// The counts of a structured import (FHIR, C-CDA, Apple Health) without its matches. It keeps nothing of a
-/// resource it skipped, so no later read can say which file held that one, or whether the reader may open it.
-pub(super) fn leave_out_structured_matches(result: &mut Value) {
-    let linked = counted(result, "duplicate").min(result["skipped"].as_i64().unwrap_or(0));
-    leave_out_matches(result, false, true, linked);
 }
 
 /// The earlier files a finished PDF import matched.
@@ -502,6 +498,8 @@ struct Earlier {
     files: BTreeSet<Uuid>,
     /// Whether it met something, and every match names its result.
     traced: bool,
+    /// How many of its amendments show to nobody, because the file of the result they amend left the profile.
+    hidden: i64,
 }
 
 /// The [`Earlier`] files of the imports of `documents`.
@@ -517,6 +515,19 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         earlier.near = near;
         earlier.traced = edition.is_some();
         earlier.files.extend(edition);
+    }
+    let hidden: Vec<(Uuid, i64)> = sqlx::query_as(
+        "select i.document_id, count(*) from review_item i \
+             join observation o on o.id = (i.payload->>'old_observation_id')::uuid left join src s on s.id = o.src_id \
+             join document d on d.id = coalesce(o.document_id, s.document_id) \
+         where i.document_id = any($1) and i.kind = 'amended_report' and d.profile_id is distinct from i.profile_id \
+         group by i.document_id",
+    )
+    .bind(documents)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (document, items) in hidden {
+        out.entry(document).or_default().hidden = items;
     }
     // the checks that tell of a stored result, each naming it; those from before issue 551 do not
     let checks: Vec<(Uuid, Value)> = sqlx::query_as(
@@ -587,7 +598,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
 ///   that scope, shows none of them; so does a PDF job that names no document. A structured job whose
 ///   document does not exist yet shows its filename and error with read:records on its profile.
 /// - the matches a PDF job counts with an earlier file: only to who may open that one
-///   ([`earlier_files`]). A structured job shows none ([`leave_out_structured_matches`]).
+///   ([`earlier_files`]).
 /// - a [`WEARABLE_JOBS`] job: read:wearables on its profile; a DICOM import: read:records.
 ///
 /// A response that shows a job's filename, error or result writes one read audit row per profile it
@@ -714,9 +725,8 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                         perm.record_read(&[scope]);
                         if !perm.may_read_sensitive(scope) {
                             j["result"] = Value::Null;
-                        } else if structured {
-                            leave_out_structured_matches(&mut j["result"]);
-                        } else if let Some(Some(d)) = doc
+                        } else if !structured
+                            && let Some(Some(d)) = doc
                             && tells_of_matches(&j["result"])
                         {
                             let nothing = Earlier::default();
@@ -730,8 +740,7 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                             };
                             let near = met.near.is_none_or(|file| !open.contains(&file));
                             let rows = !met.traced || !met.files.is_subset(open);
-                            let linked = j["result"]["skipped"].as_i64().unwrap_or(0);
-                            leave_out_matches(&mut j["result"], near, rows, linked);
+                            leave_out_matches(&mut j["result"], near, rows, met.hidden);
                         }
                     }
                     None => {
