@@ -226,6 +226,23 @@ impl Cite {
         Ok(series)
     }
 
+    /// Whether every day of `metric` in the window rests on a hidden import and no count in `withheld`
+    /// may say so. An answer then reads as if the profile had no such day.
+    pub(super) async fn only_hidden_days(
+        &self,
+        call: &mut Call<'_>,
+        pid: Uuid,
+        metric: &str,
+        window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+    ) -> ToolResult<bool> {
+        if self.hidden.is_empty() {
+            return Ok(false);
+        }
+        let mut withheld = Withheld::default();
+        let series = self.series(call, pid, metric, window, &mut withheld).await?;
+        Ok(series.points.is_empty() && withheld == Withheld::default())
+    }
+
     /// The imports each Apple Health point of `points` came from (`w::day_sources`).
     pub(super) async fn days(
         &self,

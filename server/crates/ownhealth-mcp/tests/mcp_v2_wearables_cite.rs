@@ -610,11 +610,7 @@ async fn assert_step_trend(w: &World, days: &[(i64, f64, i64)], hidden: Option<&
                 json!(buckets.first().map(|b| b.0.to_string())),
                 "{case}"
             );
-            assert_eq!(
-                stats["last"],
-                json!(buckets.last().map(|b| b.0.to_string())),
-                "{case}"
-            );
+            assert_eq!(stats["last"], json!(buckets.last().map(|b| b.0.to_string())), "{case}");
             if resolution == "day" {
                 // 7000 after 6000
                 assert_eq!(stats["last_vs_previous_pct"].as_f64(), Some(17.0), "{case}");
@@ -669,6 +665,9 @@ fn hrv_devices(env: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The export hidden before a round, the days shown (days ago), their value and the devices named.
+type HrvRound = (Option<&'static str>, Vec<i64>, f64, Vec<&'static str>);
+
 /// Heart-rate variability comes from one device. Days that rest on a hidden export count neither toward
 /// the choice of the device nor in the sentence that names the devices (issue 609): the agent gets the
 /// other device's days, not an empty series.
@@ -706,8 +705,7 @@ async fn a_hidden_export_does_not_choose_the_hrv_device() -> R {
     let token = w.tok().await?;
     let handle = w.handle(&token, "alex").await?;
     let c = w.connect_real(&token).await?;
-    // (the export hidden before the round, the days shown, their value, the devices named)
-    let rounds: [(Option<&str>, Vec<i64>, f64, Vec<&str>); 3] = [
+    let rounds: [HrvRound; 3] = [
         (None, vec![2, 3, 4, 5, 6], 40.0, vec!["Ring One", "Band Two"]),
         // the ring keeps one day, the band has three
         (
@@ -778,6 +776,57 @@ async fn a_hidden_export_does_not_choose_the_hrv_device() -> R {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// With only hidden days, a metric answers exactly as it did before the profile had any day of it, for a
+/// caller with and without the wearables scope (issue 609).
+#[tokio::test]
+async fn a_metric_with_only_hidden_days_answers_as_if_it_had_none() -> R {
+    let w = world().await?;
+    let mut callers = Vec::new();
+    for token in [w.tok().await?, w.tok_scopes(scopes(&["read:labs"])).await?] {
+        callers.push(w.connect_real(&token).await?);
+    }
+    let asked = [
+        (
+            "get_trend",
+            json!({"profile": "alex", "code": "steps", "window": "all"}),
+        ),
+        ("search_observations", json!({"profile": "alex", "query": "steps"})),
+        (
+            "search_observations",
+            json!({"profile": "alex", "query": "steps", "detail": "full", "flagged_only": true,
+                   "from": day(10).to_string(), "to": day(0).to_string()}),
+        ),
+    ];
+    // what each caller is told, without what differs from call to call
+    let mut told: Vec<Vec<Value>> = Vec::new();
+    for round in 0..3 {
+        if round == 1 {
+            let _ = seed(&w).await?;
+        }
+        if round == 2 {
+            detach(&w, "src_cite_export_a").await?;
+            detach(&w, "src_cite_export_b").await?;
+        }
+        let mut answers = Vec::new();
+        for c in &callers {
+            for (tool, args) in &asked {
+                let r = c.call(tool, args.clone()).await?;
+                answers.push(if r.is_error {
+                    json!(["error", r.err()["code"]])
+                } else {
+                    json!([r.sc["data"], r.sc["limitations"], r.sc["withheld"]])
+                });
+            }
+        }
+        told.push(answers);
+    }
+    for (i, before) in told[0].iter().enumerate() {
+        assert_ne!(before, &told[1][i], "visible days must change answer {i}");
+        assert_eq!(before, &told[2][i], "hidden days must not change answer {i}");
     }
     Ok(())
 }

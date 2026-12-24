@@ -839,15 +839,23 @@ fn glucose_by_name(name: &str) -> bool {
     matches!(slug_of(name).as_str(), "glucose" | "glucosa")
 }
 
+/// The wearable metric `name` asks for, when the profile has it. A metric with only days the caller may
+/// not see is not one it has: the name then reads as it would without them (issue 609).
 async fn wearable_metric(call: &mut Call<'_>, name: &str) -> ToolResult<Option<String>> {
     let pid = call.profile_id()?;
-    Ok(
+    let metric: Option<String> =
         sqlx::query_scalar("select metric from wearable_rollup where profile_id = $1 and metric = $2 limit 1")
             .bind(pid)
             .bind(wearable_key(name))
             .fetch_optional(&mut *call.conn)
-            .await?,
-    )
+            .await?;
+    let Some(metric) = metric else {
+        return Ok(None);
+    };
+    let cite = Cite::read(call, pid).await?;
+    let every_day = rollup_bounds(None, NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or(NaiveDate::MAX));
+    let hidden = cite.only_hidden_days(call, pid, &metric, every_day).await?;
+    Ok((!hidden).then_some(metric))
 }
 
 #[derive(Debug, Clone)]
@@ -886,7 +894,7 @@ async fn has_wearable_day_in_window(
 ) -> ToolResult<bool> {
     let pid = call.profile_id()?;
     let (since_t, until_t) = rollup_bounds(since, until);
-    Ok(sqlx::query_scalar(
+    let found: bool = sqlx::query_scalar(
         "select exists(select 1 from wearable_rollup \
          where profile_id = $1 and metric = $2 and bucket = 'day' and t >= $3 and t <= $4)",
     )
@@ -895,7 +903,12 @@ async fn has_wearable_day_in_window(
     .bind(since_t)
     .bind(until_t)
     .fetch_one(&mut *call.conn)
-    .await?)
+    .await?;
+    if !found {
+        return Ok(false);
+    }
+    let cite = Cite::read(call, pid).await?;
+    Ok(!cite.only_hidden_days(call, pid, metric, (since_t, until_t)).await?)
 }
 
 /// Daily rollups of one metric, newest first, one source per day: the best source that has the day
