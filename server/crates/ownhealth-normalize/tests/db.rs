@@ -4256,7 +4256,7 @@ async fn i584_two_reapers_and_a_start_at_once_queue_one_repair_each() -> R {
     let db = TestDb::new().await?;
     let mut c = db.pool.acquire().await?;
     let f = family(&mut c).await?;
-    for round in 0..10 {
+    for round in 0..50 {
         sqlx::query("delete from job").execute(&mut *c).await?;
         let mut expected = Vec::new();
         for slug in ["alex", "sam", "carmen"] {
@@ -4274,7 +4274,7 @@ async fn i584_two_reapers_and_a_start_at_once_queue_one_repair_each() -> R {
         );
         started?;
         assert_eq!(one? + two?, 3, "round {round}");
-        let queued: Vec<String> = sqlx::query_scalar("select dedupe_key from job where state <> 'dead' order by id")
+        let queued: Vec<String> = sqlx::query_scalar("select regexp_replace(dedupe_key, ':again$', '') from job where state <> 'dead' order by id")
             .fetch_all(&mut *c)
             .await?;
         let sorted = |mut keys: Vec<String>| {

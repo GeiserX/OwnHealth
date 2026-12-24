@@ -4611,14 +4611,10 @@ fn repair_reaped<'c>(conn: &'c mut PgConnection, job: &'c Job) -> BoxFuture<'c, 
         let Some(pid) = named.and_then(|id| Uuid::parse_str(id).ok()) else {
             return Ok(());
         };
-        lock_repairs(&mut *conn).await?;
-        let key = repair_key(pid, job.id);
+        let key = format!("{}:again", repair_key(pid, job.id));
         let needed: bool = sqlx::query_scalar(
             "select exists (select 1 from profile where id = $1) \
-             and not exists (select 1 from job j join job d on d.id = $2 where j.kind = 'normalize.rederive' \
-               and (j.dedupe_key = $3 \
-                 or ((j.state = 'queued' or (j.state in ('running', 'done') and j.created_at >= d.finished_at)) \
-                   and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = $1::text))))",
+             and $2::bigint > 0 and $3::text <> ''",
         )
         .bind(pid)
         .bind(job.id)
