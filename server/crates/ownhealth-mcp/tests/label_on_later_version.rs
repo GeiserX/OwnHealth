@@ -3,11 +3,14 @@
 
 mod common;
 
+use std::io::{Cursor, Read};
+
 use common::*;
-use ownhealth_core::access::all_scopes;
+use ownhealth_core::access::{Principal, all_scopes, effective_permission};
 use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+use ownhealth_ops::export::{ExportReach, export_profile_for};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -257,5 +260,98 @@ async fn a_page_of_the_list_stays_full() -> R {
     let last = pages.pop().unwrap_or_default();
     assert!((1..=2).contains(&last) && pages.len() > 1, "{pages:?} {last}");
     assert!(pages.iter().all(|n| *n == 2), "{pages:?} {last}");
+    Ok(())
+}
+
+/// Five versions of a condition and of a lab value. The label came with the third and was taken off with the fourth.
+async fn chains(w: &World) -> R {
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    let src = || SrcRef::New(manual(alex));
+    let (mut conditions, mut results): (Vec<Uuid>, Vec<Uuid>) = (Vec::new(), Vec::new());
+    for version in 1..=5 {
+        let row = RecordIn::from_json(
+            "condition",
+            json!({"profile_id": alex, "text": format!("Zorbulosis wording {version}")}),
+        )?;
+        conditions.push(match conditions.last() {
+            None => add_record(&mut c, &row, &src(), RecordOptions::new("person")).await?.id,
+            Some(old) => {
+                supersede_record(&mut c, *old, &row, &src(), "person", "Synthetic")
+                    .await?
+                    .id
+            }
+        });
+        let value = format!("187.3{version}");
+        let row = obs(LAB, &value, Some("mg/dL"), "ldl_c", Some("13457-7"), "2026-06-01").model(alex)?;
+        results.push(match results.last() {
+            None => {
+                commit_observation(&mut c, &row, &src(), CommitOptions::new("person"))
+                    .await?
+                    .id
+            }
+            Some(old) => {
+                supersede_observation(&mut c, *old, &row, &src(), "person", "Synthetic", None)
+                    .await?
+                    .id
+            }
+        });
+    }
+    drop(c);
+    for (table, ids) in [("condition", conditions), ("observation", results)] {
+        w.exec(&format!(
+            "alter table {table} disable trigger user;
+             update {table} set sensitivity = case when id = '{}' then array['mental_health'] else '{{}}' end
+               where id in ('{}', '{}', '{}');
+             alter table {table} enable trigger user;",
+            ids[2], ids[2], ids[3], ids[4]
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// The archive of Alex's profile for Alex, with or without `read:sensitive`, as one text.
+async fn exported(w: &World, sensitive: bool) -> anyhow::Result<String> {
+    let mut c = w.conn().await?;
+    let alex = Principal::session(w.family.user("alex"), w.family.household_id);
+    let mut perm = effective_permission(&mut c, &alex, w.pid("alex")).await?;
+    if !sensitive {
+        perm.scopes.remove("read:sensitive");
+        perm.own_scopes.remove("read:sensitive");
+    }
+    let mut out = Cursor::new(Vec::new());
+    let reach = ExportReach::of(&perm);
+    export_profile_for(&mut c, &w.rt.blobs, w.pid("alex"), &mut out, "zip", reach).await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner()))?;
+    let mut all = String::new();
+    for i in 0..zip.len() {
+        let mut bytes = Vec::new();
+        zip.by_index(i)?.read_to_end(&mut bytes)?;
+        all.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    Ok(all)
+}
+
+/// The export has its own form of the rule. It shows the same versions of a record as the agent tools do.
+#[tokio::test]
+async fn the_export_and_the_list_show_the_same_versions() -> R {
+    let w = world().await?;
+    chains(&w).await?;
+    for (sensitive, open) in [(true, vec![1, 2, 3, 4, 5]), (false, vec![4, 5])] {
+        let archive = exported(&w, sensitive).await?;
+        let agent = agent(&w, sensitive).await?;
+        for (kind, text) in [("condition", "Zorbulosis wording "), ("observation", "187.3")] {
+            let args = json!({"profile": "alex", "kind": kind, "lifecycle": "all"});
+            let list = told(&agent, "list_records", args).await?;
+            let shown = |answer: &str| -> Vec<i32> {
+                (1..=5)
+                    .filter(|version| answer.contains(&format!("{text}{version}")))
+                    .collect()
+            };
+            assert_eq!(shown(&list), open, "list_records {kind}, read:sensitive {sensitive}");
+            assert_eq!(shown(&archive), open, "the export, {kind}, read:sensitive {sensitive}");
+        }
+    }
     Ok(())
 }
