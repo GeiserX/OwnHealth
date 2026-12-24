@@ -16,7 +16,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{accessible_profiles, get_profile, majority, today};
 use ownhealth_core::audit::show_for_a_minor;
 use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
-use ownhealth_core::documents::upload_digests;
+use ownhealth_core::documents::{import_transfer, upload_digests};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use ownhealth_genome::clinvar::{events_not_read_of_age, without_events};
 use serde_json::{Value, json};
@@ -173,6 +173,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                     }
                 }
             }
+            let sized = import_transfer::logs_a_size(Some(&r.action), r.resource_type.as_deref());
             let mut entry = json!({
                 "id": r.id,
                 "ts": pydantic_datetime_utc(&r.ts),
@@ -185,7 +186,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 "resource_type": &r.resource_type,
                 "resource_ids": resource_ids,
                 "src_ids": r.src_ids.unwrap_or_default(),
-                "args_summary": r.args_summary,
+                "args_summary": r.args_summary.filter(|_| !sized),
                 "rows_out": r.rows_out,
                 "bytes_out": r.bytes_out,
                 "result_kind": r.result_kind,

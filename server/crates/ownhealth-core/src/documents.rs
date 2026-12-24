@@ -1856,31 +1856,17 @@ pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
         .filter_map(|part| part.get(..12))
 }
 
-/// Whether the reader may see the `import_ref` of a held fact from this document. One that names its import by the
-/// digest of the file shows only with the file (#599).
-pub async fn import_ref_shows(
-    conn: &mut PgConnection,
-    perm: Option<&crate::access::Permission>,
-    document_id: Option<Uuid>,
-    reference: &str,
-) -> Result<bool> {
-    if digest_starts(reference).next().is_none() {
-        return Ok(true);
-    }
-    let digest: Option<String> = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let named = match &digest {
-        Some(digest) => digest_starts(reference).any(|start| digest.starts_with(start)),
-        // the file is gone, and nothing says any more who could open it
-        None => reference.starts_with("doc-"),
-    };
-    match (named, perm, document_id) {
-        (false, ..) => Ok(true),
-        (true, Some(perm), Some(document)) => file_opens(conn, perm, document).await,
-        (true, ..) => Ok(false),
-    }
+/// Whether a reference names a file by its digest: `doc-` and the first 12 digits, as an import without an id of its
+/// own is keyed, or the whole digest. A review card shows such a name to nobody (#599).
+pub fn names_file_digest(reference: &str) -> bool {
+    let keyed = reference
+        .strip_prefix("doc-")
+        .and_then(|key| key.get(..12))
+        .is_some_and(|start| start.bytes().all(|b| b.is_ascii_hexdigit()));
+    keyed
+        || reference
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|part| part.len() == 64)
 }
 
 /// The digests that the log may show of one person's uploads. An entry names an upload by the digests of its files,
@@ -2376,6 +2362,28 @@ pub async fn rekey_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reference_with_a_digest_names_a_file() {
+        let digest = "0123456789ab".repeat(6)[..64].to_string();
+        for named in [
+            "doc-0123456789ab".to_string(),
+            "doc-0123456789ab/DiagnosticReport/1".into(),
+            format!("archive:{digest}#L4"),
+        ] {
+            assert!(names_file_digest(&named), "{named}");
+        }
+        for plain in [
+            "bundle#1",
+            "doc-1",
+            "doc-0123456789xy/Observation/1",
+            "urn:lab/Observation/0123456789ab",
+            "Observation/01234567-89ab-4def-8123-0123456789ab",
+            "labnorte:2026-09-14:0123456789abcdef",
+        ] {
+            assert!(!names_file_digest(plain), "{plain}");
+        }
+    }
 
     /// #450: a clinical archive's notes file that names a DNA vendor is kept as a supporting file; a
     /// real chip export in the same archive is still refused with its own reason.

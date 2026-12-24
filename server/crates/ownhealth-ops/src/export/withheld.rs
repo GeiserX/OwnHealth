@@ -665,6 +665,11 @@ impl Withheld {
     /// A stored row as the caller may have it, or None when it traces a hidden record.
     pub(super) fn raw_row(&self, table: &str, mut row: Value) -> Option<Value> {
         if table == "audit_event"
+            && documents::import_transfer::logs_a_size(row["action"].as_str(), row["resource_type"].as_str())
+        {
+            row["args_summary"] = Value::Null;
+        }
+        if table == "audit_event"
             && row["resource_type"] == "upload"
             && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
         {
