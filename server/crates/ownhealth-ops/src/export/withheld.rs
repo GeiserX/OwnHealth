@@ -348,7 +348,8 @@ impl Withheld {
                         join observation o on o.id = l.observation_id
                         where s.document_id = d.id and cardinality(o.sensitivity) > 0)
              or exists (select 1 from review_item r
-                        where r.document_id = d.id and oh_held_is_sensitive(r.payload->'observation'))
+                        where r.document_id = d.id and (oh_held_is_sensitive(r.payload->'observation')
+                                                        or oh_review_item_may_be_sensitive(r)))
              or coalesce(d.flags ? 'unprojected', false)
              or (not $2 and exists (
                  select 1 from note n join src s on s.id = n.src_id

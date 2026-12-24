@@ -267,11 +267,26 @@ async fn opens_documents_of(
         // finding 2)
         ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
-        _ => match replaced_result(item) {
-            Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,
-            None => Ok(true),
-        },
+        _ => stored_results_show(conn, item, perm).await,
     }
+}
+
+/// Whether an item can tell of a result on file: a row read from a file, or an amended result.
+fn tells_of_results(item: &ReviewItem) -> bool {
+    matches!(item.kind.as_str(), "candidate_row" | "amended_report")
+}
+
+/// Whether `perm` may read the results on file that an item would replace ([`replaced_result`]) or may be itself
+/// ([`review::may_be_sensitive`], which closes the item's file too).
+async fn stored_results_show(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<bool> {
+    if let Some(old) = replaced_result(item)
+        && !ownhealth_normalize::observations_readable(&mut *conn, perm, &[old]).await?
+    {
+        return Ok(false);
+    }
+    Ok(!tells_of_results(item)
+        || perm.may_read_sensitive(obs_scope(item.payload["observation"]["category"].as_str()))
+        || !review::may_be_sensitive(conn, item.id).await?)
 }
 
 /// The stored result an item would replace: the one of the earlier report (`amended_report`, which also
@@ -431,7 +446,7 @@ async fn opens_document_once(
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
         || item.payload["projection"] == "health_log"
-        || replaced_result(item).is_some()
+        || tells_of_results(item)
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
     {
         return opens_documents_of(conn, item, perm, true).await;
@@ -464,13 +479,10 @@ async fn shown_on(conn: &mut PgConnection, i: &ReviewItem, perm: &Permission, de
     Ok(show)
 }
 
-/// Records the use of emergency access when only that shows the reader an item for the result it would
-/// replace ([`replaced_result`]).
+/// Records the use of emergency access when only that shows the reader an item for a result on file
+/// ([`stored_results_show`]).
 pub async fn record_replaced_read(conn: &mut PgConnection, item: &ReviewItem, perm: &Permission) -> Result<()> {
-    if perm.emergency.is_some()
-        && let Some(old) = replaced_result(item)
-        && !ownhealth_normalize::observations_readable(conn, &perm.own_only(), &[old]).await?
-    {
+    if perm.emergency.is_some() && !stored_results_show(conn, item, &perm.own_only()).await? {
         perm.read_scopes();
     }
     Ok(())

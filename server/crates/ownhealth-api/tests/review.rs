@@ -6635,14 +6635,21 @@ async fn an_archive_preview_gives_no_reason_of_a_result_the_reviewer_may_not_rea
         alex_on_carmen(&a, scopes).await?;
         let (s, v) = a.get("alex", &format!("/documents/{doc}/archive")).await?;
         assert_eq!(s, StatusCode::OK, "{v}");
-        for (name, conflict, duplicate) in [("Ferritina", sees_hidden, false), ("Glucosa", true, sees_hidden)] {
+        for (name, conflict, duplicate) in [("Ferritina", sees_hidden, false), ("Glucosa", true, true)] {
             let (id, ..) = rows
                 .iter()
                 .find(|(.., payload)| payload["observation"]["printed_name"] == name)
                 .context(name)?;
             let mut listed = v["rows"].as_array().into_iter().flatten();
-            let row = listed.find(|row| row["key"] == json!(id)).context("the row")?;
-            let (_, card) = a.get("alex", &format!("/review/{id}")).await?;
+            let row = listed.find(|row| row["key"] == json!(id));
+            let (status, card) = a.get("alex", &format!("/review/{id}")).await?;
+            // a row that may be the sensitive result itself goes with its card (issue 617)
+            if name == "Glucosa" && !sees_hidden {
+                assert!(row.is_none(), "{v}");
+                assert_eq!(status, StatusCode::NOT_FOUND, "{card}");
+                continue;
+            }
+            let row = row.context("the row")?;
             for shown in [&row["reasons"], &card["reasons"]] {
                 let has = |reason: &str| shown.as_array().is_some_and(|all| all.contains(&json!(reason)));
                 assert_eq!(
@@ -6651,20 +6658,24 @@ async fn an_archive_preview_gives_no_reason_of_a_result_the_reviewer_may_not_rea
                     "{name}: {shown}"
                 );
             }
-            if name == "Glucosa" && !sees_hidden {
+            if name == "Glucosa" {
                 let told = told_matches(&card);
-                assert_eq!(told.len(), 1, "{card}");
-                assert!(told[0].to_string().contains(&glucose.to_string()), "{card}");
+                assert!(
+                    told.iter()
+                        .any(|check| check.to_string().contains(&glucose.to_string())),
+                    "{card}"
+                );
             }
         }
     }
     Ok(())
 }
 
-/// Issue 551: a changed row of an amended report keeps every match too. The hidden one counts first, and the
-/// reviewer is still told that the earlier report holds another value.
+/// Issue 551: a changed row of an amended report keeps every match too. A reviewer who may read
+/// all of them is told of each. The row may be the sensitive result itself, so any other reviewer has no card of it
+/// (issue 617).
 #[tokio::test]
-async fn an_amended_row_tells_of_the_earlier_result_when_another_match_is_hidden() -> R {
+async fn an_amended_row_tells_of_every_match_only_to_who_may_read_them_all() -> R {
     ownhealth_ingest_pdf::register();
     let a = app().await?;
     let carmen = a.family.profile("carmen");
@@ -6678,29 +6689,22 @@ async fn an_amended_row_tells_of_the_earlier_result_when_another_match_is_hidden
             .bind(doc)
             .fetch_one(&a.rt.pool)
             .await?;
-    for (scopes, results, duplicate) in [
-        (&["read:summary", "read:labs"][..], vec![old], false),
-        (
-            &["read:summary", "read:labs", "read:sensitive"][..],
-            vec![hidden, old],
-            true,
-        ),
-    ] {
-        alex_on_carmen(&a, scopes).await?;
-        let (s, card) = a.get("alex", &format!("/review/{id}")).await?;
-        assert_eq!(s, StatusCode::OK, "{card}");
-        let told: Vec<Uuid> = told_matches(&card)
-            .iter()
-            .filter_map(ownhealth_normalize::matched_observation)
-            .collect();
-        assert_eq!(told, results, "{card}");
-        let has = |reason: &str| {
-            card["reasons"]
-                .as_array()
-                .is_some_and(|all| all.contains(&json!(reason)))
-        };
-        assert!(has("amended_value") && has("conflict"), "{card}");
-        assert_eq!(has("duplicate"), duplicate, "{card}");
+    let uri = format!("/review/{id}");
+    alex_on_carmen(&a, &["read:summary", "read:labs"]).await?;
+    let (s, card) = a.get("alex", &uri).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{card}");
+    alex_on_carmen(&a, &["read:summary", "read:labs", "read:sensitive"]).await?;
+    let (s, card) = a.get("alex", &uri).await?;
+    assert_eq!(s, StatusCode::OK, "{card}");
+    let told = told_matches(&card);
+    let told: Vec<Uuid> = told
+        .iter()
+        .filter_map(ownhealth_normalize::matched_observation)
+        .collect();
+    assert_eq!(told, [hidden, old], "{card}");
+    for reason in ["amended_value", "conflict", "duplicate"] {
+        let mut reasons = card["reasons"].as_array().into_iter().flatten();
+        assert!(reasons.any(|given| given == reason), "{reason}: {card}");
     }
     Ok(())
 }

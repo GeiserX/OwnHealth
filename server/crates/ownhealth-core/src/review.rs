@@ -717,6 +717,18 @@ pub async fn get_item(conn: &mut PgConnection, item_id: Uuid) -> Result<Option<R
         .await?)
 }
 
+/// Whether a waiting or refused row may be a sensitive result it is said to repeat or to replace (issue 617). The SQL
+/// function `oh_review_item_may_be_sensitive` (migration 1911) decides, for the row's file as well: who may not
+/// open the one is not shown the other.
+pub async fn may_be_sensitive(conn: &mut PgConnection, item_id: Uuid) -> Result<bool> {
+    let answer: Option<bool> =
+        sqlx::query_scalar("select oh_review_item_may_be_sensitive(r) from review_item r where r.id = $1")
+            .bind(item_id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(answer.unwrap_or(false))
+}
+
 async fn lock_item(conn: &mut PgConnection, item_id: Uuid, want: &str, decision: Decision<'_>) -> Result<ReviewItem> {
     Ok(lock_item_with(conn, item_id, want, decision, None).await?.item)
 }

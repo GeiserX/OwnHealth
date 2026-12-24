@@ -335,7 +335,9 @@ async fn pdf(conn: &mut PgConnection, doc: &Doc, perm: &Permission, id: Uuid) ->
     let mut entries = Vec::new();
     let mut candidates = Vec::new();
     for item in items {
-        if !ownhealth_mcp::review_shown::visible(&item, perm) {
+        if !ownhealth_mcp::review_shown::visible(&item, perm)
+            || !ownhealth_mcp::review_shown::opens_document(&mut *conn, &item, perm).await?
+        {
             continue;
         }
         let observation = ObservationIn::from_json(item.payload["observation"].clone())?;

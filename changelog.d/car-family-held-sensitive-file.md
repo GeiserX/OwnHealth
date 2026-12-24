@@ -1,0 +1,3 @@
+### Security
+
+- **A report whose row may be a sensitive result is closed while a person has not settled it.** When an import is not sure that a row repeats a result on file, the row waits for review. If that result is sensitive, the report and the card of the row stayed open to a person or an agent without access to sensitive data. Both are now closed to them, also after a rejection, because the page still prints the value. The same holds for a row that would replace a sensitive result. Only a reviewer who may read sensitive results can settle such a row, and accepting it as a result of its own opens the report. This also covers rows that waited or were rejected before the update (#617).

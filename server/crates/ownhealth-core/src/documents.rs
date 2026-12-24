@@ -2321,6 +2321,11 @@ mod tests {
                 "a linked result is missing from oh_document_is_sensitive: {link}"
             );
         }
+        // a row that may be a sensitive result on file (issue 617)
+        assert!(
+            rule.contains("from review_item r where r.document_id = doc and oh_review_item_may_be_sensitive(r)"),
+            "a held row that may be a sensitive result is missing from oh_document_is_sensitive"
+        );
     }
 
     /// An end record alone whose central directory is one byte over the upload budget.
