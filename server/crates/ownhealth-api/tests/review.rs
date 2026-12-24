@@ -7759,12 +7759,16 @@ async fn the_summary_reads_no_picked_range_of_a_result_a_pregnancy_could_judge()
 /// The readers whose card of [`carmen_held_glucose`] shows no range (issue 586), by whether a pregnancy covering
 /// its date is recorded and what Alex may read.
 const HIDDEN_RANGE_CARDS: [(&str, bool, &[&str]); 3] = [
-    ("no scope", false, &["read:summary", "read:labs"]),
-    ("no scope, pregnancy", true, &["read:summary", "read:labs"]),
+    ("no scope", false, &["read:summary", "read:labs", "read:records"]),
+    (
+        "no scope, pregnancy",
+        true,
+        &["read:summary", "read:labs", "read:records"],
+    ),
     (
         "covered by the pregnancy",
         true,
-        &["read:summary", "read:labs", "read:sensitive"],
+        &["read:summary", "read:labs", "read:records", "read:sensitive"],
     ),
 ];
 
@@ -7884,7 +7888,7 @@ async fn loading_the_item_again_lets_an_edit_of_a_hidden_range_through() -> R {
 async fn a_range_the_card_shows_is_edited_and_a_hidden_one_accepted_as_it_is() -> R {
     let a = app().await?;
     let item = carmen_held_glucose(&a).await?;
-    alex_on_carmen(&a, &["read:summary", "read:labs", "read:sensitive"]).await?;
+    alex_on_carmen(&a, &["read:summary", "read:labs", "read:records", "read:sensitive"]).await?;
     let shown = range_on_card(&a, item).await?;
     assert_ne!(shown["ref_high"], Value::Null, "{shown}");
     let (s, answer) = accept_edited(&a, item, &json!({"ref_high": "90", "shown_range": shown})).await?;
@@ -7907,5 +7911,177 @@ async fn a_range_the_card_shows_is_edited_and_a_hidden_one_accepted_as_it_is() -
         let (low, high, _) = stored_range(&a, item).await?;
         assert_eq!((low, high), (Some(70.0), Some(100.0)), "{case}");
     }
+    Ok(())
+}
+
+/// Issue 586: an edit made on a card that showed another range than the card shows now is refused, whether the
+/// card hides the range since or shows it since, and the item stays open.
+#[tokio::test]
+async fn an_edit_is_refused_when_the_card_starts_or_stops_hiding_the_range() -> R {
+    use ownhealth_core::health_log::{self as log, kinds};
+    let lab = ["read:summary", "read:labs", "read:records"];
+    let full = ["read:summary", "read:labs", "read:records", "read:sensitive"];
+    let mut taken = Vec::new();
+    for (case, before, after) in [
+        ("the scope is withdrawn", (&full[..], false), (&lab[..], false)),
+        ("the scope is given", (&lab[..], false), (&full[..], false)),
+        ("a pregnancy is recorded", (&full[..], false), (&full[..], true)),
+        ("the pregnancy is retracted", (&full[..], true), (&full[..], false)),
+    ] {
+        let a = app().await?;
+        let item = carmen_held_glucose(&a).await?;
+        let carmen = a.family.profile("carmen");
+        let set = async |(scopes, pregnant): (&[&str], bool)| -> R {
+            let recorded: Option<Uuid> =
+                sqlx::query_scalar("select id from pregnancy_episode where profile_id = $1 and status = 'current'")
+                    .bind(carmen)
+                    .fetch_optional(&a.rt.pool)
+                    .await?;
+            if let Some(episode) = recorded {
+                let mut tx = a.rt.pool.begin().await?;
+                log::retract(&mut tx, kinds::PREGNANCY_EPISODE, carmen, episode, "synthetic").await?;
+                tx.commit().await?;
+            }
+            if pregnant {
+                carmen_pregnancy(&a).await?;
+            }
+            alex_on_carmen(&a, scopes).await
+        };
+        set(before).await?;
+        let shown = range_on_card(&a, item).await?;
+        set(after).await?;
+        assert_ne!(range_on_card(&a, item).await?, shown, "{case}: the card changed");
+        for edit in [json!({"printed_ref_range": null}), json!({"ref_high": "90"}), json!({})] {
+            let mut edits = edit.clone();
+            edits["shown_range"] = shown.clone();
+            let (s, answer) = accept_edited(&a, item, &edits).await?;
+            if s != StatusCode::CONFLICT || status_of(&a, item).await? != "open" {
+                taken.push(format!("{case}, {edit}: {s} {answer}"));
+            }
+        }
+    }
+    assert!(taken.is_empty(), "{}", taken.join("\n"));
+    Ok(())
+}
+
+/// Issue 586: a reviewer without read:sensitive is answered the same whether or not a pregnancy is recorded, also
+/// when their limit contradicts one the card hides, and no answer has a limit of the hidden range.
+#[tokio::test]
+async fn an_edit_of_a_hidden_range_tells_neither_the_range_nor_a_pregnancy() -> R {
+    let empty = json!({"ref_low": null, "ref_high": null, "printed_ref_range": null});
+    let guessed = json!({"ref_low": "70", "ref_high": "100", "printed_ref_range": null});
+    for (edit, shown, expected) in [
+        (json!({"printed_ref_range": null}), &empty, StatusCode::OK),
+        (json!({"ref_high": "60"}), &empty, StatusCode::OK),
+        (json!({"ref_low": "120"}), &empty, StatusCode::OK),
+        (json!({}), &empty, StatusCode::OK),
+        (json!({"ref_high": "60"}), &guessed, StatusCode::CONFLICT),
+        (json!({}), &guessed, StatusCode::CONFLICT),
+        (
+            json!({"ref_low": "9", "ref_high": "8"}),
+            &empty,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for pregnant in [false, true] {
+            let a = app().await?;
+            let item = carmen_held_glucose(&a).await?;
+            if pregnant {
+                carmen_pregnancy(&a).await?;
+            }
+            alex_on_carmen(&a, &["read:summary", "read:labs", "read:records"]).await?;
+            let mut edits = edit.clone();
+            edits["shown_range"] = shown.clone();
+            let (s, answer) = accept_edited(&a, item, &edits).await?;
+            assert_eq!(s, expected, "{edit} on {shown}: {answer}");
+            for told in ["70", "100", "regnan"] {
+                assert!(!answer.contains(told), "{edit} on {shown}: {answer}");
+            }
+            answers.push(answer);
+        }
+        assert_eq!(answers[0], answers[1], "{edit} on {shown}");
+    }
+    Ok(())
+}
+
+/// Issue 586 for a printed range with a band for pregnancy, on a new result and on an amended report: its card
+/// shows the text and hides the limits. The text and no limits sent back is no edit, a limit typed stands alone,
+/// and the range can be removed.
+#[tokio::test]
+async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
+    use ownhealth_core::observations::EffectiveTiming;
+    let text = "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0";
+    let shown = json!({"ref_low": null, "ref_high": null, "printed_ref_range": text});
+    let mut wrong = Vec::new();
+    for kind in ["candidate_row", "amended_report"] {
+        for (case, pregnant, scopes) in HIDDEN_RANGE_CARDS {
+            for (edit, expected) in [
+                (shown.clone(), (Some(12.0), Some(16.0), Some(text))),
+                (json!({"ref_high": "11"}), (None, Some(11.0), Some("≤ 11"))),
+                (json!({"printed_ref_range": null}), (None, None, None)),
+            ] {
+                let a = app().await?;
+                let carmen = a.family.profile("carmen");
+                let mut c = a.conn().await?;
+                let old = accepted_result(&mut c, carmen, ("Hemoglobina", "13,0"), "2026-05-12", false).await?;
+                let n = ownhealth_normalize::normalize_row(
+                    &mut c,
+                    &ownhealth_normalize::RowIn {
+                        profile_id: carmen,
+                        printed_name: "Hemoglobina",
+                        printed_value: "11,5",
+                        printed_unit: Some("g/dL"),
+                        printed_range: Some(text),
+                        printed_flag: None,
+                        timing: EffectiveTiming::unspecified(chrono::DateTime::parse_from_rfc3339(
+                            "2026-05-12T00:00:00Z",
+                        )?),
+                        lang: "es",
+                        specimen: None,
+                        provider: None,
+                        loinc: None,
+                        method: None,
+                        document_id: None,
+                    },
+                )
+                .await?;
+                let mut payload = json!({"observation": n.observation, "checks": n.checks,
+                    "src": {"kind": "manual", "profile_id": carmen}});
+                if kind == "amended_report" {
+                    payload["old_observation_id"] = json!(old);
+                }
+                let item = create_item(
+                    &mut c,
+                    &ReviewItemIn {
+                        household_id: Some(a.family.household_id),
+                        profile_id: Some(carmen),
+                        kind: kind.into(),
+                        payload,
+                        ..ReviewItemIn::default()
+                    },
+                )
+                .await?;
+                drop(c);
+                if pregnant {
+                    carmen_pregnancy(&a).await?;
+                }
+                alex_on_carmen(&a, scopes).await?;
+                assert_eq!(range_on_card(&a, item).await?, shown, "{kind}, {case}");
+                let mut edits = edit.clone();
+                edits["shown_range"] = shown.clone();
+                let (s, answer) = accept_edited(&a, item, &edits).await?;
+                if s != StatusCode::OK {
+                    wrong.push(format!("{kind}, {case}, {edit}: {s} {answer}"));
+                    continue;
+                }
+                let stored = stored_range(&a, item).await?;
+                if (stored.0, stored.1, stored.2.as_deref()) != expected {
+                    wrong.push(format!("{kind}, {case}, {edit}: stored {stored:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
