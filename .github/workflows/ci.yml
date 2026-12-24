@@ -30,13 +30,14 @@ jobs:
           insert into observation (id, profile_id, category, source_kind, printed_name, printed_value, alias_group,
               derivation_version, effective_at, src_id, accepted_by, status, supersedes, fhir)
           select md5('o' || n)::uuid, md5('p' || n % 4)::uuid, 'laboratory', 'clinical', 'Synthetic ' || n % 300, '1',
-                 'synthetic-' || n % 300, 'test', now(), 's' || n % 20000, 'import', 'current',
+                 'synthetic-' || n % 300, 'test', now(), 'src_c' || n % 20000, 'import', 'current',
                  case when n > 900000 then md5('o' || n - 100000)::uuid when n > 800000 then md5('o' || n - 800000)::uuid end,
                  jsonb_build_object('note', repeat(md5(n::text), 20))
           from generate_series(1, 1000000) n;
+          insert into src (id, kind, actor_kind) select 'src_c' || n, 'manual', 'system' from generate_series(0, 19999) n;
           insert into observation_link (observation_id, src_id, linked_at)
-          select md5('o' || 1 + n % 800000)::uuid, 'c' || n % 20000, now() from generate_series(1, :links) n;
-          analyze observation; analyze observation_link;
+          select md5('o' || 1 + n % 800000)::uuid, 'src_c' || n % 20000, now() from generate_series(1, :links) n;
+          analyze observation; analyze observation_link; analyze src;
           S
           psql "$U" -v ON_ERROR_STOP=1 -v links=$LINKS -f /tmp/seed.sql
       - name: cost
@@ -49,7 +50,6 @@ jobs:
               "set session_replication_role = replica;\n\\timing on\n"
               "select count(*) as links_before from observation_link;\nbegin;\nexplain (analyze, buffers) " + insert +
               "\nrollback;\nvacuum analyze observation_link;\nset session_replication_role = origin;\n"
-              "alter table observation_link disable trigger all;\n"  # the seed has no src rows to check against
               "begin;\n\\echo THE MIGRATION\n" + s +
               "\nselect relation::regclass, mode from pg_locks where pid = pg_backend_pid() and relation is not null"
               " and mode <> 'AccessShareLock' order by 1, 2;\ncommit;\n"
