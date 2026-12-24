@@ -834,8 +834,9 @@ impl ObservationEdit {
     ///
     /// `hidden` is what the reviewer's card shows in place of a range it hides (issue 586). The edits are then
     /// made on that: what it shows, sent back, is no edit, and the hidden range is replaced whole, so no limit
-    /// the reviewer never saw is stored beside a typed one or refuses it. Answers `obs` with the edits to apply
-    /// to it.
+    /// the reviewer never saw is stored beside a typed one or refuses it. Edits that do not say what the card
+    /// showed are made on what it shows now, whichever range was queued. Answers `obs` with the edits to apply to
+    /// it.
     pub(crate) fn against_shown(
         mut self,
         mut obs: ObservationIn,
@@ -844,7 +845,11 @@ impl ObservationEdit {
     ) -> Result<(ObservationIn, ObservationEdit)> {
         let hides = hidden.is_some();
         let card = hidden.unwrap_or_else(|| ShownRange::of(&now));
-        let shown = self.shown_range.clone().unwrap_or_else(|| ShownRange::of(&obs));
+        let shown = match &self.shown_range {
+            Some(shown) => shown.clone(),
+            None if hides => card.clone(),
+            None => ShownRange::of(&obs),
+        };
         if shown != card {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
