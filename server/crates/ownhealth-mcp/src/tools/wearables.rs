@@ -215,7 +215,8 @@ impl Cite {
                     continue;
                 };
                 dropped.insert((pt.source_id, pt.t));
-                if counted.insert(pt.t) {
+                // a foreign day takes no turn: the same date of another device is still counted
+                if *why != Why::Foreign && counted.insert(pt.t) {
                     withheld.record(why);
                 }
             }

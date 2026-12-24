@@ -1057,56 +1057,108 @@ async fn a_result_with_a_hidden_source_leaves_no_trace_in_an_answer() -> R {
             &day(ago).to_string(),
         )
     };
-    let ask = async |c: &Client| -> anyhow::Result<Vec<(String, Value)>> {
+    let ask = async |c: &Client, code: &str| -> anyhow::Result<Vec<(String, Value)>> {
         let mut told = Vec::new();
-        for code in ["bp_systolic", "synthetic_marker"] {
-            for (tool, args) in [
-                (
-                    "get_trend",
-                    json!({"profile": "alex", "code": code, "window": "all", "resolution": "raw"}),
-                ),
-                (
-                    "get_trend",
-                    json!({"profile": "alex", "code": code, "window": "all", "resolution": "month"}),
-                ),
-                ("search_observations", json!({"profile": "alex", "query": code})),
-                (
-                    "search_observations",
-                    json!({"profile": "alex", "query": code, "flagged_only": true}),
-                ),
-            ] {
-                let env = c.call(tool, args.clone()).await?.ok();
-                let answer = json!([env["data"], env["limitations"], env["withheld"]]);
-                told.push((format!("{tool} {args}"), answer));
-            }
+        for (tool, args) in [
+            (
+                "get_trend",
+                json!({"profile": "alex", "code": code, "window": "all", "resolution": "raw"}),
+            ),
+            (
+                "get_trend",
+                json!({"profile": "alex", "code": code, "window": "all", "resolution": "month"}),
+            ),
+            ("search_observations", json!({"profile": "alex", "query": code})),
+            (
+                "search_observations",
+                json!({"profile": "alex", "query": code, "flagged_only": true}),
+            ),
+        ] {
+            let env = c.call(tool, args.clone()).await?.ok();
+            let answer = json!([env["data"], env["limitations"], env["withheld"]]);
+            told.push((format!("{tool} {args}"), answer));
         }
         Ok(told)
     };
-    // the first round without a visible result, the second with one of each
-    for visible in [false, true] {
-        if visible {
-            add_obs(&mut *w.conn().await?, pid, pressure("118", 40), None).await?;
-            add_obs(&mut *w.conn().await?, pid, marker("5", 40), None).await?;
-        }
-        // one token for the three answers of a round: a handle in an answer belongs to its token
-        let scopes = without(&["read:wearables", "read:sensitive"]);
-        let c = w.connect_real(&w.tok_scopes(scopes).await?).await?;
-        let before = ask(&c).await?;
-        let ago = if visible { 20 } else { 30 };
-        let mut added = Vec::new();
-        let sensitive = marker("12", ago).sensitive("reproductive");
-        for result in [pressure("137", ago), marker("9", ago), sensitive] {
-            added.push(add_obs(&mut *w.conn().await?, pid, result, None).await?);
-        }
-        let shown = ask(&c).await?;
-        for src in &added {
-            detach(&w, src).await?;
-        }
-        let after = ask(&c).await?;
-        for ((before, shown), after) in before.iter().zip(&shown).zip(&after) {
-            assert_ne!(before, shown, "a visible result changes the answer");
-            assert_eq!(before, after, "a hidden result does not");
+    for code in ["bp_systolic", "synthetic_marker"] {
+        let result = |value: &str, ago: i64| match code {
+            "bp_systolic" => pressure(value, ago),
+            _ => marker(value, ago),
+        };
+        // the first round without a visible result, the second with one
+        for visible in [false, true] {
+            if visible {
+                add_obs(&mut *w.conn().await?, pid, result("118", 40), None).await?;
+            }
+            // one token for the three answers of a round: a handle in an answer belongs to its token
+            let scopes = without(&["read:wearables", "read:sensitive"]);
+            let c = w.connect_real(&w.tok_scopes(scopes).await?).await?;
+            let before = ask(&c, code).await?;
+            let ago = if visible { 20 } else { 30 };
+            let mut added = Vec::new();
+            for hidden in [result("137", ago), result("142", ago).sensitive("reproductive")] {
+                added.push(add_obs(&mut *w.conn().await?, pid, hidden, None).await?);
+            }
+            let shown = ask(&c, code).await?;
+            for src in &added {
+                detach(&w, src).await?;
+            }
+            let after = ask(&c, code).await?;
+            for ((before, shown), after) in before.iter().zip(&shown).zip(&after) {
+                assert_ne!(before, shown, "a visible result changes the answer");
+                assert_eq!(before, after, "a hidden result does not");
+            }
         }
     }
+    Ok(())
+}
+
+/// Two devices have the same date. One day rests on a foreign export and the other on a sensitive one: the
+/// date is counted once for the sensitive one, whichever device the store lists first.
+#[tokio::test]
+async fn a_foreign_day_does_not_hide_the_count_of_another_device() -> R {
+    let w = world().await?;
+    let pid = w.pid("alex");
+    let mut devices: Vec<i16> = Vec::new();
+    for device in ["Watch One", "Watch Two"] {
+        devices.push(
+            sqlx::query_scalar(
+                "insert into wearable_source (profile_id, provider, device) values ($1, 'apple_health', $2) \
+                 returning id",
+            )
+            .bind(pid)
+            .bind(device)
+            .fetch_one(&w.db.pool)
+            .await?,
+        );
+    }
+    let sensitive = export(&w, "src_cite_export_a", 60).await?;
+    let foreign = export(&w, "src_cite_export_b", 1).await?;
+    let result = obs(
+        "Synthetic marker",
+        "3",
+        None,
+        "synthetic_marker",
+        None,
+        &day(5).to_string(),
+    )
+    .sensitive("reproductive")
+    .model(pid)?;
+    let cited = SrcRef::Id("src_cite_export_a".into());
+    commit_observation(&mut *w.conn().await?, &result, &cited, CommitOptions::new("person")).await?;
+    for (ago, first, second) in [(5, foreign, sensitive), (4, sensitive, foreign)] {
+        sample(&w, devices[0], "steps", at(day(ago), 12)?, None, 4000.0, Some(first)).await?;
+        sample(&w, devices[1], "steps", at(day(ago), 12)?, None, 5000.0, Some(second)).await?;
+    }
+    ownhealth_ingest_structured::wearables::recompute_rollups(&mut *w.conn().await?, pid, None, None).await?;
+    detach(&w, "src_cite_export_b").await?;
+    let c = w
+        .connect_real(&w.tok_scopes(without(&["read:sensitive"])).await?)
+        .await?;
+    let args = json!({"profile": "alex", "view": "series", "metric": "steps",
+                      "from": day(9).to_string(), "to": day(0).to_string()});
+    let env = c.call("get_wearables", args).await?.ok();
+    assert_eq!(env["data"]["items"], json!([]), "{env}");
+    assert_eq!(env["withheld"]["sensitive"], json!(2), "{env}");
     Ok(())
 }
