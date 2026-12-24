@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use ownhealth_core::Error;
-use ownhealth_core::jobs::{EnqueueOptions, JobContext, claim, enqueue, register_handler, run_one};
+use ownhealth_core::jobs::{EnqueueOptions, JobContext, claim, enqueue, reap_expired, register_handler, run_one};
 use ownhealth_core::migrate::{self, Migration};
 use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
 use ownhealth_core::provenance::SrcRef;
@@ -212,6 +212,7 @@ async fn a_worker_takes_no_job_on_a_newer_schema() -> R {
     sqlx::query(FUTURE).execute(&db.pool).await?;
     let taken = claim(&db.pool, "core", "older", Some(&kinds)).await?;
     assert!(taken.is_none(), "{taken:?}");
+    assert_eq!(reap_expired(&db.pool).await?, 0);
     assert_eq!(job_row(&db.pool, id).await?, ready());
 
     // control: a worker that knows every migration takes it
@@ -224,7 +225,7 @@ async fn a_worker_takes_no_job_on_a_newer_schema() -> R {
 }
 
 /// The upgrade lands after the worker took the job: the result is not stored, and the job goes back at
-/// once with the attempt it had.
+/// once with the attempt it had. It has one try only, so a wait that counted as a failure would end it.
 #[tokio::test]
 async fn a_job_that_stores_a_result_after_the_upgrade_goes_back_to_the_queue() -> R {
     register_handler("test.newer_store", |ctx, job| {
@@ -240,12 +241,17 @@ async fn a_job_that_stores_a_result_after_the_upgrade_goes_back_to_the_queue() -
     let db = TestDb::new().await?;
     let (alex, old) = stored(&db.pool).await?;
     let id = queue(&db.pool, "test.newer_store", json!({"profile_id": alex.to_string()})).await?;
+    sqlx::query("update job set max_attempts = 1 where id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
     let dir = tempfile::tempdir()?;
     let rt = ownhealth_core::Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?;
     let ctx: JobContext = rt.job_context();
     let ran = run_one(&ctx, "core", Some(&["test.newer_store".to_string()])).await?;
     assert_eq!(ran.map(|j| j.id), Some(id));
     assert_eq!(versions(&db.pool).await?, [(old, "current".to_string())]);
+    assert_eq!(reap_expired(&db.pool).await?, 0, "a job that waits is not a dead one");
     assert_eq!(job_row(&db.pool, id).await?, ready());
     let error: Option<String> = sqlx::query_scalar("select last_error from job where id = $1")
         .bind(id)
