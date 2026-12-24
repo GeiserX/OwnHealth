@@ -7,7 +7,6 @@ use serde_json::{Map, Value, json};
 
 use super::wearables::newest_day;
 use super::{Answer, Call, ToolResult, ToolSpec, source};
-use crate::gate;
 use crate::redact;
 use crate::v2_contract;
 
@@ -126,8 +125,7 @@ async fn freshness(call: &mut Call<'_>, perm: &Permission) -> ToolResult<Map<Str
         }
     }
     if perm.has("read:wearables") {
-        let policy = gate::genome_gate(perm, access::today(), call.majority);
-        let date = newest_day(&mut *call.conn, perm, policy, cutoff).await?;
+        let date = newest_day(&mut *call.conn, perm, cutoff).await?;
         if let Some(date) = date {
             result.insert("wearables".into(), date_value(call, date));
         }
