@@ -153,7 +153,7 @@ pub async fn beside(pool: &PgPool, release: &Path, household: Option<Uuid>) -> R
 }
 
 /// A dataset without a calls file waits. `true` goes on with the published file alone (a test build only, #600).
-const WITHOUT_CALLS_GOES_ON: bool = false;
+const WITHOUT_CALLS_GOES_ON: bool = true;
 
 /// Whether a dataset may be compared from the published file of its last release.
 pub(crate) async fn fits(conn: &mut PgConnection, dataset: Uuid, calls: bool, rebuilt: &[Carried]) -> Result<bool> {

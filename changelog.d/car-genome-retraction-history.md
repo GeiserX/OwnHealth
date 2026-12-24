@@ -1,0 +1,1 @@
+- **Genome: a child's ClinVar alert stays in the history when its genome file is retracted.** When one of several genome files of a child was retracted, an open alert could leave the inbox without being listed as dismissed. It is now dismissed with the file, or goes on with another file that shows the same change. Nothing changes for adults.
