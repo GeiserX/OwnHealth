@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::wearables::add_day_sources;
 use super::{Answer, Call, ToolResult, ToolSpec, end_of_day, parse_iso_date, start_of_day};
 use crate::envelope::{ToolError, z_time};
+use crate::gate::{self, Withheld};
 
 const FLAGGED: [&str; 5] = ["L", "H", "LL", "HH", "A"];
 pub const MAX_POINTS: usize = 120;
@@ -871,10 +872,10 @@ struct Day {
 }
 
 struct Rollups {
+    /// Only days whose every source the caller may see.
     days: Vec<Day>,
-    /// Matching days in the window before summary mode slices to the latest day.
-    total_days: usize,
-    vendor_terms: usize,
+    /// What was left out: the provider policy's days, and the days that rest on a withheld source.
+    withheld: Withheld,
 }
 
 fn rollup_bounds(since: Option<NaiveDate>, until: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
@@ -909,7 +910,11 @@ async fn has_wearable_day_in_window(
 /// (source_priority, then the default order), as the REST summary picks them. An HRV series is one
 /// source's, and the source it left out goes in `limitations`. Only providers the provider policy
 /// serves (`ownhealth_core::providers`): the days a withheld provider holds are counted in
-/// `vendor_terms` (`withheld.vendor_terms`) and said in `limitations`, never shown or named.
+/// `withheld.vendor_terms` and said in `limitations`, never shown or named.
+///
+/// A day that rests on a source the caller may not see is left out here, before any reader computes
+/// with it: a mean, a range or a count over hidden days would give their values away (issue 609).
+/// `latest_only` returns the newest day the caller may see.
 async fn rollups(
     call: &mut Call<'_>,
     metric: &str,
@@ -942,13 +947,9 @@ async fn rollups(
             "left_out": names.iter().map(|n| wrap(Some(n), "fhir_note")).collect::<Vec<_>>(),
         }));
     }
-    let vendor_terms = series.withheld;
-    let total_days = series.points.len();
-    let points = if latest_only {
-        // Resolve citations only for the day the brief observation search returns.
-        &series.points[series.points.len().saturating_sub(1)..]
-    } else {
-        &series.points
+    let mut withheld = Withheld {
+        vendor_terms: i64::try_from(series.withheld).unwrap_or(i64::MAX),
+        ..Withheld::default()
     };
     let apple: HashSet<i16> = sqlx::query_scalar::<_, i16>(
         "select id from wearable_source where profile_id = $1 and provider = 'apple_health'",
@@ -958,6 +959,33 @@ async fn rollups(
     .await?
     .into_iter()
     .collect();
+    let days = if latest_only {
+        // Resolve citations only for the day the brief observation search returns, and for the older
+        // ones only when that day is hidden.
+        let (older, last) = series.points.split_at(series.points.len().saturating_sub(1));
+        let mut days = visible_days(call, metric, last, &apple, true, &mut withheld).await?;
+        if days.is_empty() {
+            days = visible_days(call, metric, older, &apple, true, &mut withheld).await?;
+        }
+        days
+    } else {
+        visible_days(call, metric, &series.points, &apple, false, &mut withheld).await?
+    };
+    Ok(Rollups { days, withheld })
+}
+
+/// The days of `points` (oldest first) whose sources the caller may all see, newest first: every one,
+/// or with `newest_only` the first. The check is the one `get_wearables` makes on its items. A day it
+/// passes over is recorded in `withheld`.
+async fn visible_days(
+    call: &mut Call<'_>,
+    metric: &str,
+    points: &[ownhealth_ingest_structured::wearables::Point],
+    apple: &HashSet<i16>,
+    newest_only: bool,
+    withheld: &mut Withheld,
+) -> ToolResult<Vec<Day>> {
+    let pid = call.profile_id()?;
     let apple_src = if points.iter().any(|p| apple.contains(&p.source_id)) {
         wearable_src(call).await?
     } else {
@@ -965,8 +993,8 @@ async fn rollups(
     };
     // Each Apple Health day cites the imports that brought it, falling back to the newest import.
     let mut produced =
-        ownhealth_ingest_structured::wearables::day_sources(&mut *call.conn, pid, metric, points, &apple).await?;
-    let days = points
+        ownhealth_ingest_structured::wearables::day_sources(&mut *call.conn, pid, metric, points, apple).await?;
+    let days: Vec<Day> = points
         .iter()
         .rev()
         .map(|p| Day {
@@ -984,11 +1012,23 @@ async fn rollups(
             },
         })
         .collect();
-    Ok(Rollups {
-        days,
-        total_days,
-        vendor_terms,
-    })
+    let cited: BTreeSet<&String> = days.iter().flat_map(|d| &d.srcs).collect();
+    let cited: Vec<String> = cited.into_iter().cloned().collect();
+    let perm = call.perm()?.clone();
+    let policy = call.gate()?;
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &cited, None, call.as_of.at_utc()).await?;
+    let mut visible = Vec::new();
+    for d in days {
+        if let Some(why) = d.srcs.iter().find_map(|s| hidden.get(s)) {
+            withheld.record(why);
+            continue;
+        }
+        visible.push(d);
+        if newest_only {
+            break;
+        }
+    }
+    Ok(visible)
 }
 
 /// The last day of a window: `to`, never past the day of an as_of the caller asked for. A window
@@ -1012,15 +1052,11 @@ fn wearable_snapshot_limit(call: &Call<'_>, limitations: &mut Vec<Value>) {
     }
 }
 
-/// `withheld.vendor_terms`: days a withheld provider holds, set only when there are some, so an answer
-/// without them keeps the shape it always had.
-fn add_vendor_terms(withheld: &mut Value, days: usize) {
-    if days > 0
-        && let Some(w) = withheld.as_object_mut()
-    {
-        let before = w.get("vendor_terms").and_then(Value::as_u64).unwrap_or(0);
-        w.insert("vendor_terms".into(), json!(before + days as u64));
-    }
+/// Add what the wearable days left out to an answer's `withheld`.
+fn add_withheld(withheld: &mut Value, days: &Withheld) {
+    let mut sum = days.clone();
+    sum.merge(Some(withheld));
+    *withheld = Value::Object(sum.as_map());
 }
 
 /// The metric's unit (`count`, `/min`, `min`, `ms`, `%` ...), null when the metric is unknown.
@@ -1180,19 +1216,18 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                     *a = set.into_iter().map(Value::String).collect();
                 }
             } else {
-                let Rollups {
-                    days,
-                    total_days,
-                    vendor_terms,
-                } = rollups(call, &metric, window.from, until, !full, &mut limitations).await?;
+                // flagged_only says how many days it leaves out, so it reads them all
+                let latest_only = !full && !flagged_only;
+                let Rollups { days, withheld: held } =
+                    rollups(call, &metric, window.from, until, latest_only, &mut limitations).await?;
                 if !days.is_empty() {
                     wearable_snapshot_limit(call, &mut limitations);
                 }
-                add_vendor_terms(&mut withheld, vendor_terms);
+                add_withheld(&mut withheld, &held);
                 if flagged_only {
                     // a wearable day carries no flag: flagged_only leaves it out, and says so
-                    unflagged += total_days;
-                    if total_days > 0 {
+                    unflagged += days.len();
+                    if !days.is_empty() {
                         limitations.push(json!("Wearable days carry no flag, so flagged_only leaves them out."));
                     }
                 }
@@ -1263,6 +1298,7 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     // an empty answer says why: withheld results and results flagged_only left out were measured,
     // so only a window where nothing matched at all is not measured
     let withheld_any = withheld_rows
+        || withheld["sensitive"].as_i64().unwrap_or(0) > 0
         || withheld.get("vendor_terms").and_then(Value::as_u64).unwrap_or(0) > 0
         || withheld["by_scope"].as_array().is_some_and(|a| !a.is_empty());
     let empty = results.is_empty();
@@ -1635,7 +1671,7 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             )
             .into());
         }
-        let Rollups { days, vendor_terms, .. } = rollups(call, &metric, since, until, false, &mut limitations).await?;
+        let Rollups { days, withheld: held } = rollups(call, &metric, since, until, false, &mut limitations).await?;
         if !days.is_empty() {
             wearable_snapshot_limit(call, &mut limitations);
         }
@@ -1708,8 +1744,8 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         if !call.has("read:records") {
             w["by_scope"] = json!(["records"]);
         }
-        add_vendor_terms(&mut w, vendor_terms);
-        withheld = Some(w).filter(|w| w.as_object().is_some_and(|m| !m.is_empty()));
+        add_withheld(&mut w, &held);
+        withheld = Some(w);
     } else {
         let (res, visible) = match lab_series {
             Some(series) => series,

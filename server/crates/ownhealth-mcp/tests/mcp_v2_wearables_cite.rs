@@ -520,3 +520,115 @@ fn prune_drops_a_fact_that_rests_on_a_hidden_source_and_no_other() {
     assert_eq!(out, json!({"items": [kept], "one": null, "other": kept}));
     assert_eq!(withheld.sensitive, 3);
 }
+
+/// Hide an export: its source loses its document, as in the tests above.
+async fn detach(w: &World, src: &str) -> R {
+    let done = sqlx::query("update src set document_detached = true where id = $1")
+        .bind(src)
+        .execute(&w.db.pool)
+        .await?;
+    assert_eq!(done.rows_affected(), 1);
+    Ok(())
+}
+
+/// The trend of the steps over every day on record, by the profile's slug and by its handle. Each answer
+/// must hold statistics of `days` (days ago, value; oldest first) and of no other day.
+async fn assert_step_trend(w: &World, days: &[(i64, f64)], samples: i64, hidden: Option<&str>) -> R {
+    let token = w.tok().await?;
+    let handle = w.handle(&token, "alex").await?;
+    let c = w.connect_real(&token).await?;
+    let (Some(first), Some(last)) = (days.first(), days.last()) else {
+        anyhow::bail!("a trend of no day");
+    };
+    let min = days.iter().map(|d| d.1).fold(f64::INFINITY, f64::min);
+    let max = days.iter().map(|d| d.1).fold(f64::NEG_INFINITY, f64::max);
+    // a window "all" starts on the first day the caller may see
+    let coverage = (100.0 * days.len() as f64 / (first.0 + 1) as f64).round();
+    for profile in ["alex", handle.as_str()] {
+        for resolution in ["auto", "day", "week"] {
+            let r = c
+                .call(
+                    "get_trend",
+                    json!({"profile": profile, "code": "steps", "window": "all", "resolution": resolution}),
+                )
+                .await?;
+            assert!(!r.is_error, "{}", r.raw);
+            let (data, case) = (&r.sc["data"], format!("{profile}, {resolution}: {}", r.sc));
+            let points = data["points"].as_array().cloned().unwrap_or_default();
+            assert_eq!(data["stats"]["min"], min, "{case}");
+            assert_eq!(data["stats"]["max"], max, "{case}");
+            assert_eq!(data["stats"]["n"], points.len(), "{case}");
+            assert_eq!(data["coverage_pct"], coverage, "{case}");
+            assert_eq!(
+                points.iter().filter_map(|p| p["n"].as_i64()).sum::<i64>(),
+                samples,
+                "{case}"
+            );
+            if resolution != "week" {
+                let shown: Vec<Value> = points.iter().map(|p| json!([p["date"], p["value"].as_f64()])).collect();
+                let want: Vec<Value> = days.iter().map(|d| json!([day(d.0).to_string(), d.1])).collect();
+                assert_eq!(shown, want, "{case}");
+                assert_eq!(data["stats"]["first"], json!(day(first.0).to_string()), "{case}");
+                assert_eq!(data["stats"]["last"], json!(day(last.0).to_string()), "{case}");
+            }
+            if let Some(hidden) = hidden {
+                assert!(!dumps(&r.raw).contains(hidden), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+const EVERY_STEP_DAY: [(i64, f64); 4] = [(5, 4000.0), (4, 6000.0), (3, 6000.0), (2, 7000.0)];
+
+/// While the caller may see every export, each number of a trend counts every day.
+#[tokio::test]
+async fn a_trend_counts_every_day_while_all_exports_are_visible() -> R {
+    let w = world().await?;
+    let _ = seed(&w).await?;
+    assert_step_trend(&w, &EVERY_STEP_DAY, 5, None).await
+}
+
+/// The statistics, the coverage and the week means of a trend read no day that rests on a hidden export
+/// (issue 609). A hidden day's value could otherwise be worked out from them.
+#[tokio::test]
+async fn a_trend_computes_nothing_from_a_day_that_rests_on_a_hidden_export() -> R {
+    let w = world().await?;
+    let _ = seed(&w).await?;
+    detach(&w, "src_cite_export_a").await?;
+    assert_step_trend(&w, &EVERY_STEP_DAY[2..], 2, Some("src_cite_export_a")).await
+}
+
+/// The brief search gives the newest day the caller may see, not an empty answer, and flagged_only counts
+/// only the days the caller may see (issue 609).
+#[tokio::test]
+async fn a_brief_search_passes_over_a_newest_day_that_rests_on_a_hidden_export() -> R {
+    let w = world().await?;
+    let _ = seed(&w).await?;
+    let token = w.tok().await?;
+    let handle = w.handle(&token, "alex").await?;
+    let c = w.connect_real(&token).await?;
+    let left_out = |n: usize| format!("{n} matching results in this window carry no flag");
+    for (newest, days) in [
+        (json!([day(2).to_string(), "src_cite_export_b", null]), 4),
+        (json!([day(5).to_string(), "src_cite_export_a", null]), 1),
+    ] {
+        for profile in ["alex", handle.as_str()] {
+            let search = |flagged_only: bool| json!({"profile": profile, "query": "steps", "category": "wearable", "flagged_only": flagged_only});
+            let brief = c.call("search_observations", search(false)).await?;
+            assert!(!brief.is_error, "{}", brief.raw);
+            assert_eq!(step_days(&brief.sc, "results"), vec![newest.clone()], "{}", brief.sc);
+            let flagged = c.call("search_observations", search(true)).await?;
+            assert!(!flagged.is_error, "{}", flagged.raw);
+            assert_eq!(flagged.sc["data"]["results"], json!([]), "{}", flagged.sc);
+            assert!(
+                flagged.sc["limitations"].to_string().contains(&left_out(days)),
+                "{}",
+                flagged.sc
+            );
+        }
+        // the second round: export B, which the three newest days cite, is hidden
+        detach(&w, "src_cite_export_b").await?;
+    }
+    Ok(())
+}
