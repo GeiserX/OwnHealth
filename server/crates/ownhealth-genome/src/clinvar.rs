@@ -849,6 +849,9 @@ struct ToldBefore {
     release_to: String,
     /// The minor rule keeps the change back.
     kept_back: bool,
+    /// No finding of the file stood at the record then. An event that names none does not always say so: an app from
+    /// before migration 1897 named one only beside an earlier class.
+    of_no_finding: bool,
     chrom: Option<String>,
     pos: Option<i64>,
     ref_allele: Option<String>,
@@ -856,14 +859,27 @@ struct ToldBefore {
 }
 
 impl ToldBefore {
-    /// Whether the change was told at the variant of `s`. The record number alone does not say so.
-    fn at_variant_of(&self, s: &FactSite) -> bool {
-        let place = || {
-            let rank = contig_rank(self.chrom.as_deref()?)?;
-            let alleles = trim_alleles(self.ref_allele.as_deref()?, self.alt_allele.as_deref()?);
-            Some(((rank, self.pos?), alleles))
-        };
-        place().is_some_and(|p| s.is_at(&p))
+    /// Whether the change can be one of a finding of `group`, which has the same record. The record number alone does not
+    /// say so. An event with neither a finding nor a place counts, unless it is known that no finding stood there: else
+    /// each change that the last release told would be told again.
+    fn may_be_of(&self, group: &[&FactSite]) -> bool {
+        !self.of_no_finding && self.place().is_none_or(|p| group.iter().any(|s| s.is_at(&p)))
+    }
+
+    fn place(&self) -> Option<Site> {
+        let rank = contig_rank(self.chrom.as_deref()?)?;
+        let alleles = trim_alleles(self.ref_allele.as_deref()?, self.alt_allele.as_deref()?);
+        Some(((rank, self.pos?), alleles))
+    }
+
+    /// The class that was told.
+    fn row(&self) -> Option<BaselineRow> {
+        Some(BaselineRow {
+            significance: self.significance.clone()?,
+            stars: self.stars?,
+            release_date: parse_date(&self.release_to),
+            site: None,
+        })
     }
 }
 
@@ -954,20 +970,11 @@ impl<'a> Apart<'a> {
             e.variation_id == vid
                 && match &e.fact_id {
                     Some(id) => group.iter().any(|s| s.fact_id == *id) && (alone || !e.kept_back),
-                    // no finding was named: it is about this one only at the same variant
-                    None => !alone && !e.kept_back && group.iter().any(|s| e.at_variant_of(s)),
+                    None => !alone && !e.kept_back && e.may_be_of(group),
                 }
         };
         let last = self.told_before.iter().rev().find(own);
-        last.and_then(|e| {
-            Some(BaselineRow {
-                significance: e.significance.clone()?,
-                stars: e.stars?,
-                release_date: parse_date(&e.release_to),
-                site: None,
-            })
-        })
-        .unwrap_or_else(BaselineRow::facts)
+        last.and_then(ToldBefore::row).unwrap_or_else(BaselineRow::facts)
     }
 
     /// What was known before of the record for this group, and whether it waited. None: the last release had no such
@@ -1168,11 +1175,18 @@ impl<'a> Apart<'a> {
                     .flatten()
                     .any(|place| self.brings(&group, place));
                 let kept = group.iter().any(|s| self.next.contains_key(&(s.fact_id.clone(), vid)));
-                if there || kept || !group.iter().all(|s| s.withdrawn) {
+                // After an older app nobody can say whether a finding restored since was compared while it was withdrawn.
+                // What was told of it counts then too: without it the same class is told again, or a downgrade has no
+                // alert.
+                let restored = self.rebuild && group.iter().any(|s| self.unsettled.contains(&s.fact_id));
+                if there || kept || !(restored || group.iter().all(|s| s.withdrawn)) {
                     continue;
                 }
                 let row = if self.first_run || self.rebuild {
-                    Some(self.evidence(&group, vid))
+                    let told = self.evidence(&group, vid);
+                    let nothing = told.significance == FACTS_BASELINE;
+                    // a restored finding of which nothing was told is as any other: its record left
+                    (!nothing || group.iter().all(|s| s.withdrawn)).then_some(told)
                 } else {
                     self.last_class(&group, vid).cloned()
                 };
@@ -1188,7 +1202,8 @@ impl<'a> Apart<'a> {
 
     /// An older app compared last, this release omits the record of a withdrawn finding, and the finding does not say
     /// which record that is. Whether ClinVar had one before is not known, so a later one is not new: it is compared with
-    /// the genome file.
+    /// the genome file. A record that was told, and that can be the one of the finding, waits with the class that was
+    /// told, so the same class is not told again and a later one is.
     fn keep_unknown(&mut self) {
         let sites: &'a [FactSite] = self.sites;
         for s in sites.iter().filter(|s| s.alt_called) {
@@ -1201,6 +1216,12 @@ impl<'a> Apart<'a> {
             let known = self.next.keys().any(|(id, _)| *id == s.fact_id);
             if !numbered && !known && here.iter().all(|o| o.withdrawn) {
                 self.next.insert((s.fact_id.clone(), ANY_RECORD), BaselineRow::facts());
+                let told = self.told_before.iter().filter(|e| {
+                    !s.kept_back() && !e.kept_back && e.fact_id.is_none() && e.place().is_none() && !e.of_no_finding
+                });
+                for (vid, row) in told.filter_map(|e| Some((e.variation_id, e.row()?))) {
+                    self.next.insert((s.fact_id.clone(), vid), row);
+                }
             }
         }
     }
@@ -1445,7 +1466,6 @@ async fn load_apart<'a>(
     prev_date: Option<NaiveDate>,
     sites: &'a [FactSite],
     carried: &'a HashMap<i64, BaselineRow>,
-    now: &[Carried],
 ) -> Result<Apart<'a>> {
     let written: bool = sqlx::query_scalar(
         "select exists (select 1 from clinvar_finding_state where dataset_id = $1 and release_date = $2)",
@@ -1491,7 +1511,10 @@ async fn load_apart<'a>(
     apart.told_before = sqlx::query_as(
         "select coalesce(e.fact_id, e.old ->> 'fact_id') as fact_id, e.variation_id, \
          e.new ->> 'significance' as significance, (e.new ->> 'stars')::smallint as stars, e.release_to, \
-         (e.sensitive or e.adult_onset or e.carrier) as kept_back, e.chrom, e.pos, e.ref_allele, e.alt_allele \
+         (e.sensitive or e.adult_onset or e.carrier) as kept_back, \
+         coalesce(e.fact_id is null and not e.old ? 'fact_id' and (e.old ? 'class' or e.created_at >= \
+         coalesce((select applied_at from schema_migrations where version = 1897), 'infinity')), false) as of_no_finding, \
+         e.chrom, e.pos, e.ref_allele, e.alt_allele \
          from genome_event e where e.dataset_id = $1 \
          and not exists (select 1 from genome_event_reader r where r.event_id = e.id and not r.minor) \
          order by e.release_to, e.created_at, e.id",
@@ -1499,16 +1522,6 @@ async fn load_apart<'a>(
     .bind(ds.id)
     .fetch_all(&mut *conn)
     .await?;
-    // An event of an older app can lack its place. The record has one variant, and this release says which.
-    for e in apart.told_before.iter_mut().filter(|e| e.chrom.is_none()) {
-        let mut rows = now.iter().filter(|c| c.variation_id == e.variation_id);
-        if let Some(first) = rows.next()
-            && rows.all(|c| c.place() == first.place())
-        {
-            let (chrom, pos, reference, alt) = site_of(first);
-            (e.chrom, e.pos, e.ref_allele, e.alt_allele) = (Some(chrom), Some(pos), Some(reference), Some(alt));
-        }
-    }
     // A comparison never runs before the day of its release, so a finding restored before that day was compared then.
     let withdrawn: Vec<(String, bool)> = sqlx::query_as(
         "select fact_id, bool_or(restored_at is null or (restored_at at time zone 'utc')::date >= $2) \
@@ -1806,7 +1819,7 @@ async fn diff_dataset(
         facts_release: facts_release.as_deref(),
         prev_date,
     };
-    let mut apart = load_apart(&mut tx, ds, prev_date, &sites, &prev_carried, &carried).await?;
+    let mut apart = load_apart(&mut tx, ds, prev_date, &sites, &prev_carried).await?;
     // Where the release has each record. It can have one more than once.
     let mut places: HashMap<i64, Vec<Site>> = HashMap::new();
     // Each carried record in this release: the dataset's current ClinVar classification.
