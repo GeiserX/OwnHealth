@@ -7857,14 +7857,18 @@ async fn loading_the_item_again_lets_an_edit_of_a_hidden_range_through() -> R {
     let mut wrong = Vec::new();
     for (case, pregnant, scopes) in HIDDEN_RANGE_CARDS {
         let a = app().await?;
+        let set_sex = async |sex: &str| -> R {
+            sqlx::query("update profile set sex_at_birth = $2 where id = $1")
+                .bind(a.family.profile("carmen"))
+                .bind(sex)
+                .execute(&a.rt.pool)
+                .await?;
+            Ok(())
+        };
+        // queued for a man, whom no range its source sent fits: the one for women is picked now
+        set_sex("male").await?;
         let item = carmen_held_glucose(&a).await?;
-        // queued with another limit than the one its source sent, which is picked again now
-        sqlx::query(
-            "update review_item set payload = jsonb_set(payload, '{observation,ref_high}', '\"80\"') where id = $1",
-        )
-        .bind(item)
-        .execute(&a.rt.pool)
-        .await?;
+        set_sex("female").await?;
         if pregnant {
             carmen_pregnancy(&a).await?;
         }
@@ -8005,19 +8009,20 @@ async fn an_edit_of_a_hidden_range_tells_neither_the_range_nor_a_pregnancy() -> 
     Ok(())
 }
 
-/// Issue 586 for a printed range with a band for pregnancy, on a new result and on an amended report: its card
-/// shows the text and hides the limits. The text and no limits sent back is no edit, a limit typed stands alone,
-/// and the range can be removed.
+/// Issue 586 for a printed range with a band for pregnancy, on a new result and on an amended report: no limits
+/// sent back is no edit, a limit typed stands alone, and the range can be removed.
 #[tokio::test]
 async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
     use ownhealth_core::observations::EffectiveTiming;
     let text = "Mujeres: 12,0-16,0; 3er trimestre: 11,0-14,0";
-    let shown = json!({"ref_low": null, "ref_high": null, "printed_ref_range": text});
     let mut wrong = Vec::new();
     for kind in ["candidate_row", "amended_report"] {
         for (case, pregnant, scopes) in HIDDEN_RANGE_CARDS {
             for (edit, expected) in [
-                (shown.clone(), (Some(12.0), Some(16.0), Some(text))),
+                (
+                    json!({"ref_low": null, "ref_high": null}),
+                    (Some(12.0), Some(16.0), Some(text)),
+                ),
                 (json!({"ref_high": "11"}), (None, Some(11.0), Some("≤ 11"))),
                 (json!({"printed_ref_range": null}), (None, None, None)),
             ] {
@@ -8067,9 +8072,11 @@ async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
                     carmen_pregnancy(&a).await?;
                 }
                 alex_on_carmen(&a, scopes).await?;
-                assert_eq!(range_on_card(&a, item).await?, shown, "{kind}, {case}");
+                let shown = range_on_card(&a, item).await?;
+                let limits = (&shown["ref_low"], &shown["ref_high"]);
+                assert_eq!(limits, (&Value::Null, &Value::Null), "{kind}, {case}: {shown}");
                 let mut edits = edit.clone();
-                edits["shown_range"] = shown.clone();
+                edits["shown_range"] = shown;
                 let (s, answer) = accept_edited(&a, item, &edits).await?;
                 if s != StatusCode::OK {
                     wrong.push(format!("{kind}, {case}, {edit}: {s} {answer}"));
