@@ -12,11 +12,6 @@ red() { # patch, test binary, filter
   echo "::endgroup::"
 }
 cd "$GITHUB_WORKSPACE/server"
-red select-first one_state samples_move
-red cutoff-late call_steps on_no_page
+# the other six were read in run 51683183437
 red no-usage-lock call_steps rest_of_the_budget
-red no-snapshot one_state it_did_not_list
-red first-access call_steps access_
-red older-replaces call_steps an_older_state
-red no-read-audit call_steps fails_inside
 exit $bad

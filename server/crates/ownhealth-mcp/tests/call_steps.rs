@@ -58,6 +58,8 @@ fn ldl(profile: &str) -> Value {
 }
 
 const STATUS: &str = "ownhealth://profile/alex/status";
+/// A read that stores no state: two reads of the status already take turns to store theirs.
+const CALCULATORS: &str = "ownhealth://profile/alex/calculators";
 
 /// Everything the answer to one request holds: a tool call, or a read when `args` is None.
 async fn ask(c: &Client, args: Option<&Value>) -> anyhow::Result<Value> {
@@ -66,7 +68,7 @@ async fn ask(c: &Client, args: Option<&Value>) -> anyhow::Result<Value> {
             c.raw("tools/call", json!({"name": "search_observations", "arguments": args}))
                 .await?
         }
-        None => c.raw("resources/read", json!({"uri": STATUS})).await?,
+        None => c.raw("resources/read", json!({"uri": CALCULATORS})).await?,
     };
     Ok(http.json())
 }
