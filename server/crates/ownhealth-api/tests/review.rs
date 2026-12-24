@@ -9256,7 +9256,8 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
                 .await?;
             let mut tx = editing_stored(&a).await?;
             sqlx::query(
-                "update observation set effective_at = effective_at - interval '10 days' where document_id = $1",
+                "update observation set effective_at = effective_at - interval '10 days', \
+                 effective_date = effective_date - 10 where document_id = $1",
             )
             .bind(earlier)
             .execute(&mut *tx)
@@ -9396,11 +9397,21 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
             .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
             .await?;
         let cards = list["items"].as_array().map_or(0, Vec::len);
+        // the rows still wait for a person, and tell of no match
         assert_eq!(
-            after["queued"],
-            json!(cards),
+            (&after["queued"], cards),
+            (&json!(SIX_TESTS.len()), SIX_TESTS.len()),
             "unnamed {unnamed}: {after} beside {list}"
         );
+        if !unnamed {
+            for check in &checks {
+                let result = ownhealth_normalize::matched_observation(check).unwrap_or_default();
+                assert!(
+                    !list.to_string().contains(&result.to_string()),
+                    "names a result that left: {list}"
+                );
+            }
+        }
     }
     Ok(())
 }

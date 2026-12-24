@@ -522,7 +522,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     }
     // the amendments of a result whose file left the profile, and those that name no result that can be read
     let left: Vec<(Uuid, bool, Option<Uuid>, i64)> = sqlx::query_as(
-        "select i.document_id, old.id is null, d.id, count(*) from review_item i \
+        "select i.document_id, old.id is null, d.id, count(i.id) from review_item i \
              cross join lateral (select case when pg_input_is_valid(i.payload->>'old_observation_id', 'uuid') \
                                              then (i.payload->>'old_observation_id')::uuid end as id) old \
              left join observation o on o.id = old.id left join src s on s.id = o.src_id \
@@ -543,28 +543,33 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
             out.entry(document).or_default().left.push((file, items));
         }
     }
-    // the checks that tell of a stored result, each naming it; those from before issue 551 do not
-    let checks: Vec<(Uuid, Value)> = sqlx::query_as(
-        "select i.document_id, c from review_item i, jsonb_path_query(i.payload, \
-             '$.*[*] ? (@.ok == false && (@.name == \"duplicate\" || @.name == \"conflict\" || @.name == \"edition\"))') c \
-         where i.document_id = any($1) and i.kind in ('candidate_row', 'amended_report')",
+    // The results the checks name, reduced in the database: an import can hold hundreds of rows. The id ends the
+    // detail, as `ownhealth_normalize::matched_result` reads it; the checks from before issue 551 name none.
+    let checks: Vec<(Uuid, Vec<Uuid>, bool, bool)> = sqlx::query_as(
+        "select document, coalesce(array_agg(id::uuid) filter (where named), '{}'), \
+                bool_or(not named and copy), bool_or(not named and not copy) \
+         from (select document, id, copy, coalesce(pg_input_is_valid(id, 'uuid'), false) as named \
+               from (select distinct i.document_id as document, right(rtrim(detail, ')'), 36) as id, \
+                            detail is not distinct from $2 as copy \
+                     from review_item i, jsonb_array_elements_text(jsonb_path_query_array(i.payload, \
+                         '$.*[*] ? (@.ok == false && (@.name == \"duplicate\" || @.name == \"conflict\" \
+                             || @.name == \"edition\")).detail')) detail \
+                     where i.document_id = any($1) and i.kind in ('candidate_row', 'amended_report')) told) told \
+         group by document",
     )
     .bind(documents)
+    .bind(ownhealth_ingest_pdf::COPY_ROW_UNMATCHED)
     .fetch_all(&mut *conn)
     .await?;
     let (mut of, mut results) = (Vec::new(), Vec::new());
-    for (document, check) in checks {
-        match ownhealth_normalize::matched_observation(&check) {
-            Some(result) => {
-                of.push(document);
-                results.push(result);
-            }
-            None if check["detail"] == ownhealth_ingest_pdf::COPY_ROW_UNMATCHED => {
-                copies.insert(document);
-            }
-            None => {
-                unnamed.insert(document);
-            }
+    for (document, named, copy, nameless) in checks {
+        of.extend(std::iter::repeat_n(document, named.len()));
+        results.extend(named);
+        if copy {
+            copies.insert(document);
+        }
+        if nameless {
+            unnamed.insert(document);
         }
     }
     // The results the import met: those its rows cite, those its items amend and those its checks name. A
@@ -576,7 +581,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
              select document_id, observation_id from review_item \
                  where document_id = any($1) and observation_id is not null \
              union \
-             select * from unnest($2::uuid[], $3::uuid[]) \
+             select document, id from unnest($2::uuid[], $3::uuid[]) as named (document, id) \
              union \
              select met.document, o.supersedes from met join observation o on o.id = met.id \
                  left join src s on s.id = o.src_id \
