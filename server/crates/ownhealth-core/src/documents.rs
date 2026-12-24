@@ -1856,6 +1856,33 @@ pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
         .filter_map(|part| part.get(..12))
 }
 
+/// Whether the reader may see the `import_ref` of a held fact from this document. One that names its import by the
+/// digest of the file shows only with the file (#599).
+pub async fn import_ref_shows(
+    conn: &mut PgConnection,
+    perm: Option<&crate::access::Permission>,
+    document_id: Option<Uuid>,
+    reference: &str,
+) -> Result<bool> {
+    if digest_starts(reference).next().is_none() {
+        return Ok(true);
+    }
+    let digest: Option<String> = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let named = match &digest {
+        Some(digest) => digest_starts(reference).any(|start| digest.starts_with(start)),
+        // the file is gone, and nothing says any more who could open it
+        None => reference.starts_with("doc-"),
+    };
+    match (named, perm, document_id) {
+        (false, ..) => Ok(true),
+        (true, Some(perm), Some(document)) => file_opens(conn, perm, document).await,
+        (true, ..) => Ok(false),
+    }
+}
+
 /// The digests that the log may show of one person's uploads. An entry names an upload by the digests of its files,
 /// and a digest says as much of a file as its size (#599). The app and the ZIP decide by this one rule.
 #[derive(Debug, Default)]

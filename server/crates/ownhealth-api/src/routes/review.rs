@@ -32,7 +32,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::access::{Permission, Principal, accessible_profiles, effective_permission, get_profile};
 use ownhealth_core::audit::{AuditEvent, write_audit, write_audit_at};
 use ownhealth_core::cycle_reach::ReviewBatch;
-use ownhealth_core::documents::import_transfer;
+use ownhealth_core::documents::{import_ref_shows, import_transfer};
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::review_locks::{self, Decision};
@@ -244,17 +244,10 @@ async fn item_out(
                 .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
             ownhealth_normalize::settle_change_checks(conn, perm, payload).await?;
         }
-        if import_transfer::is_accepted_upload(&item.status, item.ref_table.as_deref()) {
-            let perm = item
-                .profile_id
-                .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
-            let opens = match perm {
-                Some(perm) => import_transfer::accepted_upload_opens(conn, perm, item.id).await?,
-                None => false,
-            };
-            if let Some(payload) = out.get_mut("payload").filter(|_| !opens) {
-                import_transfer::without_size(payload);
-            }
+        if import_transfer::is_accepted_upload(&item.status, item.ref_table.as_deref())
+            && let Some(payload) = out.get_mut("payload")
+        {
+            import_transfer::without_size(payload);
         }
         if item.status == "accepted"
             && let Some(ids) = item.result_ids.as_deref()
@@ -280,6 +273,14 @@ async fn item_out(
         .and_then(Value::as_object_mut)
     {
         src.shift_remove("fhir_bundle_key");
+        if let Some(reference) = src.get("import_ref").and_then(Value::as_str) {
+            let perm = item
+                .profile_id
+                .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+            if !import_ref_shows(conn, perm, item.document_id, reference).await? {
+                src.insert("import_ref".into(), Value::Null);
+            }
+        }
     }
     // a held fact names the issuer that sent it in its source label and alias group: shown on the
     // terms of its own document, as the accepted row would show it to this reader

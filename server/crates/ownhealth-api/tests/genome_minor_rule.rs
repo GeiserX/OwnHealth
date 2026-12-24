@@ -2949,6 +2949,21 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
         (e.sent(SENT_BYTES, None, Some(file)).await?, SENT_BYTES),
         (e.sent(WAITING_BYTES, None, None).await?, WAITING_BYTES),
     ];
+    // a resource of this file that an import held
+    let held: Uuid = sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, document_id, payload) \
+         values ($1, $2, 'fhir_unmapped', $3, $4) returning id",
+    )
+    .bind(house)
+    .bind(alex)
+    .bind(file)
+    .bind(json!({
+        "projection": null, "note": "not-done", "resource_type": "Immunization", "json_pointer": "/entry/0/resource",
+        "src": {"import_ref": cited, "fhir_bundle_key": key},
+        "resource": {"resourceType": "Immunization", "status": "not-done", "vaccineCode": {"text": "Influenza"}},
+    }))
+    .fetch_one(&e.db.pool)
+    .await?;
     // the error of a failed import as an older version stored it
     e.failed_job(&format!(
         "ValueError: a.vcf.gz: its sha256 ({}…) matches no file",
@@ -3000,12 +3015,12 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
         let kept = rows("review_item");
         let mut proposals = Vec::new();
         for (id, bytes) in sent {
-            let expected = if bytes == WAITING_BYTES {
-                json!(bytes)
+            // the size leaves an accepted upload for everyone, whatever became of it
+            let (status, expected) = if bytes == WAITING_BYTES {
+                ("open", json!(bytes))
             } else {
-                shown(json!(bytes))
+                ("accepted", Value::Null)
             };
-            let status = if bytes == WAITING_BYTES { "open" } else { "accepted" };
             let (_, list) = e
                 .app("alex", None, &format!("/api/review?profile=alex&status={status}"))
                 .await?;
@@ -3021,6 +3036,16 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
             }
             proposals.extend([list, one]);
         }
+        let uri = "/api/review?profile=alex&status=open&kind=fhir_unmapped";
+        let (_, list) = e.app("alex", None, uri).await?;
+        let (_, one) = e.app("alex", None, &format!("/api/review/{held}")).await?;
+        for (place, item) in [("list", &list["items"][0]), ("item", &one)] {
+            assert_eq!(item["id"], json!(held), "{place}, opens {opens}: {item}");
+            assert_eq!(item["document_id"], json!(file), "{place}: {item}");
+            let reference = &item["payload"]["src"]["import_ref"];
+            assert_eq!(*reference, shown(json!(cited)), "{place}, opens {opens}: {item}");
+        }
+        proposals.extend([list, one]);
         // the digits of a digest leave a stored error for everyone
         for error in e.import_errors("alex").await? {
             assert_eq!(error, "ValueError: a.vcf.gz: its sha256 (…) matches no file");

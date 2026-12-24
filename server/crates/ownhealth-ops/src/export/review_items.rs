@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::Result;
 use ownhealth_core::access::get_profile;
+use ownhealth_core::documents::import_transfer;
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{HIDDEN_CHECKS, MCP_CHANGE_KIND, RECORD_SOURCE_ACCESS, STORED_MATCHES, get_item};
 use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown};
@@ -96,6 +97,12 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
     if kind == MCP_CHANGE_KIND {
         if let Some(payload) = fields.get_mut("payload").and_then(Value::as_object_mut) {
             ownhealth_normalize::settle_change_checks(conn, Some(caller), payload).await?;
+        }
+        let status = fields.get("status").and_then(Value::as_str).unwrap_or_default();
+        if import_transfer::is_accepted_upload(status, fields.get("ref_table").and_then(Value::as_str))
+            && let Some(payload) = fields.get_mut("payload")
+        {
+            import_transfer::without_size(payload);
         }
         return Ok(Some(item));
     }
