@@ -1387,7 +1387,8 @@ async fn redact_hidden_values(conn: &mut PgConnection, perm: &Permission, rows: 
     Ok(())
 }
 
-/// Those of `srcs` that only results with labels the caller has no access to cite.
+/// Those of `srcs` that only results the caller may not read cite: results of a category outside their
+/// access, or with labels they have no access to.
 async fn hidden_values(conn: &mut PgConnection, perm: &Permission, srcs: &[&str]) -> Result<HashSet<String>> {
     if srcs.is_empty() {
         return Ok(HashSet::new());
@@ -1400,10 +1401,11 @@ async fn hidden_values(conn: &mut PgConnection, perm: &Permission, srcs: &[&str]
     .bind(srcs)
     .fetch_all(&mut *conn)
     .await?;
-    let (closed, open): (Vec<_>, Vec<_>) = values
-        .into_iter()
+    let (closed, open): (Vec<_>, Vec<_>) = values.into_iter().partition(|(_, category, labelled)| {
+        let scope = category_scope(category);
         // gate: labels, a result's own labels
-        .partition(|(_, category, labelled)| *labelled && !perm.may_read_sensitive(category_scope(category)));
+        !perm.has(scope) || (*labelled && !perm.may_read_sensitive(scope))
+    });
     let open: HashSet<String> = open.into_iter().map(|(src, ..)| src).collect();
     Ok(closed
         .into_iter()
@@ -1908,10 +1910,9 @@ pub async fn add_note(
             (None, None) => {}
             _ => return Err(changed_singleton(&input.kind)),
         }
-        // another version took its place, or its value moved, between the read and the lock
-        if let Some((read, _)) = &unseen
-            && previous.as_ref().map(|row| row.id) != Some(*read)
-        {
+        // read again now that the note is locked: another version took its place, or its value was
+        // corrected to one the writer cannot see, between the first read and the lock
+        if input.attach_to.is_none() && unseen_singleton_value(&mut *conn, perm, &input.kind).await? != unseen {
             return Err(changed_singleton(&input.kind));
         }
     }

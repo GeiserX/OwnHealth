@@ -1051,8 +1051,10 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
     if let Some(old) = target(conn, proposer, draft).await? {
         let table = match old {
             Target::Observation(_) => {
-                // the documents before the row, as the correction itself takes them
-                ownhealth_core::review_locks::lock_correction_documents(conn, old.id()).await?;
+                // the documents before the row, as the correction itself takes them; a retraction moves no note
+                if draft.fields.is_some() {
+                    ownhealth_core::review_locks::lock_correction_documents(conn, old.id()).await?;
+                }
                 "observation"
             }
             Target::Clinical { .. } => records::table_of(&draft.record_kind)?,

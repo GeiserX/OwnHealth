@@ -6945,6 +6945,29 @@ async fn a_correction_that_waits_for_an_edit_moves_the_edited_text() -> R {
     Ok(())
 }
 
+/// A reader without the access a value needs sees a note on it, and not which value it is on.
+#[tokio::test]
+async fn a_note_on_a_value_outside_the_readers_access_names_no_value() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    let value = typed_value(&a, "42", json!({})).await?;
+    let src = text_of(&value, "src").context("src")?;
+    let note = json!({"kind": "note", "body": "Synthetic remark", "attach_to": src});
+    let (s, note) = req_as(&a, "alex", Method::POST, "/profiles/alex/notes", Some(note)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{note}");
+    let uri = format!("/profiles/alex/notes/{}", id_of(&note));
+    for (reader, shown) in [("alex", json!(src)), ("sam", Value::Null)] {
+        for uri in [uri.clone(), "/profiles/alex/notes?kind=note".to_owned()] {
+            let (s, answer) = req_as(&a, reader, Method::GET, &uri, None).await?;
+            assert_eq!(s, StatusCode::OK, "{answer}");
+            let read = answer.pointer("/items/0").unwrap_or(&answer);
+            assert_eq!(read["id"], note["id"], "{reader} {uri}: {answer}");
+            assert_eq!(read["attach_to"], shown, "{reader} {uri}: {answer}");
+        }
+    }
+    Ok(())
+}
+
 /// Save a note on `src` that quotes a new document of Alex's, and return the document.
 async fn quoting_note(a: &App, src: &str, n: i32) -> anyhow::Result<Uuid> {
     let (profile, page) = (a.family.profile("alex"), format!("src_synthetic_page_{n}"));
