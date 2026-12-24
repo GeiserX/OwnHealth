@@ -271,6 +271,10 @@ fn model(
             }
         }
     }
+    // A correction that says nothing of the sensitive labels keeps them. An explicit empty list takes them off.
+    if let Some(labels) = previous.and_then(|row| row.get("sensitivity")).filter(|v| v.is_array()) {
+        data.entry("sensitivity").or_insert_with(|| labels.clone());
+    }
     let refused = |errors: Vec<Value>| Failure::Api(bad_input("Invalid record.").with("errors", json!(errors)));
     lax_record(kind, &mut data, previous).map_err(refused)?;
     RecordIn::from_correction(kind, Value::Object(data), previous).map_err(|e| match e {
