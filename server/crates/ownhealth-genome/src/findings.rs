@@ -868,11 +868,20 @@ fn marker_result(r: &FindingRow) -> Option<(String, bool)> {
 /// The row that answers for an HLA finding, when `best` won only by its import time: of the files that give the same
 /// result with the same confidence, the one that the drug check names too. A file with another result takes no part,
 /// and neither does one that is shown to other readers or at another evidence level: a tie never hides or shows a
-/// result. A file whose phenotype or typing contradicts its own marker comes last, because the drug check does not
-/// take its answer.
+/// result. A file whose phenotype or typing contradicts its own marker has no certain result. The drug check does not
+/// take its answer, so it gives way to a file that is positive for the marker. It never gives way to a negative one:
+/// that would hide the doubt.
 fn first_of_equal_files(group: &[FindingRow], best: usize) -> usize {
     let winner = &group[best];
-    let Some(result) = is_hla(winner).then(|| marker_result(winner)).flatten() else {
+    if !is_hla(winner) || is_unread(winner.call_state.as_deref()) {
+        return best;
+    }
+    let named = || {
+        let marker = winner.fact.0["value"]["marker"].as_str()?;
+        let marker = crate::normalize_hla_marker(winner.gene.as_deref()?, marker)?;
+        Some((marker.canonical, true))
+    };
+    let Some(result) = marker_result(winner).or_else(named) else {
         return best;
     };
     (0..group.len())
@@ -882,17 +891,8 @@ fn first_of_equal_files(group: &[FindingRow], best: usize) -> usize {
                 && r.shown_to() == winner.shown_to()
                 && marker_result(r).as_ref() == Some(&result)
         })
-        .min_by_key(|&i| (contradicts_itself(&group[i]), group[i].file_key()))
+        .min_by_key(|&i| group[i].file_key())
         .unwrap_or(best)
-}
-
-/// Whether the phenotype or the diplotype of an HLA row disagrees with the result that its own marker gives.
-fn contradicts_itself(r: &FindingRow) -> bool {
-    let (gene, value) = (r.gene.as_deref().unwrap_or_default(), &r.fact.0["value"]);
-    let (stored, phenotype, diplotype) = (r.call_state.as_deref(), r.phenotype.as_deref(), r.diplotype.as_deref());
-    marker_result(r).is_some_and(|(marker, _)| {
-        crate::hla_evidence(gene, &marker, value, stored, phenotype, diplotype) == crate::HlaEvidence::Ambiguous
-    })
 }
 
 fn known_result(r: &FindingRow) -> bool {

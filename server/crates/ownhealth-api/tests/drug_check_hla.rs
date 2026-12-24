@@ -2322,6 +2322,16 @@ async fn a_file_that_contradicts_itself_wins_no_tie() -> R {
         let (out, _) = e.ask("allopurinol").await?;
         assert_eq!(answer(&out).1, Some(b.as_str()), "in order {in_order}: {out}");
     }
+
+    // it does not give way to a negative: the list would then hide a doubt that the drug check tells
+    let negative = text_file(&hla(OWN, false), "allopurinol", "medium", "Text B", "2026-09");
+    let negative = of_sample(negative, "TIE-B");
+    let e = Asked::new().await?;
+    let [a, _] = seed_two(&e, [&first, &negative], false).await?;
+    let (found, _) = e.listed().await?;
+    assert_eq!(found["src"], json!(a), "{found}");
+    let (out, _) = e.ask("allopurinol").await?;
+    assert_eq!(answer(&out), (None, None), "{out}");
     Ok(())
 }
 

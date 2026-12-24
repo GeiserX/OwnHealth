@@ -249,6 +249,8 @@ async fn an_agent_reads_no_marker_and_no_structural_variant_of_a_hidden_finding(
     {
         let mut c = w.conn().await?;
         for slug in ["alex", "lucia"] {
+            // one file belongs to one person
+            facts["subject"]["sample_id"] = json!(format!("HIDDEN-{slug}"));
             synthetic::seed_genome(
                 &mut c,
                 &w.rt.blobs,
