@@ -1,0 +1,13 @@
+diff --git a/server/crates/ownhealth-mcp/src/tools/wearables.rs b/server/crates/ownhealth-mcp/src/tools/wearables.rs
+index 9f582194..f32d7717 100644
+--- a/server/crates/ownhealth-mcp/src/tools/wearables.rs
++++ b/server/crates/ownhealth-mcp/src/tools/wearables.rs
+@@ -293,7 +293,7 @@ pub(crate) async fn newest_day(
+     let pid = perm.profile.id;
+     // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day. A day is
+     // stored as its date at midnight UTC, and east of Greenwich it began up to 14 hours before that
+-    let last_start = until.map(|t| t + chrono::Duration::hours(14));
++    let last_start = until.map(|t| t + chrono::Duration::hours(0));
+     let newest: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+         "select max(r.t) from wearable_rollup r join wearable_source s on s.id = r.source_id \
+          where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \
