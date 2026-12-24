@@ -1028,6 +1028,10 @@ async fn add_label(
             .into());
         }
         owned(&mut tx, "medication", record_id, &perm).await?;
+        // the profile before the record, as a deletion takes them: the photo's document refers to the profile
+        if !ownhealth_core::access::lock_profile_for_key_share(&mut tx, profile_id).await? {
+            return Err(ownhealth_core::Error::NotFound("No such record.".into()).into());
+        }
         // only the current version takes a new photo; older versions keep the ones they had
         ownhealth_core::lifecycle::lock_current(&mut tx, "medication_statement", record_id).await?;
         let claim = ownhealth_core::blobs::claim_writes(
