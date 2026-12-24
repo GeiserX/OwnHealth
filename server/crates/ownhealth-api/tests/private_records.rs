@@ -6863,3 +6863,199 @@ async fn a_list_of_many_notes_asks_the_source_check_once() -> R {
     assert_eq!(*gate.0.lock().expect("lock"), [40]);
     Ok(())
 }
+
+/// A finding of this profile and a note on it, in a facts file of their own. Returns the note.
+async fn noted_finding(a: &App, profile: Uuid, sensitive: bool, adult_onset: bool) -> anyhow::Result<Uuid> {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let mut c = a.rt.pool.acquire().await?;
+    let facts = SrcIn {
+        profile_id: Some(profile),
+        ..SrcIn::new("genome_facts")
+    };
+    let file = create_src(&mut c, &facts).await?;
+    let src = create_src(&mut c, &facts).await?;
+    let dataset: Uuid = sqlx::query_scalar(
+        "insert into genome_dataset (profile_id, sample_id, assay, facts_schema, facts_sha256, facts_blob, build, \
+         owngenome_version, db_versions, src_id) values ($1, 'SYNTH-SAMPLE-2', 'wgs', '1.0', decode('0002', 'hex'), \
+         decode('0002', 'hex'), 'GRCh38', '0.1.0', '{}'::jsonb, $2) returning id",
+    )
+    .bind(profile)
+    .bind(&file)
+    .fetch_one(&mut *c)
+    .await?;
+    sqlx::query(
+        "insert into genome_finding (profile_id, dataset_id, fact_id, category, gene, evidence, confidence, \
+         sensitive, adult_onset, src_id, fact) \
+         values ($1, $2, 'f_00000000000000aa', 'risk', 'GENESYNTH', 'E1', 'high', $3, $4, $5, '{}'::jsonb)",
+    )
+    .bind(profile)
+    .bind(dataset)
+    .bind(sensitive)
+    .bind(adult_onset)
+    .bind(&src)
+    .execute(&mut *c)
+    .await?;
+    let own = SrcIn {
+        profile_id: Some(profile),
+        ..SrcIn::manual(None)
+    };
+    let own = create_src(&mut c, &own).await?;
+    Ok(sqlx::query_scalar(
+        "insert into note (profile_id, kind, author_kind, attach_to, body, src_id) \
+         values ($1, 'journal', 'person', $2, 'Synthetic note on a finding', $3) returning id",
+    )
+    .bind(profile)
+    .bind(&src)
+    .bind(&own)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+/// What Alex reads of the notes of `slug`: the list, and one note by id, by history and by its source.
+async fn reads_of_note(a: &App, slug: &str, note: Option<Uuid>) -> anyhow::Result<Vec<(StatusCode, Value)>> {
+    let id = note.unwrap_or_else(Uuid::new_v4);
+    let src: Option<String> = sqlx::query_scalar("select src_id from note where id = $1")
+        .bind(id)
+        .fetch_optional(&a.rt.pool)
+        .await?;
+    let src = src.unwrap_or_else(|| "src_gone0123".into());
+    let notes = format!("/profiles/{slug}/notes");
+    let mut read = Vec::new();
+    for uri in [
+        notes.clone(),
+        format!("{notes}?lifecycle=all"),
+        format!("{notes}/{id}"),
+        format!("{notes}/{id}/history"),
+        format!("/sources/{src}"),
+    ] {
+        read.push(req_as(a, "alex", Method::GET, &uri, None).await?);
+    }
+    Ok(read)
+}
+
+/// A note on a genome finding the app withholds reads like no note at all, also for a person with every
+/// right: a minor's adult-onset finding, and a sensitive one with the genome switch off (#624). It is back
+/// when the finding shows.
+#[tokio::test]
+async fn a_note_on_a_withheld_finding_tells_nobody_that_it_exists() -> R {
+    let a = app().await?;
+    for (slug, sensitive, adult_onset, opens) in [
+        (
+            "lucia",
+            false,
+            true,
+            "update profile set birth_date = '1990-01-01' where id = $1",
+        ),
+        (
+            "alex",
+            true,
+            false,
+            "update profile set genome_sensitive_ui = true where id = $1",
+        ),
+    ] {
+        let profile = a.family.profile(slug);
+        sqlx::query("update profile set genome_sensitive_ui = false where id = $1")
+            .bind(profile)
+            .execute(&a.rt.pool)
+            .await?;
+        let without = reads_of_note(&a, slug, None).await?;
+        let note = noted_finding(&a, profile, sensitive, adult_onset).await?;
+        assert_eq!(reads_of_note(&a, slug, Some(note)).await?, without, "{slug}");
+        let uri = format!("/profiles/{slug}/notes/{note}/retract");
+        let (s, refused) = req_as(&a, "alex", Method::POST, &uri, Some(json!({"reason": "Synthetic"}))).await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{slug}: {refused}");
+
+        // withdrawn as well, it is still withheld
+        sqlx::query("insert into genome_finding_withdrawal (profile_id, fact_id, reason) values ($1, $2, 'Synthetic')")
+            .bind(profile)
+            .bind("f_00000000000000aa")
+            .execute(&a.rt.pool)
+            .await?;
+        assert_eq!(reads_of_note(&a, slug, Some(note)).await?, without, "{slug}, withdrawn");
+
+        // the Genome page lists a withdrawn finding it does not withhold, so its note shows
+        sqlx::query(opens).bind(profile).execute(&a.rt.pool).await?;
+        for state in ["withdrawn", "restored"] {
+            let read = reads_of_note(&a, slug, Some(note)).await?;
+            assert!(
+                read.iter().all(|(s, _)| *s == StatusCode::OK),
+                "{slug}, {state}: {read:#?}"
+            );
+            assert!(read[0].1.to_string().contains(&note.to_string()), "{slug}, {state}");
+            sqlx::query("update genome_finding_withdrawal set restored_at = now() where profile_id = $1")
+                .bind(profile)
+                .execute(&a.rt.pool)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// A sensitive note typed with an ordinary value hides itself only. The value still shows to a reader
+/// without read:sensitive, so its other notes do too, or their absence would tell of the sensitive one
+/// (#624). The same holds when the file the value came from is deleted and the value stays.
+#[tokio::test]
+async fn a_note_shows_with_a_value_whose_typed_note_is_sensitive() -> R {
+    let a = app().await?;
+    grant_caregiver_without_sensitive(&a).await?;
+    sam_reads(&a, &["read:summary", "read:labs"]).await?;
+    let typed = json!({"name": "Synthetic noted marker", "value": "42", "unit": "mg/dL", "category": "laboratory",
+                       "effective_at": "2026-03-02T08:30:00+01:00", "note": "Synthetic typed note"});
+    let (s, value) = req_as(
+        &a,
+        "alex",
+        Method::POST,
+        "/profiles/alex/manual-observations",
+        Some(typed),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::CREATED, "{value}");
+    let src = value["src"].as_str().context("src")?;
+    let typed: Uuid = sqlx::query_scalar(
+        "update note set sensitivity = '{mental_health}' where attach_to = $1 and src_id = $1 returning id",
+    )
+    .bind(src)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let other = note_by_sam(&a, "the same value", Some(src)).await?;
+    for state in ["as typed", "file deleted"] {
+        let (s, values) = req_as(&a, "sam", Method::GET, "/profiles/alex/observations", None).await?;
+        assert_eq!(s, StatusCode::OK, "{values}");
+        assert!(
+            values.to_string().contains("Synthetic noted marker"),
+            "{state}: {values}"
+        );
+        let (s, list) = req_as(&a, "sam", Method::GET, "/profiles/alex/notes", None).await?;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        let shown = |id: Uuid| list.to_string().contains(&id.to_string());
+        assert!(shown(other) && !shown(typed), "{state}: {list}");
+        for (id, expected) in [(other, StatusCode::OK), (typed, StatusCode::NOT_FOUND)] {
+            let (s, read) = req_as(&a, "sam", Method::GET, &format!("/profiles/alex/notes/{id}"), None).await?;
+            assert_eq!(s, expected, "{state}: {read}");
+        }
+        sqlx::query("update src set document_detached = true where id = $1")
+            .bind(src)
+            .execute(&a.rt.pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The one current-state note and the one narrative are about the person. On a record they could be hidden
+/// from a writer who may start one, and the conflict would tell that one exists (#624).
+#[tokio::test]
+async fn a_current_state_note_is_written_on_no_record() -> R {
+    let a = app().await?;
+    let (_, value, _) = noted_records(&a).await?.swap_remove(0);
+    for kind in ["current_state", "profile_narrative"] {
+        let mut note = json!({"kind": kind, "body": "Synthetic state", "attach_to": value});
+        let uri = "/profiles/alex/notes";
+        let (s, refused) = req_as(&a, "alex", Method::POST, uri, Some(note.clone())).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {refused}");
+        note["attach_to"] = Value::Null;
+        let (s, added) = req_as(&a, "alex", Method::POST, uri, Some(note)).await?;
+        assert_eq!(s, StatusCode::CREATED, "{kind}: {added}");
+    }
+    Ok(())
+}

@@ -271,6 +271,29 @@ pub async fn hidden_reasons(
     hidden_reasons_for(conn, perm, gate, src_ids, false, None).await
 }
 
+/// The same for the record each source holds, for a person in the app: whether the record shows, not whether
+/// its source opens. A sensitive note typed with a value does not close the value, nor does a deleted file
+/// whose value stays.
+pub async fn hidden_records(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    gate: GenomeGate,
+    src_ids: &[String],
+) -> Result<HashMap<String, Why>> {
+    own_reasons(conn, perm, gate, src_ids, Ask::Record, None).await
+}
+
+/// What a source is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Everything it holds.
+    Source,
+    /// The record it holds, without a note typed with that record.
+    AgentSource,
+    /// As [`Ask::AgentSource`], and the record can outlive the file it came from.
+    Record,
+}
+
 /// `at` is the instant the read answers for (None: now). A genome finding is withdrawn or not as of
 /// that instant, so a historical read sees the findings that were then on file.
 pub(crate) async fn hidden_reasons_for(
@@ -281,7 +304,8 @@ pub(crate) async fn hidden_reasons_for(
     v2: bool,
     at: Option<DateTime<Utc>>,
 ) -> Result<HashMap<String, Why>> {
-    let mut out = own_reasons(&mut *conn, perm, gate, src_ids, v2, at).await?;
+    let ask = if v2 { Ask::AgentSource } else { Ask::Source };
+    let mut out = own_reasons(&mut *conn, perm, gate, src_ids, ask, at).await?;
     // A note is hidden with the record it is written on, and counts as unknown. A source that also holds a
     // value follows the value, and the note reads answer for the note.
     let notes: Vec<(String, String)> = sqlx::query_as(
@@ -326,7 +350,8 @@ impl SourceGate for OwnReasons<'_> {
             let inherited = inherited_sources(&mut *conn, ids).await?;
             let sources: BTreeSet<&String> = ids.iter().chain(inherited.iter().map(|(_, from)| from)).collect();
             let sources: Vec<String> = sources.into_iter().cloned().collect();
-            let hidden = own_reasons(&mut *conn, self.perm, self.gate, &sources, self.v2, self.at).await?;
+            let ask = if self.v2 { Ask::AgentSource } else { Ask::Record };
+            let hidden = own_reasons(&mut *conn, self.perm, self.gate, &sources, ask, self.at).await?;
             let mut open: HashSet<String> = sqlx::query_scalar("select id from src where id = any($1)")
                 .bind(ids)
                 .fetch_all(&mut *conn)
@@ -347,10 +372,18 @@ impl SourceGate for OwnReasons<'_> {
                 return Ok(open);
             }
             let ids: Vec<&str> = open.iter().map(String::as_str).collect();
-            let files: Vec<(String, Uuid)> = resolve_sources(&mut *conn, &ids)
+            let bare: Vec<_> = resolve_sources(&mut *conn, &ids)
                 .await?
                 .into_iter()
                 .filter(|(_, source)| source.facts.is_empty())
+                .collect();
+            for (id, source) in &bare {
+                if source.src.get("document_detached") == Some(&Value::Bool(true)) {
+                    open.remove(id);
+                }
+            }
+            let files: Vec<(String, Uuid)> = bare
+                .into_iter()
                 .filter_map(|(id, source)| Some((id, source.src.get("document_id")?.as_str()?.parse().ok()?)))
                 .collect();
             let docs: Vec<Uuid> = files.iter().map(|(_, doc)| *doc).collect();
@@ -370,7 +403,7 @@ async fn own_reasons(
     perm: &Permission,
     gate: GenomeGate,
     src_ids: &[String],
-    v2: bool,
+    ask: Ask,
     at: Option<DateTime<Utc>>,
 ) -> Result<HashMap<String, Why>> {
     let mut out: HashMap<String, Why> = HashMap::new();
@@ -405,7 +438,8 @@ async fn own_reasons(
     let mut archive = false;
     for (id, kind, profile_id, doc_id, doc_profile_id, detached, from_archive) in rows {
         archive |= from_archive;
-        if detached || foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid)) {
+        if (detached && ask != Ask::Record) || foreign(profile_id) || (doc_id.is_some() && doc_profile_id != Some(pid))
+        {
             hide(&mut out, &id, Why::Foreign);
         }
         if kind == "genome_facts" {
@@ -515,7 +549,7 @@ async fn own_reasons(
               (select 1 from observation o where o.src_id = n.src_id and o.profile_id = n.profile_id))",
     )
     .bind(&ids)
-    .bind(v2)
+    .bind(ask != Ask::Source)
     .fetch_all(&mut *conn)
     .await?;
     for (sid, profile_id, kind, sensitivity) in rows {

@@ -185,7 +185,9 @@ pub(crate) async fn visible_sources(
     principal: &Principal,
     src_ids: &[&str],
 ) -> ownhealth_core::Result<HashSet<String>> {
-    Ok(allowed(authorize_http_sources(conn, principal, src_ids, false).await?))
+    Ok(allowed(
+        authorize_http_sources(conn, principal, src_ids, false, false).await?,
+    ))
 }
 
 fn allowed(results: HashMap<String, SourceAccess>) -> HashSet<String> {
@@ -202,9 +204,10 @@ pub(crate) async fn visible_sources_recorded(
     conn: &mut PgConnection,
     principal: &Principal,
     src_ids: &[&str],
+    records: bool,
 ) -> ownhealth_core::Result<HashSet<String>> {
-    let effective = authorize_http_sources(conn, principal, src_ids, false).await?;
-    let own = allowed(authorize_http_sources(conn, principal, src_ids, true).await?);
+    let effective = authorize_http_sources(conn, principal, src_ids, false, records).await?;
+    let own = allowed(authorize_http_sources(conn, principal, src_ids, true, records).await?);
     let mut out = HashSet::new();
     for (id, access) in effective {
         if let SourceAccess::Allowed(source) = access {
@@ -223,8 +226,11 @@ pub(crate) async fn own_sources(
     conn: &mut PgConnection,
     principal: &Principal,
     src_ids: &[&str],
+    records: bool,
 ) -> ownhealth_core::Result<HashSet<String>> {
-    Ok(allowed(authorize_http_sources(conn, principal, src_ids, true).await?))
+    Ok(allowed(
+        authorize_http_sources(conn, principal, src_ids, true, records).await?,
+    ))
 }
 
 async fn authorize_http_source(
@@ -232,7 +238,7 @@ async fn authorize_http_source(
     principal: &Principal,
     src_id: &str,
 ) -> ownhealth_core::Result<SourceAccess> {
-    Ok(authorize_http_sources(conn, principal, &[src_id], false)
+    Ok(authorize_http_sources(conn, principal, &[src_id], false, false)
         .await?
         .remove(src_id)
         .unwrap_or_else(|| SourceAccess::Denied(unknown_source())))
@@ -245,12 +251,14 @@ fn source_uuid(fields: &Map<String, Value>, key: &str) -> Option<Uuid> {
         .and_then(|s| Uuid::parse_str(s).ok())
 }
 
-/// `own_only`: decide with the caller's own grant, without emergency access.
+/// `own_only`: decide with the caller's own grant, without emergency access. `records`: decide whether the
+/// record each source holds shows, not whether the source opens ([`gate::hidden_records`]).
 async fn authorize_http_sources(
     conn: &mut PgConnection,
     principal: &Principal,
     src_ids: &[&str],
     own_only: bool,
+    records: bool,
 ) -> ownhealth_core::Result<HashMap<String, SourceAccess>> {
     let mut by_profile: HashMap<Uuid, Vec<(String, ResolvedSrc)>> = HashMap::new();
     for (id, resolved) in resolve_sources(conn, src_ids).await? {
@@ -282,7 +290,11 @@ async fn authorize_http_sources(
             ),
         };
         let ids: Vec<_> = sources.iter().map(|(id, _)| id.clone()).collect();
-        let hidden = gate::hidden_reasons(&mut *conn, &perm, g, &ids).await?;
+        let hidden = if records {
+            gate::hidden_records(&mut *conn, &perm, g, &ids).await?
+        } else {
+            gate::hidden_reasons(&mut *conn, &perm, g, &ids).await?
+        };
         let mut allowed = Vec::new();
         let mut files = Vec::new();
         for (id, resolved) in sources {
@@ -294,6 +306,10 @@ async fn authorize_http_sources(
                 }
                 Some(_) => continue,
                 None => {}
+            }
+            let detached = resolved.src.get("document_detached") == Some(&Value::Bool(true));
+            if detached && resolved.facts.is_empty() {
+                continue;
             }
             let document_id = source_uuid(&resolved.src, "document_id");
             if let Some(doc_id) = document_id {

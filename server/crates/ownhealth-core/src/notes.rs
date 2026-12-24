@@ -17,10 +17,11 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
-use crate::access::Permission;
+use crate::access::{Permission, majority, today};
 use crate::blobs::{BlobOwner, BlobStore};
 use crate::documents::page_words::{lines, read_words};
 use crate::error::{Error, Result, is_unique_violation};
@@ -310,6 +311,14 @@ fn validate_note_input(input: &NoteIn, allow_legacy_kind: bool) -> Result<(Optio
     if let Some(attach_to) = &input.attach_to {
         check_no_nul("attach_to", attach_to)?;
     }
+    // The one current-state note or narrative is about the person. Written on a record, it could be hidden
+    // from a writer who may start one, and the conflict they get would tell that it exists.
+    if SINGLETON_KINDS.contains(&input.kind.as_str()) && attachment(input.attach_to.as_deref()).is_some() {
+        return Err(Error::Invalid(format!(
+            "attach_to is not allowed on {} notes.",
+            SINGLETON_KINDS.join(" and ")
+        )));
+    }
     if input.body.trim().is_empty() {
         return Err(Error::Invalid("note body must not be blank.".into()));
     }
@@ -441,13 +450,12 @@ fn attachment(attach_to: Option<&str>) -> Option<&str> {
     attach_to.filter(|src| *src != "status")
 }
 
-/// Those of the records `attached` (sources, as notes name them in `attach_to`) the caller may open now.
+/// Those of the records `attached` (sources, as notes name them in `attach_to`) the caller may see now.
 /// A note shows only with the record it is written on, on every surface: the list, one note, its history,
-/// a change to it, and the notes shown with a record. The surface's own source check decides, on the
-/// newest version of a corrected record.
+/// a change to it, and the notes shown with a record. The surface's own check decides, on the newest
+/// version of a corrected record. It is asked once, however many notes there are.
 ///
-/// A record that is gone opens only to who reads the whole profile, as does one the genome switch or the
-/// rule for minors withholds: they keep their notes. Asks the gate once, however many notes there are.
+/// Who reads the whole profile also keeps the notes on a record that is gone ([`still_noted`]).
 pub async fn open_attachments(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -461,32 +469,63 @@ pub async fn open_attachments(
     let newest = newest_sources(&mut *conn, attached).await?;
     let asked: HashSet<&String> = newest.values().flatten().collect();
     let asked: Vec<String> = asked.into_iter().cloned().collect();
-    let mut open = gate.openable(&mut *conn, &asked, purpose).await?;
-    let whole = match purpose {
-        SourceUse::Read => perm.reads_whole_profile(),
-        SourceUse::Write => perm.own_only().reads_whole_profile(),
+    let mut open = gate.records(&mut *conn, &asked, purpose).await?;
+    let own;
+    let reader = match purpose {
+        SourceUse::Read => perm,
+        SourceUse::Write => {
+            own = perm.own_only();
+            &own
+        }
     };
-    let closed: Vec<&str> = asked
-        .iter()
-        .filter(|src| !open.contains(*src))
-        .map(String::as_str)
-        .collect();
-    if whole && !closed.is_empty() {
-        let found = resolve_sources(&mut *conn, &closed).await?;
-        open.extend(
-            closed
-                .into_iter()
-                .filter(|src| {
-                    let profile = found.get(*src).and_then(|source| source.profile_id);
-                    profile.is_none_or(|profile| profile == perm.profile.id)
-                })
-                .map(str::to_owned),
-        );
+    if reader.reads_whole_profile() {
+        let closed: Vec<&str> = asked
+            .iter()
+            .filter(|src| !open.contains(*src))
+            .map(String::as_str)
+            .collect();
+        open.extend(still_noted(&mut *conn, reader, &closed).await?);
     }
     Ok(newest
         .into_iter()
         .filter(|(_, sources)| sources.iter().all(|src| open.contains(src)))
         .map(|(src, _)| src)
+        .collect())
+}
+
+/// Of the `closed` sources, those whose notes still show to a person who reads the whole profile: a record
+/// that is gone, and a genome finding they withdrew, which the Genome page lists apart. A finding that the
+/// rule for minors or the genome switch withholds is neither: its note would tell that it exists.
+async fn still_noted(conn: &mut PgConnection, perm: &Permission, closed: &[&str]) -> Result<Vec<String>> {
+    if closed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let majority = majority(&mut *conn, perm.profile.household_id).await?;
+    // (source, whether the genome page withholds the finding)
+    let findings: Vec<(String, bool)> = sqlx::query_as(
+        "select src_id, bool_or((sensitive and not $3) or ($4 and (sensitive or adult_onset or carrier))) \
+         from genome_finding where src_id = any($1) and profile_id = $2 group by src_id",
+    )
+    .bind(closed)
+    .bind(perm.profile.id)
+    .bind(perm.opens_sensitive_genome(perm.genome_switch()))
+    .bind(perm.profile.is_minor(today(), majority))
+    .fetch_all(&mut *conn)
+    .await?;
+    let findings: HashMap<String, bool> = findings.into_iter().collect();
+    let found = resolve_sources(&mut *conn, closed).await?;
+    Ok(closed
+        .iter()
+        .filter(|src| match (findings.get(**src), found.get(**src)) {
+            (Some(withheld), _) => !withheld,
+            (None, None) => true,
+            (None, Some(source)) => {
+                let here = source.profile_id.is_none_or(|profile| profile == perm.profile.id);
+                let detached = source.src.get("document_detached") == Some(&Value::Bool(true));
+                here && source.facts.is_empty() && (detached || source.profile_id.is_none())
+            }
+        })
+        .map(|src| (*src).to_owned())
         .collect())
 }
 
@@ -602,6 +641,19 @@ pub trait SourceGate: Send + Sync {
         ids: &'a [String],
         purpose: SourceUse,
     ) -> BoxFuture<'a, Result<HashSet<String>>>;
+
+    /// The sources of `ids` whose record shows to the caller. A source can also hold something the caller
+    /// may not see, such as a sensitive note typed with an ordinary value. The value still shows, so what is
+    /// written on it does too. A surface whose [`openable`](Self::openable) looks at the whole source
+    /// answers this one apart.
+    fn records<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        ids: &'a [String],
+        purpose: SourceUse,
+    ) -> BoxFuture<'a, Result<HashSet<String>>> {
+        self.openable(conn, ids, purpose)
+    }
 }
 
 /// A gate that opens no source, for server code that writes no citation of its own: every earlier

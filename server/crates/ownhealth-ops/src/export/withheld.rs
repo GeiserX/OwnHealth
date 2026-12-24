@@ -159,6 +159,8 @@ impl Withheld {
         }
         out.reach = Some(reach);
         let mut sources: HashSet<String> = HashSet::new();
+        // the sources of the hidden records other notes can be written on
+        let mut noted: HashSet<String> = HashSet::new();
         for (table, when) in sensitive_rows(reach) {
             // the earlier versions of a sensitive record are the same record
             let rows: Vec<HiddenRow> = sqlx::query_as(AssertSqlSafe(format!(
@@ -177,6 +179,10 @@ impl Withheld {
             .await?;
             for (id, src, resource, received) in rows {
                 out.rows.insert(id.to_string());
+                // a hidden note closes nothing else that shares its source
+                if table != "note" {
+                    noted.extend(src.clone());
+                }
                 sources.extend(src);
                 if let (Some(resource), Some(received)) = (resource, received) {
                     out.references.insert(format!("{resource}/{received}"));
@@ -211,6 +217,7 @@ impl Withheld {
         .await?;
         for (id, src) in links {
             out.rows.insert(id.to_string());
+            noted.insert(src.clone());
             sources.insert(src);
         }
         // the other sources of a hidden record, and those of a sensitive shared relative
@@ -226,11 +233,9 @@ impl Withheld {
         .bind(reach.sensitive_records)
         .fetch_all(&mut *conn)
         .await?;
-        // a note written on a value typed with another note shares its source, which stays with that note
-        let own: Vec<String> = sources.iter().cloned().collect();
         sources.extend(more);
         out.hide_sources(&mut *conn, sources).await?;
-        // a note about a hidden record goes with it, its earlier versions and its quotes too
+        // a note about a hidden record, also one that shares its source, goes with it, its earlier versions and its quotes too
         let notes: Vec<(Uuid, Option<String>)> = sqlx::query_as(
             "with recursive about(id) as (
                      select n.id from note n where n.profile_id = $1 and n.attach_to = any($2)
@@ -242,10 +247,10 @@ impl Withheld {
                  select q.note_id, q.src_id from note_quote q join about a on a.id = q.note_id",
         )
         .bind(profile)
-        .bind(out.rows.iter().chain(&own).cloned().collect::<Vec<_>>())
+        .bind(out.rows.iter().chain(&noted).cloned().collect::<Vec<_>>())
         .fetch_all(&mut *conn)
         .await?;
-        let mut sources: HashSet<String> = own.into_iter().collect();
+        let mut sources: HashSet<String> = noted;
         for (id, src) in notes {
             out.rows.insert(id.to_string());
             sources.extend(src);
