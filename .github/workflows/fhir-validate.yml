@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: fhir-validate-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   RUST_TOOLCHAIN: "1.98.1" # the same as ci.yml
