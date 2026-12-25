@@ -1296,7 +1296,7 @@ async fn an_archive_approval_stores_no_guessed_date() -> R {
         .await?;
     let row = candidate_rows(&a, doc).await?[0].0;
     let mut c = a.conn().await?;
-    let accepted = ownhealth_core::review::accept_archive_pdf(&mut c, row, a.family.user("alex"), None).await;
+    let accepted = ownhealth_core::review::accept_archive_pdf(&mut c, row, a.family.user("alex"), None, false).await;
     let code = accepted.as_ref().err().and_then(ownhealth_core::Error::coded_code);
     assert_eq!(code, Some("date_order_unanswered"), "{accepted:?}");
     assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());

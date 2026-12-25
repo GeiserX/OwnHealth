@@ -57,7 +57,7 @@ export interface AcceptedDocumentFact {
 }
 
 export const previewArchive = (id: string) => get<ArchivePreview>(`/documents/${encodeURIComponent(id)}/archive`);
-export const approveArchive = (id: string, version: string, key?: string, target?: string, edits?: Record<string, unknown>) =>
-	post<{ accepted: number }>(`/documents/${encodeURIComponent(id)}/archive`, { version, key, target, edits });
+export const approveArchive = (id: string, version: string, key?: string, target?: string, edits?: Record<string, unknown>, separate?: boolean) =>
+	post<{ accepted: number }>(`/documents/${encodeURIComponent(id)}/archive`, { version, key, target, edits, separate });
 export const documentFacts = (id: string) =>
 	get<{ facts: AcceptedDocumentFact[] }>(`/documents/${encodeURIComponent(id)}/facts`);

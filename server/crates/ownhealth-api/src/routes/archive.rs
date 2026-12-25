@@ -522,6 +522,9 @@ struct Decision {
     key: Option<String>,
     target: Option<Uuid>,
     edits: Option<serde_json::Map<String, Value>>,
+    /// The person was asked (409 `result_may_be_saved`) and says that the corrected row is a result of its own.
+    #[serde(default)]
+    separate: bool,
 }
 
 /// A batch links each exact row to its one match. Hold the manual-entry turn of every analyte it links,
@@ -579,9 +582,10 @@ async fn save_pdf_reading(
     item: Uuid,
     user: Uuid,
     edits: Option<&Value>,
+    ask: bool,
     src_ids: &mut Vec<String>,
 ) -> R<()> {
-    let created = review::accept_archive_pdf(conn, item, user, edits).await?;
+    let created = review::accept_archive_pdf(conn, item, user, edits, ask).await?;
     let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
         .bind(&created)
         .fetch_all(conn)
@@ -608,6 +612,9 @@ async fn approve(
     {
         return Err(Error::Invalid("Select one archive row and edit its value, unit, LOINC or group.".into()).into());
     }
+    if decision.separate && decision.edits.is_none() {
+        return Err(Error::Invalid("Only one edited archive row can be saved as a separate result.".into()).into());
+    }
     let user = principal
         .user_id
         .ok_or_else(|| Error::NotFound("Archive review is unavailable.".into()))?;
@@ -632,7 +639,7 @@ async fn approve(
                 && let Some(item) = entry.pdf
             {
                 let edits = Value::Object(edits.clone());
-                save_pdf_reading(&mut tx, item.id, user, Some(&edits), &mut src_ids).await?;
+                save_pdf_reading(&mut tx, item.id, user, Some(&edits), !decision.separate, &mut src_ids).await?;
                 n += 1;
             }
             continue;
@@ -663,7 +670,8 @@ async fn approve(
                     if archive::compare(&mut tx, &perm, input).await?.outcome != Outcome::Unmatched {
                         return Err(Error::Review("The saved records changed. Refresh the preview.".into()).into());
                     }
-                    save_pdf_reading(&mut tx, item.id, user, None, &mut src_ids).await?;
+                    // compared just above
+                    save_pdf_reading(&mut tx, item.id, user, None, false, &mut src_ids).await?;
                     n += 1;
                 }
                 continue;

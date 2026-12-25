@@ -258,6 +258,8 @@ export const pt: Table = {
 	arc_link_to: "Ligar esta fonte ao registo {n}, {record}",
 	arc_conflict_edit: "Compara o valor guardado com a página de origem. Se for outra medição, edita e guarda esta linha.",
 	arc_match_changed: "Mudou aquilo a que esta linha corresponde, por isso esta correção não pode ser guardada. Copia o que precisares e depois cancela para veres o que podes fazer com a linha.",
+	arc_maybe_saved: "Um resultado guardado pode já ter este valor, por isso nada foi guardado. Rejeita a linha ou guarda-a como resultado separado.",
+	arc_separate: "Guardar como resultado separado",
 	arc_date_order_d: "As suas datas leem-se como dois dias diferentes e nada na página ou no perfil diz qual é. A escolha fica guardada com o documento e data as suas linhas. Não aceita nenhuma.",
 	arc_conflict_check: "Compara o registo guardado com a página de origem antes de corrigir um deles.",
 	arc_reason_invalid_line: "Não foi possível ler esta linha. O formato pode ser incorreto ou pode faltar um campo obrigatório.",

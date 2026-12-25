@@ -819,6 +819,64 @@ async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: 
     Ok(())
 }
 
+/// The code of the question whether a corrected archive reading is another result than a saved one.
+pub const RESULT_MAY_BE_SAVED: &str = "result_may_be_saved";
+
+/// Its message.
+pub const RESULT_MAY_BE_SAVED_MESSAGE: &str = "A saved result may already hold this value, so nothing was stored. \
+     Reject the row, or save it as a separate result.";
+
+/// Ask before a corrected archive reading is stored beside a saved result that is, or may be, the same one
+/// (#652), by the rule of the import. A correction can give the row the value, the unit or the test of a saved
+/// result, so `obs` is the reading as it would be stored. `replaced` is the version this accept replaces.
+///
+/// Only a caller who may read every lab result can correct an archive row, and only lab results count here, as
+/// in the preview: the question tells nobody about a result that they may not see.
+async fn ask_if_saved(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    obs: &ObservationIn,
+    replaced: Option<Uuid>,
+) -> Result<()> {
+    use crate::archive::PrintedTiming;
+    use crate::dedup::{ObservationMatch, lock_manual_entry, match_observations};
+    // a result typed by hand at the same time is either found here or waits
+    lock_manual_entry(&mut *conn, obs.profile_id, &obs.alias_group).await?;
+    let lab: Option<String> = sqlx::query_scalar("select provider_name from document where id = $1")
+        .bind(item.document_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    let time_known = PrintedTiming::of_payload(&item.payload) == PrintedTiming::Exact;
+    let matches: Vec<Uuid> = match_observations(&mut *conn, obs, lab.as_deref(), time_known)
+        .await?
+        .into_iter()
+        .filter_map(|found| match found {
+            ObservationMatch::Same { observation_id } | ObservationMatch::Review { observation_id, .. } => {
+                Some(observation_id)
+            }
+            ObservationMatch::New => None,
+        })
+        .collect();
+    let saved: bool = sqlx::query_scalar(
+        "select exists (select 1 from observation where id = any($1) and category = 'laboratory'
+         and id is distinct from $2)",
+    )
+    .bind(&matches)
+    .bind(replaced)
+    .fetch_one(conn)
+    .await?;
+    if saved {
+        return Err(Error::coded(
+            RESULT_MAY_BE_SAVED,
+            RESULT_MAY_BE_SAVED_MESSAGE,
+            json!({}),
+            true,
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the day of `stored` (an ISO instant) is only one of the days the printed date can mean.
 /// `order` is the document's `flags.date_order`. In each order the date is the one the import takes: the
 /// collection date, or the report date when no collection date reads in that order. Not a guess when every
@@ -861,7 +919,7 @@ fn accept_candidate_boxed<'c>(
     user_id: Uuid,
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
-    Box::pin(accept_candidate(conn, item, user_id, edits, false))
+    Box::pin(accept_candidate(conn, item, user_id, edits, false, false))
 }
 
 async fn accept_candidate(
@@ -870,6 +928,7 @@ async fn accept_candidate(
     user_id: Uuid,
     edits: Option<&Value>,
     archive_reexpression: bool,
+    ask: bool,
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     let received = payload
@@ -935,6 +994,9 @@ async fn accept_candidate(
     let received =
         (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
     let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
+    if ask {
+        ask_if_saved(&mut *conn, item, &obs, previous).await?;
+    }
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received
@@ -984,6 +1046,7 @@ async fn accept_candidate(
 #[derive(Default)]
 struct AcceptOpts {
     archive_reexpression: bool,
+    ask_if_saved: bool,
     can_touch_cycle: bool,
     card_range: Option<Value>,
 }
@@ -1012,11 +1075,13 @@ pub async fn accept_on_card(
 
 /// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
 /// (bound conversion on unit scale changes, analyte-change bound clearing, and keeping chosen identity).
+/// With `ask`, a reading that a saved result may already hold is not stored ([`RESULT_MAY_BE_SAVED`]).
 pub async fn accept_archive_pdf(
     conn: &mut PgConnection,
     item_id: Uuid,
     user_id: Uuid,
     edits: Option<&Value>,
+    ask: bool,
 ) -> Result<Vec<Uuid>> {
     accept_in(
         conn,
@@ -1027,6 +1092,7 @@ pub async fn accept_archive_pdf(
         None,
         AcceptOpts {
             archive_reexpression: true,
+            ask_if_saved: ask,
             ..AcceptOpts::default()
         },
     )
@@ -1174,6 +1240,7 @@ async fn accept_in(
 ) -> Result<Vec<Uuid>> {
     let AcceptOpts {
         archive_reexpression,
+        ask_if_saved,
         can_touch_cycle,
         card_range,
     } = opts;
@@ -1242,7 +1309,7 @@ async fn accept_in(
         }
         (None, Some(h), _) => {
             if archive_reexpression {
-                accept_candidate(&mut *conn, &item, user_id, edits, true).await?
+                accept_candidate(&mut *conn, &item, user_id, edits, true, ask_if_saved).await?
             } else {
                 h(&mut *conn, &item, user_id, edits).await?
             }

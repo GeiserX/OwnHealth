@@ -109,6 +109,7 @@ const SOURCES: &[(&str, Source)] = &[
             words.push(json!(ownhealth_ingest_pdf::date_order::NO_PRINTED_DATES));
             words.push(json!(ownhealth_core::review::DATE_ORDER_UNANSWERED_MESSAGE));
             words.extend(dict_words("err_date_order_")?);
+            words.push(json!(ownhealth_core::review::RESULT_MAY_BE_SAVED_MESSAGE));
             Ok(words)
         })
     }),

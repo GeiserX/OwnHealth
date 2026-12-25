@@ -47,7 +47,8 @@
 	}
 	$effect(() => { void id; void answers; error = ''; void load(); });
 
-	async function decide(action: () => Promise<number | undefined>) {
+	/** Whether the server asks if the row is another result than a saved one. The editor of the row shows that question. */
+	async function decide(action: () => Promise<number | undefined>): Promise<boolean | undefined> {
 		if (busy) return;
 		busy = true;
 		error = '';
@@ -60,16 +61,18 @@
 			await load();
 			ondone();
 		} catch (e) {
-			error = asksDateOrder(e) ? errText(e) : t('arc_error');
+			const asks = e instanceof Error && (e as { code?: unknown }).code === 'result_may_be_saved';
+			if (!asks) error = asksDateOrder(e) ? errText(e) : t('arc_error');
 			await load();
 			// the page still has the document as it was before its date order was open
 			if (asksDateOrder(e)) ondone(at);
+			return asks;
 		} finally {
 			busy = false;
 		}
 	}
 
-	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>) {
+	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>, separate?: boolean) {
 		const version = data.data?.version;
 		if (!version) return Promise.resolve();
 		// a correction that is open already is sent: the server says when its date waits
@@ -77,7 +80,7 @@
 			onask();
 			return Promise.resolve();
 		}
-		return decide(async () => (await approveArchive(id, version, row?.key, target, edits)).accepted);
+		return decide(async () => (await approveArchive(id, version, row?.key, target, edits, separate)).accepted);
 	}
 
 	function reject(row: ArchiveRow) {
@@ -204,7 +207,8 @@
 										<p role="status">{t('loading')}</p>
 									{:else if observation}
 										{#if !row.can_edit}<p role="status">{t('arc_match_changed')}</p>{/if}
-										<ReviewRowEditor obs={observation} busy={busy || !row.can_edit} onsave={(edits) => approve(row, undefined, edits)}
+										<ReviewRowEditor obs={observation} busy={busy || data.loading || !row.can_edit}
+											onsave={(edits, separate) => approve(row, undefined, edits, separate)}
 											oncancel={() => (editing = undefined)} />
 									{/if}
 								{:else}

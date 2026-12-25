@@ -258,6 +258,8 @@ export const de: Table = {
 	arc_link_to: "Diese Quelle mit Eintrag {n} verknüpfen, {record}",
 	arc_conflict_edit: "Vergleiche den gespeicherten Messwert mit der Quellseite. Wenn es eine andere Messung ist, bearbeite und speichere diese Zeile.",
 	arc_match_changed: "Es hat sich geändert, womit diese Zeile übereinstimmt. Daher kann diese Korrektur nicht gespeichert werden. Kopiere, was du brauchst, und brich dann ab, um zu sehen, was du mit der Zeile tun kannst.",
+	arc_maybe_saved: "Vielleicht hat ein gespeichertes Ergebnis schon diesen Wert, daher wurde nichts gespeichert. Lehne die Zeile ab oder speichere sie als eigenes Ergebnis.",
+	arc_separate: "Als eigenes Ergebnis speichern",
 	arc_date_order_d: "Seine Daten lassen sich als zwei verschiedene Tage lesen, und nichts auf der Seite oder im Profil zeigt, welcher gemeint ist. Die Wahl wird mit dem Dokument gespeichert und datiert seine Zeilen. Sie nimmt keine davon an.",
 	arc_conflict_check: "Vergleiche den gespeicherten Eintrag mit der Quellseite, bevor du einen der beiden korrigierst.",
 	arc_reason_invalid_line: "Diese Zeile konnte nicht gelesen werden. Das Format kann falsch sein oder ein Pflichtfeld kann fehlen.",

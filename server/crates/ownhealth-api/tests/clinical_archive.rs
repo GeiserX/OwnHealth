@@ -905,6 +905,236 @@ async fn archive_conflict_can_be_edited_and_saved_as_a_separate_pdf_reading() ->
     Ok(())
 }
 
+/// Correct the one row of the archive file `id`, and return the answer.
+async fn correct_row(app: &App, id: Uuid, edits: Value, separate: bool) -> anyhow::Result<(StatusCode, Value)> {
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["can_edit"], true, "{preview}");
+    let mut decision = json!({"version":preview["version"], "key":row["key"], "edits":edits});
+    if separate {
+        decision["separate"] = json!(true);
+    }
+    app.post("alex", &path, Some(decision)).await
+}
+
+/// The correction is answered with the question, nothing is stored and the row stays open.
+async fn assert_asked(app: &App, id: Uuid, edits: Value) -> R {
+    let before = app.count("select count(*) from observation").await?;
+    let (status, answer) = correct_row(app, id, edits.clone(), false).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{edits}: {answer}");
+    assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{edits}: {answer}");
+    assert_eq!(app.count("select count(*) from observation").await?, before, "{edits}");
+    let open = format!(
+        "select count(*) from review_item where document_id = '{id}' and kind = 'candidate_row' and status = 'open'"
+    );
+    assert_eq!(app.count(&open).await?, 1, "{edits}");
+    Ok(())
+}
+
+/// The same correction is stored when the person says that it is a result of its own.
+async fn assert_94_asked_then_stored(app: &App, id: Uuid) -> R {
+    let edits = json!({"value_num":"94"});
+    assert_asked(app, id, edits.clone()).await?;
+    let before = app.count("select count(*) from observation").await?;
+    let (status, answer) = correct_row(app, id, edits, true).await?;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"accepted":1})));
+    assert_eq!(app.count("select count(*) from observation").await?, before + 1);
+    let stored = format!("select count(*) from observation where document_id = '{id}' and value_num = 94");
+    assert_eq!(app.count(&stored).await?, 1);
+    Ok(())
+}
+
+/// #652: the row prints 92 mg/dL. A correction of its value, its unit or its test can make it a saved result.
+#[tokio::test]
+async fn a_corrected_archive_row_that_may_be_saved_already_is_stored_only_after_the_question() -> R {
+    let app = app().await?;
+    saved_lab(&app, "94").await?;
+    let mut other_unit = lab_observation(&app, "5.1")?;
+    other_unit.printed_unit = Some("mmol/L".into());
+    other_unit.unit_ucum = Some("mmol/L".into());
+    store_lab(&app, &other_unit, EffectivePrecision::Date).await?;
+    let mut other_test = lab_observation(&app, "92")?;
+    other_test.printed_name = "Colesterol LDL".into();
+    other_test.alias_group = "ldl_c".into();
+    store_lab(&app, &other_test, EffectivePrecision::Date).await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    assert_asked(&app, id, json!({"value_num":"5.1", "unit_ucum":"mmol/L"})).await?;
+    assert_asked(&app, id, json!({"alias_group":"ldl_c"})).await?;
+    assert_94_asked_then_stored(&app, id).await
+}
+
+/// #652: a value that no saved result holds is stored at once. Another category than lab results does not count.
+#[tokio::test]
+async fn a_corrected_archive_row_without_a_saved_match_is_stored_at_once() -> R {
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let mut exam = lab_observation(&app, "94")?;
+    exam.category = "exam".into();
+    store_lab(&app, &exam, EffectivePrecision::Date).await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let (status, answer) = correct_row(&app, id, json!({"value_num":"94"}), false).await?;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// #652: the preview lists ten saved results of a row. A match is found among more than that.
+#[tokio::test]
+async fn a_corrected_archive_row_is_compared_with_every_saved_result_of_its_day() -> R {
+    let app = app().await?;
+    for value in 101..=111 {
+        saved_lab(&app, &value.to_string()).await?;
+    }
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    for value in 101..=111 {
+        assert_asked(&app, id, json!({"value_num":value.to_string()})).await?;
+    }
+    Ok(())
+}
+
+/// #652: a row that waits for another reason shows no list of matches. Saving it as it is asks too.
+#[tokio::test]
+async fn a_skipped_archive_row_that_may_be_saved_already_asks_too() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    sqlx::query(
+        "update review_item set reasons = array['duplicate'] where document_id = $1 and kind = 'candidate_row'",
+    )
+    .bind(id)
+    .execute(&app.rt.pool)
+    .await?;
+    assert_asked(&app, id, json!({})).await
+}
+
+/// #652: the answer is for one corrected row, never for a batch, a link or a row without a correction.
+#[tokio::test]
+async fn an_archive_decision_without_a_correction_cannot_be_separate() -> R {
+    let app = app().await?;
+    let target = saved_lab(&app, "92").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let (version, key) = (&preview["version"], &preview["rows"][0]["key"]);
+    for decision in [
+        json!({"version":version, "separate":true}),
+        json!({"version":version, "key":key, "separate":true}),
+        json!({"version":version, "key":key, "target":target, "separate":true}),
+        json!({"version":version, "edits":{"value_num":"94"}, "separate":true}),
+    ] {
+        let (status, answer) = app.post("alex", &path, Some(decision.clone())).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{decision}: {answer}");
+    }
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    Ok(())
+}
+
+/// #652: a result typed by hand can name its lab. The person says that another lab is another result.
+#[tokio::test]
+async fn a_corrected_archive_row_of_another_lab_is_stored_after_the_question() -> R {
+    let app = app().await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let mut tx = app.rt.pool.begin().await?;
+    let src = SrcIn {
+        lab: Some("Lab Sur".into()),
+        ..SrcIn::manual(Some(app.family.user("alex")))
+    };
+    commit_observation(
+        &mut tx,
+        &lab_observation(&app, "94")?,
+        &SrcRef::New(src),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert_94_asked_then_stored(&app, id).await
+}
+
+/// #652: a reviewer without sensitive access gets the same answer with and without a sensitive result.
+#[tokio::test]
+async fn a_correction_tells_a_reviewer_nothing_about_a_sensitive_result() -> R {
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories)
+         values ($1, $2, 'caregiver', array['read:records', 'read:labs'])
+         on conflict (profile_id, user_id) do update set role = excluded.role, categories = excluded.categories",
+    )
+    .bind(app.family.profile("alex"))
+    .bind(app.family.user("sam"))
+    .execute(&app.rt.pool)
+    .await?;
+    let path = format!("/documents/{id}/archive");
+    let correct = async || -> anyhow::Result<(Value, StatusCode, Value)> {
+        let (status, preview) = app.get("sam", &path).await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["rows"][0]["can_edit"], false, "{preview}");
+        let key = &preview["rows"][0]["key"];
+        let decision = json!({"version":preview["version"], "key":key, "edits":{"value_num":"94"}});
+        let (status, answer) = app.post("sam", &path, Some(decision)).await?;
+        Ok((preview, status, answer))
+    };
+    let without = correct().await?;
+    assert_eq!(without.1, StatusCode::CONFLICT, "{without:?}");
+    let mut sensitive = lab_observation(&app, "94")?;
+    sensitive.sensitivity = vec!["mental_health".into()];
+    store_lab(&app, &sensitive, EffectivePrecision::Date).await?;
+    assert_eq!(correct().await?, without);
+    // the result is there: a reviewer who may read it is asked
+    assert_asked(&app, id, json!({"value_num":"94"})).await
+}
+
+/// #652: a result that is saved by hand while the correction waits for its turn is found.
+#[tokio::test]
+async fn a_corrected_archive_row_is_compared_after_waiting_for_a_manual_entry() -> R {
+    use std::time::Duration;
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let mut blocker = app.rt.pool.begin().await?;
+    ownhealth_core::dedup::lock_manual_entry(&mut blocker, app.family.profile("alex"), "glucose").await?;
+    let (answer, inserted) = tokio::join!(correct_row(&app, id, json!({"value_num":"94"}), false), async {
+        let wait = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_locks waiting join pg_locks held using (database, classid, objid, objsubid)
+                     where waiting.locktype = 'advisory' and held.locktype = 'advisory'
+                     and held.pid = pg_backend_pid() and not waiting.granted)",
+                )
+                .fetch_one(&mut *blocker)
+                .await?;
+                if waiting {
+                    break Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let result = if matches!(wait, Ok(Ok(()))) {
+            saved_lab(&app, "94").await.map(|_| ())
+        } else {
+            Err(anyhow::anyhow!("The correction did not wait for the manual entry lock"))
+        };
+        blocker.commit().await?;
+        result
+    });
+    inserted?;
+    let (status, answer) = answer?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{answer}");
+    assert_eq!(
+        app.count("select count(*) from observation where document_id is not null")
+            .await?,
+        0
+    );
+    Ok(())
+}
+
 /// #647: a row that an earlier version left on the day of the other order is not linked to a result of that day,
 /// neither alone nor in a batch.
 #[tokio::test]
@@ -1911,7 +2141,7 @@ async fn accept_archive_pdf_refuses_non_archive_review_item() -> R {
     .fetch_one(&app.rt.pool)
     .await?;
     let mut tx = app.rt.pool.begin().await?;
-    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None)
+    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None, false)
         .await
         .expect_err("accept_archive_pdf must refuse a non-archive review item");
     assert!(
