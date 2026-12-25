@@ -2,22 +2,28 @@
 -- of what is now a sensitive record, and the later version can have another source: a new file, or no file at all when
 -- a person adds the label. So the rule follows each record read from the file to its later versions. An archive file
 -- that is only cited for a record that is no lab result follows that record too. A linked lab result needs no more:
--- a correction takes its links along (1910).
+-- a correction takes its links along (1910). So does a corrected medicine with the photos of its label.
 -- The versions are read each time, so this holds for records that are already on file. An ordinary later version closes
 -- nothing. The other direction stays as it was: the file of a later version does not close for a label that only an
 -- earlier version had.
--- Appointments and supplement plans are new in the rule: an archive can cite them, and a file they were read from
--- was not closed by their label.
+-- Appointments, supplement plans, relatives and care directives are new in the rule. A relative of the profile's own
+-- was covered only by the labels its file gave. A shared relative has no labels of its own row: the file's stand in
+-- family_source_observation.
+-- "offset 0" keeps the search for the next version a step of its own, one index search for each version. Without it
+-- the planner, which cannot know how few records were ever corrected, may read a whole table instead.
 -- The rest of the rule is 1910's.
+create index note_supersedes on note (supersedes) where supersedes is not null;
+
 create or replace function oh_document_is_sensitive(doc uuid) returns boolean language sql stable as $$
   select
     exists (
       with recursive version(id, sensitive) as (
-        (select o.id, cardinality(o.sensitivity) > 0 from observation o where o.document_id = doc
+        (select f.id, cardinality(f.sensitivity) > 0 from observation f where f.document_id = doc
          union all
-         select o.id, cardinality(o.sensitivity) > 0 from observation o join src s on s.id = o.src_id where s.document_id = doc)
+         select f.id, cardinality(f.sensitivity) > 0 from observation f join src s on s.id = f.src_id where s.document_id = doc)
         union
-        select n.id, cardinality(n.sensitivity) > 0 from observation n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from observation n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (select 1 from observation_link l join observation o on o.id = l.observation_id
                where l.document_id = doc and cardinality(o.sensitivity) > 0)
@@ -44,7 +50,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join condition f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'condition')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from condition n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from condition n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
@@ -54,7 +61,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join medication_statement f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'medication_statement')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from medication_statement n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from medication_statement n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
@@ -64,7 +72,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join allergy f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'allergy')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from allergy n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from allergy n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
@@ -74,7 +83,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join immunization f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'immunization')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from immunization n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from immunization n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
@@ -84,7 +94,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join procedure f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'procedure')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from procedure n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from procedure n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
@@ -94,7 +105,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join encounter f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'encounter')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from encounter n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from encounter n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
@@ -104,7 +116,8 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join appointment f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'appointment')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from appointment n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from appointment n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
@@ -114,37 +127,57 @@ create or replace function oh_document_is_sensitive(doc uuid) returns boolean la
            join supplement_plan f on f.id = a.record_id and f.profile_id = a.profile_id
            where s.document_id = doc and a.record_kind = 'supplement_plan')
         union
-        select n.id, cardinality(n.sensitivity) > 0 from supplement_plan n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from supplement_plan n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
         (select f.id, cardinality(f.sensitivity) > 0 from note f join src s on s.id = f.src_id where s.document_id = doc)
         union
-        select n.id, cardinality(n.sensitivity) > 0 from note n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from note n where n.supersedes = v.id offset 0) n)
+      select 1 from version where sensitive)
+    or exists (
+      with recursive version(id, sensitive) as (
+        (select f.id, cardinality(f.sensitivity) > 0 from care_directive f join src s on s.id = f.src_id where s.document_id = doc)
+        union
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from care_directive n where n.supersedes = v.id offset 0) n)
+      select 1 from version where sensitive)
+    or exists (
+      with recursive version(id, sensitive) as (
+        (select f.id, cardinality(f.sensitivity) > 0 or f.restricted from family_member f join src s on s.id = f.src_id where s.document_id = doc)
+        union
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 or n.restricted as sensitive from family_member n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
         (select f.id, cardinality(f.sensitivity) > 0 from cycle_entry f join src s on s.id = f.src_id where s.document_id = doc)
         union
-        select n.id, cardinality(n.sensitivity) > 0 from cycle_entry n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from cycle_entry n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
         (select f.id, cardinality(f.sensitivity) > 0 from cycle_interval f join src s on s.id = f.src_id where s.document_id = doc)
         union
-        select n.id, cardinality(n.sensitivity) > 0 from cycle_interval n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from cycle_interval n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (select 1 from cycle_source_link l join src s on s.id = l.src_id where s.document_id = doc)
     or exists (
       with recursive version(id, sensitive) as (
         (select f.id, oh_dose_event_is_sensitive(f) from dose_event f join src s on s.id = f.src_id where s.document_id = doc)
         union
-        select n.id, oh_dose_event_is_sensitive(n) from dose_event n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, oh_dose_event_is_sensitive(n) as sensitive from dose_event n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
     or exists (
       with recursive version(id, sensitive) as (
         (select f.id, cardinality(f.sensitivity) > 0 from pregnancy_episode f join src s on s.id = f.src_id where s.document_id = doc)
         union
-        select n.id, cardinality(n.sensitivity) > 0 from pregnancy_episode n join version v on n.supersedes = v.id)
+        select n.id, n.sensitive from version v cross join lateral (
+          select n.id, cardinality(n.sensitivity) > 0 as sensitive from pregnancy_episode n where n.supersedes = v.id offset 0) n)
       select 1 from version where sensitive)
 $$;

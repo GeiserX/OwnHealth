@@ -2091,3 +2091,40 @@ async fn i619_a_device_file_follows_the_later_version_of_its_result() -> R {
     );
     Ok(())
 }
+
+/// The same for a journal note read from a device file: a later version with a label needs read:summary.
+#[tokio::test]
+async fn i619_a_device_file_follows_the_later_version_of_its_note() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    for (name, labels) in [("note-ordinary", &[][..]), ("note-sensitive", &["mental_health"][..])] {
+        let doc = e.device_file(&mut c, name).await?;
+        let src = e.src_of(&mut c, doc).await?;
+        let first = json!({"id": Uuid::new_v4(), "kind": "journal", "author_kind": "import", "src_id": src,
+            "body": "Synthetic first note", "sensitivity": [], "status": "superseded",
+            "recorded_at": "2026-05-02T10:00:00Z"});
+        let first = e.row(&mut c, "note", first).await?;
+        let later = json!({"id": Uuid::new_v4(), "kind": "journal", "author_kind": "person", "supersedes": first,
+            "body": "Synthetic later note", "sensitivity": labels, "status": "current",
+            "recorded_at": "2026-05-03T10:00:00Z"});
+        e.row(&mut c, "note", later).await?;
+    }
+    drop(c);
+    let bytes = |name: &str| format!("Synthetic device bytes {name}.");
+    let no_summary = e.guardian(&["read:records", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_summary).await?);
+    assert!(
+        all.contains(&bytes("note-ordinary")),
+        "an ordinary version closes nothing"
+    );
+    assert!(!all.contains(&bytes("note-sensitive")), "the file is in the export");
+    for scopes in [
+        &["read:summary", "read:records", "read:sensitive"][..],
+        &["read:records", "read:wearables", "read:sensitive"][..],
+    ] {
+        let reach = e.guardian(scopes).await?;
+        let all = text(&e.archive(reach).await?);
+        assert!(all.contains(&bytes("note-sensitive")), "missing for {scopes:?}");
+    }
+    Ok(())
+}

@@ -341,13 +341,14 @@ impl Withheld {
         let rows: Vec<(Uuid, String, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
             "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false),
              exists (with recursive version(id, sensitive) as (
-                         (select o.id, cardinality(o.sensitivity) > 0 from observation o where o.document_id = d.id
+                         (select f.id, cardinality(f.sensitivity) > 0 from observation f where f.document_id = d.id
                           union all
-                          select o.id, cardinality(o.sensitivity) > 0 from observation o
-                              join src s on s.id = o.src_id where s.document_id = d.id)
+                          select f.id, cardinality(f.sensitivity) > 0 from observation f
+                              join src s on s.id = f.src_id where s.document_id = d.id)
                          union
-                         select n.id, cardinality(n.sensitivity) > 0 from observation n
-                             join version v on n.supersedes = v.id)
+                         select n.id, n.sensitive from version v cross join lateral (
+                             select n.id, cardinality(n.sensitivity) > 0 as sensitive from observation n
+                             where n.supersedes = v.id offset 0) n)
                      select 1 from version where sensitive)
              or exists (select 1 from observation_link l join observation o on o.id = l.observation_id
                         where l.document_id = d.id and cardinality(o.sensitivity) > 0)
@@ -358,8 +359,14 @@ impl Withheld {
                         where r.document_id = d.id and oh_held_is_sensitive(r.payload->'observation'))
              or coalesce(d.flags ? 'unprojected', false)
              or (not $2 and exists (
-                 select 1 from note n join src s on s.id = n.src_id
-                 where s.document_id = d.id and cardinality(n.sensitivity) > 0 and n.kind = any($3)))
+                 with recursive version(id, hidden) as (
+                         (select f.id, cardinality(f.sensitivity) > 0 and f.kind = any($3) from note f
+                              join src s on s.id = f.src_id where s.document_id = d.id)
+                         union
+                         select n.id, n.hidden from version v cross join lateral (
+                             select n.id, cardinality(n.sensitivity) > 0 and n.kind = any($3) as hidden from note n
+                             where n.supersedes = v.id offset 0) n)
+                     select 1 from version where hidden))
              or exists (select 1 from wearable_derivation w where w.document_id = d.id and w.sensitive)
              or (coalesce(d.flags ? 'sensitive', false) and not (
                  d.flags->'sensitive' = 'true'::jsonb

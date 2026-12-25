@@ -11,6 +11,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::dedup::link_observation;
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document, document_is_sensitive};
+use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::migrate::migrate_embedded;
 use ownhealth_core::observations::{CommitOptions, commit_observation, retract_observation, supersede_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
@@ -848,6 +849,91 @@ async fn i619_a_label_added_by_hand_closes_the_files_of_the_first_version() -> R
     Ok(())
 }
 
+/// The same for a living relative that a file gave the profile. The labels the file gave stay as they were read, so
+/// only the relative's own versions tell of a label that a person adds.
+#[tokio::test]
+async fn i619_a_label_added_to_a_relative_closes_the_file_that_gave_it() -> R {
+    let a = app().await?;
+    let first = letter(&a, "relative").await?;
+    let member = MemberIn {
+        display_name: Some("Synthetic brother".into()),
+        ..MemberIn::new(a.family.profile("carmen"), "BRO")
+    };
+    let mut c = a.conn().await?;
+    let mut id = family::add(&mut c, &member, &SrcRef::New(cites(&a, first)), "import", None, None)
+        .await?
+        .id
+        .to_string();
+    drop(c);
+    for labels in [&[][..], &["mental_health"][..]] {
+        let case = format!("a relative corrected with {labels:?}");
+        alex_on_carmen(&a, &SENSITIVE).await?;
+        let body = json!({"relationship": "BRO", "display_name": "Synthetic brother", "sensitivity": labels,
+            "conditions": [{"kind": "other", "text": "a synthetic note"}]});
+        let req = Request::put(format!("/profiles/carmen/family/{id}"))
+            .header(header::COOKIE, a.cookie("alex").await?)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))?;
+        let (status, corrected) = a.send(req).await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {corrected}");
+        id = corrected["id"].as_str().unwrap_or_default().to_string();
+        alex_on_carmen(&a, &PLAIN).await?;
+        assert_eq!(closed(&a, first, first, &case).await?, !labels.is_empty(), "{case}");
+        assert_eq!(in_export(&a, first).await?, labels.is_empty(), "{case}");
+    }
+    Ok(())
+}
+
+/// Every table whose rows have a label and can come from a file is in the rule, with its later versions, or stands
+/// here with the reason. The tables come from the database, so a new one fails until somebody decides.
+#[tokio::test]
+async fn i619_every_labelled_table_that_a_file_can_fill_is_in_the_rule() -> R {
+    const LEFT_OUT: [(&str, &str); 3] = [
+        ("family_authored_change", "a shared relative's label, not one of a file"),
+        (
+            "genome_finding",
+            "a genome file needs its own permission, whatever was read from it",
+        ),
+        (
+            "wearable_derivation",
+            "has no later version; the import marks the file itself (flags.sensitive)",
+        ),
+    ];
+    let a = app().await?;
+    let tables: Vec<(String, bool)> = sqlx::query_as(
+        "select t.table_name::text, bool_or(c.column_name = 'supersedes') \
+         from information_schema.tables t \
+         join information_schema.columns c on c.table_schema = t.table_schema and c.table_name = t.table_name \
+         where t.table_schema = current_schema() and t.table_type = 'BASE TABLE' \
+         group by 1 \
+         having bool_or(c.column_name = 'src_id' or c.column_name ~ '(^|_)document_id$') \
+            and bool_or(c.column_name in ('sensitivity', 'sensitive', 'restricted')) \
+         order by 1",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    let rule: String =
+        sqlx::query_scalar("select prosrc from pg_proc where oid = 'oh_document_is_sensitive(uuid)'::regprocedure")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    let mut missing = Vec::new();
+    for (table, versioned) in &tables {
+        let first = rule.contains(&format!(
+            "from {table} f join src s on s.id = f.src_id where s.document_id = doc"
+        ));
+        let later = rule.contains(&format!("from {table} n where n.supersedes = v.id"));
+        if !first || (*versioned && !later) {
+            missing.push(table.as_str());
+        }
+    }
+    assert_eq!(
+        missing,
+        LEFT_OUT.map(|(table, _)| table),
+        "add the table to oh_document_is_sensitive, or to the list with the reason"
+    );
+    Ok(())
+}
+
 /// A source sends a new version of a result in a new file. When that version is sensitive, every file before it
 /// closes too, also two versions back. Ordinary versions close nothing.
 #[tokio::test]
@@ -897,6 +983,7 @@ async fn i619_the_update_closes_files_of_records_already_on_file() -> R {
     let before = include_str!("../../../../migrations/1910_document_sensitive_linked.sql");
     let rule = before.find("$$;").map(|end| &before[..end + 3]).unwrap_or_default();
     sqlx::raw_sql(rule).execute(&a.rt.pool).await?;
+    sqlx::query("drop index note_supersedes").execute(&a.rt.pool).await?;
     let mut files = Vec::new();
     for (table, cited, fields) in [
         (
@@ -918,6 +1005,16 @@ async fn i619_the_update_closes_files_of_records_already_on_file() -> R {
             "dose_event",
             false,
             json!({"medicine": "Synthetic medicine", "dose_state": "unknown", "scheduled_at": "2026-05-05T10:00:00Z"}),
+        ),
+        (
+            "care_directive",
+            false,
+            json!({"title": "Synthetic directive", "body": "Synthetic text"}),
+        ),
+        (
+            "family_member",
+            false,
+            json!({"relationship": "BRO", "fhir": {"resourceType": "FamilyMemberHistory"}}),
         ),
     ] {
         for labels in [&[][..], &["mental_health"][..]] {

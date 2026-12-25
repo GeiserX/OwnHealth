@@ -2337,28 +2337,6 @@ mod tests {
             rule.contains("from cycle_source_link l join src s on s.id = l.src_id"),
             "cycle_source_link is missing from oh_document_is_sensitive"
         );
-        // a later version can get the label from another source (issue 619)
-        let versioned = [
-            "condition",
-            "medication_statement",
-            "allergy",
-            "immunization",
-            "procedure",
-            "encounter",
-            "note",
-            "appointment",
-            "supplement_plan",
-            "observation",
-        ];
-        for table in crate::health_log::tables()
-            .chain(["cycle_entry", "cycle_interval"])
-            .chain(versioned)
-        {
-            assert!(
-                rule.contains(&format!("from {table} n join version v on n.supersedes = v.id")),
-                "the later versions of {table} are missing from oh_document_is_sensitive"
-            );
-        }
         // a second copy of a report holds no result of its own (issue 614)
         for link in [
             "from observation_link l join observation o on o.id = l.observation_id\n               where l.document_id = doc",
