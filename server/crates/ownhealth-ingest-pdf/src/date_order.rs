@@ -117,7 +117,7 @@ impl Stored {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DateOrderChange {
     pub order: DateOrder,
-    /// False when the document already had this order chosen: nothing was written.
+    /// False when the document already had this order chosen and every row its day: nothing was written.
     pub changed: bool,
     /// The collection instant in the chosen order (the report date when no collection date reads).
     pub collected_at: Option<DateTime<Utc>>,
@@ -133,7 +133,9 @@ pub struct DateOrderChange {
 /// caller who may review it. Stores the choice, dates the document's open candidate rows again in it,
 /// and accepts in `user_id`'s name each row that `may_see` admits and that the import's own rule
 /// would now auto-accept, unless the same or a different value is already stored for its new date.
-/// Accepted and rejected rows stay as they are. A second call with the same order changes nothing.
+/// Accepted and rejected rows stay as they are. A second call with the same order dates only the open rows that
+/// `may_see` admits and that still have the day of the other order, such as one rejected before the answer and
+/// reopened after it (#647). With no such row it changes nothing.
 /// Only rows `may_see` admits are named in the answer: a row the caller cannot see is dated again,
 /// never accepted, and never listed. It keeps the stored results it matched on the old date, as those may be why
 /// it is hidden: the choice of a caller who may not read them must not open it or its file (issue 617). Who may
@@ -172,9 +174,21 @@ pub async fn set_date_order(
     .bind(document_id)
     .fetch_all(&mut *conn)
     .await?;
+    let other = reading(
+        &stored.printed,
+        stored.short_year,
+        match order {
+            DateOrder::DayFirst => DateOrder::MonthFirst,
+            DateOrder::MonthFirst => DateOrder::DayFirst,
+        },
+    );
+    let days = [when, other.collected_at.or(other.reported_at)].map(|d| d.map(|d| d.date()));
+    let again = stored.chosen == Some(order);
+    // the same answer again: a row the caller cannot see waits for somebody who can
+    let repairs = |item: &ReviewItem| may_see(item) && dated_by(item, days) && row_day(item) != days[0];
     let mut out = DateOrderChange {
         order,
-        changed: stored.chosen != Some(order),
+        changed: !again || (when.is_some() && open.iter().any(&repairs)),
         collected_at: when.map(|w| w.and_utc()),
         dates: dates.clone(),
         released: Vec::new(),
@@ -184,23 +198,31 @@ pub async fn set_date_order(
         out.held = open.iter().filter(|i| may_see(i)).map(|i| i.id).collect();
         return Ok(out);
     }
-    // `flags.dates` (#453) follows the dates check in the chosen order, as the import writes it: the
-    // problems left, or no `flags.dates` once the dates pass (an unclear order is settled now)
-    sqlx::query(
-        "update document set flags = (jsonb_set(jsonb_set(flags, '{date_order,chosen}', to_jsonb($2::text)), \
-         '{date_order,read_as}', to_jsonb($2::text)) - 'dates') || $5, collected_at = $3, reported_at = $4 \
-         where id = $1",
-    )
-    .bind(document_id)
-    .bind(order.as_str())
-    .bind(c.collected_at.map(|d| d.and_utc()))
-    .bind(c.reported_at.map(|d| d.and_utc()))
-    .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
-    .execute(&mut *conn)
-    .await?;
+    if !again {
+        // `flags.dates` (#453) follows the dates check in the chosen order, as the import writes it: the
+        // problems left, or no `flags.dates` once the dates pass (an unclear order is settled now)
+        sqlx::query(
+            "update document set flags = (jsonb_set(jsonb_set(flags, '{date_order,chosen}', to_jsonb($2::text)), \
+             '{date_order,read_as}', to_jsonb($2::text)) - 'dates') || $5, collected_at = $3, reported_at = $4 \
+             where id = $1",
+        )
+        .bind(document_id)
+        .bind(order.as_str())
+        .bind(c.collected_at.map(|d| d.and_utc()))
+        .bind(c.reported_at.map(|d| d.and_utc()))
+        .bind(date_flags.map_or_else(|| json!({}), |d| json!({"dates": d})))
+        .execute(&mut *conn)
+        .await?;
+    }
     let (precision, timing) = printed_timing(&c);
     let time_known = timing == ownhealth_core::archive::PrintedTiming::Exact;
     for item in open {
+        if again && !repairs(&item) {
+            if may_see(&item) {
+                out.held.push(item.id);
+            }
+            continue;
+        }
         let mut payload = item.payload.as_object().cloned().unwrap_or_default();
         // an older item's checks may say a recorded pregnancy left it unjudged, which holds nothing now
         ownhealth_core::review::settle_legacy_checks(&mut payload);
@@ -306,6 +328,23 @@ pub async fn set_date_order(
         }
     }
     Ok(out)
+}
+
+/// The day a held row is dated, as its payload keeps it.
+fn row_day(item: &ReviewItem) -> Option<NaiveDate> {
+    let at = item.payload["observation"]["effective_at"].as_str()?;
+    at.get(..10)?.parse().ok()
+}
+
+/// Whether the printed dates of the document gave the row its day. `days` are the days of the two orders.
+/// Only rows that the PDF import dated carry its `dates` check. A failed check waits for this choice. A date
+/// that passed was settled by an earlier choice when it is one of `days`; otherwise another page printed it.
+fn dated_by(item: &ReviewItem, days: [Option<NaiveDate>; 2]) -> bool {
+    let check = item.payload["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|c| c["name"] == "dates"));
+    let day = row_day(item);
+    check.is_some_and(|c| c["ok"] == false || (day.is_some() && days.contains(&day)))
 }
 
 /// The import's `report_key` (`provider:YYYY-MM-DD:tail`) with the draw's new day.

@@ -8,6 +8,8 @@
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
 //!      409 without it then, and when the range has changed since the card
+//!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
+//!      the edits name no "effective_at"
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -1454,7 +1456,8 @@ fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
 /// 11 March) when its import could not tell. The choice is stored with the document and kept by every
 /// later import; the document's held rows are dated again in it, and those that waited only for their
 /// dates and pass every other check are accepted in the caller's name, as the import would have
-/// accepted them. Accepted and rejected rows stay as they are. The same order again changes nothing.
+/// accepted them. Accepted and rejected rows stay as they are. The same order again dates only the open rows
+/// that still have the day of the other order.
 /// Needs `review` on the document's profile and the document's category on the caller's own grant,
 /// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
 /// and never named in `held` or `released`. That holds for a row that may be a sensitive result on file, on the

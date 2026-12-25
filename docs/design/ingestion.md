@@ -423,6 +423,14 @@ A row is committed without a click only when all of these hold:
 
 An auto-accepted row is labelled `accepted_by: auto` and stays one click away from correction in the UI. Agent proposals and any row with a reason code always go to review. A document whose rows all passed the checks but missed the threshold can be bulk-accepted in the UI with one action; those rows are labelled `accepted_by: person`.
 
+While the printed dates of a document can be read as two different days and nobody chose the order, a held row shows the day-first date. That date is a guess. An accept, and in an archive a link to a saved result, is refused with 409 `date_order_unanswered` until a person chooses the order or names the collection date in the accept. In Import and review, the Accept and Edit buttons of such a row lead to the question; until the page has read the document they are off. A date that reads as the same day in both orders is accepted as usual.
+
+The answer dates the open rows of the document again and leaves the accepted and the rejected ones alone. Choosing the same order once more dates only the open rows that still have the day of the other order. A row whose date check passed on a day that neither order reads keeps that day then, because another page of the document gave it.
+
+The refusal also covers rows that keep an earlier reading. One is a row that was rejected before the answer and reopened after it: choosing the same order once more dates it. Another is a row that was read before a later page settled the order. The page of a long queue may not know that such a row waits. When the server refuses it, the page shows the question until an answer is saved.
+
+Six limits stay. The rule covers the rows that wait as results of their own, not the changed values from a newer edition of a report. The document keeps one set of printed dates, so a row of another page whose clear date is the day of the other order is taken for a guess. A changed answer dates every open row again, also one whose date another page gave. A row is not refused when its dates cannot be read in the chosen order. A row whose date check passed in an answer keeps that day when a page read later prints a date that reads as another day in both orders, until the answer changes. If the check still failed after the answer, as with a report that prints no collection date, the row waits again and the same answer gives it the new day. An answer can accept a row whose correction is open in the page, when that row did not wait for this answer.
+
 The eval gate in section 13 holds the rule honest: a false auto-accept on the eval set blocks the merge.
 
 ### 9.2 States
