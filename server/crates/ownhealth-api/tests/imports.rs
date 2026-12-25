@@ -4639,3 +4639,76 @@ async fn reviewed_daily_csv_commit_failure_leaves_no_original() -> R {
     assert!(!a.rt.blobs.exists(owner, &sha), "the rolled-back approval left the CSV");
     Ok(())
 }
+
+/// Issue 635: neither the log page nor the archive tells whether an accepted upload repeated a file that the proposer
+/// may not see. Such an upload becomes no document and no job, so its entry stores fewer ids than one of a new file.
+#[tokio::test]
+async fn the_log_does_not_tell_an_accepted_hidden_duplicate_from_a_new_file() -> R {
+    let a = app().await?;
+    let hidden = glucose_pdf("LN-HIDDEN-DUPLICATE");
+    let new = glucose_pdf("LN-VISIBLE-ORDINARY");
+    let (code, upload) = a
+        .upload("alex", &[("profile", "alex")], &[("synthetic.pdf", &hidden)])
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{upload}");
+    sqlx::query("update document set doc_type = 'lab_report', flags = '{\"sensitive\": 1}'")
+        .execute(&a.rt.pool)
+        .await?;
+    let token = transfer_token(&a).await?;
+    let mut sent = Vec::new();
+    for pdf in [&hidden, &new] {
+        let item = stage_document(&a, token, "synthetic.pdf", pdf).await?.proposal_id;
+        let (code, result) = a
+            .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        sent.push(item);
+    }
+
+    // the stored log names the new document and its job, the shown log and the archive do not (#635)
+    let stored: Vec<i32> = sqlx::query_scalar(
+        "select cardinality(resource_ids) from audit_event \
+         where action = 'mcp_change_apply' and resource_type = 'import_transfer' order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(stored, [2, 4]);
+    let (code, log) = a.get("alex", "/audit?profile=alex&limit=500").await?;
+    assert_eq!(code, StatusCode::OK, "{log}");
+    let mut on_page = log["items"].as_array().cloned().unwrap_or_default();
+    on_page.reverse();
+    let request = Request::post("/profiles/alex/export")
+        .header(header::COOKIE, a.cookie("alex").await?)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"fmt": "zip"}).to_string()))?;
+    let (code, _, zip) = a.send_raw(request).await?;
+    assert_eq!(code, StatusCode::OK);
+    let files = ownhealth_auth::testing::unzip(&zip)?;
+    let raw = files
+        .iter()
+        .find(|(name, _)| name.ends_with("audit_event.ndjson"))
+        .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        .unwrap_or_default();
+    let mut in_zip = Vec::new();
+    for line in raw.lines() {
+        in_zip.push(serde_json::from_str::<serde_json::Value>(line)?);
+    }
+    in_zip.sort_by_key(|entry| entry["id"].as_i64());
+    for (view, entries) in [("page", on_page), ("archive", in_zip)] {
+        let about: Vec<_> = entries
+            .iter()
+            .filter(|e| e["action"] == "mcp_change_apply" && e["resource_type"] == "import_transfer")
+            .map(|e| e["resource_ids"].as_array().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(about.len(), 2, "{view}");
+        for (ids, proposal) in about.iter().zip(&sent) {
+            assert_eq!(
+                ids.len(),
+                2,
+                "the {view} tells which upload was a hidden duplicate: {about:?}"
+            );
+            assert_eq!(ids[1], json!(proposal), "{view}");
+        }
+    }
+    Ok(())
+}
