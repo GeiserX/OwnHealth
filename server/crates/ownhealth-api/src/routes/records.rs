@@ -1027,6 +1027,14 @@ async fn add_label(
             )
             .into());
         }
+        // The profile comes before the medicine (`lock_set`), in the mode the file claim below needs: the
+        // other way round this waits for the accept of an agent's change, or for the profile's deletion,
+        // while that waits for the medicine.
+        if !ownhealth_core::lock_set::lock_profile(&mut tx, profile_id, ownhealth_core::lock_set::RowMode::Share)
+            .await?
+        {
+            return Err(ownhealth_core::Error::NotFound("The profile is unavailable.".into()).into());
+        }
         owned(&mut tx, "medication", record_id, &perm).await?;
         // only the current version takes a new photo; older versions keep the ones they had
         ownhealth_core::lifecycle::lock_current(&mut tx, "medication_statement", record_id).await?;

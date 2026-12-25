@@ -2970,6 +2970,124 @@ async fn an_agent_change_and_an_archive_batch_take_turns_on_the_profile() -> R {
     Ok(())
 }
 
+/// A medicine, for the label photo tests of issue 641.
+const MEDICINE: Versioned = Versioned {
+    kind: "medication",
+    table: "medication_statement",
+    path: "/profiles/alex/records/medication",
+    label: ("name", "Synthetic medicine"),
+    date: ("started", "2026-09-14"),
+    proposed: ("dose_text", "1 capsule"),
+};
+
+/// Add a label photo to a medicine of Alex, as the app sends it.
+async fn add_label_photo(app: &App, medicine: Uuid) -> anyhow::Result<(StatusCode, Value)> {
+    let boundary = "ownhealth-label-boundary";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"label.png\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(b"\x89PNG\r\n\x1a\nsynthetic label");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let req = Request::post(format!("{}/{medicine}/label", MEDICINE.path))
+        .header(header::COOKIE, app.cookie("alex").await?)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))?;
+    app.send(req).await
+}
+
+/// Hold the medicine's row until two backends wait for a lock, then let it go.
+async fn hold_medicine_until_two_wait(app: &App, medicine: Uuid, held: tokio::sync::oneshot::Sender<()>) -> R {
+    let mut gate = app.rt.pool.begin().await?;
+    sqlx::query("select 1 from medication_statement where id = $1 for update")
+        .bind(medicine)
+        .execute(&mut *gate)
+        .await?;
+    let _ = held.send(());
+    let waited = lock_waits(&app.rt.pool, 2).await;
+    gate.rollback().await?;
+    waited
+}
+
+/// Issue 641: a person adds a label photo to a medicine while a person accepts an agent's change of it. The
+/// photo needs the profile and the medicine. If it takes the medicine first, it waits for the profile, which the
+/// accept holds while the accept waits for the medicine, until the server aborts one of the two.
+#[tokio::test]
+async fn a_label_photo_and_an_agent_change_of_one_medicine_take_turns() -> R {
+    let app = app().await?;
+    let medicine = MEDICINE.add(&app).await?;
+    let proposal = MEDICINE.propose(&app).await?;
+    let accept = format!("/review/{proposal}/accept");
+    let (held, gate) = tokio::sync::oneshot::channel();
+    // The gate holds the medicine: the photo stops at it first, the accept comes second.
+    let (released, photo, accepted) = tokio::join!(
+        hold_medicine_until_two_wait(&app, medicine, held),
+        async {
+            gate.await?;
+            add_label_photo(&app, medicine).await
+        },
+        async {
+            lock_waits(&app.rt.pool, 1).await?;
+            app.post("alex", &accept, Some(json!({}))).await
+        }
+    );
+    released?;
+    let (photo, accepted) = (photo?, accepted?);
+    assert_eq!(
+        (photo.0, accepted.0),
+        (StatusCode::CREATED, StatusCode::OK),
+        "photo {}, accept {}",
+        photo.1,
+        accepted.1
+    );
+    assert_eq!(MEDICINE.status(&app, medicine).await?, "superseded");
+    assert_eq!(
+        app.count(
+            "select count(*) from medication_label l join medication_statement m on m.id = l.medication_id \
+             where m.status = 'current'"
+        )
+        .await?,
+        1,
+        "the version the accept made keeps the photo"
+    );
+    Ok(())
+}
+
+/// The same with the deletion of the profile, which holds the profile while it waits for the medicine.
+#[tokio::test]
+async fn a_label_photo_and_the_deletion_of_its_profile_take_turns() -> R {
+    let app = app().await?;
+    let medicine = MEDICINE.add(&app).await?;
+    let (held, gate) = tokio::sync::oneshot::channel();
+    let (released, photo, deleted) = tokio::join!(
+        hold_medicine_until_two_wait(&app, medicine, held),
+        async {
+            gate.await?;
+            add_label_photo(&app, medicine).await
+        },
+        async {
+            lock_waits(&app.rt.pool, 1).await?;
+            let mut tx = app.rt.pool.begin().await?;
+            ownhealth_auth::household::delete_profile(&mut tx, app.family.profile("alex")).await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+    );
+    released?;
+    let photo = photo?;
+    assert!(
+        photo.0 == StatusCode::CREATED && deleted.is_ok(),
+        "photo {photo:?}, deletion {deleted:?}"
+    );
+    assert_eq!(app.count("select count(*) from medication_statement").await?, 0);
+    assert_eq!(app.count("select count(*) from medication_label").await?, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
     use ownhealth_core::jobs::{JobContext, run_one};
