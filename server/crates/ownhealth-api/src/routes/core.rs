@@ -20,6 +20,7 @@ use ownhealth_core::access::{
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_core::documents::{
     digest_starts, document_is_sensitive, document_profile_scope, file_opens, files_open, http_genome_document_refusal,
+    names_file_digest,
 };
 use ownhealth_core::provenance::{ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_sources};
 use ownhealth_core::{Error, Runtime};
@@ -494,7 +495,11 @@ async fn source(
     let mut document = resolved.document.map_or(Value::Null, Value::Object);
     pydantic_datetimes(&mut document, &["collected_at", "reported_at"]);
     let digest = document.get_mut("sha256").filter(|_| closed).map(Value::take);
+    // the digest of a part of the file, such as a health card's, names it too
     let names_closed = |reference: &str| {
+        if closed && names_file_digest(reference) {
+            return true;
+        }
         let digest = digest.as_ref().and_then(Value::as_str);
         digest.is_some_and(|digest| digest_starts(reference).any(|start| digest.starts_with(start)))
     };

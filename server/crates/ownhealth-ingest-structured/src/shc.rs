@@ -29,7 +29,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::Result;
 use ownhealth_core::access::Profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{DigestKey, NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jose::{self, JoseError};
 use ownhealth_core::net::{self, Egress, NetError};
@@ -1171,7 +1171,7 @@ pub async fn store(
     let mut summary = ImportSummary::new(document_id.to_string());
     let mut identity: Option<String> = None;
     for (card, file) in cards.iter().zip(&files) {
-        let key = format!("shc-{}", &card.jws_sha[..16]);
+        let key = DigestKey::HealthCard.of(&card.jws_sha);
         let label = format!("SMART Health Card · {}", card.host);
         // each card's relatives live under its own verified signer, never the document's flags
         let (one, who) = fhir::import_read_ns(

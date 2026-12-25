@@ -9,6 +9,7 @@ use ownhealth_auth::sessions::{STEP_UP_SECONDS, require_step_up};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Principal, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::documents::import_transfer::APPEND_TOOL;
 use ownhealth_core::langs;
 use ownhealth_mcp::tools::{SESSION_REPORT_SETTING, session_report_enabled};
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,8 @@ struct ToolStats {
     budget_cuts: i64,
     denied: i64,
     errors: i64,
-    arg_bytes: i64,
+    /// None for the tool that sends the parts of a file: they add up to its size.
+    arg_bytes: Option<i64>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -124,7 +126,7 @@ async fn get_report(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) 
                        count(*) filter (where result_kind = 'budget_cut') as budget_cuts,
                        count(*) filter (where result_kind = 'denied') as denied,
                        count(*) filter (where result_kind = 'error') as errors,
-                       sum(arg_bytes) as arg_bytes
+                       sum(arg_bytes) filter (where tool <> $5) as arg_bytes
                 from numbered join recent using (token_id, session_no)
                 group by token_id, session_no, tool
             )
@@ -139,6 +141,7 @@ async fn get_report(State(rt): State<Runtime>, SessionCaller(p): SessionCaller) 
         .bind(uid)
         .bind(&managed)
         .bind(&cycle_readers)
+        .bind(APPEND_TOOL)
         .fetch_all(&mut *tx)
         .await?
     } else {

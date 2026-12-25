@@ -601,8 +601,11 @@ fn invalid(filename: &str, errors: &[String]) -> Error {
     import_error(format!("{filename}{INVALID_FILE}{}", errors.join("\n- ")))
 }
 
+/// The words before a digest in the two errors that quoted one.
+const QUOTED_A_DIGEST: [&str; 2] = [": its sha256 (", ": stored bytes do not match sha256 "];
+
 /// The stored error of a failed import without the start of a digest, which an older version quoted: 12 digits
-/// and `…` (#599).
+/// and `…` (#599). A stored error keeps its first 500 characters, so a long file name can cut it inside the digits.
 pub fn error_without_digest(text: &str) -> String {
     let parts: Vec<&str> = text.split('…').collect();
     let (last, quoted) = parts.split_last().unwrap_or((&text, &[]));
@@ -615,7 +618,18 @@ pub fn error_without_digest(text: &str) -> String {
         out.push_str(&part[..start.unwrap_or(part.len())]);
         out.push('…');
     }
-    out.push_str(last);
+    let cut = QUOTED_A_DIGEST.iter().find_map(|quote| {
+        let at = last.rfind(quote)? + quote.len();
+        let digits = &last[at..];
+        (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit())).then_some(at)
+    });
+    match cut {
+        Some(at) => {
+            out.push_str(&last[..at]);
+            out.push('…');
+        }
+        None => out.push_str(last),
+    }
     out
 }
 
@@ -1354,6 +1368,20 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(error_without_digest(stored), shown);
+        }
+        // a file name long enough that the stored text ends at each place in the digits
+        for quote in QUOTED_A_DIGEST {
+            for kept in 1..=12 {
+                let name = "n".repeat(500 - "ValueError: ".len() - quote.len() - kept);
+                let error = import_error(format!("{name}{quote}0123456789ab…) and so on"));
+                let stored = ownhealth_core::jobs::JobError::from(error).text();
+                assert!(stored.ends_with(&"0123456789ab"[..kept]), "{stored}");
+                assert_eq!(
+                    error_without_digest(&stored),
+                    format!("ValueError: {name}{quote}…"),
+                    "{kept} digits kept"
+                );
+            }
         }
     }
 

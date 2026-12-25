@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{DigestKey, NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::lock_set::{RowMode, lock_document};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
@@ -880,7 +880,7 @@ pub(crate) async fn import_apple_health_parsed(
     }
 
     if !parsed.entries.is_empty() {
-        let key = format!("apple-{}", &sha[..12]);
+        let key = DigestKey::AppleHealth.of(&sha);
         let (s, _) = fhir::import_resources(
             &mut *conn,
             &parsed.entries,

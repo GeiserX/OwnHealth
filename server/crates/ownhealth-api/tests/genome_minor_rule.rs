@@ -3,6 +3,8 @@
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use http::{Request, StatusCode, header};
 use ownhealth_api::routes::genome::{self, events::events};
 use ownhealth_auth::sessions;
@@ -12,13 +14,14 @@ use ownhealth_core::access::{Principal, all_scopes, set_grant};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo::{Family, create_rivera_family};
-use ownhealth_core::documents::{CYCLE_DOC_TYPE, NewDocument, create_document, import_transfer};
+use ownhealth_core::documents::{CYCLE_DOC_TYPE, DigestKey, NewDocument, create_document, import_transfer};
 use ownhealth_core::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{fact_id, synthetic, withdrawal};
 use ownhealth_ops::export::{ExportReach, export_profile_for};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -3155,5 +3158,124 @@ async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
     assert_eq!(stored, [uploaded]);
     let chain = ownhealth_core::audit::verify_chain(&mut c).await?;
     assert!(chain.ok() && chain.verified > 0, "{chain:?}");
+    Ok(())
+}
+
+/// The name of an import can come from the digest of a part of its file, as that of a health card does. The source of a
+/// file that a reader may not open shows no such name, in the app and in the archive (#599).
+#[tokio::test]
+async fn a_source_of_a_closed_file_shows_no_name_made_of_a_digest() -> R {
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let mut c = e.db.pool.acquire().await?;
+    let facts = synthetic::alex_facts();
+    synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &facts, &[], "facts.json", None).await?;
+    let src: String =
+        sqlx::query_scalar("select src_id from genome_finding where profile_id = $1 and gene = 'CYP2C19'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+    drop(c);
+    let part = "0123456789abcdef".repeat(4);
+    for opens in [true, false] {
+        sqlx::query("update profile set genome_sensitive_ui = $2, genome_sensitive_agents = $2 where id = $1")
+            .bind(alex)
+            .bind(opens)
+            .execute(&e.db.pool)
+            .await?;
+        let mut cited = String::new();
+        for key in DigestKey::ALL {
+            let name = key.of(&part);
+            cited = format!("{name}/Observation/1");
+            sqlx::query("update src set import_ref = $2, fhir_bundle_key = $3 where id = $1")
+                .bind(&src)
+                .bind(&cited)
+                .bind(&name)
+                .execute(&e.db.pool)
+                .await?;
+            let (status, route) = e.app("alex", None, &format!("/api/sources/{src}")).await?;
+            assert_eq!(status, StatusCode::OK, "{route}");
+            let shown = if opens { json!(cited) } else { Value::Null };
+            assert_eq!(route["import_ref"], shown, "opens {opens}: {route}");
+        }
+        let archive = format!("{:?}", e.archive("alex").await?);
+        assert!(archive.contains(&src));
+        assert_eq!(archive.contains(&cited), opens, "archive, opens {opens}");
+        assert_eq!(archive.contains("0123456789ab"), opens, "archive, opens {opens}");
+    }
+    Ok(())
+}
+
+/// With the session report on, the log keeps how long the arguments of each call of an agent were. For the parts of a
+/// file they add up to its size, so no view shows them (#599).
+#[tokio::test]
+async fn the_parts_of_an_upload_add_up_to_no_size() -> R {
+    let e = env().await?;
+    sqlx::query("insert into household_setting (household_id, key, value) values ($1, 'mcp_session_report', 'true')")
+        .bind(e.fam.household_id)
+        .execute(&e.db.pool)
+        .await?;
+    let mut file = b"%PDF-1.7 synthetic staged upload".to_vec();
+    file.resize(3000, b' ');
+    let digest: String = Sha256::digest(&file).iter().map(|b| format!("{b:02x}")).collect();
+    let begun = e
+        .tool(
+            "begin_import",
+            json!({
+                "profile": "alex", "purpose": "document", "format": "pdf", "filename": "synthetic.pdf",
+                "bytes": file.len(), "sha256": digest, "request_id": Uuid::new_v4(),
+            }),
+        )
+        .await?;
+    let mut offset = 0;
+    for part in file.chunks(1000) {
+        let sent = json!({
+            "profile": "alex", "transfer_id": begun["data"]["transfer_id"], "request_id": Uuid::new_v4(),
+            "offset": offset, "bytes_base64": STANDARD.encode(part),
+        });
+        e.tool("append_import_chunk", sent).await?;
+        offset += part.len();
+    }
+    // the stored entries hold a length each, so the views below leave something out
+    let stored: Vec<Option<i32>> =
+        sqlx::query_scalar("select arg_bytes from audit_event where tool = 'append_import_chunk' order by id")
+            .fetch_all(&e.db.pool)
+            .await?;
+    assert_eq!(stored.len(), 3);
+    assert!(stored.iter().all(|n| n.is_some_and(|n| n > 1000)), "{stored:?}");
+
+    let (status, log) = e.app("alex", None, "/api/audit?profile=alex&limit=500").await?;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let (status, report) = e.app("alex", None, "/api/mcp/session-report").await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let archive = e.archive("alex").await?;
+    let in_zip = archive
+        .iter()
+        .filter(|(name, _)| name == "ownhealth/audit_event.ndjson");
+    let sessions = report["sessions"].as_array().cloned().unwrap_or_default();
+    let totals = sessions
+        .iter()
+        .flat_map(|s| s["tools"].as_array().cloned().unwrap_or_default());
+    for (view, rows, entries) in [
+        ("log", log["items"].as_array().cloned().unwrap_or_default(), 3),
+        ("archive", in_zip.flat_map(|(_, rows)| rows.clone()).collect(), 3),
+        ("report", totals.collect::<Vec<_>>(), 1),
+    ] {
+        let parts: Vec<_> = rows.iter().filter(|r| r["tool"] == "append_import_chunk").collect();
+        assert_eq!(parts.len(), entries, "{view}");
+        for part in parts {
+            assert!(part["arg_bytes"].is_null(), "{view}: {part}");
+            let said = part["args_summary"].as_str().unwrap_or_default();
+            assert!(!said.contains("offset") && !said.contains("bytes"), "{view}: {part}");
+        }
+        // the other tools keep theirs, where the view has it
+        if view != "log" {
+            let begun = rows.iter().find(|r| r["tool"] == "begin_import");
+            assert!(
+                begun.is_some_and(|r| r["arg_bytes"].as_i64() > Some(0)),
+                "{view}: {begun:?}"
+            );
+        }
+    }
     Ok(())
 }
