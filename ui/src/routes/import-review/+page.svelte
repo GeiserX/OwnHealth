@@ -401,7 +401,7 @@
 	async function act(fn: () => Promise<unknown>, inRow = false, decided: ReviewItem | null = null) {
 		const plan = focusPlan();
 		const at = docId;
-		const where = () => `${page.url.href} ${prof?.slug} ${docId}`;
+		const where = () => `${page.url.href} ${prof?.slug}`;
 		const from = where();
 		const here = () => !left && where() === from;
 		busy = true;
