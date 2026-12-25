@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use ownhealth_core::acceptance::MIN_THRESHOLD;
+use ownhealth_normalize::text::{ends_in_written_limit, written_comparator};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -855,6 +856,45 @@ fn split_value(words: &[PWord], spec: &TableSpec) -> (Vec<PWord>, Vec<PWord>, Ve
     (ws, units, flags, lead)
 }
 
+/// Words that deny the limit after them. The cell then keeps its text and gives no number.
+const NEGATIONS: [&str; 4] = ["no ", "not ", "nicht ", "pas "];
+/// Words after a number that make it a limit.
+const LIMIT_TAILS: [&str; 8] = [
+    "o menos",
+    "o mas",
+    "or less",
+    "or more",
+    "oder weniger",
+    "oder mehr",
+    "ou moins",
+    "ou plus",
+];
+
+/// Whether `lead`, the words before the number in a result cell, are a limit written in words
+/// ("Inferior a"), so they stay with the number. Words that run on from the name end the name.
+fn is_written_limit(lead: &[PWord], name: &[PWord], number: &[PWord]) -> bool {
+    let folded = fold(&text_of(lead));
+    let limit = NEGATIONS
+        .iter()
+        .find_map(|word| folded.strip_prefix(word))
+        .unwrap_or(&folded);
+    written_comparator(limit).is_some_and(|(_, rest)| rest.trim().is_empty())
+        && VALUE_RE.is_match(&fold(&text_of(number)))
+        && name.last().is_none_or(|last| lead[0].x0 - last.x1 >= COL_MARGIN)
+}
+
+/// Whether a cell beside the result holds the words of its limit: "Inferior a" or "o menos". A remark
+/// such as "Superior a lo normal" does not.
+fn holds_limit_words(words: &[PWord]) -> bool {
+    let folded = fold(&text_of(words));
+    ends_in_written_limit(&folded)
+        || LIMIT_TAILS.iter().any(|tail| {
+            folded
+                .strip_prefix(tail)
+                .is_some_and(|rest| !rest.starts_with(char::is_alphabetic))
+        })
+}
+
 fn section_like(words: &[PWord]) -> bool {
     let letters: String = words
         .iter()
@@ -1589,7 +1629,7 @@ fn make_row(
     words.extend(prefix.iter().cloned());
     let value_part = part(parts, "value");
     let mut name_part = part(parts, "name");
-    let (value_words, unit_words, mut flag_words, spilled) = split_value(value_part, spec);
+    let (value_words, unit_words, mut flag_words, mut spilled) = split_value(value_part, spec);
     if let [.., previous, flag] = name_part
         && !value_words.is_empty()
         && spec.is_flag(&flag.text)
@@ -1598,6 +1638,11 @@ fn make_row(
         flag_words.push(flag.clone());
         name_part = &name_part[..name_part.len() - 1];
     }
+    let limit = if is_written_limit(&spilled, name_part, &value_words) {
+        std::mem::take(&mut spilled)
+    } else {
+        Vec::new()
+    };
     let mut name_words: Vec<PWord> = prefix.to_vec();
     name_words.extend(name_part.iter().cloned());
     name_words.extend(spilled.iter().cloned());
@@ -1630,6 +1675,11 @@ fn make_row(
     if !value_words.is_empty() && straddles(value_part, "value", cols) {
         vconf = vconf.min(0.8);
     }
+    // a limit in words waits for a person, in the cell or beside it
+    let beside = || ["flag", "annotation"].iter().any(|k| holds_limit_words(part(parts, k)));
+    if !limit.is_empty() || (VALUE_RE.is_match(&fold(&vtext)) && beside()) {
+        vconf = vconf.min(0.8);
+    }
     if kind == "orphan" {
         vconf = vconf.min(0.5);
     }
@@ -1638,12 +1688,9 @@ fn make_row(
     } else {
         name_part.iter().all(|w| w.bold)
     };
-    let mut vcell = Cell::new(
-        vtext.clone(),
-        (!value_words.is_empty()).then(|| boxes(&value_words)),
-        vconf,
-    );
-    vcell.bold = !value_words.is_empty() && value_words.iter().all(|w| w.bold) && !name_all_bold;
+    let printed = [limit, value_words.clone()].concat();
+    let mut vcell = Cell::new(text_of(&printed), (!printed.is_empty()).then(|| boxes(&printed)), vconf);
+    vcell.bold = !printed.is_empty() && printed.iter().all(|w| w.bold) && !name_all_bold;
     let value_bbox = vcell.bbox;
     cells.set("value", vcell);
     if let Some(annotation) = ownhealth_normalize::text::result_annotation(&vtext) {
