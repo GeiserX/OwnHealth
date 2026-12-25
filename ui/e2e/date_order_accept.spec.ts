@@ -295,7 +295,8 @@ test('a changed value shows both values and waits for the date order of its repo
 			old_printed_value: '92', old_printed_unit: 'mg/dL', old_effective_date: '2025-03-11'
 		}
 	};
-	const settled = { ...amended, payload: { ...amended.payload, checks: [{ name: 'dates', ok: true }] } };
+	// the reading is written in another way, so the page shows when it has the row as the answer left it
+	const settled = { ...amended, payload: { ...amended.payload, checks: [{ name: 'dates', ok: true }], observation: { ...amended.payload.observation, printed_value: '99.0' } } };
 	const other = { ...item, id: '19c7430c-bb62-429e-b311-92286a9ca5f4', document_id: '19c7430c-bb62-429e-b311-92286a9ca5f3' };
 	let answered = false;
 	const decisions: string[] = [];
@@ -340,13 +341,11 @@ test('a changed value shows both values and waits for the date order of its repo
 	await expect(question).toBeFocused();
 	expect(decisions).toEqual([]);
 	await question.getByRole('button', { name: 'Day first' }).click();
-	await expect.poll(() => answered).toBe(true);
-	await expect(async () => {
-		// the page may still read the answer: a click then leads to the question once more
-		if (!decisions.length) await accept.click({ timeout: 2000 });
-		await expect.poll(() => decisions, { timeout: 2000 }).toEqual(['accept']);
-	}).toPass();
+	await expect(row.getByText(/^99\.0 mg\/dL/)).toBeVisible();
+	expect(decisions).toEqual([]);
+	await accept.click();
 	await expect(row).toHaveCount(0);
+	expect(decisions).toEqual(['accept']);
 
 	// a reject needs no answer
 	decisions.length = 0;
@@ -377,35 +376,50 @@ test('a refused accept of a changed value opens the question of its own document
 	await expect(page.locator('#dorder')).toBeVisible();
 });
 
-test('a refusal that comes late leaves the person where they went', async ({ page }) => {
-	const amended = {
-		...item, kind: 'amended_report', reasons: ['amended_value'],
-		payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '90', old_effective_date: '2025-03-11' }
-	};
-	await page.route('**/api/documents/19c7430c-*', (route) => {
-		const id = new URL(route.request().url()).pathname.split('/').pop();
-		return route.fulfill({ json: id === docId ? report : { ...report, id, flags: {} } });
+for (const way of ['another page', 'another page and back', 'another report'] as const) {
+	test(`a refusal that comes late leaves the person where they went: ${way}`, async ({ page }) => {
+		const amended = {
+			...item, kind: 'amended_report', reasons: ['amended_value'],
+			payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '90', old_effective_date: '2025-03-11' }
+		};
+		const [from, third] = ['19c7430c-bb62-429e-b311-92286a9ca5f3', '19c7430c-bb62-429e-b311-92286a9ca5f5'];
+		const rows = [from, third].map((document_id, n) => ({ ...item, id: `19c7430c-bb62-429e-b311-92286a9ca5a${n}`, document_id }));
+		const reports = [docId, from, third].map((id) => ({ ...report, id, flags: id === docId ? report.flags : {} }));
+		await page.route('**/api/documents/19c7430c-*', (route) => {
+			const id = new URL(route.request().url()).pathname.split('/').pop();
+			return route.fulfill({ json: reports.find((r) => r.id === id) });
+		});
+		await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({ json: { items: reports } }));
+		await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended, ...rows], open: 3 } }));
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => { release = resolve; });
+		let asked = false;
+		await page.route(`**/api/review/${itemId}/accept`, async (route) => {
+			asked = true;
+			await held;
+			await route.fulfill({ status: 409, json: { detail: { code: 'date_order_unanswered', message: 'Choose the date order first.' } } });
+		});
+		await page.goto(`/import-review?profile=alex&lang=en&doc=${from}`);
+		await page.locator(`[data-row="${itemId}"]`).getByRole('button', { name: 'Accept', exact: true }).click();
+		await expect.poll(() => asked).toBe(true);
+		if (way === 'another report') await page.getByRole('combobox', { name: 'Document', exact: true }).selectOption(third);
+		else {
+			await page.locator('a.av[href="/settings"]').click();
+			await expect(page).toHaveURL(/\/settings$/);
+			if (way === 'another page and back') await page.goBack();
+		}
+		const there = way === 'another page' ? /\/settings$/ : new RegExp(`doc=${way === 'another report' ? third : from}`);
+		await expect(page).toHaveURL(there);
+		if (way !== 'another page') await expect(page.locator(`[data-row="${itemId}"]`)).toBeVisible();
+		// the page reads the counts again once it has dealt with the refusal
+		const dealt = page.waitForRequest('**/api/me');
+		release();
+		await dealt;
+		await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 500)));
+		await expect(page).toHaveURL(there);
+		await expect(page.locator('.p2err[role="alert"]')).toHaveCount(0);
 	});
-	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
-	let release!: () => void;
-	const held = new Promise<void>((resolve) => { release = resolve; });
-	let asked = false;
-	await page.route(`**/api/review/${itemId}/accept`, async (route) => {
-		asked = true;
-		await held;
-		await route.fulfill({ status: 409, json: { detail: { code: 'date_order_unanswered', message: 'Choose the date order first.' } } });
-	});
-	await page.goto('/import-review?profile=alex&lang=en&doc=19c7430c-bb62-429e-b311-92286a9ca5f3');
-	await page.locator(`[data-row="${itemId}"]`).getByRole('button', { name: 'Accept', exact: true }).click();
-	await expect.poll(() => asked).toBe(true);
-	await page.locator('a.av[href="/settings"]').click();
-	await expect(page).toHaveURL(/\/settings$/);
-	const refusal = page.waitForResponse(`**/api/review/${itemId}/accept`);
-	release();
-	await (await refusal).finished();
-	await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 500)));
-	await expect(page).toHaveURL(/\/settings$/);
-});
+}
 
 for (const [document, link] of [[null, 0], [docId, 1]] as const) {
 	test(`a changed value ${document ? 'with a report links to it' : 'without a report has no link'}`, async ({ page }) => {
@@ -465,6 +479,7 @@ test('a mixed report: the selected rows wait for the question, and the rows that
 	});
 	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
 	// the changed value has its own controls: no selection takes it
+	await expect(page.getByText('3 need review', { exact: true })).toBeVisible();
 	await page.getByRole('checkbox', { name: 'Select every row' }).check();
 	await page.getByRole('button', { name: 'Accept selected (2)' }).click();
 	await expect(page.locator('#dorder')).toBeFocused();
@@ -475,7 +490,8 @@ test('a mixed report: the selected rows wait for the question, and the rows that
 	expect(single).toEqual([]);
 	expect(bulk.map((body) => body.document_id)).toEqual([docId]);
 	await expect(page.locator(`[data-row="${waits.id}"]`)).toBeVisible();
-	await expect(page.locator(`[data-row="${changed.id}"]`)).toBeVisible();
+	await expect(page.locator(`[data-row="${changed.id}"]`).getByText(/^Current · 90/)).toBeVisible();
+	await expect(page.getByText('2 need review', { exact: true })).toBeVisible();
 });
 
 test('the upload panel counts a changed value that waits for review', async ({ page }) => {

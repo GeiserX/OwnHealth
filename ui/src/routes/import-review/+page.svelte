@@ -5,7 +5,7 @@
 	import '#lib/components/pages2/pages2.css';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import {
 		acceptReview,
 		getImportReview,
@@ -392,13 +392,18 @@
 	// An item the link names can be beyond the first page of the queue: it stays in the link.
 	const documentLink = (i: ReviewItem) => `?doc=${i.document_id}${itemParam === i.id ? `&item=${i.id}` : ''}`;
 
+	// an answer can come after the person left this page, also when they are back on the same address by then
+	let left = false;
+	onDestroy(() => (left = true));
+
 	// `inRow`: the caller shows the error next to its own control, so the failure is thrown back to it.
 	// `decided`: the item, when it can belong to another document than the open one.
 	async function act(fn: () => Promise<unknown>, inRow = false, decided: ReviewItem | null = null) {
 		const plan = focusPlan();
 		const at = docId;
-		const where = () => `${page.url.href} ${prof?.slug}`;
+		const where = () => `${page.url.href} ${prof?.slug} ${docId}`;
 		const from = where();
+		const here = () => !left && where() === from;
 		busy = true;
 		actionError = null;
 		notice = null;
@@ -410,11 +415,12 @@
 				askedFor = decided?.document_id ?? at;
 				if (!decided || askedFor === at) reloadDoc();
 				// somebody who went elsewhere meanwhile stays there
-				else if (where() === from) void goto(documentLink(decided));
+				else if (here()) void goto(documentLink(decided));
 			} else if (e instanceof ApiError && e.code === 'review_item_changed') reloadDoc(); // another answer: show it
 			// a row that is another one by now can leave the list, so the page says it, not the row
 			if (inRow && !(e instanceof ApiError && e.code === 'review_item_changed')) throw e;
-			actionError = {
+			// said only beside the report it is about: elsewhere the lists that load again show the row still waiting
+			if (here()) actionError = {
 				text: errText(e),
 				raw: errRaw(e),
 				recovery: e instanceof ApiError && e.code === 'gadgetbridge_recovery_unverified'
