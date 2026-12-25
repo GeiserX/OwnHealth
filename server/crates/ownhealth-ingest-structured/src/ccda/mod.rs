@@ -47,6 +47,7 @@ use std::collections::BTreeMap;
 
 use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::documents::DigestKey;
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{Job, JobContext, JobError};
 use ownhealth_core::review::{ReviewItemIn, create_item};
@@ -112,7 +113,7 @@ pub async fn import_ccda(conn: &mut PgConnection, blobs: &BlobStore, document_id
     let converted = tokio::task::spawn_blocking(move || convert(&bytes))
         .await
         .map_err(std::io::Error::other)??;
-    let key = format!("ccda-{}", sha.get(..12).unwrap_or(&sha));
+    let key = DigestKey::Ccda.of(&sha);
     let (mut summary, identity) =
         crate::fhir::import_resources(conn, &converted.entries, &profile, document_id, &key, None, "C-CDA").await?;
     let label = filename

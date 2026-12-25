@@ -45,6 +45,9 @@ pub const REVIEW_RECORD_KIND: &str = "inbox_import";
 pub const REF_TABLE: &str = "import_transfer";
 /// The log action of a part of an upload. Its arguments hold the size of the part.
 const APPENDED: &str = "import_append";
+/// The agent tool that sends a part of an upload. The length of its arguments is the size of the part, so neither the
+/// ZIP nor the session report shows it (#599). The stored entry keeps it.
+pub const APPEND_TOOL: &str = "append_import_chunk";
 const CLEANUP_JOB: &str = "blobs.settle_reviewed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

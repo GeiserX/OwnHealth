@@ -668,7 +668,8 @@ export interface SessionReportOut {
 			budget_cuts: number;
 			denied: number;
 			errors: number;
-			arg_bytes: number;
+			/** null for the tool that sends the parts of a file: they add up to its size. */
+			arg_bytes: number | null;
 		}[];
 	}[];
 }

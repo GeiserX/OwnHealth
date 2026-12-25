@@ -1856,14 +1856,60 @@ pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
         .filter_map(|part| part.get(..12))
 }
 
-/// Whether a reference names a file by its digest: `doc-` and the first 12 digits, as an import without an id of its
-/// own is keyed, or the whole digest. A review card shows such a name to nobody (#599).
+/// What an import is named after when its file has no id of its own: the start of a digest. Every such name is made by
+/// [`DigestKey::of`], so [`names_file_digest`] knows it. `tests/digest_names.rs` finds one that is made elsewhere.
+#[derive(Debug, Clone, Copy)]
+pub enum DigestKey {
+    AppleHealth,
+    Ccda,
+    File,
+    HealthCard,
+    HealthLink,
+    /// The entries of one pull from a SMART on FHIR server.
+    Pulled,
+}
+
+impl DigestKey {
+    pub const ALL: [DigestKey; 6] = [
+        DigestKey::AppleHealth,
+        DigestKey::Ccda,
+        DigestKey::File,
+        DigestKey::HealthCard,
+        DigestKey::HealthLink,
+        DigestKey::Pulled,
+    ];
+
+    /// The word before the digits, and how many digits follow.
+    fn form(self) -> (&'static str, usize) {
+        match self {
+            DigestKey::AppleHealth => ("apple-", 12),
+            DigestKey::Ccda => ("ccda-", 12),
+            DigestKey::File => ("doc-", 12),
+            DigestKey::HealthCard => ("shc-", 16),
+            DigestKey::HealthLink => ("shl-", 16),
+            DigestKey::Pulled => ("smart-", 16),
+        }
+    }
+
+    /// The name that an import takes from `digest`, in hex.
+    pub fn of(self, digest: &str) -> String {
+        let (word, digits) = self.form();
+        let name = format!("{word}{}", digest.get(..digits).unwrap_or(digest));
+        debug_assert!(names_file_digest(&name), "a form that the rule does not know: {name}");
+        name
+    }
+
+    fn names(self, reference: &str) -> bool {
+        let (word, digits) = self.form();
+        let start = reference.strip_prefix(word).and_then(|rest| rest.get(..digits));
+        start.is_some_and(|start| start.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+}
+
+/// Whether a reference names a file by a digest: as [`DigestKey`] does, or with the whole digest. A review card shows
+/// such a name to nobody, and a source only to who may open the file (#599).
 pub fn names_file_digest(reference: &str) -> bool {
-    let keyed = reference
-        .strip_prefix("doc-")
-        .and_then(|key| key.get(..12))
-        .is_some_and(|start| start.bytes().all(|b| b.is_ascii_hexdigit()));
-    keyed
+    DigestKey::ALL.iter().any(|key| key.names(reference))
         || reference
             .split(|c: char| !c.is_ascii_hexdigit())
             .any(|part| part.len() == 64)
@@ -2366,13 +2412,16 @@ mod tests {
     #[test]
     fn only_a_reference_with_a_digest_names_a_file() {
         let digest = "0123456789ab".repeat(6)[..64].to_string();
-        for named in [
-            "doc-0123456789ab".to_string(),
-            "doc-0123456789ab/DiagnosticReport/1".into(),
-            format!("archive:{digest}#L4"),
-        ] {
-            assert!(names_file_digest(&named), "{named}");
+        for key in DigestKey::ALL {
+            let name = key.of(&digest);
+            assert!(name.contains("0123456789ab"), "{name}");
+            for named in [name.clone(), format!("{name}/DiagnosticReport/1")] {
+                assert!(names_file_digest(&named), "{named}");
+            }
+            // one digit fewer is no such name
+            assert!(!names_file_digest(&name[..name.len() - 1]), "{name}");
         }
+        assert!(names_file_digest(&format!("archive:{digest}#L4")));
         for plain in [
             "bundle#1",
             "doc-1",

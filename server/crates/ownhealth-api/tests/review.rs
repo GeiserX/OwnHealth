@@ -6,7 +6,7 @@ mod lane_i;
 
 use http::StatusCode;
 use lane_i::{App, R, app, item, lab_document};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{DigestKey, NewDocument, create_document};
 use ownhealth_core::review::{ItemQuery, ReviewItemIn, create_item};
 use ownhealth_core::sources::{NewSource, create_source};
 use ownhealth_ingest_structured::fhir::import_pull;
@@ -82,7 +82,10 @@ async fn a_held_result_does_not_name_its_file_by_the_digest() -> R {
     const START: &str = "0123456789ab";
     let a = app().await?;
     let mut held = Vec::new();
-    for bundle in [format!("doc-{START}"), "urn:labnorte".to_string()] {
+    let digest = START.repeat(6)[..64].to_string();
+    let mut bundles = DigestKey::ALL.map(|key| key.of(&digest)).to_vec();
+    bundles.push("urn:labnorte".to_string());
+    for bundle in bundles {
         let id = item(&a, "alex", "candidate_row", None, json!({})).await?;
         let (cited, report) = (
             format!("{bundle}/Observation/1"),
@@ -113,7 +116,7 @@ async fn a_held_result_does_not_name_its_file_by_the_digest() -> R {
             .cloned()
             .unwrap_or_default();
         // an id that the sender gave stays
-        let shown = |v: &String| if n == 0 { Value::Null } else { json!(v) };
+        let shown = |v: &String| if n + 1 == held.len() { json!(v) } else { Value::Null };
         for (place, card) in [("list", in_list), ("item", one)] {
             assert_eq!(card["id"], json!(id), "{place}");
             assert_eq!(
