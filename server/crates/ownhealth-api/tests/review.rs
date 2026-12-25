@@ -6,7 +6,7 @@ mod lane_i;
 
 use http::StatusCode;
 use lane_i::{App, R, app, item, lab_document};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{DigestKey, NewDocument, create_document};
 use ownhealth_core::review::{ItemQuery, ReviewItemIn, create_item};
 use ownhealth_core::sources::{NewSource, create_source};
 use ownhealth_ingest_structured::fhir::import_pull;
@@ -72,6 +72,72 @@ async fn test_accept_edits_cannot_move_a_fact_to_another_profile() -> R {
         .await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(count(&a, "observation", f.profile("alex")).await?, 1);
+    Ok(())
+}
+
+/// An import without an id of its own is keyed by the start of its file's digest. A held result repeats that key, and
+/// the card shows it to nobody (#599).
+#[tokio::test]
+async fn a_held_result_does_not_name_its_file_by_the_digest() -> R {
+    const START: &str = "0123456789ab";
+    let a = app().await?;
+    let mut held = Vec::new();
+    let digest = START.repeat(6)[..64].to_string();
+    let mut bundles = DigestKey::ALL.map(|key| key.of(&digest)).to_vec();
+    bundles.push("urn:labnorte".to_string());
+    for bundle in bundles {
+        let id = item(&a, "alex", "candidate_row", None, json!({})).await?;
+        let (cited, report) = (
+            format!("{bundle}/Observation/1"),
+            format!("{bundle}/DiagnosticReport/1"),
+        );
+        sqlx::query(
+            "update review_item set payload = payload || jsonb_build_object( \
+             'src', payload->'src' || jsonb_build_object('import_ref', $2::text, 'fhir_bundle_key', $3::text), \
+             'observation', payload->'observation' || jsonb_build_object('report_key', $4::text)) where id = $1",
+        )
+        .bind(id)
+        .bind(&cited)
+        .bind(&bundle)
+        .bind(&report)
+        .execute(&a.rt.pool)
+        .await?;
+        held.push((id, cited, report));
+    }
+    let (status, list) = a.get("alex", "/review?profile=alex&status=open").await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let listed = list["items"].as_array().cloned().unwrap_or_default();
+    for (n, (id, cited, report)) in held.iter().enumerate() {
+        let (status, one) = a.get("alex", &format!("/review/{id}")).await?;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        let in_list = listed
+            .iter()
+            .find(|i| i["id"] == json!(id))
+            .cloned()
+            .unwrap_or_default();
+        // an id that the sender gave stays
+        let shown = |v: &String| if n + 1 == held.len() { json!(v) } else { Value::Null };
+        for (place, card) in [("list", in_list), ("item", one)] {
+            assert_eq!(card["id"], json!(id), "{place}");
+            assert_eq!(
+                card["payload"]["observation"]["report_key"],
+                shown(report),
+                "{place}: {card}"
+            );
+            assert_eq!(card["payload"]["src"]["import_ref"], shown(cited), "{place}: {card}");
+            assert!(!card.to_string().contains(START), "{place}: {card}");
+        }
+    }
+    // the accepted result keeps its key: the draws are grouped by it
+    let (status, done) = a
+        .post("alex", &format!("/review/{}/accept", held[0].0), Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let keys: Vec<Option<String>> = sqlx::query_scalar("select report_key from observation where profile_id = $1")
+        .bind(a.family.profile("alex"))
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(keys, [Some(held[0].2.clone())]);
     Ok(())
 }
 

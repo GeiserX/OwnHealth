@@ -1856,6 +1856,65 @@ pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
         .filter_map(|part| part.get(..12))
 }
 
+/// What an import is named after when its file has no id of its own: the start of a digest. Every such name is made by
+/// [`DigestKey::of`], so [`names_file_digest`] knows it. `tests/digest_names.rs` finds one that is made elsewhere.
+#[derive(Debug, Clone, Copy)]
+pub enum DigestKey {
+    AppleHealth,
+    Ccda,
+    File,
+    HealthCard,
+    HealthLink,
+    /// The entries of one pull from a SMART on FHIR server.
+    Pulled,
+}
+
+impl DigestKey {
+    pub const ALL: [DigestKey; 6] = [
+        DigestKey::AppleHealth,
+        DigestKey::Ccda,
+        DigestKey::File,
+        DigestKey::HealthCard,
+        DigestKey::HealthLink,
+        DigestKey::Pulled,
+    ];
+
+    /// The word before the digits, and how many digits follow.
+    fn form(self) -> (&'static str, usize) {
+        match self {
+            DigestKey::AppleHealth => ("apple-", 12),
+            DigestKey::Ccda => ("ccda-", 12),
+            DigestKey::File => ("doc-", 12),
+            DigestKey::HealthCard => ("shc-", 16),
+            DigestKey::HealthLink => ("shl-", 16),
+            DigestKey::Pulled => ("smart-", 16),
+        }
+    }
+
+    /// The name that an import takes from `digest`, in hex.
+    pub fn of(self, digest: &str) -> String {
+        let (word, digits) = self.form();
+        let name = format!("{word}{}", digest.get(..digits).unwrap_or(digest));
+        debug_assert!(names_file_digest(&name), "a form that the rule does not know: {name}");
+        name
+    }
+
+    fn names(self, reference: &str) -> bool {
+        let (word, digits) = self.form();
+        let start = reference.strip_prefix(word).and_then(|rest| rest.get(..digits));
+        start.is_some_and(|start| start.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+}
+
+/// Whether a reference names a file by a digest: as [`DigestKey`] does, or with the whole digest. A review card shows
+/// such a name to nobody, and a source only to who may open the file (#599).
+pub fn names_file_digest(reference: &str) -> bool {
+    DigestKey::ALL.iter().any(|key| key.names(reference))
+        || reference
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|part| part.len() == 64)
+}
+
 /// The digests that the log may show of one person's uploads. An entry names an upload by the digests of its files,
 /// and a digest says as much of a file as its size (#599). The app and the ZIP decide by this one rule.
 #[derive(Debug, Default)]
@@ -2349,6 +2408,31 @@ pub async fn rekey_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reference_with_a_digest_names_a_file() {
+        let digest = "0123456789ab".repeat(6)[..64].to_string();
+        for key in DigestKey::ALL {
+            let name = key.of(&digest);
+            assert!(name.contains("0123456789ab"), "{name}");
+            for named in [name.clone(), format!("{name}/DiagnosticReport/1")] {
+                assert!(names_file_digest(&named), "{named}");
+            }
+            // one digit fewer is no such name
+            assert!(!names_file_digest(&name[..name.len() - 1]), "{name}");
+        }
+        assert!(names_file_digest(&format!("archive:{digest}#L4")));
+        for plain in [
+            "bundle#1",
+            "doc-1",
+            "doc-0123456789xy/Observation/1",
+            "urn:lab/Observation/0123456789ab",
+            "Observation/01234567-89ab-4def-8123-0123456789ab",
+            "labnorte:2026-09-14:0123456789abcdef",
+        ] {
+            assert!(!names_file_digest(plain), "{plain}");
+        }
+    }
 
     /// #450: a clinical archive's notes file that names a DNA vendor is kept as a supporting file; a
     /// real chip export in the same archive is still refused with its own reason.

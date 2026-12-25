@@ -1518,8 +1518,8 @@ pub async fn export_profile_for<W: Write + Seek>(
                     json!({"url": "urn:ownhealth:location", "valueString": location(doc, page_no, bbox.as_deref())}),
                 );
             }
-            if let Some(r) =
-                import_ref.filter(|r| !r.is_empty() && !withheld.names_document(r) && !withheld.names_digest(r))
+            if let Some(r) = import_ref
+                .filter(|r| !r.is_empty() && !withheld.names_document(r) && !withheld.names_digest(r, document_id))
             {
                 ext.push(json!({"url": "urn:ownhealth:import-ref", "valueString": r}));
             }

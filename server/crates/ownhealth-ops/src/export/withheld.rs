@@ -12,7 +12,6 @@ use std::ops::Range;
 
 use futures::TryStreamExt;
 use ownhealth_core::cycle_reach::ProfileIds;
-use ownhealth_core::documents::import_transfer;
 use ownhealth_core::health_log::kinds::KINDS;
 use ownhealth_core::notes::LEGACY_NOTE_KINDS;
 use ownhealth_core::observations::{CATEGORIES, category_scope};
@@ -66,8 +65,6 @@ pub(super) struct Withheld {
     digests: documents::UploadDigests,
     /// How the digests of the closed files start: a source may name its import by them.
     closed_digests: HashSet<String>,
-    /// The review items of the accepted uploads that became one of the person's other files.
-    open_uploads: HashSet<String>,
     /// `<type>/<id>` of the hidden rows' resources as received: a reference may name either id.
     references: HashSet<String>,
     /// The genome fact ids (`f_…`) of the hidden findings.
@@ -332,25 +329,16 @@ impl Withheld {
             hidden.hide(id.clone());
         }
         out.documents = Self::closed_documents(&mut *conn, profile, reach).await?;
-        let mut open = HashSet::new();
         let mut digests = Vec::new();
         for (id, digest) in files {
             let opens = !out.documents.contains(&id) && !hidden.contains(&id.to_string());
-            if opens {
-                open.insert(id);
-            } else {
+            if !opens {
                 out.closed_digests
                     .extend(documents::digest_starts(&digest).map(str::to_string));
             }
             digests.push((digest, opens));
         }
         out.digests = documents::UploadDigests::load(&mut *conn, profile, digests, opens_genome, opens_others).await?;
-        let uploads = import_transfer::accepted_documents(&mut *conn, profile, None).await?;
-        out.open_uploads = uploads
-            .into_iter()
-            .filter(|(_, document)| document.is_some_and(|id| open.contains(&id)))
-            .map(|(item, _)| item.to_string())
-            .collect();
         // the review items that hold a sensitive fact, are about a closed file, or say which hidden row they
         // were about, once the caller's form of them leaves out the checks that only quote one
         let mut items: Vec<String> = Vec::new();
@@ -514,8 +502,12 @@ impl Withheld {
         self.documents.contains(&id)
     }
 
-    /// Whether a source's reference holds the digest of a closed file, or its start.
-    pub(super) fn names_digest(&self, reference: &str) -> bool {
+    /// Whether a source's reference holds the digest of a closed file, or its start. The source of a closed file names
+    /// it by any digest: that of a part of the file too, such as a health card's.
+    pub(super) fn names_digest(&self, reference: &str, document: Option<Uuid>) -> bool {
+        if document.is_some_and(|id| self.document(id)) && documents::names_file_digest(reference) {
+            return true;
+        }
         documents::digest_starts(reference).any(|start| self.closed_digests.contains(start))
     }
 
@@ -677,6 +669,14 @@ impl Withheld {
     /// A stored row as the caller may have it, or None when it traces a hidden record.
     pub(super) fn raw_row(&self, table: &str, mut row: Value) -> Option<Value> {
         if table == "audit_event"
+            && documents::import_transfer::logs_a_size(row["action"].as_str(), row["resource_type"].as_str())
+        {
+            row["args_summary"] = Value::Null;
+        }
+        if table == "audit_event" && row["tool"] == documents::import_transfer::APPEND_TOOL {
+            row["arg_bytes"] = Value::Null;
+        }
+        if table == "audit_event"
             && row["resource_type"] == "upload"
             && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
         {
@@ -719,8 +719,9 @@ impl Withheld {
             }
             "review_item" => return self.review_row(row),
             "src" => {
+                let file = row["document_id"].as_str().and_then(|id| id.parse().ok());
                 for key in ["import_ref", "fhir_bundle_key"] {
-                    if row[key].as_str().is_some_and(|r| self.names_digest(r)) {
+                    if row[key].as_str().is_some_and(|r| self.names_digest(r, file)) {
                         row[key] = Value::Null;
                     }
                 }
@@ -772,12 +773,6 @@ impl Withheld {
         }
         if !nothing_read && row["context_documents"].as_array().is_some_and(Vec::is_empty) {
             row["context_documents"] = Value::Null;
-        }
-        let status = row["status"].as_str().unwrap_or_default();
-        if import_transfer::is_accepted_upload(status, row["ref_table"].as_str())
-            && !row["id"].as_str().is_some_and(|id| self.open_uploads.contains(id))
-        {
-            import_transfer::without_size(&mut row["payload"]);
         }
         Some(row)
     }

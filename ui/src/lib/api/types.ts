@@ -89,7 +89,8 @@ export interface SourceDetail {
 		report_status: string | null;
 		collected_at: IsoDateTime | null;
 		reported_at: IsoDateTime | null;
-		sha256: string;
+		/** null when the reader may not open the file */
+		sha256: string | null;
 		status: string;
 	} | null;
 	location: { page: number; bbox: [number, number, number, number] | null; units: 'pt' } | null;
@@ -667,7 +668,8 @@ export interface SessionReportOut {
 			budget_cuts: number;
 			denied: number;
 			errors: number;
-			arg_bytes: number;
+			/** null for the tool that sends the parts of a file: they add up to its size. */
+			arg_bytes: number | null;
 		}[];
 	}[];
 }

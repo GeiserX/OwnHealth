@@ -45,7 +45,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use ownhealth_core::access::Profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{DigestKey, NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jose;
 use ownhealth_core::net::{self, Egress, NetError};
@@ -1079,7 +1079,7 @@ async fn store_fhir(
     let key = file
         .bundle_id
         .clone()
-        .unwrap_or_else(|| format!("shl-{}", &hex::encode(Sha256::digest(plaintext))[..16]));
+        .unwrap_or_else(|| DigestKey::HealthLink.of(&hex::encode(Sha256::digest(plaintext))));
     let (summary, who) = fhir::import_read(&mut *conn, &file, profile, doc.id, &key, label).await?;
     fhir::mark_imported(&mut *conn, doc.id, &summary, Some(&who)).await?;
     Ok((doc.id, doc.created, summary, who))
