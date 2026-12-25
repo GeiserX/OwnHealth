@@ -1233,7 +1233,7 @@ async fn an_accept_stores_no_guessed_date() -> R {
     assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = a.post("alex", &format!("/review/{first}/reopen"), None).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let (s, v) = a.post("alex", &accept(first), None).await?;
+    let (s, v) = a.post("alex", &accept(first), Some(json!({}))).await?;
     assert_asks_for_the_order(s, &v);
     assert_eq!(status_of(&a, first).await?, "open");
     assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
@@ -1274,7 +1274,9 @@ async fn an_order_that_a_later_page_settles_stores_no_guessed_date() -> R {
         .bind(settled)
         .execute(&a.rt.pool)
         .await?;
-        let (s, v) = a.post("alex", &format!("/review/{}/accept", rows[0]), None).await?;
+        let (s, v) = a
+            .post("alex", &format!("/review/{}/accept", rows[0]), Some(json!({})))
+            .await?;
         assert_asks_for_the_order(s, &v);
         let answer = json!({"document_id": doc, "order": "month_first"});
         let (s, v) = a.post("alex", "/review/date-order", Some(answer)).await?;
@@ -1320,7 +1322,9 @@ async fn an_accept_of_a_date_that_is_the_same_in_both_orders_is_not_refused() ->
     let a = app().await?;
     let (doc, rows) = two_way_document(&a, "alex", None, vec![("97", json!({}), vec![])]).await?;
     keep_both_readings(&a, doc, "2025-03-11").await?;
-    let (s, v) = a.post("alex", &format!("/review/{}/accept", rows[0]), None).await?;
+    let (s, v) = a
+        .post("alex", &format!("/review/{}/accept", rows[0]), Some(json!({})))
+        .await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(stored_days(&a, doc).await?, ["2025-03-11"]);
     Ok(())
@@ -1359,7 +1363,7 @@ async fn a_rejected_row_that_is_reopened_waits_for_the_same_answer() -> R {
     let (s, v) = a.post("alex", &format!("/review/{row}/reopen"), None).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     let accept = format!("/review/{row}/accept");
-    let (s, v) = a.post("alex", &accept, None).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
     assert_asks_for_the_order(s, &v);
     assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
     let (s, v) = a.post("alex", "/review/date-order", Some(answer)).await?;
@@ -1368,7 +1372,7 @@ async fn a_rejected_row_that_is_reopened_waits_for_the_same_answer() -> R {
         (StatusCode::OK, &json!(true), &json!([row])),
         "{v}"
     );
-    let (s, v) = a.post("alex", &accept, None).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
     Ok(())
@@ -1406,7 +1410,9 @@ async fn a_row_an_earlier_version_left_on_the_misread_day_is_dated_again() -> R 
         .await?;
         let (s, v) = a.post("alex", &format!("/review/{row}/reopen"), None).await?;
         assert_eq!(s, StatusCode::OK, "{v}");
-        let (s, v) = a.post("alex", &format!("/review/{row}/accept"), None).await?;
+        let (s, v) = a
+            .post("alex", &format!("/review/{row}/accept"), Some(json!({})))
+            .await?;
         assert_asks_for_the_order(s, &v);
         assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
 
@@ -1498,7 +1504,9 @@ async fn a_changed_answer_corrects_a_row_after_a_page_was_read_later() -> R {
         .await?;
     let (s, v) = a.post("alex", "/review/date-order", answer("month_first")).await?;
     assert_eq!((s, v["held"].clone()), (StatusCode::OK, json!([rows[0]])), "{v}");
-    let (s, v) = a.post("alex", &format!("/review/{}/accept", rows[0]), None).await?;
+    let (s, v) = a
+        .post("alex", &format!("/review/{}/accept", rows[0]), Some(json!({})))
+        .await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
     Ok(())
@@ -1529,7 +1537,7 @@ async fn a_row_dated_by_an_earlier_answer_is_dated_again() -> R {
     let (s, v) = a.post("alex", &format!("/review/{row}/reopen"), None).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     let accept = format!("/review/{row}/accept");
-    let (s, v) = a.post("alex", &accept, None).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
     assert_asks_for_the_order(s, &v);
 
     for changed in [true, false] {
@@ -1541,7 +1549,7 @@ async fn a_row_dated_by_an_earlier_answer_is_dated_again() -> R {
             "{v}"
         );
     }
-    let (s, v) = a.post("alex", &accept, None).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
     Ok(())
@@ -1573,7 +1581,9 @@ async fn a_row_with_a_date_problem_left_takes_the_collection_date_of_a_later_pag
 
     let collected = json!({"birth": null, "collected": "2025-05-05", "reported": null});
     print(collected.clone(), collected.clone(), collected).await?;
-    let (s, v) = a.post("alex", &format!("/review/{row}/accept"), None).await?;
+    let (s, v) = a
+        .post("alex", &format!("/review/{row}/accept"), Some(json!({})))
+        .await?;
     assert_asks_for_the_order(s, &v);
     let (s, v) = a.post("alex", "/review/date-order", answer).await?;
     assert_eq!((s, v["released"].clone()), (StatusCode::OK, json!([row])), "{v}");
@@ -1721,7 +1731,11 @@ fn sorted<const N: usize>(mut rows: [Uuid; N]) -> Vec<Uuid> {
 
 /// Rejects, reopens or accepts a row, which must succeed.
 async fn decide(a: &App, row: Uuid, what: &str) -> R {
-    let body = (what == "reject").then(|| json!({"reason": "misread"}));
+    let body = match what {
+        "accept" => Some(json!({})),
+        "reject" => Some(json!({"reason": "misread"})),
+        _ => None,
+    };
     let (s, v) = a.post("alex", &format!("/review/{row}/{what}"), body).await?;
     assert_eq!(s, StatusCode::OK, "{what}: {v}");
     Ok(())
@@ -1975,7 +1989,7 @@ async fn a_reopened_row_dated_by_an_earlier_answer_asks_after_the_printed_dates_
         ("2025-03-11".to_string(), json!("day_first"), json!(true))
     );
     let accept = format!("/review/{row}/accept");
-    let (s, v) = a.post("alex", &accept, None).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
     assert_asks_for_the_order(s, &v);
     assert_eq!(status_of(&a, row).await?, "open");
     assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
@@ -2019,7 +2033,9 @@ async fn a_reopened_row_with_unchanged_printed_dates_is_decided_as_before() -> R
         }
         decide(&a, row, "reopen").await?;
         let day = if changed_answer {
-            let (s, v) = a.post("alex", &format!("/review/{row}/accept"), None).await?;
+            let (s, v) = a
+                .post("alex", &format!("/review/{row}/accept"), Some(json!({})))
+                .await?;
             assert_asks_for_the_order(s, &v);
             assert!(answer_order(&a, doc, "month_first").await?.1);
             "2025-11-03"
@@ -2045,7 +2061,7 @@ async fn a_day_a_person_named_is_not_asked_about_again() -> R {
     let later = read_scan_page(&a, doc, 1, "06/05/2025").await?;
     decide(&a, row, "reopen").await?;
     let accept = format!("/review/{row}/accept");
-    let (s, v) = a.post("alex", &accept, None).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
     assert_asks_for_the_order(s, &v);
     let named = json!({"edits": {"effective_at": "2025-03-11T00:00:00+00:00"}});
     let (s, v) = a.post("alex", &accept, Some(named)).await?;
@@ -2135,7 +2151,7 @@ async fn an_accept_during_the_answer_stores_the_chosen_day() -> R {
         answer.commit().await?;
         Ok::<_, anyhow::Error>(())
     };
-    let (accepted, saved) = tokio::join!(a.post("alex", &path, None), save);
+    let (accepted, saved) = tokio::join!(a.post("alex", &path, Some(json!({}))), save);
     saved?;
     let (s, v) = accepted?;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -13119,7 +13135,10 @@ async fn i636_a_withdrawn_result_without_its_file_counts_as_closed_for_everyone(
             drop(c);
             let mut tx = editing_stored(&a).await?;
             for sql in [
-                "update src set document_id = null where document_id = $1",
+                // no trigger runs here, so it says itself what the one on `src` writes
+                "update src set document_id = null, document_detached = true, label = null, page_no = null, \
+                 bbox = null, import_ref = null, extraction_run_id = null, candidate_row_id = null \
+                 where document_id = $1",
                 "update observation set document_id = null where document_id = $1",
                 "update document set supersedes_document = null where supersedes_document = $1",
                 "update document set near_duplicate_of = null where near_duplicate_of = $1",
