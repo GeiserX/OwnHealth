@@ -274,6 +274,7 @@ fn a_definition_that_cannot_make_a_table_is_refused() {
         ),
         (changed("  - ferritin", "  - glucose"), "listed twice"),
         (changed("id: es/laboratorio-ejemplo", "id: ES/Ejemplo"), "id must be"),
+        (changed("id: es/laboratorio-ejemplo", "id: 99/ejemplo"), "id must be"),
         // the unit and range columns are printed over each other
         (changed("x: 400", "x: 322"), "does not read back"),
     ] {
