@@ -2,7 +2,8 @@
 // review, and its words exist in every language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dateOrderChoice } from '../src/lib/logic/date_order.ts';
+import { asksDateOrder, dateOrderChoice } from '../src/lib/logic/date_order.ts';
+import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const flag = {
@@ -48,5 +49,18 @@ test('the choice has its words in every language', () => {
 		for (const k of ['i2_date_order_title', 'i2_date_order_d', 'i2_date_order_printed', 'i2_date_order_day_first', 'i2_date_order_month_first', 'i2_date_order_birth', 'i2_date_order_collected', 'i2_date_order_reported', 'i2_date_order_now']) {
 			assert.ok((l.table as Record<string, string>)[k]?.trim(), `${l.code} ${k}`);
 		}
+	}
+});
+
+test('an accept refused for the date order leads to the question, in words of every language', () => {
+	const refused = Object.assign(new Error('refused'), { code: 'date_order_unanswered' });
+	assert.equal(asksDateOrder(refused), true);
+	assert.equal(asksDateOrder(Object.assign(new Error('refused'), { code: 'conflict' })), false);
+	assert.equal(asksDateOrder(new Error('date_order_unanswered')), false);
+	assert.equal(asksDateOrder(null), false);
+	for (const l of LANGS) {
+		const table = l.table as Record<string, string>;
+		assert.equal(errKey('date_order_unanswered', 'refused', (k) => k in table), 'err_date_order_unanswered', l.code);
+		assert.ok(table.err_date_order_unanswered?.trim(), l.code);
 	}
 });

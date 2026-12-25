@@ -423,6 +423,8 @@ A row is committed without a click only when all of these hold:
 
 An auto-accepted row is labelled `accepted_by: auto` and stays one click away from correction in the UI. Agent proposals and any row with a reason code always go to review. A document whose rows all passed the checks but missed the threshold can be bulk-accepted in the UI with one action; those rows are labelled `accepted_by: person`.
 
+While the printed dates of a document can be read as two different days and nobody chose the order, a held row shows the day-first date. That date is a guess, so an accept is refused with 409 `date_order_unanswered` until a person chooses the order or names the collection date in the accept. A date that reads as the same day in both orders is accepted as usual.
+
 The eval gate in section 13 holds the rule honest: a false auto-accept on the eval set blocks the merge.
 
 ### 9.2 States

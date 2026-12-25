@@ -756,6 +756,72 @@ fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> Observat
     obs
 }
 
+/// The code of [`refuse_guessed_date`]'s refusal, for a page to lead to the question.
+pub const DATE_ORDER_UNANSWERED: &str = "date_order_unanswered";
+
+/// Its message. It names no date: the card shows them.
+pub const DATE_ORDER_UNANSWERED_MESSAGE: &str = "The collection date of this result can be read as two different days. \
+     Choose the date order of the document first, or accept the result with its collection date.";
+
+/// Refuse to store the date of a held result while it is only a guess (#647): its `dates` check failed,
+/// the document's printed dates read as two different days (`flags.date_order.unclear`), nobody chose the
+/// order, and the accept names no `effective_at`. An accept that names the date the card shows confirms it.
+///
+/// Call it under the decision's locks: a choice locks the document against every decision on its rows, so
+/// an accept sees either no answer, or the answer together with the row's new date.
+async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: Option<&Value>) -> Result<()> {
+    let names_a_date = edits
+        .and_then(|e| e.get("effective_at"))
+        .and_then(Value::as_str)
+        .is_some_and(|at| !at.trim().is_empty());
+    if names_a_date || !matches!(item.kind.as_str(), "candidate_row" | "amended_report") {
+        return Ok(());
+    }
+    let dates_failed = item.payload["checks"]
+        .as_array()
+        .is_some_and(|checks| checks.iter().any(|c| c["name"] == "dates" && c["ok"] == false));
+    let (true, Some(document_id)) = (dates_failed, item.document_id) else {
+        return Ok(());
+    };
+    let order: Option<Value> = sqlx::query_scalar("select flags->'date_order' from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(conn)
+        .await?
+        .flatten();
+    let stored = item.payload["observation"]["effective_at"].as_str().unwrap_or_default();
+    if order.is_some_and(|order| guessed_day(&order, stored)) {
+        return Err(Error::coded(
+            DATE_ORDER_UNANSWERED,
+            DATE_ORDER_UNANSWERED_MESSAGE,
+            json!({}),
+            true,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the day of `stored` (an ISO instant) is only one of the days the printed date can mean.
+/// `order` is the document's `flags.date_order`. The date is the one the import takes: the collection
+/// date, or the report date when no collection date reads in either order. Not a guess when every order
+/// that reads it gives the stored day. Without readings nothing shows that they agree, so it is one.
+fn guessed_day(order: &Value, stored: &str) -> bool {
+    if order["unclear"] != true || !order["chosen"].is_null() {
+        return false;
+    }
+    let days = |field: &str| -> Vec<&str> {
+        ["day_first", "month_first"]
+            .iter()
+            .filter_map(|o| order["readings"][*o][field].as_str())
+            .collect()
+    };
+    let mut read = days("collected");
+    if read.is_empty() {
+        read = days("reported");
+    }
+    let day = stored.get(..10).unwrap_or_default();
+    read.is_empty() || read.iter().any(|d| *d != day)
+}
+
 fn accept_candidate_boxed<'c>(
     conn: &'c mut PgConnection,
     item: &'c ReviewItem,
@@ -1097,6 +1163,7 @@ async fn accept_in(
             return Err(Error::Review(format!("edits cannot change {}", fixed.join(", "))));
         }
     }
+    refuse_guessed_date(&mut *conn, &item, edits).await?;
     let created = match (moving, handler, blobs) {
         (Some(h), _, Some(blobs)) => {
             h(
@@ -1509,5 +1576,41 @@ mod tests {
             dated(json!({"resourceType": "Observation", "issued": late})).as_deref(),
             Some("2026-03-01")
         );
+    }
+
+    /// #647: which dates of an unclear order are a guess. `11/03/2025` is one. A value that reads as the
+    /// same day in both orders, or in one order only, is not, and neither is one whose order was chosen.
+    #[test]
+    fn a_date_is_a_guess_only_when_it_can_be_another_day() {
+        let order = |collected: [Value; 2], reported: [Value; 2]| {
+            let [c_day, c_month] = collected;
+            let [r_day, r_month] = reported;
+            json!({"unclear": true, "chosen": null, "readings": {
+                "day_first": {"collected": c_day, "reported": r_day},
+                "month_first": {"collected": c_month, "reported": r_month},
+            }})
+        };
+        let none = || [Value::Null, Value::Null];
+        let two = || [json!("2025-03-11"), json!("2025-11-03")];
+        let same = || [json!("2025-03-11"), json!("2025-03-11")];
+        let stored = "2025-03-11T08:15:00+00:00";
+        assert!(guessed_day(&order(two(), none()), stored));
+        assert!(!guessed_day(&order(same(), none()), stored));
+        assert!(!guessed_day(&order([json!("2025-03-11"), Value::Null], none()), stored));
+        // the only day that reads is not the one stored
+        assert!(guessed_day(&order([Value::Null, json!("2025-11-03")], none()), stored));
+        // the report date counts only when no collection date reads
+        assert!(guessed_day(&order(none(), two()), stored));
+        assert!(!guessed_day(&order(same(), two()), stored));
+        // a day is read, but nothing says which days it can be
+        assert!(guessed_day(&json!({"unclear": true, "chosen": null}), stored));
+
+        let mut chosen = order(two(), none());
+        chosen["chosen"] = json!("day_first");
+        assert!(!guessed_day(&chosen, stored));
+        let mut clear = order(two(), none());
+        clear["unclear"] = json!(false);
+        assert!(!guessed_day(&clear, stored));
+        assert!(!guessed_day(&Value::Null, stored));
     }
 }

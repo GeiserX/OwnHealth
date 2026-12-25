@@ -8,6 +8,8 @@
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
 //!      409 without it then, and when the range has changed since the card
+//!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
+//!      the edits name no "effective_at"
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}

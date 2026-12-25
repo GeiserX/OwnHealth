@@ -1982,6 +1982,7 @@ export const fr: Table = {
 	src_rs_final: "final",
 	src_rs_amended: "corrigé",
 	err_future_date: "La date est dans le futur. Une valeur porte la date du jour où elle a été mesurée.",
+	err_date_order_unanswered: "Cette date peut se lire comme deux jours différents. Choisissez d'abord l'ordre des dates du rapport.",
 	i2_inbox_tile: "Boîte de réception",
 	fu_tile_sources: "{n} sources",
 	fu_tile_sources_one: "{n} source",

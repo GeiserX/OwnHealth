@@ -30,6 +30,9 @@ pub const FLAG: &str = "date_order";
 /// The review payload key of a date-only fact's own calendar date (`core::review`'s `DATE_KEY`).
 const DATE_KEY: &str = "effective_date";
 
+/// The kind of a row that amends a result of an earlier edition of its report.
+const AMENDED: &str = "amended_report";
+
 /// The answer when a document has no printed dates kept to read again.
 pub const NO_PRINTED_DATES: &str = "This document has no printed dates whose order can be chosen.";
 
@@ -133,7 +136,9 @@ pub struct DateOrderChange {
 /// caller who may review it. Stores the choice, dates the document's open candidate rows again in it,
 /// and accepts in `user_id`'s name each row that `may_see` admits and that the import's own rule
 /// would now auto-accept, unless the same or a different value is already stored for its new date.
-/// Accepted and rejected rows stay as they are. A second call with the same order changes nothing.
+/// Accepted and rejected rows stay as they are. A row that amends an earlier edition's result stays one
+/// when its day stays; on another day it becomes a held result of its own, never accepted here.
+/// A second call with the same order changes nothing.
 /// Only rows `may_see` admits are named in the answer: a row the caller cannot see is dated again,
 /// never accepted, and never listed.
 pub async fn set_date_order(
@@ -164,8 +169,8 @@ pub async fn set_date_order(
     // order reads as another day than the profile's is not this person's until a person says so
     let birth_mismatch = matches!((c.birth_date, birth), (Some(read), Some(own)) if read != own);
     let open: Vec<ReviewItem> = sqlx::query_as(
-        "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open' \
-         order by created_at, id",
+        "select * from review_item where document_id = $1 and kind in ('candidate_row', 'amended_report') \
+         and status = 'open' order by created_at, id",
     )
     .bind(document_id)
     .fetch_all(&mut *conn)
@@ -212,10 +217,35 @@ pub async fn set_date_order(
             continue;
         };
         *slot = dates.clone();
+        let mut obs = ObservationIn::from_json(payload.get("observation").cloned().unwrap_or(Value::Null))?;
+        let amended = item.kind == AMENDED;
+        if amended {
+            if when.is_none_or(|w| w.date() == obs.effective_at.date_naive()) {
+                // the same day: it still amends the result of the earlier edition it was matched with
+                let mut reasons = failed_reasons(&checks);
+                reasons.push("amended_value".into());
+                reasons.sort();
+                payload.insert("checks".into(), serde_json::to_value(&checks)?);
+                sqlx::query("update review_item set payload = $2, reasons = $3 where id = $1")
+                    .bind(item.id)
+                    .bind(Value::Object(payload))
+                    .bind(&reasons)
+                    .execute(&mut *conn)
+                    .await?;
+                if may_see(&item) {
+                    out.held.push(item.id);
+                }
+                continue;
+            }
+            // the earlier edition was found on the day the order misread, so this row amends nothing:
+            // it waits as a result of its own (#647)
+            for key in ["old_observation_id", "old_printed_value", "old_document_id"] {
+                payload.shift_remove(key);
+            }
+        }
         // a stored result the import found on the old date says nothing about the new one: the
         // duplicate and conflict checks are made again below, on the new date
         checks.retain(|ch| !matches!(ch.name.as_str(), "duplicate" | "conflict"));
-        let mut obs = ObservationIn::from_json(payload.get("observation").cloned().unwrap_or(Value::Null))?;
         if let Some(w) = when {
             obs.effective_at = w.and_utc().fixed_offset();
             obs.report_key = obs.report_key.as_deref().map(|k| report_key_on(k, w.date()));
@@ -263,16 +293,20 @@ pub async fn set_date_order(
         }
         let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
         let visible = may_see(&item);
-        let release = decision.auto && visible && !ownhealth_core::review::archive_pdf(&item);
+        let release = decision.auto && visible && !amended && !ownhealth_core::review::archive_pdf(&item);
         payload.insert("observation".into(), serde_json::to_value(&obs)?);
         payload.insert("checks".into(), serde_json::to_value(&checks)?);
         payload.insert("why_not".into(), json!(decision.why_not));
-        sqlx::query("update review_item set payload = $2, reasons = $3 where id = $1")
-            .bind(item.id)
-            .bind(Value::Object(payload))
-            .bind(&decision.reasons)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "update review_item set payload = $2, reasons = $3, kind = 'candidate_row', \
+             observation_id = case when $4 then null else observation_id end where id = $1",
+        )
+        .bind(item.id)
+        .bind(Value::Object(payload))
+        .bind(&decision.reasons)
+        .bind(amended)
+        .execute(&mut *conn)
+        .await?;
         if let Some(row_id) = item.candidate_row_id {
             sqlx::query("update candidate_row set reasons = $2 where id = $1")
                 .bind(row_id)

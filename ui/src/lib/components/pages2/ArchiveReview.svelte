@@ -6,8 +6,16 @@
 	import ReviewRowEditor from './ReviewRowEditor.svelte';
 	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
+	import { asksDateOrder } from '#lib/logic/date_order';
 
-	let { id, name, person, ondone }: { id: string; name: string; person: string; ondone: () => void } = $props();
+	let { id, name, person, ondone, onunanswered }: {
+		id: string;
+		name: string;
+		person: string;
+		ondone: () => void;
+		/** The approval waits for the date order of the document: the page asks for it. */
+		onunanswered?: (e: unknown) => void;
+	} = $props();
 	const data = new Loader<Awaited<ReturnType<typeof previewArchive>>>();
 	const rows = $derived(data.data?.rows ?? []);
 	const outcomes: ArchiveOutcome[] = ['exact', 'linked', 'ambiguous', 'conflict', 'unmatched', 'identity', 'source_unavailable', 'skipped'];
@@ -44,9 +52,11 @@
 			rejecting = false;
 			await load();
 			ondone();
-		} catch {
-			error = true;
+		} catch (e) {
+			const unanswered = !!onunanswered && asksDateOrder(e);
+			error = !unanswered;
 			await load();
+			if (unanswered) onunanswered?.(e);
 		} finally {
 			busy = false;
 		}

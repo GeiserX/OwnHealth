@@ -1995,6 +1995,7 @@ export const dict = {
 		src_rs_final: "final",
 		src_rs_amended: "amended",
 		err_future_date: "The date is in the future. A value is dated on the day it was measured.",
+		err_date_order_unanswered: "This date can be read as two different days. Choose the date order of the report first.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Inbox",
 		fu_tile_sources: "{n} sources",
@@ -5481,6 +5482,7 @@ export const dict = {
 		src_rs_final: "final",
 		src_rs_amended: "corregido",
 		err_future_date: "La fecha está en el futuro. Un valor lleva la fecha del día en que se midió.",
+		err_date_order_unanswered: "Esta fecha se puede leer como dos días distintos. Elige primero el orden de las fechas del informe.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Bandeja de entrada",
 		fu_tile_sources: "{n} orígenes",

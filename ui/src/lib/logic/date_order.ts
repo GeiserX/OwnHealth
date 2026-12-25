@@ -48,3 +48,8 @@ export function dateOrderChoice(flags: Record<string, unknown> | null | undefine
 	if (!lines.length) return null;
 	return { lines, current: chosen ?? (isOrder(f.read_as) ? f.read_as : 'day_first'), chosen };
 }
+
+/** Whether the server refused an accept because nobody answered the date order of the document (#647). */
+export function asksDateOrder(e: unknown): boolean {
+	return e instanceof Error && (e as { code?: unknown }).code === 'date_order_unanswered';
+}

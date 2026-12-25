@@ -35,7 +35,7 @@
 	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
-	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
+	import { asksDateOrder, DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
 	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -365,15 +365,24 @@
 		document.getElementById(`rr-${id.slice(0, 8)}-n`)?.scrollIntoView({ block: 'nearest' });
 	}
 
+	// #647: a result whose date is still a guess is not accepted. The person goes to the question instead.
+	function toDateQuestion(): boolean {
+		const question = document.getElementById('dorder');
+		question?.focus();
+		return !!question;
+	}
+
 	// `inRow`: the caller shows the error next to its own control, so the failure is thrown back to it.
 	async function act(fn: () => Promise<unknown>, inRow = false) {
 		const plan = focusPlan();
+		let asked = false;
 		busy = true;
 		actionError = null;
 		notice = null;
 		try {
 			await fn();
 		} catch (e) {
+			asked = asksDateOrder(e);
 			if (inRow) throw e;
 			actionError = {
 				text: errText(e),
@@ -398,7 +407,7 @@
 				reloadDoc
 			}).then(async () => {
 				await tick();
-				refocus(plan);
+				if (!asked || !toDateQuestion()) refocus(plan);
 			});
 		}
 	}
@@ -594,6 +603,38 @@
 	const imagingAcceptable = (i: ReviewItem) => ['identity_mismatch', 'second_patient', 'unsupported_charset'].includes(String((i.payload as Record<string, unknown>).reason));
 </script>
 
+{#snippet dateQuestion()}
+	{#if dateOrder && docId}
+		<div class="banner dorder" id="dorder" tabindex="-1" role="group" aria-labelledby="dorder-title">
+			<span style="font-size:12px"><b id="dorder-title" style="color:var(--watch)">{t('i2_date_order_title')}</b> · <span class="muted">{t('i2_date_order_d')}</span></span>
+			<table class="dotab">
+				<thead>
+					<tr>
+						<th></th>
+						<th scope="col">{t('i2_date_order_printed')}</th>
+						{#each DATE_ORDERS as o (o)}<th scope="col">{t('i2_date_order_' + o)}</th>{/each}
+					</tr>
+				</thead>
+				<tbody>
+					{#each dateOrder.lines as l (l.field)}
+						<tr>
+							<th scope="row">{t('i2_date_order_' + l.field)}</th>
+							<td class="mono">{l.printed}</td>
+							{#each DATE_ORDERS as o (o)}<td class:now={dateOrder.current === o}>{l[o] || '—'}</td>{/each}
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+			<span class="p2row" style="gap:6px">
+				{#each DATE_ORDERS as o (o)}
+					<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || dateOrder.chosen === o} onclick={() => docId && act(async () => { await setDateOrder(docId, o); reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
+				{/each}
+				{#if !dateOrder.chosen}<span class="muted" style="font-size:12px">{t('i2_date_order_now')}: {t('i2_date_order_' + dateOrder.current)}</span>{/if}
+			</span>
+		</div>
+	{/if}
+{/snippet}
+
 {#snippet proposals()}
 	{#each docProposals as p (p.item.id)}
 		<div class="prop" data-row={p.item.id} tabindex="-1">
@@ -762,8 +803,10 @@
 
 		{#if canReviewArchive && doc.data?.id === docId && doc.data.status === 'active' && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
 			<div class="archive-panel">
-				{#key docId}
-					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
+				{#if dateOrder}<div class="card" style="padding:0">{@render dateQuestion()}</div>{/if}
+				<!-- an answer dates the rows again: the preview is read again with it -->
+				{#key `${docId} ${dateOrder?.chosen ?? ''}`}
+					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} onunanswered={(e) => { actionError = { text: errText(e), raw: errRaw(e) }; toDateQuestion(); }} />
 				{/key}
 				{#if scanNote}
 					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
@@ -820,35 +863,7 @@
 					<span class="muted" style="font-size:12px">{t('i2_dup')} {duplicate.detail ?? ''}</span>
 				</div>
 			{/if}
-			{#if dateOrder && docId}
-				<div class="banner dorder" role="group" aria-labelledby="dorder-title">
-					<span style="font-size:12px"><b id="dorder-title" style="color:var(--watch)">{t('i2_date_order_title')}</b> · <span class="muted">{t('i2_date_order_d')}</span></span>
-					<table class="dotab">
-						<thead>
-							<tr>
-								<th></th>
-								<th scope="col">{t('i2_date_order_printed')}</th>
-								{#each DATE_ORDERS as o (o)}<th scope="col">{t('i2_date_order_' + o)}</th>{/each}
-							</tr>
-						</thead>
-						<tbody>
-							{#each dateOrder.lines as l (l.field)}
-								<tr>
-									<th scope="row">{t('i2_date_order_' + l.field)}</th>
-									<td class="mono">{l.printed}</td>
-									{#each DATE_ORDERS as o (o)}<td class:now={dateOrder.current === o}>{l[o] || '—'}</td>{/each}
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-					<span class="p2row" style="gap:6px">
-						{#each DATE_ORDERS as o (o)}
-							<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || dateOrder.chosen === o} onclick={() => docId && act(async () => { await setDateOrder(docId, o); reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
-						{/each}
-						{#if !dateOrder.chosen}<span class="muted" style="font-size:12px">{t('i2_date_order_now')}: {t('i2_date_order_' + dateOrder.current)}</span>{/if}
-					</span>
-				</div>
-			{/if}
+			{@render dateQuestion()}
 			{#if dayPick && docId}
 				<div class="banner dorder dpick" role="group" aria-labelledby="dpick-title">
 					<span style="font-size:12px"><b id="dpick-title" style="color:var(--watch)">{t('i2_dp_title')}</b>{#if dayOffer?.offered} · <span class="muted">{t('i2_dp_d')}</span>{/if}</span>

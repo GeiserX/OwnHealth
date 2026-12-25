@@ -1982,6 +1982,7 @@ export const ca: Table = {
 	src_rs_final: "final",
 	src_rs_amended: "corregit",
 	err_future_date: "La data és en el futur. Un valor porta la data del dia en què es va mesurar.",
+	err_date_order_unanswered: "Aquesta data es pot llegir com dos dies diferents. Tria primer l'ordre de les dates de l'informe.",
 	i2_inbox_tile: "Safata d'entrada",
 	fu_tile_sources: "{n} orígens",
 	fu_tile_sources_one: "1 origen",
