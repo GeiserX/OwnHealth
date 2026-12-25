@@ -916,6 +916,10 @@ struct ReviewDecision<'d> {
     replaced: bool,
 }
 
+/// The two kinds of a changed value: an answer about the date order turns one into the other, under the same id
+/// (#647).
+const DATE_ORDER_KINDS: [&str; 2] = ["amended_report", "candidate_row"];
+
 /// What a decision locked: the item as it is under the locks, and for an accepted move, the move's locks.
 pub struct LockedDecision {
     pub item: ReviewItem,
@@ -1018,8 +1022,15 @@ impl LockPlan for ReviewDecision<'_> {
                     None => return Ok(None),
                 },
             };
-            // Authorization was checked against the first read.
-            if item.profile_id != self.first.profile_id || item.kind != self.first.kind {
+            // Authorization was checked against the first read. The first locks of an accept also follow a row that
+            // the date order moved meanwhile: the route checks the row again, and refuses it when its caller saw
+            // the other kind.
+            let moved = self.replaced
+                && matches!(self.decision, Decision::Accept(_))
+                && [&item.kind, &self.first.kind]
+                    .iter()
+                    .all(|kind| DATE_ORDER_KINDS.contains(&kind.as_str()));
+            if item.profile_id != self.first.profile_id || (item.kind != self.first.kind && !moved) {
                 return Ok(None);
             }
             let moving = item.kind == "document_identity" && matches!(self.decision, Decision::Accept(_));
@@ -1068,7 +1079,8 @@ impl LockPlan for ReviewDecision<'_> {
 
 /// Lock a review item and the dependencies a decision might touch, before any other row of the request:
 /// for an accept that replaces a result, its documents too. The initial item may have been read to check
-/// authorization. Callers must recheck permission against the returned row.
+/// authorization. Callers must recheck permission against the returned row. For an accept that row can have the
+/// other one of [`DATE_ORDER_KINDS`], so callers must also refuse a kind that the person did not see.
 pub async fn lock_review_item(
     conn: &mut PgConnection,
     hint: ReviewItem,
