@@ -11854,6 +11854,37 @@ async fn a_changed_answer_brings_the_earlier_result_back() -> R {
     Ok(())
 }
 
+/// #647: a report with a row that passes every check, rows that wait for the date order and a changed value. A bulk
+/// accept stores the first one. It never takes the changed value, before or after the answer or on a picked day.
+#[tokio::test]
+async fn a_bulk_accept_of_a_mixed_report_leaves_the_changed_value() -> R {
+    let c = ChangedValue::waiting("99").await?;
+    let clear: Uuid = sqlx::query_scalar(
+        "update review_item set reasons = '{}', row_conf = 1, payload = payload || \
+         '{\"checks\": [{\"name\": \"dates\", \"ok\": true}], \"date_read_in\": \"clear\"}' \
+         where document_id = $1 and status = 'open' and payload #>> '{observation,printed_name}' = 'Ferritina' returning id",
+    )
+    .bind(c.doc)
+    .fetch_one(&c.app.rt.pool)
+    .await?;
+    let bulk = async |body: Value| -> anyhow::Result<Value> {
+        let (s, v) = c.app.post("alex", "/review/bulk-accept", Some(body)).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(!v.to_string().contains(&c.item.to_string()), "{v}");
+        assert_eq!(status_of(&c.app, c.item).await?, "open");
+        assert_eq!(c.stored().await?, [dated("2025-03-11", "92")]);
+        Ok(v)
+    };
+    let every_row = json!({"document_id": c.doc});
+    assert_eq!(bulk(every_row.clone()).await?, json!({"accepted": [clear]}));
+    let v = c.answer("day_first").await?;
+    assert!(still_waits(&v, c.item), "{v}");
+    bulk(every_row).await?;
+    bulk(json!({"document_id": c.doc, "collected_on": "2025-03-11"})).await?;
+    assert_eq!(c.row().await?.1, Some(c.old));
+    Ok(())
+}
+
 /// #647: one person reads the card, and another one answers the date order before the first one accepts. The same row
 /// is then something else: it replaces the earlier result, or it no longer does. The accept is refused with what its
 /// caller saw, and also when it does not say what that was. Nothing is stored until the row is read again.
