@@ -1188,6 +1188,249 @@ async fn test_a_later_import_keeps_the_day_picked_for_the_report() -> R {
     Ok(())
 }
 
+/// The refusal of an accept that would store a guessed date: its code, and no day in its words.
+fn assert_asks_for_the_order(status: StatusCode, answer: &Value) {
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "date_order_unanswered", "{answer}");
+    assert!(!answer.to_string().contains("2025"), "it names a day: {answer}");
+}
+
+/// The days of the current results of `doc`, oldest first.
+async fn stored_days(a: &App, doc: Uuid) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select to_char(effective_at at time zone 'UTC', 'YYYY-MM-DD') from observation \
+         where document_id = $1 and status = 'current' order by effective_at, id",
+    )
+    .bind(doc)
+    .fetch_all(&a.rt.pool)
+    .await?)
+}
+
+/// #647: a report prints `11/03/2025` and nothing says which order it uses. Its rows are shown with
+/// 11 March, which is a guess, so no accept stores that day until a person answers or names the day.
+#[tokio::test]
+async fn an_accept_stores_no_guessed_date() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let doc = unclear_order_report(&a).await?;
+    let rows = candidate_rows(&a, doc).await?;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let accept = |id: Uuid| format!("/review/{id}/accept");
+    let first = rows[0].0;
+    // alone, with a change of another field, with an empty date, and after it was rejected and reopened
+    let edits = [json!({}), json!({"printed_flag": "H"}), json!({"effective_at": ""})];
+    for edits in edits {
+        let (s, v) = a.post("alex", &accept(first), Some(json!({"edits": edits}))).await?;
+        assert_asks_for_the_order(s, &v);
+    }
+    let (s, v) = a
+        .post(
+            "alex",
+            &format!("/review/{first}/reject"),
+            Some(json!({"reason": "misread"})),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = a.post("alex", &format!("/review/{first}/reopen"), None).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = a.post("alex", &accept(first), None).await?;
+    assert_asks_for_the_order(s, &v);
+    assert_eq!(status_of(&a, first).await?, "open");
+    assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+
+    // a person who names the day is not asked, for the other day and for the day shown
+    for (row, day) in [(first, "2025-11-03"), (rows[1].0, "2025-03-11")] {
+        let edits = json!({"edits": {"effective_at": format!("{day}T00:00:00+00:00")}});
+        let (s, v) = a.post("alex", &accept(row), Some(edits)).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    assert_eq!(stored_days(&a, doc).await?, ["2025-03-11", "2025-11-03"]);
+    Ok(())
+}
+
+/// #647: the approval of a row in the preview of an archive stores its date too.
+#[tokio::test]
+async fn an_archive_approval_stores_no_guessed_date() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let doc = unclear_order_report(&a).await?;
+    sqlx::query("update review_item set payload = payload || '{\"archive_pdf\": true}' where document_id = $1")
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    let row = candidate_rows(&a, doc).await?[0].0;
+    let mut c = a.conn().await?;
+    let accepted = ownhealth_core::review::accept_archive_pdf(&mut c, row, a.family.user("alex"), None).await;
+    let code = accepted.as_ref().err().and_then(ownhealth_core::Error::coded_code);
+    assert_eq!(code, Some("date_order_unanswered"), "{accepted:?}");
+    assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+    Ok(())
+}
+
+/// The readings of `11/03/2025 08:15` in both orders, as the import keeps them for [`two_way_document`].
+async fn keep_both_readings(a: &App, doc: Uuid, month_first: &str) -> R {
+    let read = |day: &str| json!({"birth": null, "collected": day, "reported": null});
+    sqlx::query("update document set flags = jsonb_set(flags, '{date_order,readings}', $2) where id = $1")
+        .bind(doc)
+        .bind(json!({"day_first": read("2025-03-11"), "month_first": read(month_first)}))
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
+/// #647: nobody is asked for an order that changes nothing.
+#[tokio::test]
+async fn an_accept_of_a_date_that_is_the_same_in_both_orders_is_not_refused() -> R {
+    let a = app().await?;
+    let (doc, rows) = two_way_document(&a, "alex", None, vec![("97", json!({}), vec![])]).await?;
+    keep_both_readings(&a, doc, "2025-03-11").await?;
+    let (s, v) = a.post("alex", &format!("/review/{}/accept", rows[0]), None).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_days(&a, doc).await?, ["2025-03-11"]);
+    Ok(())
+}
+
+/// #647: a changed value from a newer edition is matched with the result of the earlier edition of the
+/// same day. Its accept asks for the order too. When the answer keeps the day it replaces that result.
+/// When the answer moves the day it amends nothing: it waits as a result of its own, on the new day.
+#[tokio::test]
+async fn an_amended_value_follows_the_date_order() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+
+    ownhealth_ingest_pdf::register();
+    for (order, moves) in [("day_first", false), ("month_first", true)] {
+        let a = app().await?;
+        let alex = a.family.profile("alex");
+        let (doc, rows) = two_way_document(&a, "alex", None, vec![("97", json!({}), vec![])]).await?;
+        keep_both_readings(&a, doc, "2025-11-03").await?;
+        let mut c = a.conn().await?;
+        let day = json!({"day": "2025-03-11"});
+        let old = commit_observation(
+            &mut c,
+            &lane_i::obs(alex, "95", day),
+            &SrcRef::New(SrcIn::manual(None)),
+            CommitOptions::new("person"),
+        )
+        .await?
+        .id;
+        drop(c);
+        // the held row as the import files it when an earlier edition holds another value for its day
+        let row = rows[0];
+        sqlx::query(
+            "update review_item set kind = 'amended_report', observation_id = $2, \
+             reasons = array['amended_value', 'date_invalid'], \
+             payload = payload || jsonb_build_object('old_observation_id', $2::text, 'old_printed_value', '95') \
+             where id = $1",
+        )
+        .bind(row)
+        .bind(old)
+        .execute(&a.rt.pool)
+        .await?;
+        let status = async |id: Uuid| -> anyhow::Result<String> {
+            Ok(sqlx::query_scalar("select status from observation where id = $1")
+                .bind(id)
+                .fetch_one(&a.rt.pool)
+                .await?)
+        };
+
+        let accept = format!("/review/{row}/accept");
+        let (s, v) = a.post("alex", &accept, None).await?;
+        assert_asks_for_the_order(s, &v);
+        assert_eq!(status(old).await?, "current");
+
+        let answer = json!({"document_id": doc, "order": order});
+        let (s, v) = a.post("alex", "/review/date-order", Some(answer)).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["released"], json!([]), "a person decides on it: {v}");
+        assert_eq!(v["held"], json!([row]), "{v}");
+        let (kind, amends, reasons): (String, Option<Uuid>, Vec<String>) =
+            sqlx::query_as("select kind, observation_id, reasons from review_item where id = $1")
+                .bind(row)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        assert!(!reasons.contains(&"date_invalid".to_string()), "{reasons:?}");
+        let expected = if moves {
+            ("candidate_row", None)
+        } else {
+            ("amended_report", Some(old))
+        };
+        assert_eq!((kind.as_str(), amends), expected);
+
+        let (s, v) = a.post("alex", &accept, None).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(status(old).await?, if moves { "current" } else { "superseded" });
+        assert_eq!(
+            stored_days(&a, doc).await?,
+            [if moves { "2025-11-03" } else { "2025-03-11" }]
+        );
+    }
+    Ok(())
+}
+
+/// #647: an accept that arrives while the answer is being saved waits for it, and stores the day chosen.
+#[tokio::test]
+async fn an_accept_during_the_answer_stores_the_chosen_day() -> R {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_ingest_pdf::{classify::DateOrder, date_order::set_date_order};
+    let a = app().await?;
+    // the range holds the row after the answer, so the answer does not accept it
+    let held = vec![Check::fail("range", "range_parse")];
+    let (doc, rows) = two_way_document(&a, "alex", None, vec![("97", json!({}), held)]).await?;
+    keep_both_readings(&a, doc, "2025-11-03").await?;
+    let mut answer = a.rt.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *answer)
+        .await?;
+    ownhealth_core::review_locks::lock_document_for_change(&mut answer, doc, None).await?;
+    let user = a.family.user("alex");
+    set_date_order(&mut answer, doc, DateOrder::MonthFirst, user, 0.95, &|_| true).await?;
+    let path = format!("/review/{}/accept", rows[0]);
+    let save = async {
+        wait_for_review_lock(&a.rt.pool, pid, None).await?;
+        answer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (accepted, saved) = tokio::join!(a.post("alex", &path, None), save);
+    saved?;
+    let (s, v) = accepted?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
+    Ok(())
+}
+
+/// #647: an answer that arrives while an accept with its own day is being saved waits for it, and leaves
+/// the accepted row as the person decided it.
+#[tokio::test]
+async fn an_answer_during_an_accept_leaves_the_accepted_day() -> R {
+    let a = app().await?;
+    let (doc, rows) = two_way_document(&a, "alex", None, vec![("97", json!({}), vec![])]).await?;
+    keep_both_readings(&a, doc, "2025-11-03").await?;
+    let mut accept = a.rt.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *accept)
+        .await?;
+    let day = json!({"effective_at": "2025-03-12T08:15:00+00:00"});
+    ownhealth_core::review::accept(&mut accept, rows[0], a.family.user("alex"), Some(&day)).await?;
+    let order = json!({"document_id": doc, "order": "month_first"});
+    let save = async {
+        wait_for_review_lock(&a.rt.pool, pid, None).await?;
+        accept.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (answered, saved) = tokio::join!(a.post("alex", "/review/date-order", Some(order)), save);
+    saved?;
+    let (s, v) = answered?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["released"].clone(), v["held"].clone()),
+        (json!([]), json!([])),
+        "{v}"
+    );
+    assert_eq!(stored_days(&a, doc).await?, ["2025-03-12"]);
+    Ok(())
+}
+
 /// Carmen's connection to her hospital.
 async fn carmen_source(a: &App) -> anyhow::Result<Uuid> {
     let fam = &a.family;
