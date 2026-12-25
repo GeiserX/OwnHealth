@@ -3,8 +3,11 @@
 
 mod common;
 
-use common::{R, env};
+use std::sync::Arc;
+
+use common::{R, count, env};
 use ownhealth_core::blobs::BlobOwner;
+use ownhealth_core::jobs::{EnqueueOptions, JobContext, enqueue, run_one};
 use ownhealth_genome::couple::{join, load_person, text};
 use ownhealth_genome::{Gate, fact_id, synthetic};
 use serde_json::{Value, json};
@@ -103,6 +106,84 @@ async fn a_file_read_before_structural_facts_existed_is_read_again_for_them() ->
     // Read once: the next import of the same bytes is a plain duplicate again.
     let (_, again) = e.seed(&mut c, "alex", &doc, &[]).await?;
     assert_eq!(again.reasons.get("duplicate_facts_file"), Some(&1), "{again:?}");
+    Ok(())
+}
+
+/// The database is upgraded after the worker took the job that reads those findings late (#520). They are not stored,
+/// and the job goes back to the queue with the attempt it had. A worker of the current version stores them.
+#[tokio::test]
+async fn structural_findings_are_not_read_late_on_a_newer_schema() -> R {
+    let e = env().await?;
+    ownhealth_genome::register();
+    let alex = e.profile("alex");
+    let doc = with(
+        synthetic::alex_facts(),
+        smn1_deletion("ga4gh:CN.synthetic-smn1-exon7-del"),
+    );
+    let fid = doc["structural_facts"][0]["id"].as_str().unwrap_or_default();
+    let mut c = e.conn().await?;
+    let (document, _) = e.seed(&mut c, "alex", &doc, &[]).await?;
+    let gone = sqlx::query("delete from genome_finding where profile_id = $1 and fact_id = $2")
+        .bind(alex)
+        .bind(fid)
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(gone.rows_affected(), 1);
+    let read = count(&mut c, "genome_finding", alex).await?;
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(document)
+        .fetch_one(&mut *c)
+        .await?;
+    let payload = json!({"blob_sha256": sha, "filename": "genome-facts.json",
+                         "household_id": e.fam.household_id, "profile_id": alex});
+    let job = enqueue(&mut c, "import.genome_facts", &payload, EnqueueOptions::default())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("not queued"))?;
+    // no worker takes a job on a newer schema, so the upgrade lands in the moment this one is taken
+    sqlx::raw_sql(
+        "create function synthetic_upgrade() returns trigger language plpgsql as $$ begin \
+         insert into schema_migrations (version, name, checksum) values (9999, 'future', 'synthetic'); \
+         return null; end $$; \
+         create trigger synthetic_upgrade after update of state on job for each row \
+         when (new.state = 'running') execute function synthetic_upgrade()",
+    )
+    .execute(&mut *c)
+    .await?;
+    let settings = e.db.settings(e.dir.path())?;
+    let ctx = JobContext::new(e.db.pool.clone(), Arc::new(settings), e.blobs.clone());
+    let kinds = ["import.genome_facts".to_string()];
+    let ran = run_one(&ctx, "core", Some(&kinds)).await?;
+    assert_eq!(ran.map(|j| j.id), Some(job));
+    assert_eq!(
+        count(&mut c, "genome_finding", alex).await?,
+        read,
+        "a finding was stored on a newer schema"
+    );
+    let (state, attempts, error): (String, i32, Option<String>) =
+        sqlx::query_as("select state, attempts, last_error from job where id = $1")
+            .bind(job)
+            .fetch_one(&mut *c)
+            .await?;
+    assert_eq!((state.as_str(), attempts), ("queued", 0), "{error:?}");
+    assert!(
+        error.as_deref().is_some_and(|e| e.starts_with("SchemaNewerError")),
+        "{error:?}"
+    );
+
+    // control: the same job reads them late on the schema this process knows
+    sqlx::raw_sql("drop trigger synthetic_upgrade on job; delete from schema_migrations where version = 9999")
+        .execute(&mut *c)
+        .await?;
+    let ran = run_one(&ctx, "core", Some(&kinds)).await?;
+    assert_eq!(ran.map(|j| j.id), Some(job));
+    let (state, result): (String, Option<Value>) = sqlx::query_as("select state, result from job where id = $1")
+        .bind(job)
+        .fetch_one(&mut *c)
+        .await?;
+    let result = result.unwrap_or_default();
+    assert_eq!(state, "done", "{result}");
+    assert_eq!(result["reasons"]["structural_facts_read_late"], 1, "{result}");
+    assert_eq!(count(&mut c, "genome_finding", alex).await?, read + 1);
     Ok(())
 }
 

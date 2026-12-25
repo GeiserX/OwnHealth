@@ -716,6 +716,7 @@ pub async fn import(
             imported_at,
         };
         let raised = insert_facts(&mut *conn, &to, &unread, &HashMap::new()).await?;
+        ownhealth_core::migrate::refuse_newer_schema(&mut *conn).await?;
         summary.accepted = unread.len() as i64;
         summary.skipped = (facts.len() - unread.len()) as i64;
         summary
