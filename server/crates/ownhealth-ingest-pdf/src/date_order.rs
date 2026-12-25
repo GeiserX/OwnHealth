@@ -20,7 +20,7 @@ use ownhealth_core::acceptance::{Check, auto_accept, failed_reasons};
 use ownhealth_core::dedup::{ObservationMatch, match_observation, match_observations};
 use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::provenance::region_label;
-use ownhealth_core::review::{PRECISION_KEY, ReviewItem, STORED_MATCHES, put_precision};
+use ownhealth_core::review::{MOVED_FROM, PRECISION_KEY, ReviewItem, STORED_MATCHES, put_precision};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row as _};
@@ -129,21 +129,40 @@ fn replaced_id(payload: &Value) -> Option<Uuid> {
     payload["old_observation_id"].as_str()?.parse().ok()
 }
 
+/// The open changed values of `document_id` whose earlier result no longer counts.
+async fn left_without_result(conn: &mut PgConnection, document_id: Uuid) -> Result<BTreeSet<Uuid>> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "select i.id from review_item i left join observation o on o.id = i.observation_id \
+         where i.document_id = $1 and i.kind = $2 and i.status = 'open' \
+           and (o.id is null or o.status not in ('current', 'provisional'))",
+    )
+    .bind(document_id)
+    .bind(AMENDED_KIND)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// The open rows of `document_id` that replace an earlier result, or did before an answer moved them, each with
 /// that result. A caller who may not read the result is told of neither ([`set_date_order`]'s `may_see`).
 pub async fn replaced_results(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<(Uuid, Option<Uuid>)>> {
     let rows: Vec<(Uuid, Value)> = sqlx::query_as(
         "select i.id, coalesce(o.payload, i.payload) from review_item i \
          left join amended_row_original o on o.review_item_id = i.id \
-         where i.document_id = $1 and i.status = 'open' and (i.kind = $2 or o.review_item_id is not null)",
+         where i.document_id = $1 and i.status = 'open' \
+           and (i.kind = $2 or o.review_item_id is not null or i.payload->>$3 is not null)",
     )
     .bind(document_id)
     .bind(AMENDED_KIND)
+    .bind(MOVED_FROM)
     .fetch_all(conn)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, payload)| (id, replaced_id(&payload)))
+        .map(|(id, payload)| {
+            let moved = payload[MOVED_FROM].as_str().and_then(|old| old.parse().ok());
+            (id, replaced_id(&payload).or(moved))
+        })
         .collect())
 }
 
@@ -177,7 +196,8 @@ async fn earlier_result(conn: &mut PgConnection, original: &Value, profile_id: U
         "with recursive version as ( \
              select id, sensitivity from observation where id = $1 \
              union select o.id, o.sensitivity from observation o join version v on o.supersedes = v.id) \
-         select (effective_at at time zone 'UTC')::date, status in ('current', 'provisional'), \
+         select coalesce(effective_date, (effective_at at time zone 'UTC')::date), \
+             status in ('current', 'provisional'), \
              array(select distinct label from version, unnest(version.sensitivity) as label order by label) \
          from observation where id = $1 and profile_id = $2",
     )
@@ -202,8 +222,9 @@ struct Amended {
 /// comes from `amended_row_original`, and `readings` are the days of the two orders.
 ///
 /// It replaces the earlier result only while both have the day of the import and that result still counts. On
-/// any other day it is a result of its own, and takes the sensitive labels of the earlier one along: whoever may
-/// not read that one was not shown the row, and is not shown it now. A row that cannot be the import's own reading
+/// any other day it is a result of its own. It keeps the earlier one in a field nobody is shown ([`MOVED_FROM`]):
+/// whoever may not read that one was not shown the row, and is not shown it now. It also takes the sensitive labels
+/// along, for the result an accept stores. A row that cannot be the import's own reading
 /// (its day is neither reading, or not the day of the earlier result) is not kept, as nothing could bring it back.
 async fn amended_on(
     conn: &mut PgConnection,
@@ -228,8 +249,12 @@ async fn amended_on(
             keep: None,
         });
     }
+    let named = payload.get(OLD_KEYS[0]).cloned();
     for key in OLD_KEYS {
         payload.shift_remove(key);
+    }
+    if let Some(named) = named {
+        payload.insert(MOVED_FROM.into(), named);
     }
     if let Some(old) = earlier
         && let Some(held) = payload.get_mut("observation").and_then(Value::as_object_mut)
@@ -268,7 +293,8 @@ pub struct DateOrderChange {
 /// would now auto-accept, unless the same or a different value is already stored for its new date.
 /// Accepted and rejected rows stay as they are. A second call with the same order dates only the open rows that
 /// `may_see` admits and that still have the day of the other order, such as one rejected before the answer and
-/// reopened after it (#647). With no such row it changes nothing.
+/// reopened after it (#647), and the changed values whose earlier result was withdrawn since. With no such row it
+/// changes nothing.
 /// A changed value keeps the earlier result it replaces only on the day of that result ([`amended_on`]). It is
 /// never accepted here: a person decides on it, on whichever day it waits.
 /// Only rows `may_see` admits are named in the answer: a row the caller cannot see is dated again,
@@ -319,7 +345,10 @@ pub async fn set_date_order(
     let days = [when, other.collected_at.or(other.reported_at)].map(|d| d.map(|d| d.date()));
     let again = stored.chosen == Some(order);
     // the same answer again: a row the caller cannot see waits for somebody who can
-    let repairs = |item: &ReviewItem| may_see(item) && dated_by(item, days) && row_day(item) != days[0];
+    let alone = left_without_result(&mut *conn, document_id).await?;
+    let repairs = |item: &ReviewItem| {
+        may_see(item) && dated_by(item, days) && (row_day(item) != days[0] || alone.contains(&item.id))
+    };
     let mut out = DateOrderChange {
         order,
         changed: !again || (when.is_some() && open.iter().any(&repairs)),

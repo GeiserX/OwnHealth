@@ -520,14 +520,17 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         earlier.traced = edition.is_some();
         earlier.files.extend(edition);
     }
-    // the amendments of a result whose file left the profile, and those that name no result that can be read
+    // the amendments of a result whose file left the profile, and those that name no result that can be read; one
+    // that the date order moved to another day counts as before (`review::MOVED_FROM`)
     let left: Vec<(Uuid, bool, Option<Uuid>, i64)> = sqlx::query_as(
         "select i.document_id, old.id is null, d.id, count(i.id) from review_item i \
-             cross join lateral (select case when pg_input_is_valid(i.payload->>'old_observation_id', 'uuid') \
-                                             then (i.payload->>'old_observation_id')::uuid end as id) old \
+             cross join lateral (select coalesce(i.payload->>'old_observation_id', \
+                                                 i.payload->>'moved_from_result') as id) named \
+             cross join lateral (select case when pg_input_is_valid(named.id, 'uuid') \
+                                             then named.id::uuid end as id) old \
              left join observation o on o.id = old.id left join src s on s.id = o.src_id \
              left join document d on d.id = coalesce(o.document_id, s.document_id) \
-         where i.document_id = any($1) and i.kind = 'amended_report' \
+         where i.document_id = any($1) and (i.kind = 'amended_report' or i.payload->>'moved_from_result' is not null) \
            and (old.id is null or (d.id is not null and d.profile_id is distinct from i.profile_id)) \
          group by i.document_id, old.id is null, d.id",
     )
@@ -581,6 +584,10 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
              union \
              select document_id, observation_id from review_item \
                  where document_id = any($1) and observation_id is not null \
+             union \
+             select document_id, case when pg_input_is_valid(payload->>'moved_from_result', 'uuid') \
+                                      then (payload->>'moved_from_result')::uuid end from review_item \
+                 where document_id = any($1) and payload->>'moved_from_result' is not null \
              union \
              select document, id from unnest($2::uuid[], $3::uuid[]) as named (document, id) \
              union \

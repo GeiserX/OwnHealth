@@ -1520,13 +1520,15 @@ pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document fi
      result of the same day. To store it on another day, reject it and enter it by hand.";
 
 /// An amended value replaces a result of its own day, so an accept cannot store it on another `day` (#647): the
-/// earlier result would leave the record, and it was not the same test.
+/// earlier result would leave the record, and it was not the same test. Both days are calendar days where the
+/// sample was taken, as a stored result shows its own.
 async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, day: NaiveDate) -> Result<()> {
-    let old_day: Option<NaiveDate> =
-        sqlx::query_scalar("select (effective_at at time zone 'UTC')::date from observation where id = $1")
-            .bind(old)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let old_day: Option<NaiveDate> = sqlx::query_scalar(
+        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date) from observation where id = $1",
+    )
+    .bind(old)
+    .fetch_optional(&mut *conn)
+    .await?;
     if old_day.is_none_or(|old_day| old_day == day) {
         return Ok(()); // a missing result is refused by the write itself
     }
@@ -1559,7 +1561,7 @@ pub(crate) async fn accept_amended(
     let obs = ObservationIn::from_json(p["observation"].clone())?;
     let precision = payload_precision(p)?;
     let (obs, edit) = ownhealth_core::review::shown_for_edit(&mut *conn, p, obs, edit).await?;
-    let (obs, edited, reread) = edit.apply(obs, precision)?;
+    let (obs, _, reread) = edit.apply(obs, precision)?;
     let timing = ownhealth_core::observations::EffectiveTiming::new(obs.effective_at, precision);
     let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &reread).await?;
     let src_v = merge(
@@ -1583,14 +1585,8 @@ pub(crate) async fn accept_amended(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));
     }
-    if edited.contains("effective_at") {
-        refuse_another_day(
-            &mut *conn,
-            item,
-            old_id,
-            obs.effective_at.with_timezone(&Utc).date_naive(),
-        )
-        .await?;
+    if ownhealth_core::review::names_a_date(edits) {
+        refuse_another_day(&mut *conn, item, old_id, timing.calendar_date()).await?;
     }
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"

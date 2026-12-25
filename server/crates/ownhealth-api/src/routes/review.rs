@@ -228,6 +228,9 @@ async fn item_out(
             record_replaced_read(conn, item, perm).await?;
         }
     }
+    if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.shift_remove(review::MOVED_FROM);
+    }
     if let Some(src) = out
         .get_mut("payload")
         .and_then(|payload| payload.get_mut("src"))

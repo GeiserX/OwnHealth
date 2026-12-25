@@ -9740,14 +9740,22 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
 }
 
 /// Issue 621: the rows of a report that amend an earlier one show to nobody once that one has moved. The finished
-/// import counts none of them as waiting, and reads as the import of the same file with no earlier one.
+/// import counts none of them as waiting, and reads as the import of the same file with no earlier one. The same
+/// holds for rows that the chosen date order has moved to another day (#647).
 #[tokio::test]
 async fn i621_a_finished_import_counts_no_amendment_of_a_file_that_left() -> R {
     let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
     let twin = app().await?;
     let (_, job) = imported_by_a_job(&twin, "LN-621-2", day, day_rows(&names, 1)).await?;
     let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
+    for moved in [false, true] {
+        an_amendment_counts_while_its_file_opens(moved, &expected).await?;
+    }
+    Ok(())
+}
 
+async fn an_amendment_counts_while_its_file_opens(moved: bool, expected: &Value) -> R {
+    let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
     let a = app().await?;
     let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&names, 0)).await?;
     sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
@@ -9755,6 +9763,19 @@ async fn i621_a_finished_import_counts_no_amendment_of_a_file_that_left() -> R {
         .execute(&a.rt.pool)
         .await?;
     let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&names, 1)).await?;
+    if moved {
+        // as an answer to the date order writes them
+        let rows = sqlx::query(
+            "update review_item set kind = 'candidate_row', observation_id = null, \
+             payload = payload - '{old_observation_id,old_printed_value,old_document_id}'::text[] \
+               || jsonb_build_object('moved_from_result', payload->'old_observation_id') \
+             where document_id = $1 and kind = 'amended_report'",
+        )
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+        assert_eq!(rows.rows_affected(), 2);
+    }
     let cards = async || -> anyhow::Result<usize> {
         let (_, list) = a
             .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
@@ -9770,8 +9791,12 @@ async fn i621_a_finished_import_counts_no_amendment_of_a_file_that_left() -> R {
     assert_eq!((&both, cards().await?), (&before, 2), "opens both");
     alex_leaves_lucia(&a).await?;
     let after = job_result(&a, &SENSITIVE_READER, job).await?;
-    assert_eq!((&after["queued"], cards().await?), (&json!(0), 0), "{after}");
-    assert_eq!(after, expected);
+    assert_eq!(
+        (&after["queued"], cards().await?),
+        (&json!(0), 0),
+        "moved {moved}: {after}"
+    );
+    assert_eq!(&after, expected, "moved {moved}");
     Ok(())
 }
 
@@ -10563,12 +10588,33 @@ async fn a_changed_value_is_not_accepted_on_another_day() -> R {
     let (s, v) = c.accept(on("2025-11-03")).await?;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert!(v.to_string().contains(ownhealth_ingest_pdf::AMENDED_ANOTHER_DAY), "{v}");
+    // the day is the one where the sample was taken: this instant is 11 March in UTC, and 12 March there
+    let (s, v) = c.accept(json!({"effective_at": "2025-03-12T00:30:00+02:00"})).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(c.stored().await?, [dated("2025-03-11", "92")]);
 
+    // 10 March in UTC, and 11 March there
+    for at in ["2025-03-11T00:00:00+00:00", "2025-03-11T00:30:00+02:00"] {
+        let c = ChangedValue::waiting("99").await?;
+        let (s, v) = c.accept(json!({"effective_at": at})).await?;
+        assert_eq!(s, StatusCode::OK, "{at}: {v}");
+        assert_eq!(stored_as(&c.app, c.old).await?.0, "superseded", "{at}");
+    }
+
+    // the earlier result was stored on a day that a person named: the day the card shows is another one
     let c = ChangedValue::waiting("99").await?;
+    let mut tx = editing_stored(&c.app).await?;
+    sqlx::query(
+        "update observation set effective_at = '2025-11-03T00:00:00Z', \
+         effective_date = case when effective_date is not null then date '2025-11-03' end where id = $1",
+    )
+    .bind(c.old)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     let (s, v) = c.accept(on("2025-03-11")).await?;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(c.stored().await?, [dated("2025-03-11", "99")]);
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(c.stored().await?, [dated("2025-11-03", "92")]);
     Ok(())
 }
 
@@ -10642,6 +10688,83 @@ async fn a_changed_answer_links_no_result_that_was_withdrawn() -> R {
     let (s, v) = c.accept(json!({})).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(c.stored().await?, [dated("2025-03-11", "99")]);
+    Ok(())
+}
+
+/// #647: the earlier result was withdrawn after the answer. The row can replace nothing any more, and the same
+/// answer, given once more, makes it a result of its own.
+#[tokio::test]
+async fn the_same_answer_frees_a_changed_value_whose_result_was_withdrawn() -> R {
+    let c = ChangedValue::waiting("99").await?;
+    c.answer("day_first").await?;
+    let mut tx = editing_stored(&c.app).await?;
+    sqlx::query("update observation set status = 'retracted' where id = $1")
+        .bind(c.old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    for changed in [true, false] {
+        let v = c.answer("day_first").await?;
+        assert_eq!(v["changed"], json!(changed), "{v}");
+        assert!(still_waits(&v, c.item), "{v}");
+        let (kind, old, _, day) = c.row().await?;
+        assert_eq!(
+            (kind.as_str(), old, day.as_str()),
+            ("candidate_row", None, "2025-03-11")
+        );
+    }
+    let (s, v) = c.accept(json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(c.stored().await?, [dated("2025-03-11", "99")]);
+    Ok(())
+}
+
+/// #647: a changed value shows only to who may read the earlier result, also after the order moved it, and by what
+/// that result is now. Nobody is told which result that was.
+#[tokio::test]
+async fn a_moved_row_shows_only_to_who_may_read_the_earlier_result() -> R {
+    let told = |places: &[(String, Value)], id: Uuid| -> Vec<String> {
+        let id = id.to_string();
+        let named = places.iter().filter(|(_, v)| v.to_string().contains(&id));
+        named.map(|(place, _)| place.clone()).collect()
+    };
+    // the earlier report went to a profile that Alex does not reach
+    for order in ["month_first", "day_first"] {
+        let c = ChangedValue::waiting("99").await?;
+        let earlier: Uuid = sqlx::query_scalar("select document_id from observation where id = $1")
+            .bind(c.old)
+            .fetch_one(&c.app.rt.pool)
+            .await?;
+        move_to_lucia(&c.app, earlier).await?;
+        alex_leaves_lucia(&c.app).await?;
+        let v = c.answer(order).await?;
+        assert!(!v.to_string().contains(&c.item.to_string()), "{order}: {v}");
+        assert_eq!(c.row().await?.0, "candidate_row", "{order}");
+        let places = review_places(&c.app, &SENSITIVE_READER, c.doc, c.item).await?;
+        assert!(told(&places, c.item).is_empty(), "{order}: {places:?}");
+    }
+
+    // the earlier result became sensitive after the row had moved
+    let c = ChangedValue::waiting("99").await?;
+    c.answer("month_first").await?;
+    let mut tx = editing_stored(&c.app).await?;
+    sqlx::query("update observation set sensitivity = '{mental_health}' where id = $1")
+        .bind(c.old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let places = review_places(&c.app, &LAB_READER, c.doc, c.item).await?;
+    assert!(told(&places, c.item).is_empty(), "{places:?}");
+    let places = review_places(&c.app, &SENSITIVE_READER, c.doc, c.item).await?;
+    let shown = told(&places, c.item);
+    for place in ["list", "item", "export"] {
+        assert!(shown.iter().any(|named| named == place), "{place}: {shown:?}");
+    }
+    assert!(told(&places, c.old).is_empty(), "{places:?}");
+    assert!(
+        places.iter().all(|(_, v)| !v.to_string().contains("moved_from_result")),
+        "{places:?}"
+    );
     Ok(())
 }
 

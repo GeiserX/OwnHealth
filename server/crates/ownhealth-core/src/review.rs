@@ -544,6 +544,11 @@ pub const HIDDEN_CHECKS: &str = "hidden_checks";
 /// they may read, in place of the row's own checks, and an archive holds the same. Never shown under this name.
 pub const STORED_MATCHES: &str = "stored_matches";
 
+/// The field of a changed value that the chosen date order moved to another day (#647): the earlier result it would
+/// have replaced. The row was read as the newer edition of that result, so it shows only to who may read that one.
+/// It decides who sees the item, and never shows.
+pub const MOVED_FROM: &str = "moved_from_result";
+
 /// The field [`accept_on_card`] gives the item it accepts, in memory only: the range its reviewer's card shows in
 /// place of the one it hides (issue 586). One a stored item has is never read.
 const CARD_RANGE: &str = "card_range";
@@ -779,6 +784,14 @@ pub const DATE_ORDER_UNANSWERED: &str = "date_order_unanswered";
 pub const DATE_ORDER_UNANSWERED_MESSAGE: &str = "The collection date of this result is not settled. \
      Choose the date order of the document first, or accept the result with its collection date.";
 
+/// Whether the edits of an accept name the collection date, also when it is the one the card shows.
+pub fn names_a_date(edits: Option<&Value>) -> bool {
+    edits
+        .and_then(|e| e.get("effective_at"))
+        .and_then(Value::as_str)
+        .is_some_and(|at| !at.trim().is_empty())
+}
+
 /// Refuse to store the date of a held result while it is only a guess (#647): its `dates` check failed,
 /// the document's printed dates read as two different days (`flags.date_order.unclear`), nobody chose the
 /// order, and the accept names no `effective_at`. An accept that names the date the card shows confirms it.
@@ -788,11 +801,7 @@ pub const DATE_ORDER_UNANSWERED_MESSAGE: &str = "The collection date of this res
 /// Call it under the decision's locks: a choice locks the document against every decision on its rows, so
 /// an accept sees either no answer, or the answer together with the row's new date.
 async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: Option<&Value>) -> Result<()> {
-    let names_a_date = edits
-        .and_then(|e| e.get("effective_at"))
-        .and_then(Value::as_str)
-        .is_some_and(|at| !at.trim().is_empty());
-    if names_a_date || !matches!(item.kind.as_str(), "candidate_row" | "amended_report") {
+    if names_a_date(edits) || !matches!(item.kind.as_str(), "candidate_row" | "amended_report") {
         return Ok(());
     }
     // only the PDF import writes this check: no other row takes its date from the printed ones
