@@ -21,10 +21,10 @@ permissions:
   contents: read
 
 concurrency:
-  # A PR shares one group, so a newer push supersedes its older run. Every main run gets its own group:
+  # A PR or a branch shares one group, so a newer run supersedes the older one. Every main run gets its own group:
   # a shared one would let a third push replace the second push's queued run and drop its measurement.
-  group: imaging-cd-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: imaging-cd-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 defaults:
   run:
