@@ -9310,6 +9310,11 @@ async fn i560_a_near_duplicate_is_told_only_to_who_may_open_both_documents() -> 
                 "{case}: {place} tells that the two documents are alike: {shown}"
             );
         }
+        let agents = mcp_review_open(&a, "alex", "carmen").await?;
+        assert_eq!(
+            agents, with[0].1["body"]["open"],
+            "{case}: an agent's count tells of the item"
+        );
         for decision in ["accept", "reject", "dismiss"] {
             let uri = format!("/review/{item}/{decision}");
             let (status, body) = a.post("alex", &uri, Some(json!({"reason": "Not the same"}))).await?;
@@ -9360,6 +9365,8 @@ async fn i560_a_near_duplicate_of_a_document_that_left_waits_for_nobody() -> R {
         }
         tx.commit().await?;
         let places = review_places(&a, &SENSITIVE_READER, second, item).await?;
+        let agents = mcp_review_open(&a, "alex", "carmen").await?;
+        assert_eq!(agents, places[0].1["body"]["open"], "moved {moved}: an agent's count");
         let dismissing = a.post("alex", &format!("/review/{item}/dismiss"), None).await?;
         for (place, shown) in &places {
             if ["list", "list of a document", "item"].contains(&place.as_str()) {
@@ -10172,6 +10179,19 @@ struct RoutedShown {
 }
 
 async fn mcp_list_pending_documents(a: &App, user: &str, profile: &str) -> anyhow::Result<Value> {
+    mcp_read(a, user, profile, "list_pending_documents").await
+}
+
+/// How many open review items get_health_status tells an agent of `user` without read:sensitive.
+async fn mcp_review_open(a: &App, user: &str, profile: &str) -> anyhow::Result<Value> {
+    let status = mcp_read(a, user, profile, "get_health_status").await?;
+    let open = status["structuredContent"]["data"]["review_open"].clone();
+    anyhow::ensure!(open.is_i64(), "no count: {status}");
+    Ok(open)
+}
+
+/// What `tool` answers about `profile` to an agent of `user` without read:sensitive.
+async fn mcp_read(a: &App, user: &str, profile: &str, tool: &str) -> anyhow::Result<Value> {
     use axum::body::Body;
     use http::{Request, header};
     use tower::ServiceExt as _;
@@ -10198,7 +10218,7 @@ async fn mcp_list_pending_documents(a: &App, user: &str, profile: &str) -> anyho
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "list_pending_documents",
+            "name": tool,
             "arguments": {"profile": profile},
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -10213,7 +10233,7 @@ async fn mcp_list_pending_documents(a: &App, user: &str, profile: &str) -> anyho
         .header(header::AUTHORIZATION, format!("Bearer {}", tok.plaintext))
         .header("mcp-protocol-version", "2026-07-28")
         .header("mcp-method", "tools/call")
-        .header("mcp-name", "list_pending_documents")
+        .header("mcp-name", tool)
         .body(Body::from(call.to_string()))?;
     let res = ownhealth_mcp::router(a.rt.clone()).oneshot(req).await?;
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
@@ -10818,6 +10838,18 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
         let before = job_result(&a, &SENSITIVE_READER, job).await?;
         assert!(before["reasons"][reason].is_i64(), "{reason}: {before}");
         assert_eq!(job_result(&a, &LAB_READER, job).await?, Value::Null, "{reason}");
+        if reason == "near_duplicate" {
+            // on the same profile, the earlier file is one this reader has no scope for
+            for (kind, shown) in [("discharge", &expected), ("lab_report", &before)] {
+                sqlx::query("update document set doc_type = $2 where id = $1")
+                    .bind(earlier)
+                    .bind(kind)
+                    .execute(&a.rt.pool)
+                    .await?;
+                let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+                assert_eq!(&counts, shown, "{reason}: the earlier file is a {kind}");
+            }
+        }
         move_to_lucia(&a, earlier).await?;
         let both = job_result(&a, &SENSITIVE_READER, job).await?;
         if reason == "near_duplicate" {
@@ -11368,6 +11400,8 @@ async fn i621_an_amendment_names_the_earlier_file_only_to_who_may_open_it() -> R
                 }
                 let (_, counted) = a.get("alex", "/review?profile=carmen").await?;
                 assert_eq!(counted["open_by_kind"].get("amended_report"), None, "{case}: {counted}");
+                let agents = mcp_review_open(&a, "alex", "carmen").await?;
+                assert_eq!(agents, counted["open"], "{case}: {reader}: an agent's count");
                 for decision in ["accept", "reject", "dismiss"] {
                     let uri = format!("/review/{item}/{decision}");
                     let (status, body) = a.post("alex", &uri, Some(json!({"reason": "Not the same"}))).await?;
