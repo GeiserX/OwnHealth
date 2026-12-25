@@ -10415,3 +10415,455 @@ async fn a_printed_range_whose_limits_the_card_hides_can_be_edited() -> R {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// Issue 636: a copy of a report has a row whose result the original no longer holds, and its card says so. That tells
+/// that there was an original, so it shows only while the original opens to the reader. Everybody else gets a card that
+/// tells of no other report, on every place, and can still accept the row.
+#[tokio::test]
+async fn i636_the_card_of_a_copy_tells_of_the_original_only_to_who_may_open_it() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    ownhealth_ingest_pdf::register();
+    let sentence = ownhealth_ingest_pdf::COPY_ROW_UNMATCHED;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: "05/05/2026",
+        report_id: "LN-636-1",
+        pages: vec![day_rows(&["Glucosa", "Creatinina"], 0)],
+    });
+    // the original stays, moves, or moves to a profile that is deleted afterwards
+    for left in ["stays", "moves", "moves and is deleted"] {
+        let a = app().await?;
+        let (original, _) = file_imported_by(&a, "import.pdf", "application/pdf", &pdf).await?;
+        let result: Uuid =
+            sqlx::query_scalar("select id from observation where document_id = $1 and printed_name = 'Glucosa'")
+                .bind(original)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let mut c = a.conn().await?;
+        ownhealth_core::observations::retract_observation(&mut c, result, "Synthetic withdrawal").await?;
+        drop(c);
+        let copy = [pdf.as_slice(), b"\n%copy"].concat();
+        let (doc, _) = file_imported_by(&a, "import.pdf", "application/pdf", &copy).await?;
+        let item: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let told = async |scopes: &[&str]| -> anyhow::Result<Vec<String>> {
+            let places = amendment_places(&a, scopes, doc, item).await?;
+            Ok(places
+                .into_iter()
+                .filter(|(_, shown)| shown.contains(sentence))
+                .map(|(place, _)| place)
+                .collect())
+        };
+        let nobody = Vec::<String>::new();
+        let here = told(&SENSITIVE_READER).await?;
+        for place in ["list", "list of a document", "item", "export"] {
+            assert!(here.contains(&place.to_string()), "{left}: before: {place}: {here:?}");
+        }
+        assert_eq!(told(&LAB_READER).await?, nobody, "{left}: before");
+        if left == "stays" {
+            continue;
+        }
+        move_to_lucia(&a, original).await?;
+        // who opens the original on its new profile is still told, but not by an export, which is of one profile
+        let both = told(&SENSITIVE_READER).await?;
+        for place in ["list", "list of a document", "item"] {
+            assert!(
+                both.contains(&place.to_string()),
+                "{left}: opens both: {place}: {both:?}"
+            );
+        }
+        assert!(
+            !both.contains(&"export".to_string()),
+            "{left}: the export of one profile: {both:?}"
+        );
+        if left == "moves" {
+            alex_leaves_lucia(&a).await?;
+        } else {
+            delete_lucia(&a).await?;
+        }
+        for scopes in [&SENSITIVE_READER[..], &LAB_READER[..]] {
+            assert_eq!(told(scopes).await?, nobody, "{left}: {scopes:?}");
+            let (status, card) = a.get("alex", &format!("/review/{item}")).await?;
+            assert_eq!(status, StatusCode::OK, "{left}: {card}");
+            assert_eq!(card["reasons"], json!([]), "{left}: {card}");
+            let failed: Vec<&Value> = card["payload"]["checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|check| check["ok"] == json!(false))
+                .collect();
+            assert!(failed.is_empty(), "{left}: {card}");
+            assert!(!card.to_string().contains("a check failed"), "{left}: {card}");
+        }
+        let (status, body) = a
+            .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{left}: {body}");
+    }
+    Ok(())
+}
+
+/// Deletes Lucia's profile with the files on it.
+async fn delete_lucia(a: &App) -> R {
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_auth::household::delete_profile(&mut tx, a.family.profile("lucia")).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Two reports of Carmen's of one day, by a job. The second one replaces the first. Returns both and the second job.
+async fn replaced_report(a: &App) -> anyhow::Result<(Uuid, Uuid, i64)> {
+    let day = "05/05/2026";
+    let (first, _) = imported_by_a_job(a, "LN-658-1", day, day_rows(&["Glucosa"], 0)).await?;
+    sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+        .bind(first)
+        .execute(&a.rt.pool)
+        .await?;
+    let (second, job) = imported_by_a_job(a, "LN-658-2", day, day_rows(&["Glucosa"], 1)).await?;
+    Ok((first, second, job))
+}
+
+/// A locked PDF of Carmen's and its unlocked copy, stored as the mailbox import stores them.
+async fn unlocked_copy(a: &App) -> anyhow::Result<(Uuid, Uuid)> {
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let mut stored = Vec::new();
+    for name in ["locked", "unlocked"] {
+        let bytes = format!("Synthetic {name} PDF");
+        let owner = ownhealth_core::blobs::BlobOwner::Profile(carmen);
+        let sha = a.rt.blobs.put_bytes(owner, bytes.as_bytes())?;
+        let new = NewDocument {
+            derived_from: stored.first().copied(),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(carmen),
+                &sha,
+                "application/pdf",
+                bytes.len() as i64,
+            )
+        };
+        stored.push(create_document(&mut c, &new).await?.id);
+    }
+    Ok((stored[0], stored[1]))
+}
+
+/// Issue 658: a file that moved to Lucia is still named by one that stayed on Carmen's profile. Lucia's profile can be
+/// deleted all the same. The file that stayed loses the link and nothing else.
+#[tokio::test]
+async fn i658_a_moved_file_goes_with_its_profile_while_another_file_names_it() -> R {
+    for column in ["supersedes_document", "near_duplicate_of", "derived_from"] {
+        let a = app().await?;
+        let (moved, stays) = match column {
+            "supersedes_document" => {
+                let (first, second, _) = replaced_report(&a).await?;
+                (first, second)
+            }
+            "near_duplicate_of" => {
+                let (first, second, _) = two_alike(&a, false, false).await?;
+                (first, second)
+            }
+            _ => unlocked_copy(&a).await?,
+        };
+        let stored = async || -> anyhow::Result<(Option<Uuid>, Value)> {
+            Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select {column}, to_jsonb(d) - '{column}' from document d where id = $1"
+            )))
+            .bind(stays)
+            .fetch_one(&a.rt.pool)
+            .await?)
+        };
+        move_to_lucia(&a, moved).await?;
+        let (named, before) = stored().await?;
+        assert_eq!(named, Some(moved), "{column}: the file that stayed names the moved one");
+        delete_lucia(&a).await?;
+        let gone: bool = sqlx::query_scalar("select not exists (select from document where id = $1)")
+            .bind(moved)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert!(gone, "{column}");
+        let (named, after) = stored().await?;
+        assert_eq!(named, None, "{column}");
+        assert_eq!(after, before, "{column}: nothing else changes");
+    }
+    Ok(())
+}
+
+/// Issue 658: who could not open the moved file does not learn from the review items or from the counts of an import
+/// that it was deleted: they read the same before and after.
+#[tokio::test]
+async fn i658_a_link_that_was_lost_shows_to_nobody() -> R {
+    for replaced in [true, false] {
+        let a = app().await?;
+        let (moved, stays, item, job) = if replaced {
+            let (first, second, job) = replaced_report(&a).await?;
+            let item: Uuid =
+                sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'amended_report'")
+                    .bind(second)
+                    .fetch_one(&a.rt.pool)
+                    .await?;
+            (first, second, item, Some(job))
+        } else {
+            let (first, second, item) = two_alike(&a, false, false).await?;
+            (first, second, item, None)
+        };
+        let shown = async || -> anyhow::Result<Vec<(String, String)>> {
+            let mut out = Vec::new();
+            for scopes in [&LAB_READER[..], &SENSITIVE_READER[..]] {
+                out.extend(amendment_places(&a, scopes, stays, item).await?);
+                if let Some(job) = job {
+                    out.push(("job".into(), job_result(&a, scopes, job).await?.to_string()));
+                }
+            }
+            Ok(out)
+        };
+        move_to_lucia(&a, moved).await?;
+        alex_leaves_lucia(&a).await?;
+        let before = shown().await?;
+        delete_lucia(&a).await?;
+        assert_eq!(shown().await?, before, "replaced {replaced}");
+    }
+    Ok(())
+}
+
+/// Issue 658: a report replaces an earlier one of the same sample, and its only row met a result of another report. The
+/// counts tell of that other report alone, so the replaced one changes nothing when it moves or is deleted.
+#[tokio::test]
+async fn i658_a_replaced_report_that_no_row_met_changes_no_count() -> R {
+    let day = "05/05/2026";
+    let a = app().await?;
+    let (replaced, _) = imported_by_a_job(&a, "LN-658-3", day, day_rows(&["Creatinina"], 0)).await?;
+    imported_by_a_job(&a, "LN-658-4", day, day_rows(&["Glucosa"], 0)).await?;
+    let (second, job) = imported_by_a_job(&a, "LN-658-3", day, day_rows(&["Glucosa"], 0)).await?;
+    let named: Option<Uuid> = sqlx::query_scalar("select supersedes_document from document where id = $1")
+        .bind(second)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(named, Some(replaced), "the same sample");
+    let before = job_result(&a, &SENSITIVE_READER, job).await?;
+    let matched = ["duplicate", "conflict", "collection_time_unknown"];
+    assert!(
+        matched.iter().any(|reason| before["reasons"][*reason].is_i64()),
+        "{before}"
+    );
+    move_to_lucia(&a, replaced).await?;
+    alex_leaves_lucia(&a).await?;
+    assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, before, "moved");
+    delete_lucia(&a).await?;
+    assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, before, "deleted");
+    Ok(())
+}
+
+/// Issue 636: a withdrawn result stays in the history when its file is deleted, without a link to it. Nothing says any
+/// more whether that file had moved before, so nobody is told of the match: neither the counts of the import nor
+/// a card. It reads the same when the link was lost without a move, and as an import with no earlier report.
+#[tokio::test]
+async fn i636_a_withdrawn_result_without_its_file_counts_as_closed_for_everyone() -> R {
+    let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
+    let twin = app().await?;
+    let (_, job) = imported_by_a_job(&twin, "LN-636-2", day, day_rows(&names, 1)).await?;
+    let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
+
+    for moved in [true, false] {
+        let case = format!("moved before {moved}");
+        let a = app().await?;
+        let (earlier, _) = imported_by_a_job(&a, "LN-636-1", day, day_rows(&names, 0)).await?;
+        sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+            .bind(earlier)
+            .execute(&a.rt.pool)
+            .await?;
+        let (doc, job) = imported_by_a_job(&a, "LN-636-2", day, day_rows(&names, 1)).await?;
+        let before = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(before["reasons"]["amended_value"], json!(2), "{case}: {before}");
+        let items: Vec<Uuid> =
+            sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'amended_report'")
+                .bind(doc)
+                .fetch_all(&a.rt.pool)
+                .await?;
+        assert_eq!(items.len(), 2, "{case}");
+        let results: Vec<Uuid> = sqlx::query_scalar("select id from observation where document_id = $1")
+            .bind(earlier)
+            .fetch_all(&a.rt.pool)
+            .await?;
+        if moved {
+            move_to_lucia(&a, earlier).await?;
+            delete_lucia(&a).await?;
+        } else {
+            // the application deletes no single file: this is what such a delete would leave
+            let mut c = a.conn().await?;
+            for result in &results {
+                ownhealth_core::observations::retract_observation(&mut c, *result, "Synthetic withdrawal").await?;
+            }
+            drop(c);
+            let mut tx = editing_stored(&a).await?;
+            for sql in [
+                "update src set document_id = null where document_id = $1",
+                "update observation set document_id = null where document_id = $1",
+                "update document set supersedes_document = null where supersedes_document = $1",
+                "update document set near_duplicate_of = null where near_duplicate_of = $1",
+            ] {
+                sqlx::query(sql).bind(earlier).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        }
+        let left: Vec<(String, bool)> = sqlx::query_as(
+            "select o.status, o.document_id is null and s.document_id is null from observation o \
+             join src s on s.id = o.src_id where o.id = any($1)",
+        )
+        .bind(&results)
+        .fetch_all(&a.rt.pool)
+        .await?;
+        assert_eq!(
+            left,
+            vec![("retracted".to_string(), true); results.len()],
+            "{case}: withdrawn, and without a file"
+        );
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, expected, "{case}");
+        for scopes in [&LAB_READER[..], &SENSITIVE_READER[..]] {
+            for item in &items {
+                for (place, shown) in amendment_places(&a, scopes, doc, *item).await? {
+                    assert!(!shown.contains("old_printed_value"), "{case}: {place}: {shown}");
+                    for told in results.iter().chain([item, &earlier]) {
+                        assert!(!shown.contains(&told.to_string()), "{case}: {place}: {shown}");
+                    }
+                }
+            }
+            let (_, counted) = a.get("alex", "/review?profile=carmen").await?;
+            assert_eq!(counted["open_by_kind"].get("amended_report"), None, "{case}: {counted}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue 636: a correction by hand can have no file of its own. While it is on file it is a result of this profile, and
+/// a check may name it. Once it is withdrawn it follows the file of the version it replaced. A result that never came
+/// from a file is no part of the rule.
+#[tokio::test]
+async fn i636_a_withdrawn_correction_without_a_file_follows_the_version_it_replaced() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_core::observations::{CommitOptions, commit_observation, retract_observation, supersede_observation};
+    use ownhealth_core::provenance::SrcRef;
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let (earlier, _) = imported_by_a_job(&a, "LN-636-3", "05/05/2026", day_rows(&["Glucosa"], 0)).await?;
+    let first: Uuid = sqlx::query_scalar("select id from observation where document_id = $1")
+        .bind(earlier)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut c = a.conn().await?;
+    let src = SrcRef::New(lane_i::manual_src());
+    let correction = lane_i::obs(carmen, "96", json!({}));
+    let corrected = supersede_observation(&mut c, first, &correction, &src, "person", "synthetic", None)
+        .await?
+        .id;
+    let by_hand = commit_observation(
+        &mut c,
+        &lane_i::obs(carmen, "95", json!({"day": "2026-03-01"})),
+        &src,
+        CommitOptions::new("person"),
+    )
+    .await?
+    .id;
+    drop(c);
+    let shown = async || -> anyhow::Result<Vec<bool>> {
+        alex_on_carmen(&a, &SENSITIVE_READER).await?;
+        let mut c = a.conn().await?;
+        let alex = Principal::session(a.family.user("alex"), a.family.household_id);
+        let perm = effective_permission(&mut c, &alex, carmen).await?;
+        let mut out = Vec::new();
+        for id in [first, corrected, by_hand] {
+            out.push(ownhealth_normalize::observations_readable(&mut c, &perm, &[id]).await?);
+        }
+        Ok(out)
+    };
+    assert_eq!(shown().await?, [true, true, true], "on file");
+    move_to_lucia(&a, earlier).await?;
+    let mut c = a.conn().await?;
+    let status: String = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(corrected)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(status, "current", "it has no file, so it stays when the report moves");
+    for id in [corrected, by_hand] {
+        retract_observation(&mut c, id, "Synthetic withdrawal").await?;
+    }
+    drop(c);
+    assert_eq!(shown().await?, [true, true, true], "withdrawn, opens both");
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update profile_grant set categories = '{read:summary}' where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("lucia"))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(shown().await?, [false, false, true], "withdrawn, the report is closed");
+    delete_lucia(&a).await?;
+    assert_eq!(shown().await?, [false, false, true], "withdrawn, the report is deleted");
+    Ok(())
+}
+
+/// Issue 636: each version of a result answers for its own report. The first report's result, replaced by the second
+/// report's, stays closed once the first report has moved and is deleted, although the second one is still here. The
+/// second report's result does not read as one of the first report when it is the second that is gone.
+#[tokio::test]
+async fn i636_each_version_of_a_result_follows_its_own_report() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    let day = "05/05/2026";
+    for first_leaves in [true, false] {
+        let case = format!("the first report leaves {first_leaves}");
+        let a = app().await?;
+        let (first, _) = imported_by_a_job(&a, "LN-636-4", day, day_rows(&["Glucosa"], 0)).await?;
+        sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+            .bind(first)
+            .execute(&a.rt.pool)
+            .await?;
+        let original: Uuid = sqlx::query_scalar("select id from observation where document_id = $1")
+            .bind(first)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let (second, job) = imported_by_a_job(&a, "LN-636-5", day, day_rows(&["Glucosa"], 1)).await?;
+        let item: Uuid =
+            sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'amended_report'")
+                .bind(second)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let mut c = a.conn().await?;
+        let accepted = ownhealth_core::review::accept(&mut c, item, a.family.user("alex"), None).await?;
+        drop(c);
+        let [amended] = accepted[..] else {
+            anyhow::bail!("{case}: one result expected, got {accepted:?}");
+        };
+        let shown = async || -> anyhow::Result<[bool; 2]> {
+            alex_on_carmen(&a, &SENSITIVE_READER).await?;
+            let mut c = a.conn().await?;
+            let alex = Principal::session(a.family.user("alex"), a.family.household_id);
+            let perm = effective_permission(&mut c, &alex, a.family.profile("carmen")).await?;
+            Ok([
+                ownhealth_normalize::observations_readable(&mut c, &perm, &[original]).await?,
+                ownhealth_normalize::observations_readable(&mut c, &perm, &[amended]).await?,
+            ])
+        };
+        let card = format!("/review/{item}");
+        assert_eq!(shown().await?, [true, true], "{case}: before");
+        let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(counts["reasons"]["amended_value"], json!(1), "{case}: {counts}");
+        let (_, before) = a.get("alex", &card).await?;
+        assert!(before.to_string().contains("old_printed_value"), "{case}: {before}");
+
+        move_to_lucia(&a, if first_leaves { first } else { second }).await?;
+        assert_eq!(shown().await?, [true, true], "{case}: opens both");
+        delete_lucia(&a).await?;
+        assert_eq!(shown().await?, [!first_leaves, first_leaves], "{case}: deleted");
+        if first_leaves {
+            let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+            assert_eq!(counts["reasons"].get("amended_value"), None, "{case}: {counts}");
+            let (_, after) = a.get("alex", &card).await?;
+            assert!(!after.to_string().contains("old_printed_value"), "{case}: {after}");
+        }
+    }
+    Ok(())
+}

@@ -49,17 +49,17 @@ pub use held::{
     show_held_judgement,
 };
 pub use store::{
-    AliasIn, BoundsSource, JudgingContext, Pregnancy, PregnancyEffect, PregnantDays, RangeInput, RangeOutcome,
-    RefBasis, ResolvedRange, ReviewedUnit, ValueSource, add_alias, age_at, assumed_not_pregnant_check,
-    carried_ucum_for, derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge, known_sex,
-    matched_observation, matched_result, matches_result, normalize_correction, normalize_correction_edited,
+    AliasIn, BoundsSource, COPY_ROW_UNMATCHED, JudgingContext, Pregnancy, PregnancyEffect, PregnantDays, RangeInput,
+    RangeOutcome, RefBasis, ResolvedRange, ReviewedUnit, ValueSource, add_alias, age_at, assumed_not_pregnant_check,
+    carried_ucum_for, copied_files, derive_canonical_fields, enqueue_outdated, explicit_ucum, has_fhir_bounds, judge,
+    known_sex, matched_observation, matched_result, matches_result, normalize_correction, normalize_correction_edited,
     normalize_pdf_row, normalize_proposed_row, normalize_received_row, normalize_received_row_with_facts,
     normalize_row, observations_readable, parse_typed_bounds_candidates, parse_typed_bounds_text, pdf_row_matches,
     pregnancy_assessment_withheld, pregnancy_band_could_judge, pregnancy_unjudged_check, pregnant_on, range_language,
     read_basis, received, rederive, rederive_profiles, register, register_sent_ranges, report_provider,
-    resolve_stored_range, resource_language, row_received, show_judgements, stored_basis, stored_value_ucum,
-    unjudge_fhir, unjudged_flag, unnamed_match_readable, unreadable_observations, value_ucum, withhold_assessment,
-    withhold_fhir_assessment, withhold_held_assessment,
+    resolve_stored_range, resource_language, results_without_their_file, row_received, show_judgements, stored_basis,
+    stored_value_ucum, unjudge_fhir, unjudged_flag, unnamed_match_readable, unreadable_observations, value_ucum,
+    withhold_assessment, withhold_fhir_assessment, withhold_held_assessment,
 };
 pub use units::UnitInput;
 
