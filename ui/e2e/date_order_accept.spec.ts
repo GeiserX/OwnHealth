@@ -356,6 +356,33 @@ test('a changed value shows both values and waits for the date order of its repo
 	await expect(row).toHaveCount(0);
 });
 
+for (const [lang, value, note] of [
+	['en', 'Current · 89.5 mg/dL', 'Corrected by hand: the earlier report prints another value.'],
+	['es', 'Actual · 89,5 mg/dL', 'Corregido a mano: el informe anterior muestra otro valor.']
+] as const) {
+	test(`a changed value shows the stored value and says when a person corrected it, in ${lang}`, async ({ page }) => {
+		const card = (id: string, corrected: boolean) => ({
+			...item, id, kind: 'amended_report', reasons: ['amended_value'],
+			payload: {
+				...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '92', old_printed_unit: 'mg/dL',
+				old_effective_date: '2025-03-11', old_corrected: corrected,
+				old_value: { printed_value: '92', printed_unit: 'mg/dL', value_num: corrected ? 89.5 : 92, value_cmp: null, value_text: null, unit_ucum: 'mg/dL' }
+			}
+		});
+		const plain = '19c7430c-bb62-429e-b311-92286a9ca5f4';
+		await page.route('**/api/documents/19c7430c-*', (route) => route.fulfill({ json: { ...report, flags: {} } }));
+		await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [card(itemId, true), card(plain, false)], open: 2 } }));
+		await page.goto(`/import-review?profile=alex&lang=${lang}&doc=${docId}`);
+		const row = page.locator(`[data-row="${itemId}"]`);
+		await expect(row.getByText(value)).toBeVisible();
+		await expect(row.getByText(note)).toBeVisible();
+		await expect(row.getByText(/92 mg/)).toHaveCount(0);
+		const other = page.locator(`[data-row="${plain}"]`);
+		await expect(other.getByText(/92 mg\/dL/)).toBeVisible();
+		await expect(other.getByText(note)).toHaveCount(0);
+	});
+}
+
 test('a refused accept of a changed value opens the question of its own document', async ({ page }) => {
 	// its date check passed, so the page learns from the refusal that the date waits
 	const amended = {

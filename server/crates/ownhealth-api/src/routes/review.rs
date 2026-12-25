@@ -250,14 +250,23 @@ async fn item_out(
     if let Some(payload) = out.get_mut("payload") {
         shown_payload_issuer(conn, perms, item, payload).await?;
     }
-    // a person can have dated the earlier result on another day than the report did
+    // a person can have given the earlier result another day or value than its report prints (issue 650). The item
+    // shows only to a reader of that result in its later versions too, so the version stored now is theirs to read
     if item.kind == "amended_report"
         && let Some(old) = replaced_result(item)
         && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
     {
-        let (day, unit) = review::stored_day_and_unit(&mut *conn, old).await?.unzip();
-        payload.insert("old_effective_date".into(), json!(day));
-        payload.insert("old_printed_unit".into(), json!(unit.flatten()));
+        let now = review::stored_now(&mut *conn, old).await?;
+        payload.insert("old_effective_date".into(), json!(now.as_ref().map(|now| now.day)));
+        payload.insert(
+            "old_printed_unit".into(),
+            json!(now.as_ref().and_then(|now| now.value.printed_unit.as_ref())),
+        );
+        payload.insert(
+            "old_corrected".into(),
+            json!(now.as_ref().is_some_and(|now| now.corrected)),
+        );
+        payload.insert("old_value".into(), json!(now.map(|now| now.value)));
     }
     // an amendment names the file of the result it amends to who may open that file only (issue 621)
     if item.kind == "amended_report"

@@ -1081,6 +1081,7 @@ export const fr: Table = {
 	i2_mc_sensitivity: "Sensibilité",
 	i2_mc_reason: "Motif",
 	i2_mc_before: "Actuel",
+	i2_mc_corrected: "Corrigé à la main : le rapport précédent affiche une autre valeur.",
 	i2_mc_target: "Acte concerné",
 	i2_mc_empty: "Vide",
 	i2_mc_relationship: "Lien de parenté",

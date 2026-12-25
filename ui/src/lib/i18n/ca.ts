@@ -1081,6 +1081,7 @@ export const ca: Table = {
 	i2_mc_sensitivity: "Sensibilitat",
 	i2_mc_reason: "Motiu",
 	i2_mc_before: "Actual",
+	i2_mc_corrected: "Corregit a mà: l’informe anterior mostra un altre valor.",
 	i2_mc_target: "Procediment seleccionat",
 	i2_mc_empty: "Buit",
 	i2_mc_relationship: "Parentiu",

@@ -11930,6 +11930,88 @@ async fn a_changed_value_does_not_replace_a_result_of_another_day() -> R {
     Ok(())
 }
 
+/// #650: the card of a changed value shows the earlier result as it is stored now, and says when a person gave it
+/// another value than its report prints: in its review, or in a later correction. It shows to a reader of that
+/// version only.
+#[tokio::test]
+async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
+    let earlier = async |a: &App, item: Uuid| -> anyhow::Result<Uuid> {
+        Ok(
+            sqlx::query_scalar("select observation_id from review_item where id = $1")
+                .bind(item)
+                .fetch_one(&a.rt.pool)
+                .await?,
+        )
+    };
+    let shown = async |a: &App, item: Uuid| -> anyhow::Result<Value> {
+        let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(s, StatusCode::OK, "{card}");
+        let value = &card["payload"]["old_value"];
+        Ok(json!([
+            value["printed_value"],
+            value["value_num"],
+            card["payload"]["old_corrected"]
+        ]))
+    };
+
+    // the first report needed no review
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    let old = earlier(&a, item).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    assert_eq!(shown(&a, item).await?, json!(["92", 92, false]));
+
+    // it was reviewed: the accepted item keeps what was read
+    let mut tx = editing_stored(&a).await?;
+    let filed = sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, candidate_row_id, payload, status, \
+           decided_at) \
+         select r.household_id, r.profile_id, 'candidate_row', o.document_id, o.candidate_row_id, \
+           jsonb_set(jsonb_set(r.payload, '{observation,printed_value}', '\"92\"'), '{observation,value_num}', '\"92\"'), \
+           'accepted', now() \
+         from review_item r, observation o where r.id = $1 and o.id = $2 and o.candidate_row_id is not null",
+    )
+    .bind(item)
+    .bind(old)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(filed.rows_affected(), 1);
+    tx.commit().await?;
+    assert_eq!(shown(&a, item).await?, json!(["92", 92, false]));
+    // and the reviewer stored another number than the one printed
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set value_num = 89 where id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(shown(&a, item).await?, json!(["92", 89, true]));
+
+    // a later correction is a new version of the result
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    let old = earlier(&a, item).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let body = json!({"name": "Glucosa", "value": "89", "unit": "mg/dL", "date": "2026-05-05", "corrects": old,
+                      "reason": "typo"});
+    let (s, v) = a
+        .post("alex", "/profiles/carmen/manual-observations", Some(body))
+        .await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+    assert_eq!(shown(&a, item).await?, json!(["89", 89, true]));
+
+    // who may not read that version is not shown the card
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set sensitivity = '{mental_health}' where supersedes = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, v) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert!(!v.to_string().contains("89"), "{v}");
+    Ok(())
+}
+
 /// #647: the answer that reads another day takes the row off the earlier result. Both stay, each on its own day.
 #[tokio::test]
 async fn a_changed_value_on_another_day_leaves_the_earlier_result() -> R {

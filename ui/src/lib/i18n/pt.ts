@@ -1081,6 +1081,7 @@ export const pt: Table = {
 	i2_mc_sensitivity: "Sensibilidade",
 	i2_mc_reason: "Motivo",
 	i2_mc_before: "Atual",
+	i2_mc_corrected: "Corrigido à mão: o relatório anterior mostra outro valor.",
 	i2_mc_target: "Procedimento em questão",
 	i2_mc_empty: "Vazio",
 	i2_mc_relationship: "Parentesco",

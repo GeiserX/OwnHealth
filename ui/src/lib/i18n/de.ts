@@ -1081,6 +1081,7 @@ export const de: Table = {
 	i2_mc_sensitivity: "Vertraulichkeit",
 	i2_mc_reason: "Grund",
 	i2_mc_before: "Aktuell",
+	i2_mc_corrected: "Von Hand korrigiert: Im früheren Bericht steht ein anderer Wert.",
 	i2_mc_target: "Betroffener Eingriff",
 	i2_mc_empty: "Leer",
 	i2_mc_relationship: "Verwandtschaft",

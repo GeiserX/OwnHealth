@@ -1540,9 +1540,7 @@ pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document fi
 /// one the earlier result would leave the record, and it was not the same test. All are calendar days where the
 /// sample was taken, as a stored result shows its own.
 async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, days: &[NaiveDate]) -> Result<()> {
-    let old_day = ownhealth_core::review::stored_day_and_unit(&mut *conn, old)
-        .await?
-        .map(|(day, _)| day);
+    let old_day = ownhealth_core::review::stored_day(&mut *conn, old).await?;
     if old_day.is_none_or(|old_day| days.iter().all(|day| *day == old_day)) {
         return Ok(()); // a missing result is refused by the write itself
     }
