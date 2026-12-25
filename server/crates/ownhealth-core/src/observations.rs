@@ -1618,8 +1618,9 @@ pub async fn list_observations(
         .bind(q.since)
         .bind(q.until)
         .bind(q.exclude_sensitive)
-        // rows are left out below, so the limit counts what remains
-        .bind(limit.filter(|_| !q.exclude_sensitive))
+        // rows are left out below only for a past day (a current row has no later version): the limit then counts
+        // what remains
+        .bind(limit.filter(|_| !q.exclude_sensitive || q.as_of.is_none()))
         .fetch_all(&mut *conn)
         .await?;
     if q.exclude_sensitive {
