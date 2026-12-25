@@ -26,13 +26,13 @@ use std::io::Cursor;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use ownhealth_core::Result;
-use ownhealth_core::access::Profile;
+use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jose::{self, JoseError};
 use ownhealth_core::net::{self, Egress, NetError};
+use ownhealth_core::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -1073,6 +1073,11 @@ pub async fn store(
     // a card may add shared family history, whose head every shared writer locks first
     ownhealth_core::family::shared::lock_history(&mut *conn, profile.household_id).await?;
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
+    // read again under the lock: a correction of the sex at birth or the birth date that committed
+    // since the caller's read decides the ranges and the identity match (issue 570)
+    let profile = get_profile(&mut *conn, profile.id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("unknown profile {}", profile.id)))?;
     // one store per profile at a time, so two forms of one card sent together share a document
     sqlx::query("select pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("shc.store:{}", profile.id))
@@ -1177,7 +1182,7 @@ pub async fn store(
         let (one, who) = fhir::import_read_ns(
             &mut *conn,
             file,
-            profile,
+            &profile,
             document_id,
             &key,
             &label,

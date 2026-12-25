@@ -11,9 +11,9 @@ use ownhealth_auth::{household, oauth};
 use ownhealth_core::access::{create_user, set_grant};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
-use support::Env;
+use support::{Env, Resp};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -572,5 +572,106 @@ async fn a_relative_shared_with_an_editor_and_their_closure_both_finish() -> R {
     sharing.commit().await?;
     let closed = closing.await?;
     assert!(shared.is_ok() && closed.is_ok(), "share {shared:?}, closure {closed:?}");
+    Ok(())
+}
+
+/// Save `record` under `path` of Alex's profile, and correct it with `change` when the answer is polled.
+async fn correction_of(
+    env: &Env,
+    path: &str,
+    record: Value,
+    change: Value,
+) -> anyhow::Result<impl Future<Output = anyhow::Result<Resp>> + use<>> {
+    let mut client = env.as_user(env.user("alex")).await?;
+    let base = format!("/api/profiles/alex/{path}");
+    let made = client.post(&base, &record).await?;
+    anyhow::ensure!(made.status == StatusCode::CREATED, "{}", made.json);
+    let id = made.json["id"].as_str().unwrap_or_default().to_string();
+    Ok(async move { client.post(&format!("{base}/{id}/correct"), &change).await })
+}
+
+/// A correction holds the record when it stores its first new row, which refers to the profile. A deletion holds
+/// the profile when it reaches the record. The correction comes first here, so both finish.
+async fn a_correction_beside_a_deletion(path: &str, record: Value, change: Value) -> R {
+    let env = Env::new(true).await?;
+    let pool = env.pool().clone();
+    let change = correction_of(&env, path, record, change).await?;
+    // new sources wait here, so the correction stops with the record in its hands
+    let mut busy = pool.begin().await?;
+    sqlx::query("lock table src in share mode").execute(&mut *busy).await?;
+    let changing = tokio::spawn(change);
+    waiting(&pool, 1, &changing).await?;
+    let deleting = delete_profile(&pool, env.profile("alex"));
+    waiting(&pool, 2, &deleting).await?;
+    busy.commit().await?;
+    let (changed, deleted) = (changing.await??, deleting.await?);
+    assert!(
+        changed.status == StatusCode::CREATED && deleted.is_ok(),
+        "{path}: {} {}, deletion {deleted:?}",
+        changed.status,
+        changed.json
+    );
+    Ok(())
+}
+
+fn pregnancy() -> Value {
+    json!({"start_on": "2026-03-01", "start_precision": "month", "estimated_due_on": "2026-12-05",
+           "dating_source": "lmp"})
+}
+
+fn medicine(name: &str) -> Value {
+    json!({"kind": "supplement", "name": name, "strength": "2000 IU", "started": "2026-01-10"})
+}
+
+/// Issue 608: a correction in the Health log.
+#[tokio::test]
+async fn a_health_log_correction_and_a_profile_deletion_both_finish() -> R {
+    let change = json!({"ended_on": "2026-11-30", "outcome": "live_birth"});
+    a_correction_beside_a_deletion("pregnancy-episodes", pregnancy(), change).await
+}
+
+/// The same for a clinical record.
+#[tokio::test]
+async fn a_record_correction_and_a_profile_deletion_both_finish() -> R {
+    let change = medicine("Vitamin D3 drops");
+    a_correction_beside_a_deletion("records/medication", medicine("Vitamin D3"), change).await
+}
+
+/// The same for an appointment.
+#[tokio::test]
+async fn an_appointment_correction_and_a_profile_deletion_both_finish() -> R {
+    let visit = |title: &str| json!({"title": title, "starts_at": "2026-02-12T10:30:00+01:00"});
+    let mut renamed = visit("Second review");
+    renamed["reason"] = json!("renamed");
+    a_correction_beside_a_deletion("appointments", visit("Review"), renamed).await
+}
+
+/// The same for a supplement plan.
+#[tokio::test]
+async fn a_supplement_plan_correction_and_a_profile_deletion_both_finish() -> R {
+    let plan = |dose: &str| json!({"name": "Omega-3", "decision": "planned", "dose_text": dose});
+    let mut doubled = plan("2000 mg");
+    doubled["reason"] = json!("a higher dose");
+    a_correction_beside_a_deletion("supplement-plans", plan("1000 mg"), doubled).await
+}
+
+/// The other way round: the deletion comes first, and the correction finds no record.
+#[tokio::test]
+async fn a_health_log_correction_after_a_profile_deletion_finds_no_record() -> R {
+    let env = Env::new(true).await?;
+    let pool = env.pool().clone();
+    let change = json!({"ended_on": "2026-11-30", "outcome": "live_birth"});
+    let change = correction_of(&env, "pregnancy-episodes", pregnancy(), change).await?;
+    // the deletion holds the profile and waits to delete its sources
+    let mut busy = pool.begin().await?;
+    sqlx::query("lock table src in share mode").execute(&mut *busy).await?;
+    let deleting = delete_profile(&pool, env.profile("alex"));
+    waiting(&pool, 1, &deleting).await?;
+    let changing = tokio::spawn(change);
+    waiting(&pool, 2, &changing).await?;
+    busy.commit().await?;
+    let (deleted, changed) = (deleting.await?, changing.await??);
+    assert!(deleted.is_ok(), "{deleted:?}");
+    assert_eq!(changed.status, StatusCode::NOT_FOUND, "{}", changed.json);
     Ok(())
 }

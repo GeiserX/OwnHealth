@@ -43,7 +43,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use ownhealth_core::access::Profile;
+use ownhealth_core::access::{Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
@@ -978,6 +978,11 @@ pub async fn store(
     // a link may add shared family history, whose head every shared writer locks first
     ownhealth_core::family::shared::lock_history(&mut *conn, profile.household_id).await?;
     ownhealth_core::access::lock_profile_for_update(&mut *conn, profile.id).await?;
+    // read again under the lock: a correction of the sex at birth or the birth date that committed
+    // since the caller's read decides the ranges and the identity match (issue 570)
+    let profile = get_profile(&mut *conn, profile.id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("unknown profile {}", profile.id)))?;
     let mut identity: Option<String> = None;
     for o in opened {
         let (held, document_id, created, one, who) = match o {
@@ -986,7 +991,8 @@ pub async fn store(
                 continue;
             }
             Opened::Fhir { held, plaintext } => {
-                let (id, created, one, who) = store_fhir(conn, blobs, profile, &name, &import_label, plaintext).await?;
+                let (id, created, one, who) =
+                    store_fhir(conn, blobs, &profile, &name, &import_label, plaintext).await?;
                 (held, id, created, one, who)
             }
             Opened::Cards { held, plaintext, input } => {
@@ -997,7 +1003,7 @@ pub async fn store(
                     input,
                     approved,
                 };
-                let got = shc::store(&mut *conn, blobs, profile, &received, verified).await?;
+                let got = shc::store(&mut *conn, blobs, &profile, &received, verified).await?;
                 out.cards.extend(got.cards.iter().cloned());
                 (held, got.document_id, got.created, got.summary, got.identity)
             }
