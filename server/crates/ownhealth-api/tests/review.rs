@@ -2197,6 +2197,17 @@ async fn an_accept_stores_no_other_day_than_the_one_its_caller_saw() -> R {
     let (s, v) = accept(json!({"kind": now, "day": day})).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
+
+    // null compares nothing, and neither does the day of an item that no answer can date
+    let plain = item(&a, "alex", "candidate_row", None, json!({})).await?;
+    let path = format!("/review/{plain}/accept");
+    let (s, v) = a.post("alex", &path, Some(json!({"day": null}))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let proposal = json!({"kind": "observations", "rows": []});
+    let proposal = item(&a, "alex", "agent_proposal", Some(proposal), json!({})).await?;
+    let path = format!("/review/{proposal}/accept");
+    let (_, v) = a.post("alex", &path, Some(json!({"day": "2025-03-11"}))).await?;
+    assert_ne!(v["detail"]["code"], "review_item_changed", "{v}");
     Ok(())
 }
 

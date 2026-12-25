@@ -16,7 +16,8 @@
 //!      "kind" is the item's kind as the caller saw it. 409 `review_item_changed` when the item has another one
 //!      now, and without it on a row that an answer about the date order moved (`amended_report` to
 //!      `candidate_row` or back)
-//!      "day" is the day of the row as the caller saw it. 409 `review_item_changed` when the row has another one now
+//!      "day" is the day of a `candidate_row` or `amended_report` as the caller saw it, the first ten characters of its
+//!      `payload.observation.effective_at`. 409 `review_item_changed` when the row has another one now
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
