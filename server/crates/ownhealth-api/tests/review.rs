@@ -10630,6 +10630,34 @@ async fn i658_a_link_that_was_lost_shows_to_nobody() -> R {
     Ok(())
 }
 
+/// Issue 658: a report replaces an earlier one of the same sample, and its only row met a result of another report. The
+/// counts tell of that other report alone, so the replaced one changes nothing when it moves or is deleted.
+#[tokio::test]
+async fn i658_a_replaced_report_that_no_row_met_changes_no_count() -> R {
+    let day = "05/05/2026";
+    let a = app().await?;
+    let (replaced, _) = imported_by_a_job(&a, "LN-658-3", day, day_rows(&["Creatinina"], 0)).await?;
+    imported_by_a_job(&a, "LN-658-4", day, day_rows(&["Glucosa"], 0)).await?;
+    let (second, job) = imported_by_a_job(&a, "LN-658-3", day, day_rows(&["Glucosa"], 0)).await?;
+    let named: Option<Uuid> = sqlx::query_scalar("select supersedes_document from document where id = $1")
+        .bind(second)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(named, Some(replaced), "the same sample");
+    let before = job_result(&a, &SENSITIVE_READER, job).await?;
+    let matched = ["duplicate", "conflict", "collection_time_unknown"];
+    assert!(
+        matched.iter().any(|reason| before["reasons"][*reason].is_i64()),
+        "{before}"
+    );
+    move_to_lucia(&a, replaced).await?;
+    alex_leaves_lucia(&a).await?;
+    assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, before, "moved");
+    delete_lucia(&a).await?;
+    assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, before, "deleted");
+    Ok(())
+}
+
 /// Issue 636: a withdrawn result stays in the history when its file is deleted, without a link to it. Nothing says any
 /// more whether that file had moved before, so nobody is told of the match: neither the counts of the import nor
 /// a card. It reads the same when the link was lost without a move, and as an import with no earlier report.

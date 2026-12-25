@@ -494,7 +494,7 @@ fn leave_out_matches(result: &mut Value, near: bool, rows: bool, hidden: i64) {
 struct Earlier {
     /// The file it is probably the same as.
     near: Option<Uuid>,
-    /// The files of the results its rows met.
+    /// The files of the results its rows met, or the report it replaces when they met none.
     files: BTreeSet<Uuid>,
     /// The files with the same pages, when a row met no result in the one it copies. The counts tell nothing beyond
     /// what any of them shows, so one that opens is enough.
@@ -516,11 +516,10 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
             .bind(documents)
             .fetch_all(&mut *conn)
             .await?;
+    let mut editions: Vec<(Uuid, Uuid)> = Vec::new();
     for (document, near, edition) in named {
-        let earlier = out.entry(document).or_default();
-        earlier.near = near;
-        earlier.traced = edition.is_some();
-        earlier.files.extend(edition);
+        out.entry(document).or_default().near = near;
+        editions.extend(edition.map(|edition| (document, edition)));
     }
     // the amendments of a result whose file left the profile, and those that name no result that can be read
     let left: Vec<(Uuid, bool, Option<Uuid>, Option<Uuid>, i64)> = sqlx::query_as(
@@ -609,6 +608,15 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         // a row that repeats another one of this report tells of no earlier file
         earlier.files.extend(file.filter(|file| *file != document));
         fileless.extend(result.map(|result| (document, result, 0)));
+    }
+    // The matches name their results, so the report this one replaces decides only when they name none. A report that no
+    // row met would otherwise change the counts on the day it is deleted (issue 658).
+    for (document, edition) in editions {
+        let earlier = out.entry(document).or_default();
+        if !earlier.traced {
+            earlier.traced = true;
+            earlier.files.insert(edition);
+        }
     }
     // nothing says whether the file of a result that is no longer on file had moved before it was deleted (issue 636)
     let results: Vec<Uuid> = fileless.iter().map(|(_, result, _)| *result).collect();
