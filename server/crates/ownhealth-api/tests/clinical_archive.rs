@@ -905,6 +905,125 @@ async fn archive_conflict_can_be_edited_and_saved_as_a_separate_pdf_reading() ->
     Ok(())
 }
 
+/// #647: a row that an earlier version left on the day of the other order is not linked to a result of that day,
+/// neither alone nor in a batch.
+#[tokio::test]
+async fn an_archive_row_on_the_misread_day_is_not_linked() -> R {
+    let app = app().await?;
+    // the saved result and the row are on 10 September, one of the two days of the printed date
+    let day = "2026-09-10T00:00:00Z";
+    let mut saved = lab_observation(&app, "92")?;
+    saved.effective_at = day.parse()?;
+    let target = store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    let (file, _) = original(&app).await?;
+    let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{observation,effective_at}', $2) where document_id = $1",
+    )
+    .bind(doc)
+    .bind(json!(day))
+    .execute(&app.rt.pool)
+    .await?;
+    let read = |day: &str| json!({"birth": null, "collected": day, "reported": null});
+    let choose = async |order: &str| -> R {
+        sqlx::query("update document set flags = flags || $2 where id = $1")
+            .bind(doc)
+            .bind(json!({"date_order": {
+                "printed": read("09/10/2026"), "short_year": false, "unclear": true,
+                "read_as": order, "chosen": order,
+                "readings": {"day_first": read("2026-10-09"), "month_first": read("2026-09-10")},
+            }}))
+            .execute(&app.rt.pool)
+            .await?;
+        Ok(())
+    };
+    let path = format!("/documents/{doc}/archive");
+    choose("day_first").await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["outcome"], "exact", "{preview}");
+    let batch = json!({"version":preview["version"]});
+    let alone = json!({"version":preview["version"], "key":row["key"], "target":target});
+    for decision in [batch.clone(), alone] {
+        let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["detail"]["code"], "date_order_unanswered", "{answer}");
+    }
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    assert_eq!(
+        app.count("select count(*) from review_item where kind = 'candidate_row' and status = 'open'")
+            .await?,
+        1
+    );
+    // on the day of the chosen order it is linked
+    choose("month_first").await?;
+    assert_eq!(
+        app.post("alex", &path, Some(batch)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    Ok(())
+}
+
+/// #647: the order of a report is changed and changed back while an archive row is rejected, and the same result was
+/// saved by hand meanwhile. The reopened row still matches that result and is linked to it, so it is stored once.
+#[tokio::test]
+async fn a_rejected_archive_row_keeps_its_match_when_the_order_changes_and_changes_back() -> R {
+    let app = app().await?;
+    let (file, _) = original(&app).await?;
+    let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
+    let read = |day: &str| json!({"birth": null, "collected": day, "reported": null});
+    sqlx::query("update document set flags = flags || $2 where id = $1")
+        .bind(doc)
+        .bind(json!({"date_order": {
+            "printed": read("10/09/2026"), "short_year": false, "unclear": true,
+            "read_as": "day_first", "chosen": null,
+            "readings": {"day_first": read("2026-09-10"), "month_first": read("2026-10-09")},
+        }}))
+        .execute(&app.rt.pool)
+        .await?;
+    let row: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'candidate_row'")
+        .bind(doc)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    let answer = |order: &str| Some(json!({"document_id": doc, "order": order}));
+    let (status, answered) = app.post("alex", "/review/date-order", answer("day_first")).await?;
+    assert_eq!(
+        (status, &answered["held"]),
+        (StatusCode::OK, &json!([row])),
+        "{answered}"
+    );
+    let reason = Some(json!({"reason": "misread"}));
+    let (status, rejected) = app.post("alex", &format!("/review/{row}/reject"), reason).await?;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    let mut saved = lab_observation(&app, "92")?;
+    saved.effective_at = "2026-09-10T00:00:00Z".parse()?;
+    let target = store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    for order in ["month_first", "day_first"] {
+        let (status, answered) = app.post("alex", "/review/date-order", answer(order)).await?;
+        assert_eq!(
+            (status, &answered["changed"]),
+            (StatusCode::OK, &json!(true)),
+            "{answered}"
+        );
+    }
+    let (status, reopened) = app.post("alex", &format!("/review/{row}/reopen"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+
+    let path = format!("/documents/{doc}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(preview["rows"][0]["can_edit"], false, "{preview}");
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(target), "{preview}");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn uncertain_identity_needs_explicit_approval_of_the_saved_reading() -> R {
     let app = app().await?;
