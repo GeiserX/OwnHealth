@@ -1,0 +1,3 @@
+### Security
+
+- **A file closes when a later version of a record read from it becomes sensitive.** The file prints the earlier value of that record. When the later version came from another file, or a person added the label by hand, the first file stayed open to a person or an agent without access to sensitive data. The same was true for a file that an archive cites for a condition, a medicine or another record that is not a lab result. These files now close: the file, its pages, its text, search matches and its place in an export. This also holds for records already on file. A label on an appointment or a supplement plan now closes its file too. An ordinary correction closes nothing (migration 1914, #619).

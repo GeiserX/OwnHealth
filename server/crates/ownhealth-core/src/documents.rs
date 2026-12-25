@@ -1629,12 +1629,12 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
 /// The rule of `document_is_sensitive` as a SQL boolean over `doc` (a bind like `$1` or a column
 /// like `d.id`), for queries that must leave sensitive documents out. The rule lives once, in the
 /// SQL function `oh_document_is_sensitive` (migration 1394, with the health log since 1799 and
-/// cycle records since 1800, pregnancy episodes since 1801, and the results the document is only linked to
-/// since 1910), because the shared family views use it too: a fact table row, a result stored from another copy, a
-/// cycle entry/interval, or a health log record (with the labels of the course it links), a held
-/// review row (an observation, a record or a relative, or a held change to a sensitive health log
-/// record), a medication label, the document's `unprojected`/`sensitive` flags, or a family source
-/// observation it holds.
+/// cycle records since 1800, pregnancy episodes since 1801, the results the document is only linked to
+/// since 1910, and the later versions of every record since 1914), because the shared family views use it
+/// too: a fact table row, a result stored from another copy, a cycle entry/interval, or a health log
+/// record (with the labels of the course it links), a held review row (an observation, a record or a
+/// relative, or a held change to a sensitive health log record), a medication label, the document's
+/// `unprojected`/`sensitive` flags, or a family source observation it holds.
 /// A held raw resource (`payload->'resource'`) is not read: the importer counts every labelled or
 /// restricted entry of a file into the `sensitive` flag before any entry routes.
 pub fn sensitive_document_sql(doc: &str) -> String {
@@ -1643,7 +1643,8 @@ pub fn sensitive_document_sql(doc: &str) -> String {
 
 /// True when any value read from this document is sensitive (mental health, reproductive, sexual
 /// health), whatever its status: the original file and its page text still hold it. A result stored from
-/// another copy of the report and linked to this one counts the same (issue 614). Held review
+/// another copy of the report and linked to this one counts the same (issue 614), and so does a record
+/// of which only a later version is sensitive, wherever that version came from (issue 619). Held review
 /// rows count too: an observation, a record or a relative. So does a connector's bundle that holds
 /// resources OwnHealth does not project (`flags.unprojected`, written by the FHIR pull): nothing
 /// read them for sensitivity, so the file fails closed. A bundle the pull read a sensitive resource
@@ -2336,6 +2337,28 @@ mod tests {
             rule.contains("from cycle_source_link l join src s on s.id = l.src_id"),
             "cycle_source_link is missing from oh_document_is_sensitive"
         );
+        // a later version can get the label from another source (issue 619)
+        let versioned = [
+            "condition",
+            "medication_statement",
+            "allergy",
+            "immunization",
+            "procedure",
+            "encounter",
+            "note",
+            "appointment",
+            "supplement_plan",
+            "observation",
+        ];
+        for table in crate::health_log::tables()
+            .chain(["cycle_entry", "cycle_interval"])
+            .chain(versioned)
+        {
+            assert!(
+                rule.contains(&format!("from {table} n join version v on n.supersedes = v.id")),
+                "the later versions of {table} are missing from oh_document_is_sensitive"
+            );
+        }
         // a second copy of a report holds no result of its own (issue 614)
         for link in [
             "from observation_link l join observation o on o.id = l.observation_id\n               where l.document_id = doc",

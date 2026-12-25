@@ -340,8 +340,15 @@ impl Withheld {
     async fn closed_documents(conn: &mut PgConnection, profile: Uuid, reach: ExportReach) -> Result<HashSet<Uuid>> {
         let rows: Vec<(Uuid, String, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
             "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false),
-             exists (select 1 from observation o left join src s on s.id = o.src_id
-                     where (o.document_id = d.id or s.document_id = d.id) and cardinality(o.sensitivity) > 0)
+             exists (with recursive version(id, sensitive) as (
+                         (select o.id, cardinality(o.sensitivity) > 0 from observation o where o.document_id = d.id
+                          union all
+                          select o.id, cardinality(o.sensitivity) > 0 from observation o
+                              join src s on s.id = o.src_id where s.document_id = d.id)
+                         union
+                         select n.id, cardinality(n.sensitivity) > 0 from observation n
+                             join version v on n.supersedes = v.id)
+                     select 1 from version where sensitive)
              or exists (select 1 from observation_link l join observation o on o.id = l.observation_id
                         where l.document_id = d.id and cardinality(o.sensitivity) > 0)
              or exists (select 1 from src s join observation_link l on l.src_id = s.id

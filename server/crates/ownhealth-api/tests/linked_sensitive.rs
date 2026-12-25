@@ -1,5 +1,6 @@
 //! Issue 614: a second copy of a report stores no result of its own. The result of the first copy gets the
 //! second as one more source, so a sensitive one must close the second file as it closes the first.
+//! Issue 619: a later version of a record can be the sensitive one. It closes the files of the versions before it.
 
 mod lane_i;
 
@@ -753,4 +754,252 @@ async fn i614_an_update_that_is_cut_off_leaves_nothing_and_runs_again() -> R {
     assert!(closed(&a, stored.first, stored.copy, "the next start").await?);
     assert!(!in_export(&a, stored.copy).await?);
     Ok(())
+}
+
+/// A page of `doc` as an archive cites it.
+fn cites_page(a: &App, doc: Uuid) -> SrcIn {
+    SrcIn {
+        page_no: Some(1),
+        ..cites(a, doc)
+    }
+}
+
+/// A person corrects each kind of record through the web form, so the new version has no file at all. An ordinary
+/// correction closes nothing. One that adds a label closes the file the first version was read from, and the file an
+/// archive cited for it while it was ordinary. A later withdrawal opens neither.
+#[tokio::test]
+async fn i619_a_label_added_by_hand_closes_the_files_of_the_first_version() -> R {
+    use ownhealth_core::archive::{self, RecordKind};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    for (kind, cited_as, body) in [
+        (
+            "condition",
+            RecordKind::Condition,
+            json!({"text": "Synthetic condition"}),
+        ),
+        (
+            "medication",
+            RecordKind::MedicationStatement,
+            json!({"name": "Synthetic medicine"}),
+        ),
+        (
+            "allergy",
+            RecordKind::Allergy,
+            json!({"substance": "Synthetic substance"}),
+        ),
+        (
+            "immunization",
+            RecordKind::Immunization,
+            json!({"vaccine": "Synthetic vaccine"}),
+        ),
+        (
+            "procedure",
+            RecordKind::Procedure,
+            json!({"text": "Synthetic procedure"}),
+        ),
+        (
+            "visit",
+            RecordKind::Encounter,
+            json!({"reason_text": "Synthetic visit", "period_start": "2026-05-05T10:00:00Z"}),
+        ),
+    ] {
+        let (first, cited) = (letter(&a, "first").await?, letter(&a, "cited").await?);
+        let mut fields = body.clone();
+        fields["profile_id"] = json!(carmen);
+        let record = RecordIn::from_json(kind, fields)?;
+        let mut tx = a.rt.pool.begin().await?;
+        let mut id = add_record(
+            &mut tx,
+            &record,
+            &SrcRef::New(cites(&a, first)),
+            RecordOptions::new("person"),
+        )
+        .await?
+        .id;
+        archive::link(&mut tx, cited_as, id, cites_page(&a, cited)).await?;
+        tx.commit().await?;
+        for labels in [&[][..], &["mental_health"][..]] {
+            let case = format!("{kind}, corrected with {labels:?}");
+            alex_on_carmen(&a, &SENSITIVE).await?;
+            let mut correction = body.clone();
+            correction["sensitivity"] = json!(labels);
+            correction["reason"] = json!("synthetic correction");
+            let uri = format!("/profiles/carmen/records/{kind}/{id}/correct");
+            let (status, corrected) = a.post("alex", &uri, Some(correction)).await?;
+            assert_eq!(status, StatusCode::CREATED, "{case}: {corrected}");
+            id = corrected["id"].as_str().unwrap_or_default().parse()?;
+            alex_on_carmen(&a, &PLAIN).await?;
+            assert_eq!(closed(&a, first, cited, &case).await?, !labels.is_empty(), "{case}");
+            for doc in [first, cited] {
+                assert_eq!(in_export(&a, doc).await?, labels.is_empty(), "{case}");
+            }
+        }
+        alex_on_carmen(&a, &SENSITIVE).await?;
+        let uri = format!("/profiles/carmen/records/{kind}/{id}/retract");
+        let (status, retracted) = a
+            .post("alex", &uri, Some(json!({"reason": "synthetic withdrawal"})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{kind}: {retracted}");
+        alex_on_carmen(&a, &PLAIN).await?;
+        assert!(closed(&a, first, cited, kind).await?, "{kind}, withdrawn");
+    }
+    Ok(())
+}
+
+/// A source sends a new version of a result in a new file. When that version is sensitive, every file before it
+/// closes too, also two versions back. Ordinary versions close nothing.
+#[tokio::test]
+async fn i619_a_sensitive_version_in_a_new_file_closes_the_first_file() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &PLAIN).await?;
+    let carmen = a.family.profile("carmen");
+    for labels in [
+        &[&[][..], &[][..], &[][..]][..],
+        &[&[][..], &["mental_health"][..]][..],
+        &[&[][..], &[][..], &["mental_health"][..]][..],
+    ] {
+        let sensitive = labels.iter().any(|labels| !labels.is_empty());
+        let case = format!("labels {labels:?}");
+        let mut files = Vec::new();
+        let mut last: Option<Uuid> = None;
+        for (value, labels) in ["97", "98", "99"].into_iter().zip(labels) {
+            let file = letter(&a, "version").await?;
+            let result = lane_i::obs(carmen, value, json!({"document_id": file, "sensitivity": labels}));
+            let source = SrcRef::New(cites(&a, file));
+            let mut c = a.conn().await?;
+            let stored = match last {
+                None => commit_observation(&mut c, &result, &source, CommitOptions::new("person")).await?,
+                Some(old) => {
+                    supersede_observation(&mut c, old, &result, &source, "person", "updated at the source", None)
+                        .await?
+                }
+            };
+            last = Some(stored.id);
+            files.push(file);
+        }
+        for (n, file) in files.into_iter().enumerate() {
+            assert_eq!(closed(&a, file, file, &case).await?, sensitive, "{case}: file {n}");
+            assert_eq!(in_export(&a, file).await?, !sensitive, "{case}: file {n}");
+        }
+    }
+    Ok(())
+}
+
+/// The kinds of record without a web form of that name follow the same rule, and so does what is already on file: the
+/// update closes a file that the rule before it left open.
+#[tokio::test]
+async fn i619_the_update_closes_files_of_records_already_on_file() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &PLAIN).await?;
+    let carmen = a.family.profile("carmen");
+    let before = include_str!("../../../../migrations/1910_document_sensitive_linked.sql");
+    let rule = before.find("$$;").map(|end| &before[..end + 3]).unwrap_or_default();
+    sqlx::raw_sql(rule).execute(&a.rt.pool).await?;
+    let mut files = Vec::new();
+    for (table, cited, fields) in [
+        (
+            "appointment",
+            true,
+            json!({"title": "Synthetic appointment", "starts_at": "2026-05-05T10:00:00Z"}),
+        ),
+        (
+            "supplement_plan",
+            true,
+            json!({"name": "Synthetic supplement", "decision": "planned"}),
+        ),
+        (
+            "note",
+            false,
+            json!({"kind": "journal", "author_kind": "person", "body": "Synthetic note"}),
+        ),
+        (
+            "dose_event",
+            false,
+            json!({"medicine": "Synthetic medicine", "dose_state": "unknown", "scheduled_at": "2026-05-05T10:00:00Z"}),
+        ),
+    ] {
+        for labels in [&[][..], &["mental_health"][..]] {
+            let (first, copy) = (letter(&a, "first").await?, letter(&a, "cited").await?);
+            let mut c = a.conn().await?;
+            let mut last: Option<Uuid> = None;
+            for (source, labels) in [(cites(&a, first), &[][..]), (cites_nothing(&a), labels)] {
+                let src = create_src(&mut c, &source).await?;
+                if let Some(old) = last {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "update {table} set status = 'superseded', superseded_at = now() where id = $1"
+                    )))
+                    .bind(old)
+                    .execute(&mut *c)
+                    .await?;
+                }
+                let mut row = fields.clone();
+                row["profile_id"] = json!(carmen);
+                row["src_id"] = json!(src);
+                row["sensitivity"] = json!(labels);
+                if last.is_some() {
+                    row["supersedes"] = json!(last);
+                }
+                let columns = row
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(column, _)| column.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let id: Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "insert into {table} ({columns}) \
+                     select {columns} from jsonb_populate_record(null::{table}, $1) returning id"
+                )))
+                .bind(&row)
+                .fetch_one(&mut *c)
+                .await?;
+                if last.is_none() && cited {
+                    let src = create_src(&mut c, &cites_page(&a, copy)).await?;
+                    sqlx::query(
+                        "insert into archive_record_source (src_id, profile_id, record_kind, record_id) \
+                         values ($1, $2, $3, $4)",
+                    )
+                    .bind(&src)
+                    .bind(carmen)
+                    .bind(table)
+                    .bind(id)
+                    .execute(&mut *c)
+                    .await?;
+                }
+                last = Some(id);
+            }
+            drop(c);
+            // a kind that no archive can cite has the first file only
+            let copy = if cited { copy } else { first };
+            let case = format!("{table}, a later version with {labels:?}");
+            assert!(
+                !closed(&a, first, copy, &case).await?,
+                "{case}: the rule before the update"
+            );
+            files.push((first, copy, !labels.is_empty(), case));
+        }
+    }
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/1914_document_sensitive_later_version.sql"
+    ))
+    .execute(&a.rt.pool)
+    .await?;
+    for (first, copy, expected, case) in files {
+        assert_eq!(
+            closed(&a, first, copy, &case).await?,
+            expected,
+            "{case}: after the update"
+        );
+    }
+    Ok(())
+}
+
+/// A source without a file.
+fn cites_nothing(a: &App) -> SrcIn {
+    SrcIn {
+        document_id: None,
+        ..cites(a, Uuid::nil())
+    }
 }
