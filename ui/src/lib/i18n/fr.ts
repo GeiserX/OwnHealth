@@ -633,6 +633,7 @@ export const fr: Table = {
 	h1_src_status: "État",
 	h1_src_doc: "Document",
 	h1_src_page: "Page",
+	h1_src_printed: "Imprimé sur",
 	h1_src_collected: "Prélèvement",
 	h1_src_ref: "Référence d'import",
 	h1_src_noimg: "Image de la page indisponible.",

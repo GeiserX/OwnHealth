@@ -633,6 +633,7 @@ export const ca: Table = {
 	h1_src_status: "Estat",
 	h1_src_doc: "Document",
 	h1_src_page: "Pàgina",
+	h1_src_printed: "Imprès a",
 	h1_src_collected: "Extracció",
 	h1_src_ref: "Referència d'importació",
 	h1_src_noimg: "La imatge de la pàgina no està disponible.",
