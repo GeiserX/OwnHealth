@@ -738,6 +738,7 @@ async fn import_locked(
                     });
                     for other in waiting {
                         let item = amended_item(&mut *conn, run_id, &doc, &cand, other, provisional).await?;
+                        keep_date_read_in(&mut *conn, Some(item), date_read_in).await?;
                         keep_amendment_matches(&mut *conn, item, &cand, &input, Vec::new()).await?;
                         summary.queued += 1;
                         bump(&mut summary, "amended_value");
@@ -761,6 +762,7 @@ async fn import_locked(
                     && (exact.is_none() || old.status == "provisional")
                 {
                     let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    keep_date_read_in(&mut *conn, Some(item), date_read_in).await?;
                     let told = others.iter().map(|old| edition_check(old, &cand.observation)).collect();
                     keep_amendment_matches(&mut *conn, item, &cand, &input, told).await?;
                     summary.queued += 1;

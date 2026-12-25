@@ -375,7 +375,13 @@ pub async fn set_date_order(
     // the same answer again: a row the caller cannot see waits for somebody who can
     let alone = left_without_result(&mut *conn, document_id).await?;
     let repairs = |item: &ReviewItem| {
-        may_see(item) && dated_by(item, order, days) && (row_day(item) != days[0] || alone.contains(&item.id))
+        let dates = if row_day(item) == days[0] {
+            // the row has its day already, and lets go of a result that was withdrawn since
+            alone.contains(&item.id) && date_passed(item).is_some() && !keeps_its_day(item, &clear_times)
+        } else {
+            dated_by(item, order, days)
+        };
+        may_see(item) && dates
     };
     let mut out = DateOrderChange {
         order,

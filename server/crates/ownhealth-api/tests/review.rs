@@ -11867,6 +11867,53 @@ async fn the_same_answer_frees_a_changed_value_whose_result_was_withdrawn() -> R
     Ok(())
 }
 
+/// #655: the page of a changed value prints a clear date, and a page read later prints `11/03/2026`. The answer is
+/// about that page. The changed value keeps its day and the result it replaces, whichever order is chosen.
+#[tokio::test]
+async fn an_answer_leaves_a_changed_value_alone_that_another_page_dated_clearly() -> R {
+    let (a, doc, item, _) = glucose_amendment(None).await?;
+    sqlx::query("update profile_grant set role = 'guardian' where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("carmen"))
+        .execute(&a.rt.pool)
+        .await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let read = |collected: &str| json!({"birth": null, "collected": collected, "reported": null});
+    sqlx::query("update document set flags = jsonb_set(flags, '{date_order}', $2) where id = $1")
+        .bind(doc)
+        .bind(json!({
+            "printed": read("11/03/2026"),
+            "short_year": false,
+            "read_as": "day_first",
+            "unclear": true,
+            "chosen": null,
+            "readings": {"day_first": read("2026-03-11"), "month_first": read("2026-11-03")},
+        }))
+        .execute(&a.rt.pool)
+        .await?;
+    let row = async || -> anyhow::Result<(String, Option<Uuid>, Value)> {
+        Ok(
+            sqlx::query_as("select kind, observation_id, payload from review_item where id = $1")
+                .bind(item)
+                .fetch_one(&a.rt.pool)
+                .await?,
+        )
+    };
+    let before = row().await?;
+    let old = before.1.ok_or_else(|| anyhow::anyhow!("no earlier result"))?;
+    let (day, _, passed) = held_day(&a, item).await?;
+    assert_eq!((before.0.as_str(), day.as_str()), ("amended_report", "2026-05-05"));
+    assert_eq!(passed, json!(true));
+    for order in ["month_first", "day_first"] {
+        let (held, changed) = answer_order(&a, doc, order).await?;
+        assert!(changed && held.contains(&item), "{order}: {held:?}");
+        assert_eq!(row().await?, before, "{order}");
+    }
+    decide(&a, item, "accept").await?;
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+    Ok(())
+}
+
 /// Every object in `v` that is the item `id` itself.
 fn cards_of<'a>(v: &'a Value, id: &str) -> Vec<&'a Value> {
     match v {
