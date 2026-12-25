@@ -464,8 +464,9 @@ async fn trail(
     }
     let visible = visible_sources(&mut *conn, principal, &earlier).await?;
     let sources = resolve_sources(&mut *conn, &earlier).await?;
+    let has_page = |src: &Map<String, Value>| src.get("page_no").and_then(Value::as_i64).is_some_and(|n| n != 0);
     // a value read from a page itself needs no way back to one
-    let mut found_page = resolved.src.get("page_no").is_some_and(|n| !n.is_null());
+    let mut found_page = has_page(&resolved.src);
     for pair in steps.windows(2) {
         let (newer, older) = (&pair[0], &pair[1]);
         let Some(src_id) = older.get("src_id").and_then(Value::as_str) else {
@@ -506,7 +507,7 @@ async fn trail(
         out.src_ids.push(src_id.to_string());
         if !found_page
             && let (Some(d), Some(id)) = (document, document_id)
-            && source.src.get("page_no").is_some_and(|n| !n.is_null())
+            && has_page(&source.src)
         {
             found_page = true;
             if printed_file_opens(&mut *conn, principal, perm, id).await? {
