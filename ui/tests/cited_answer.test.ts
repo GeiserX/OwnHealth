@@ -77,6 +77,26 @@ test('a unit: another spelling is the same unit, another unit is never converted
 	for (const [given, printed, verdict, why] of cases) assert.deepEqual(said(compareUnit(given, printed)), [verdict, why], `${given} | ${printed}`);
 });
 
+test('a power of ten, a square and a cube are one unit in each spelling', () => {
+	const groups = [
+		['10^9/L', '10⁹/L', 'x10⁹/L', '×10⁹/L', 'X10^9/L', '10*9/L', 'x 10^9 / L', '* 10^9/L'],
+		['10^3/uL', '×10³/µL', 'x10*3/\u03bcL'],
+		['10^-9 mol/L', '10⁻⁹ mol/L', '10*-9 mol/L'],
+		['mL/min/1.73m2', 'mL/min/1.73 m²', 'mL/min/1.73 m^2'],
+		['/mm3', '/mm³', '/mm^3']
+	];
+	for (const [i, group] of groups.entries())
+		for (const g of group) {
+			for (const f of group) if (g !== f) assert.deepEqual(said(compareUnit(g, f)), ['same', 'unit_spelling'], `${g} | ${f}`);
+			// control: no spelling of one unit is a spelling of another
+			for (const f of groups[(i + 1) % groups.length]) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
+		}
+	// two numbers are never joined, a raised digit is no plain one, and another power is another unit
+	const apart = ['10⁹/L', '10 9/L', '109/L', '10⁶/L', '10⁻⁹/L', '9/L'];
+	for (const g of apart) for (const f of apart) if (g !== f) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
+	assert.deepEqual(said(compareUnit('10⁹/l', 'x10^9/L')), ['differs', 'case']);
+});
+
 test('a date is compared by what the file holds: a day, or a time with its zone', () => {
 	const day = { date: '2026-09-14', at: null };
 	const exact = { date: '2026-09-14', at: '2026-09-14T00:30:00+02:00' };
@@ -108,6 +128,11 @@ test('a date that can be read in two ways, or that does not exist, is not read',
 	for (const text of ['', '03/04/2026', '14-09-2026', '2026-02-30', '2026-13-01', '2026-9-14', '2026-09-14T24:00', '2026-09-14T08:60', '2026-09-14T08:00+15:00', '2026-09-14Z'])
 		assert.equal(readDate(text), null, text);
 	assert.ok(readDate('2024-02-29'));
+});
+
+test('a time zone is read up to 14 hours, as the server keeps it', () => {
+	for (const [zone, minutes] of [['+14:00', 840], ['-14:00', -840], ['+13:59', 839], ['+05:45', 345]] as const) assert.equal(readDate('2026-09-14T08:00' + zone)?.offset, minutes, zone);
+	for (const zone of ['+14:01', '+14:59', '-14:01', '+15:00', '+13:60']) assert.equal(readDate('2026-09-14T08:00' + zone), null, zone);
 });
 
 test('of several results behind one source, the one that agrees stands alone', () => {

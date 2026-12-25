@@ -18,7 +18,6 @@ use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
 use ownhealth_core::Runtime;
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
-use ownhealth_core::citation_state::{SourceState, source_states};
 use ownhealth_core::observations::Observation;
 use ownhealth_core::provenance::resolve_src;
 use serde_json::{Map, Value, json};
@@ -45,17 +44,31 @@ async fn cited_results(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Ve
     Ok(rows)
 }
 
-/// Every later version of the results `ids`: a source can also stand behind other results.
-async fn later_versions(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Vec<Observation>> {
+/// The version that counts now of a result that was replaced.
+#[derive(sqlx::FromRow)]
+struct Newest {
+    /// The replaced result.
+    root: Uuid,
+    #[sqlx(flatten)]
+    row: Observation,
+}
+
+/// The last version after each replaced result of `ids`. As in `citation_state`, a version that still
+/// waits for review replaced nothing yet.
+async fn newest_versions(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Vec<Newest>> {
     sqlx::query_as(
-        "with recursive later(id, profile_id) as (
-           select n.id, n.profile_id from observation o
+        "with recursive chain(root, id, profile_id, step) as (
+           select o.id, n.id, n.profile_id, 1 from observation o
            join observation n on n.supersedes = o.id and n.profile_id = o.profile_id
-           where o.id = any($1)
-           union
-           select n.id, n.profile_id from later l
-           join observation n on n.supersedes = l.id and n.profile_id = l.profile_id)
-         select * from observation where id in (select id from later) order by recorded_at, id",
+           where o.id = any($1) and o.status = 'superseded' and n.status <> 'provisional'
+           union all
+           select c.root, n.id, n.profile_id, c.step + 1 from chain c
+           join observation n on n.supersedes = c.id and n.profile_id = c.profile_id
+           where n.status <> 'provisional')
+         select newest.root, o.*
+         from (select distinct on (root) root, id from chain order by root, step desc, id) newest
+         join observation o on o.id = newest.id
+         order by o.recorded_at, o.id",
     )
     .bind(ids)
     .fetch_all(conn)
@@ -114,32 +127,37 @@ async fn printed(
         .collect();
     let cited = cited_results(&mut tx, &ids).await?;
 
-    // A newer version can lie behind a gate that the cited one does not. The answer then stays that of
-    // a correction with nothing to open, also after the hidden version is withdrawn.
-    let known = if cited.is_empty() {
-        None
-    } else {
-        source_states(&mut tx, &[&src_id]).await?.remove(&src_id)
-    };
-    let by: Vec<&str> = match &known {
-        Some(SourceState::Corrected { by } | SourceState::Withdrawn { by }) => by.iter().map(String::as_str).collect(),
-        _ => Vec::new(),
-    };
+    // The state is that of the printed results alone. The source can also stand behind another record,
+    // such as a diagnosis, and a change of that one is no change of the value.
+    let mut newest = newest_versions(&mut tx, &cited.iter().map(|r| r.id).collect::<Vec<_>>()).await?;
+    let by: Vec<&str> = newest.iter().map(|n| n.row.src_id.as_str()).collect();
     let open = visible_sources_recorded(&mut tx, principal, &by).await?;
-    let mut in_use = Vec::new();
-    let state = match &known {
-        None | Some(SourceState::NoRecord) => None,
-        Some(SourceState::Unchanged) => Some("unchanged"),
-        Some(SourceState::Withdrawn { by }) if by.iter().all(|id| open.contains(id)) => Some("withdrawn"),
-        Some(SourceState::Withdrawn { .. }) => Some("corrected"),
-        Some(SourceState::Corrected { .. }) => {
-            if !open.is_empty() {
-                in_use = later_versions(&mut tx, &ids).await?;
-                in_use.retain(|r| r.status == "current" && open.contains(&r.src_id));
-            }
-            Some("corrected")
+    let (mut corrected, mut withdrawn) = (false, false);
+    for r in &cited {
+        match r.status.as_str() {
+            "retracted" => withdrawn = true,
+            "superseded" => match newest.iter().find(|n| n.root == r.id) {
+                // the version in use has this source too, so it is printed here
+                Some(n) if n.row.src_id == src_id => {}
+                // A newer version can lie behind a gate that the cited one does not. The answer then
+                // stays that of a correction with nothing to open, also after that version is withdrawn.
+                Some(n) if n.row.status == "retracted" && open.contains(&n.row.src_id) => withdrawn = true,
+                _ => corrected = true,
+            },
+            _ => {}
         }
+    }
+    let state = if cited.is_empty() {
+        None
+    } else if corrected {
+        Some("corrected")
+    } else if withdrawn {
+        Some("withdrawn")
+    } else {
+        Some("unchanged")
     };
+    newest.retain(|n| n.row.status == "current" && n.row.src_id != src_id && open.contains(&n.row.src_id));
+    let in_use: Vec<Observation> = newest.into_iter().map(|n| n.row).collect();
 
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "read");
     audit.actor_id = principal.user_id;

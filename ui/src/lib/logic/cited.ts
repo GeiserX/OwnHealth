@@ -1,7 +1,6 @@
 // Compares one answer that cites a source with what is printed on file. It runs in the browser on
 // what the person typed: nothing here sends, stores or logs, and the page asks the server for the
 // source id alone. It says whether two texts agree, never what a value means, and it converts nothing.
-import { unitLabel } from './format.ts';
 
 /** One result as printed (GET /api/sources/{id}/printed). */
 export interface PrintedValue {
@@ -82,16 +81,33 @@ export function compareValue(given: string, file: string): FieldResult {
 	return differs(g.toLowerCase() === f.toLowerCase() ? 'case' : 'text');
 }
 
-/** One spelling for the ways to write one unit: spaces, the two micro signs, 'x10^9/L' and '×10⁹/L'. */
-const unitKey = (u: string): string => unitLabel(u.replaceAll(' ', '')).replaceAll('\u00b5', '\u03bc');
+const RAISED = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+
+/**
+ * One spelling for the ways to write one unit, for the comparison only: '10⁹/L', 'x10^9/L', '10*9/L',
+ * 'm²' and 'm2', the two micro signs, spaces. A raised digit stays apart from a plain one, and a space
+ * between two numbers stays, so '10⁹/L', '10 9/L' and '109/L' are three texts.
+ */
+const unitKey = (u: string): string =>
+	u
+		.replaceAll('\u00b5', '\u03bc')
+		.replaceAll('−', '-')
+		.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+/g, (s) => '^' + [...s].map((c) => (c === '⁻' ? '-' : RAISED.indexOf(c))).join(''))
+		.replace(/(?<![\d.,]) | (?![\d.,])/g, '')
+		.replace(/(?<![\d.,])10\*(?=-?\d)/g, '10^')
+		.replace(/[x×*](?=10\^)/gi, '×')
+		.replace(/^×/, '')
+		.replace(/(?<![A-Za-z\u03bc])([cdkm\u03bc]?m)([23])(?![\w^])/g, '$1^$2')
+		.replace(/\/uL\b/g, '/\u03bcL');
 
 export function compareUnit(given: string, file: string | null): FieldResult {
 	const [g, f] = [tidy(given), tidy(file ?? '')];
 	if (g === f) return same();
 	if (!g) return unsure('unit_missing');
 	if (!f) return differs('unit_extra');
-	if (unitKey(g) === unitKey(f)) return same('unit_spelling');
-	return differs(g.toLowerCase() === f.toLowerCase() ? 'case' : 'unit');
+	const [a, b] = [unitKey(g), unitKey(f)];
+	if (a === b) return same('unit_spelling');
+	return differs(a.toLowerCase() === b.toLowerCase() ? 'case' : 'unit');
 }
 
 export interface GivenDate {
@@ -119,8 +135,10 @@ export function readDate(text: string): GivenDate | null {
 	if (h > 23 || min > 59 || s > 59) return null;
 	let offset: number | null = m[5] ? 0 : null;
 	if (way) {
-		if (Number(oh) > 14 || Number(om) > 59) return null;
-		offset = (way === '-' ? -1 : 1) * (Number(oh) * 60 + Number(om));
+		const minutes = Number(oh) * 60 + Number(om);
+		// the server keeps offsets from -14:00 to +14:00
+		if (Number(om) > 59 || minutes > 14 * 60) return null;
+		offset = way === '-' ? -minutes : minutes;
 	}
 	return { day, clock: start + ((h * 60 + min) * 60 + s) * 1000, seconds: second !== undefined, offset };
 }

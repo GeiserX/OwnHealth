@@ -6,6 +6,7 @@ mod lane_i;
 use axum::body::Body;
 use http::{Request, StatusCode, header};
 use lane_i::{App, R, app, lab_document, manual_src, obs};
+use ownhealth_core::citation_state::{SourceState, source_states};
 use ownhealth_core::observations::{
     CommitOptions, Committed, EffectivePrecision, commit_observation, retract_observation, supersede_observation,
 };
@@ -154,6 +155,60 @@ async fn a_withdrawn_value_keeps_its_print_and_says_so() -> R {
             printed(&a, "alex", src).await?,
             json!({"state": "withdrawn", "printed": [ldl(value)], "in_use": []})
         );
+    }
+    Ok(())
+}
+
+/// A diagnosis behind the source `src_id`, in the state `status`.
+async fn diagnosis(a: &App, src_id: &str, status: &str, supersedes: Option<Uuid>) -> anyhow::Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "insert into condition (profile_id, text, clinical_status, src_id, status, status_reason, supersedes, fhir)
+         values ($1, 'Synthetic diagnosis', 'active', $2, $3, 'Synthetic reason', $4, '{}'::jsonb) returning id",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(src_id)
+    .bind(status)
+    .bind(supersedes)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+/// The state is that of the printed value, whatever became of a diagnosis with the same source.
+#[tokio::test]
+async fn another_record_behind_the_source_does_not_change_the_state_of_the_value() -> R {
+    let a = app().await?;
+    let (one, two) = (
+        add(&a, "alex", "97", json!({})).await?,
+        add(&a, "alex", "50", json!({})).await?,
+    );
+    let old = diagnosis(&a, &one.src_id, "superseded", None).await?;
+    let mut c = a.conn().await?;
+    let new_src = create_src(&mut c, &manual_src()).await?;
+    diagnosis(&a, &new_src, "current", Some(old)).await?;
+    diagnosis(&a, &two.src_id, "retracted", None).await?;
+
+    // control: both diagnoses did change, and the state of the whole source says so
+    let states = source_states(&mut c, &[&one.src_id, &two.src_id]).await?;
+    drop(c);
+    assert_eq!(states[&one.src_id], SourceState::Corrected { by: vec![new_src] });
+    assert_eq!(states[&two.src_id], SourceState::Withdrawn { by: vec![] });
+    for (src, value) in [(&one.src_id, "97"), (&two.src_id, "50")] {
+        assert_eq!(
+            printed(&a, "alex", src).await?,
+            json!({"state": "unchanged", "printed": [ldl(value)], "in_use": []})
+        );
+    }
+
+    // control: a change of the value itself is told, beside the changed diagnosis
+    let newer = correct(&a, one.id, "98", json!({}), manual_src().into()).await?;
+    assert_eq!(
+        printed(&a, "alex", &one.src_id).await?,
+        json!({"state": "corrected", "printed": [ldl("97")], "in_use": [in_use("98", &newer.src_id)]})
+    );
+    withdraw(&a, newer.id).await?;
+    withdraw(&a, two.id).await?;
+    for src in [&one.src_id, &two.src_id] {
+        assert_eq!(printed(&a, "alex", src).await?["state"], "withdrawn");
     }
     Ok(())
 }
