@@ -85,7 +85,11 @@ test('a power of ten, a square, a cube and micro are one unit in each spelling',
 		['mL/min/1.73m2', 'mL/min/1.73 m²', 'mL/min/1.73 m^2'],
 		['/mm3', '/mm³', '/mm^3'],
 		['ug/dL', '\u00b5g/dL', '\u03bcg/dL', 'ug / dL'],
-		['uIU/mL', '\u00b5IU/mL', '\u03bcIU/mL'],
+		['uIU/mL', '\u00b5IU/mL', '\u03bcIU/mL', 'uUI/mL', '\u00b5UI/mL', '\u03bcUI/mL'],
+		['mIU/L', 'mUI/L'],
+		['kIU/L', 'kUI/L'],
+		['nIU/L', 'nUI/L'],
+		['IU/L', 'UI/L', 'UI / L'],
 		['umol/L', '\u00b5mol/L', '\u03bcmol/L'],
 		['ukat/L', '\u00b5kat/L'],
 		['um', '\u00b5m'],
@@ -107,9 +111,9 @@ test('a power of ten, a square, a cube and micro are one unit in each spelling',
 	const apart = ['10⁹/L', '10 9/L', '109/L', '10⁶/L', '10⁻⁹/L', '9/L'];
 	for (const g of apart) for (const f of apart) if (g !== f) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
 	assert.deepEqual(said(compareUnit('10⁹/l', 'x10^9/L')), ['differs', 'case']);
-	// a 'u' alone, in a word or in an annotation is no micro
+	// a 'u' alone, in a word or in an annotation is no micro, and such a 'UI' is no 'IU'
 	assert.deepEqual(said(compareUnit('u/L', 'U/L')), ['differs', 'case']);
-	for (const [g, f] of [['u/L', '\u00b5/L'], ['sug/L', 's\u00b5g/L'], ['{ug}/L', '{\u00b5g}/L'], ['ugr/L', '\u00b5gr/L']]) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
+	for (const [g, f] of [['u/L', '\u00b5/L'], ['sug/L', 's\u00b5g/L'], ['{ug}/L', '{\u00b5g}/L'], ['ugr/L', '\u00b5gr/L'], ['{UI}/L', 'IU/L'], ['{UI}/L', '{IU}/L'], ['UIx/L', 'IUx/L'], ['aUI/L', 'aIU/L'], ['ui/L', 'IU/L']]) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
 });
 
 test('a date is compared by what the file holds: a day, or a time with its zone', () => {
