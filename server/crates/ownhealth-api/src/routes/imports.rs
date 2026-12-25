@@ -504,7 +504,7 @@ struct Earlier {
     /// Its amendments of a result whose file left the profile: the file, and how many. They show only to who opens
     /// it there.
     left: Vec<(Uuid, i64)>,
-    /// How many of its amendments show to nobody: the result was withdrawn and has lost its file.
+    /// How many of its amendments show to nobody: the result is no longer on file and has lost its file.
     gone: i64,
 }
 
@@ -610,9 +610,9 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
         earlier.files.extend(file.filter(|file| *file != document));
         fileless.extend(result.map(|result| (document, result, 0)));
     }
-    // nothing says whether the file of a withdrawn result had moved before it was deleted (issue 636)
+    // nothing says whether the file of a result that is no longer on file had moved before it was deleted (issue 636)
     let results: Vec<Uuid> = fileless.iter().map(|(_, result, _)| *result).collect();
-    let lost = ownhealth_normalize::withdrawn_without_file(&mut *conn, &results).await?;
+    let lost = ownhealth_normalize::results_without_their_file(&mut *conn, &results).await?;
     for (document, result, items) in fileless {
         if lost.contains(&result) {
             unnamed.insert(document);

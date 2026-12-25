@@ -10663,3 +10663,65 @@ async fn i636_a_withdrawn_correction_without_a_file_follows_the_version_it_repla
     assert_eq!(shown().await?, [false, false, true], "withdrawn, the report is deleted");
     Ok(())
 }
+
+/// Issue 636: each version of a result answers for its own report. The first report's result, replaced by the second
+/// report's, stays closed once the first report has moved and is deleted, although the second one is still here. The
+/// second report's result does not read as one of the first report when it is the second that is gone.
+#[tokio::test]
+async fn i636_each_version_of_a_result_follows_its_own_report() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    let day = "05/05/2026";
+    for first_leaves in [true, false] {
+        let case = format!("the first report leaves {first_leaves}");
+        let a = app().await?;
+        let (first, _) = imported_by_a_job(&a, "LN-636-4", day, day_rows(&["Glucosa"], 0)).await?;
+        sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+            .bind(first)
+            .execute(&a.rt.pool)
+            .await?;
+        let original: Uuid = sqlx::query_scalar("select id from observation where document_id = $1")
+            .bind(first)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let (second, job) = imported_by_a_job(&a, "LN-636-5", day, day_rows(&["Glucosa"], 1)).await?;
+        let item: Uuid =
+            sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'amended_report'")
+                .bind(second)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let mut c = a.conn().await?;
+        let accepted = ownhealth_core::review::accept(&mut c, item, a.family.user("alex"), None).await?;
+        drop(c);
+        let [amended] = accepted[..] else {
+            anyhow::bail!("{case}: one result expected, got {accepted:?}");
+        };
+        let shown = async || -> anyhow::Result<[bool; 2]> {
+            alex_on_carmen(&a, &SENSITIVE_READER).await?;
+            let mut c = a.conn().await?;
+            let alex = Principal::session(a.family.user("alex"), a.family.household_id);
+            let perm = effective_permission(&mut c, &alex, a.family.profile("carmen")).await?;
+            Ok([
+                ownhealth_normalize::observations_readable(&mut c, &perm, &[original]).await?,
+                ownhealth_normalize::observations_readable(&mut c, &perm, &[amended]).await?,
+            ])
+        };
+        let card = format!("/review/{item}");
+        assert_eq!(shown().await?, [true, true], "{case}: before");
+        let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(counts["reasons"]["amended_value"], json!(1), "{case}: {counts}");
+        let (_, before) = a.get("alex", &card).await?;
+        assert!(before.to_string().contains("old_printed_value"), "{case}: {before}");
+
+        move_to_lucia(&a, if first_leaves { first } else { second }).await?;
+        assert_eq!(shown().await?, [true, true], "{case}: opens both");
+        delete_lucia(&a).await?;
+        assert_eq!(shown().await?, [!first_leaves, first_leaves], "{case}: deleted");
+        if first_leaves {
+            let counts = job_result(&a, &SENSITIVE_READER, job).await?;
+            assert_eq!(counts["reasons"].get("amended_value"), None, "{case}: {counts}");
+            let (_, after) = a.get("alex", &card).await?;
+            assert!(!after.to_string().contains("old_printed_value"), "{case}: {after}");
+        }
+    }
+    Ok(())
+}

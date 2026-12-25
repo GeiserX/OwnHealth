@@ -610,13 +610,7 @@ pub async fn unnamed_match_readable<R: ResultReader>(
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok());
         for (_, original) in copied_files(&mut *conn, document.as_slice()).await? {
-            let here: bool =
-                sqlx::query_scalar("select exists (select 1 from document where id = $1 and profile_id = $2)")
-                    .bind(original)
-                    .bind(reader.profile_id())
-                    .fetch_one(&mut *conn)
-                    .await?;
-            if here || reader.opens_moved_file(&mut *conn, original).await? {
+            if reader.opens_file(&mut *conn, original).await? {
                 return Ok(true);
             }
         }
@@ -652,8 +646,8 @@ pub async fn observations_readable<R: ResultReader>(conn: &mut PgConnection, rea
 }
 
 /// Those of these results that `reader` may not read ([`observations_readable`]), an unknown one among them. A result
-/// whose file moved to another profile shows only to who may open that file there. A withdrawn one that has lost its
-/// file shows to nobody ([`withdrawn_without_file`]).
+/// whose file moved to another profile shows only to who may open that file there. One that is no longer on file and has
+/// lost its file shows to nobody ([`results_without_their_file`]).
 pub async fn unreadable_observations<R: ResultReader>(
     conn: &mut PgConnection,
     reader: &R,
@@ -676,7 +670,7 @@ pub async fn unreadable_observations<R: ResultReader>(
         let open = match opens.get(&file) {
             Some(open) => *open,
             None => {
-                let open = reader.opens_moved_file(&mut *conn, file).await?;
+                let open = reader.opens_file(&mut *conn, file).await?;
                 opens.insert(file, open);
                 open
             }
@@ -688,10 +682,10 @@ pub async fn unreadable_observations<R: ResultReader>(
     Ok(unreadable)
 }
 
-/// Among these results, the withdrawn ones that came from a file and have lost the link to it. A withdrawn result
+/// Among these results, those that came from a file, are no longer on file and have lost the link to it. Such a result
 /// stays in the history when its file is deleted, and nothing says any more whether that file had moved to another
 /// profile first. So it counts as one of a file nobody may open (issue 636).
-pub async fn withdrawn_without_file(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+pub async fn results_without_their_file(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
     let lines = result_lines(conn, ids).await?;
     Ok(lines
         .into_iter()
@@ -709,7 +703,9 @@ struct LineVersion {
     profile_id: Uuid,
     category: String,
     sensitivity: Vec<String>,
-    withdrawn: bool,
+    /// Whether this version is on file: neither replaced nor withdrawn.
+    live: bool,
+    /// Whether its source is a file, or cited one that is deleted now.
     from_file: bool,
     file: Option<Uuid>,
     /// Whether that file is on another profile now.
@@ -731,8 +727,10 @@ async fn result_lines(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<U
              union all \
              select o.supersedes, line.depth - 1 from observation o \
                where o.id = line.id and o.supersedes is not null and line.depth <= 0) next) \
-         select line.named, line.depth, o.profile_id, o.category, o.sensitivity, o.status = 'retracted' as withdrawn, \
-           coalesce(s.kind in ('document_region', 'fhir_import'), false) as from_file, d.id as file, \
+         select line.named, line.depth, o.profile_id, o.category, o.sensitivity, \
+           o.status in ('current', 'provisional') as live, \
+           coalesce(s.kind in ('document_region', 'fhir_import') or s.document_detached, false) as from_file, \
+           d.id as file, \
            d.id is not null and d.profile_id is distinct from o.profile_id as moved \
          from line join observation o on o.id = line.id left join src s on s.id = o.src_id \
            left join document d on d.id = coalesce(o.document_id, s.document_id) \
@@ -747,24 +745,24 @@ async fn result_lines(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<U
     Ok(lines)
 }
 
-/// Whether the result was withdrawn, in the version asked for or a later one.
-fn withdrawn(line: &[LineVersion]) -> bool {
-    line.iter().any(|version| version.depth >= 0 && version.withdrawn)
+/// The version whose file the one asked for came from: itself, or, when it is no longer on file and has no file of its
+/// own, a correction by hand, the nearest one it replaced that came from a file. An earlier one does not answer for it.
+fn origin(line: &[LineVersion]) -> Option<&LineVersion> {
+    let live = line.iter().any(|version| version.depth == 0 && version.live);
+    let lowest = if live { 0 } else { i32::MIN };
+    line.iter()
+        .rev()
+        .find(|version| (lowest..=0).contains(&version.depth) && (version.from_file || version.file.is_some()))
 }
 
 fn lost_its_file(line: &[LineVersion]) -> bool {
-    withdrawn(line) && line.iter().any(|version| version.from_file) && line.iter().all(|version| version.file.is_none())
+    let live = line.iter().any(|version| version.depth == 0 && version.live);
+    !live && origin(line).is_some_and(|version| version.file.is_none())
 }
 
-/// The file of the version asked for, when it is on another profile now. A withdrawn version without a file of its
-/// own, a correction by hand, has the one of the version it replaced.
+/// The file the version asked for came from, when it is on another profile now.
 fn moved_file(line: &[LineVersion]) -> Option<Uuid> {
-    let lowest = if withdrawn(line) { i32::MIN } else { 0 };
-    let version = line
-        .iter()
-        .rev()
-        .find(|version| (lowest..=0).contains(&version.depth) && version.file.is_some())?;
-    version.file.filter(|_| version.moved)
+    origin(line).filter(|version| version.moved)?.file
 }
 
 fn may_compare<R: ResultReader>(reader: &R, category: &str, sensitivity: &[String]) -> bool {

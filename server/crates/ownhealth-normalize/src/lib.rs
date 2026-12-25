@@ -57,8 +57,8 @@ pub use store::{
     normalize_row, observations_readable, parse_typed_bounds_candidates, parse_typed_bounds_text, pdf_row_matches,
     pregnancy_assessment_withheld, pregnancy_band_could_judge, pregnancy_unjudged_check, pregnant_on, range_language,
     read_basis, received, rederive, rederive_profiles, register, register_sent_ranges, report_provider,
-    resolve_stored_range, resource_language, row_received, show_judgements, stored_basis, stored_value_ucum,
-    unjudge_fhir, unjudged_flag, unnamed_match_readable, unreadable_observations, value_ucum, withdrawn_without_file,
+    resolve_stored_range, resource_language, results_without_their_file, row_received, show_judgements, stored_basis,
+    stored_value_ucum, unjudge_fhir, unjudged_flag, unnamed_match_readable, unreadable_observations, value_ucum,
     withhold_assessment, withhold_fhir_assessment, withhold_held_assessment,
 };
 pub use units::UnitInput;
