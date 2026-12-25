@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::Result;
 use ownhealth_core::family::intake;
-use ownhealth_core::review::{DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, RECORD_SOURCE_ACCESS, STORED_MATCHES};
+use ownhealth_core::review::{
+    DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, MOVED_FROM, RECORD_SOURCE_ACCESS, STORED_MATCHES,
+};
 use ownhealth_normalize::{RefBasis, ResultReader};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
@@ -108,7 +110,10 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
         Some(payload) if kind == "amended_report" => {
             result_shows(conn, caller, payload.get("old_observation_id")).await?
         }
-        Some(payload) if kind == "candidate_row" => result_shows(conn, caller, payload.get("supersedes")).await?,
+        Some(payload) if kind == "candidate_row" => {
+            result_shows(&mut *conn, caller, payload.get("supersedes")).await?
+                && result_shows(conn, caller, payload.get(MOVED_FROM)).await?
+        }
         _ => true,
     };
     Ok(shows.then_some(item))
@@ -222,6 +227,7 @@ pub(super) fn without_internal_fields(item: &mut Value) {
     if kind == MCP_CHANGE_KIND {
         payload.shift_remove(RECORD_SOURCE_ACCESS);
     }
+    payload.shift_remove(MOVED_FROM);
     for key in KEPT_CHECKS {
         payload.shift_remove(key);
     }

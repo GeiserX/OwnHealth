@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::RwLock;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
 use ownhealth_core::archive::PrintedTiming;
@@ -1452,6 +1452,10 @@ async fn link_confirmed_row(
     Ok(true)
 }
 
+/// The kind of a row that would replace a result of an earlier edition, and the reason it waits.
+pub(crate) const AMENDED_KIND: &str = "amended_report";
+pub(crate) const AMENDED_REASON: &str = "amended_value";
+
 async fn amended_item(
     conn: &mut PgConnection,
     run_id: Uuid,
@@ -1477,7 +1481,7 @@ async fn amended_item(
     }
     .validate()?;
     let mut reasons: BTreeSet<String> = failed_reasons(&cand.checks).into_iter().collect();
-    reasons.insert("amended_value".into());
+    reasons.insert(AMENDED_REASON.into());
     let mut payload = json!({
         "observation": serde_json::to_value(&obs)?,
         "src": serde_json::to_value(&src)?,
@@ -1496,7 +1500,7 @@ async fn amended_item(
     create_item(
         conn,
         &ReviewItemIn {
-            kind: "amended_report".into(),
+            kind: AMENDED_KIND.into(),
             household_id: Some(doc.household_id),
             profile_id: doc.profile_id,
             payload,
@@ -1519,6 +1523,40 @@ fn merge(base: &Value, over: Option<&Value>) -> Value {
         }
     }
     Value::Object(m)
+}
+
+/// The refusal of an accept on another day than the one of the result it replaces.
+pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earlier result it would replace. To \
+     replace that result, accept the value with the day of that result. To keep both, reject the value and enter it \
+     by hand.";
+
+/// The same while the date order of the document can still be chosen, which moves the row to its own day.
+pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value has another day than \
+     the earlier result it would replace.";
+
+/// An amended value replaces a result of its own day, so each of `days` has to be that day (#647): on another
+/// one the earlier result would leave the record, and it was not the same test. All are calendar days where the
+/// sample was taken, as a stored result shows its own.
+async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, days: &[NaiveDate]) -> Result<()> {
+    let old_day = ownhealth_core::review::stored_day_and_unit(&mut *conn, old)
+        .await?
+        .map(|(day, _)| day);
+    if old_day.is_none_or(|old_day| days.iter().all(|day| *day == old_day)) {
+        return Ok(()); // a missing result is refused by the write itself
+    }
+    let unanswered: Option<bool> = sqlx::query_scalar(
+        "select coalesce((flags #>> '{date_order,unclear}')::boolean, false) \
+           and flags #>> '{date_order,chosen}' is null from document where id = $1",
+    )
+    .bind(item.document_id)
+    .fetch_optional(conn)
+    .await?;
+    let message = if unanswered == Some(true) {
+        AMENDED_CHOOSE_ORDER
+    } else {
+        AMENDED_ANOTHER_DAY
+    };
+    Err(Error::Review(message.into()))
 }
 
 /// Accepting an amended value supersedes the earlier edition's observation.
@@ -1560,6 +1598,13 @@ pub(crate) async fn accept_amended(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));
     }
+    // the day the value is stored on, and the one the accept names: at an equal instant they can differ
+    let named = match precision {
+        EffectivePrecision::Date => ownhealth_core::review::named_day(edits),
+        EffectivePrecision::Exact | EffectivePrecision::Unspecified => None,
+    };
+    let days: Vec<NaiveDate> = std::iter::once(timing.calendar_date()).chain(named).collect();
+    refuse_another_day(&mut *conn, item, old_id, &days).await?;
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"
     } else {
