@@ -287,10 +287,14 @@ fn a_definition_that_cannot_make_a_table_is_refused() {
 fn a_definition_that_points_to_a_report_is_refused() {
     // A slash inside a printed header is not a path.
     built(&changed("es: Unidades", "es: Unid./Uds."));
+    built(&changed("es: Unidades", "es: Unid. / Uds."));
     for raw in [
         format!("{BLANK}report: /home/alex/informe.pdf\n"),
         format!("{BLANK}source: {{ file: ../slips/scan.JPG }}\n"),
         changed("lab: Laboratorio Ejemplo", "lab: informe.pdf"),
+        changed("lab: Laboratorio Ejemplo", "lab: 'informe.pdf,'"),
+        changed("lab: Laboratorio Ejemplo", "lab: Laboratorio (informe.pdf)"),
+        changed("lab: Laboratorio Ejemplo", "lab: Laboratorio /home/alex/informe"),
         changed("lab: Laboratorio Ejemplo", "lab: https://lab.example/report"),
         changed("lab: Laboratorio Ejemplo", "lab: '~/Documents/informe'"),
         changed("lab: Laboratorio Ejemplo", "lab: 'C:\\slips\\informe'"),
@@ -301,7 +305,11 @@ fn a_definition_that_points_to_a_report_is_refused() {
     }
     let dir = tempfile::tempdir().expect("a folder");
     let path = dir.path().join("renamed.yaml");
-    for report in [&b"%PDF-1.7\nnot a definition"[..], &b"\x89PNG\r\n\x1a\n"[..]] {
+    for report in [
+        &b"%PDF-1.7\nnot a definition"[..],
+        &b"\xef\xbb\xbf\n%PDF-1.7\nnot a definition"[..],
+        &b"\x89PNG\r\n\x1a\n"[..],
+    ] {
         std::fs::write(&path, report).expect("a file");
         let err = lab_template::read_definition(&path).expect_err("a report is not a definition");
         assert!(format!("{err:#}").contains("never an existing report"), "{err:#}");

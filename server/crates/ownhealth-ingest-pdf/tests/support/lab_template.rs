@@ -134,7 +134,7 @@ pub fn arguments(args: &[String]) -> Result<(PathBuf, PathBuf)> {
 pub fn read_definition(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     match String::from_utf8(bytes) {
-        Ok(text) if !text.starts_with("%PDF") => Ok(text),
+        Ok(text) if !text.trim_start_matches('\u{feff}').trim_start().starts_with("%PDF") => Ok(text),
         _ => bail!("{} is not a definition: {ONLY_A_DEFINITION}", path.display()),
     }
 }
@@ -146,10 +146,15 @@ fn points_to_a_file(s: &str) -> bool {
         ".txt",
     ];
     let s = s.trim().to_lowercase();
-    ["/", "~", "./", "../", "file:"].iter().any(|p| s.starts_with(p))
-        || s.contains("://")
+    s.contains("://")
         || s.contains('\\')
-        || s.split_whitespace().any(|w| REPORTS.iter().any(|e| w.ends_with(e)))
+        || s.split_whitespace().any(|w| {
+            let w = w.trim_start_matches(|c: char| !c.is_alphanumeric() && !"/~.".contains(c));
+            let name = w.trim_end_matches(|c: char| !c.is_alphanumeric());
+            // a slash alone only separates two words
+            w.len() > 1 && ["/", "~", "./", "../", "file:"].iter().any(|p| w.starts_with(p))
+                || REPORTS.iter().any(|e| name.ends_with(e))
+        })
 }
 
 fn refuse_files(v: &Yaml) -> Result<()> {
