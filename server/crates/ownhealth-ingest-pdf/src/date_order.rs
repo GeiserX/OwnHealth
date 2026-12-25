@@ -223,7 +223,13 @@ pub async fn set_date_order(
             if when.is_none_or(|w| w.date() == obs.effective_at.date_naive()) {
                 // the same day: it still amends the result of the earlier edition it was matched with
                 let mut reasons = failed_reasons(&checks);
+                if let Some(row_id) = item.candidate_row_id {
+                    set_row_reasons(&mut *conn, row_id, &reasons).await?;
+                }
                 reasons.push("amended_value".into());
+                if birth_mismatch {
+                    reasons.push("identity_mismatch".into());
+                }
                 reasons.sort();
                 payload.insert("checks".into(), serde_json::to_value(&checks)?);
                 sqlx::query("update review_item set payload = $2, reasons = $3 where id = $1")
@@ -296,7 +302,13 @@ pub async fn set_date_order(
         let release = decision.auto && visible && !amended && !ownhealth_core::review::archive_pdf(&item);
         payload.insert("observation".into(), serde_json::to_value(&obs)?);
         payload.insert("checks".into(), serde_json::to_value(&checks)?);
-        payload.insert("why_not".into(), json!(decision.why_not));
+        // the import gives a changed value no source to accept it by: a person always decides on it
+        let why_not = if amended {
+            vec!["it was held as a changed value".to_string()]
+        } else {
+            decision.why_not
+        };
+        payload.insert("why_not".into(), json!(why_not));
         sqlx::query(
             "update review_item set payload = $2, reasons = $3, kind = 'candidate_row', \
              observation_id = case when $4 then null else observation_id end where id = $1",
@@ -308,11 +320,7 @@ pub async fn set_date_order(
         .execute(&mut *conn)
         .await?;
         if let Some(row_id) = item.candidate_row_id {
-            sqlx::query("update candidate_row set reasons = $2 where id = $1")
-                .bind(row_id)
-                .bind(failed_reasons(&checks))
-                .execute(&mut *conn)
-                .await?;
+            set_row_reasons(&mut *conn, row_id, &failed_reasons(&checks)).await?;
         }
         if release {
             ownhealth_core::review::accept(&mut *conn, item.id, user_id, None).await?;
@@ -322,6 +330,16 @@ pub async fn set_date_order(
         }
     }
     Ok(out)
+}
+
+/// Store why the read row `id` waits.
+async fn set_row_reasons(conn: &mut PgConnection, id: Uuid, reasons: &[String]) -> Result<()> {
+    sqlx::query("update candidate_row set reasons = $2 where id = $1")
+        .bind(id)
+        .bind(reasons)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// The import's `report_key` (`provider:YYYY-MM-DD:tail`) with the draw's new day.

@@ -756,7 +756,7 @@ fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> Observat
     obs
 }
 
-/// The code of [`refuse_guessed_date`]'s refusal, for a page to lead to the question.
+/// The code of the refusal of a guessed date, for a page to lead to the question.
 pub const DATE_ORDER_UNANSWERED: &str = "date_order_unanswered";
 
 /// Its message. It names no date: the card shows them.
