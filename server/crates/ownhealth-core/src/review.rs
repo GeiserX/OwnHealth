@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
-use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observation_tail, reviewed_version};
+use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, received_identity, reviewed_version};
 use crate::observations::{
     CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation,
     supersede_observation_with_options,
@@ -906,14 +906,7 @@ async fn accept_candidate(
         .filter(|s| !s.is_empty())
     {
         Version::Changed(Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?)
-    } else if src.kind == "fhir_import"
-        && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
-        && let Some(tail) = src
-            .import_ref
-            .as_deref()
-            .and_then(|reference| observation_tail(reference, src.fhir_bundle_key.as_deref(), resource))
-    {
-        // The source reference distinguishes components of the same received resource.
+    } else if let Some((tail, resource)) = received_identity(payload) {
         let identity = ResourceIdentity {
             table: "observation",
             tail: &tail,
@@ -949,6 +942,7 @@ async fn accept_candidate(
     .with_timing(&timing);
     let mut committed = None;
     if let Some(old) = previous {
+        review_locks::hold_replaced_result(&mut *conn, old).await?;
         // A changed upstream version replaces the value it corrects; if that one left the current
         // view meanwhile (retracted), the correction is committed as a new fact. Any other refusal
         // (superseded by another correction, missing, another profile) stands: falling back there
