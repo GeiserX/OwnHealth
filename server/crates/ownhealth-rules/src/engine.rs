@@ -1074,6 +1074,17 @@ pub async fn evaluate(
     evaluate_through(conn, profile_id, as_of, pack, known_at, only_group, None, None).await
 }
 
+/// The whole evaluation as every release before #561 made it, for the hash in a backup's manifest and nothing
+/// else: it counts the findings that the minor rule keeps back ([`ownhealth_genome::FindingsQuery::for_backup`]).
+pub(crate) async fn evaluate_for_backup(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+) -> Result<Evaluation> {
+    evaluate_as(conn, profile_id, as_of, pack, None, None, None, None, true).await
+}
+
 /// [`evaluate`] seeing only the readings up to and including `through`, when given, and restricted
 /// to `categories` when supplied (so a caller without access to a category cannot have hidden
 /// readings influence a visible point's status).
@@ -1088,10 +1099,33 @@ pub async fn evaluate_through(
     through: Option<Cutoff>,
     categories: Option<&[&str]>,
 ) -> Result<Evaluation> {
+    evaluate_as(
+        conn, profile_id, as_of, pack, known_at, only_group, through, categories, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_as(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+    known_at: Option<DateTime<Utc>>,
+    only_group: Option<&str>,
+    through: Option<Cutoff>,
+    categories: Option<&[&str]>,
+    for_backup: bool,
+) -> Result<Evaluation> {
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {profile_id} not found")))?;
-    let minor = profile.is_minor(as_of, majority(&mut *conn, profile.household_id).await?);
+    let aom = majority(&mut *conn, profile.household_id).await?;
+    let minor = if for_backup {
+        profile.is_minor(as_of, aom)
+    } else {
+        profile.is_minor_now_or_on(as_of, aom)
+    };
     let age = profile.age_on(as_of);
     let (series, sensitive) = load_points(
         &mut *conn, profile_id, as_of, known_at, only_group, pack, through, categories,
@@ -1305,7 +1339,7 @@ pub async fn evaluate_through(
         .cloned()
         .collect();
 
-    let findings_obj = genome::list_findings(&mut *conn, profile_id, minor, as_of).await?;
+    let findings_obj = genome::list_findings(&mut *conn, profile_id, minor, as_of, for_backup).await?;
     ev.findings = findings_obj
         .get("findings")
         .and_then(Value::as_array)

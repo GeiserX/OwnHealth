@@ -972,3 +972,346 @@ async fn a_bare_result_in_the_files_text_counts_for_its_own_marker() -> R {
     }
     Ok(())
 }
+
+/// The CYP2D6 result of a file. Unlike an HLA row, it is merged with the same finding of another file.
+fn cyp2d6() -> Value {
+    json!({
+        "id": fact_id("pgx", "CYP2D6", "CYP2D6"), "category":"pgx", "gene":"CYP2D6",
+        "value":{"diplotype":"*4/*4", "phenotype":"Poor Metabolizer", "activity_score":0.0, "call_state":"alt"},
+        "summary":"Synthetic.", "evidence":{"level":"E1","native":"synthetic"},
+        "confidence":{"level":"medium","basis":"synthetic"}, "sensitivity":{"level":"normal"}
+    })
+}
+
+/// One file of a test: its only finding, and the version of its guideline data.
+fn text_file(fact: &Value, drug: &str, confidence: &str, text: &str, version: &str) -> Value {
+    let mut doc = synthetic::sam_facts();
+    let mut fact = with_text(fact.clone(), confidence, None, text);
+    fact["drug_guidance"][0]["drug"] = json!(drug);
+    doc["subject"]["sample_id"] = json!(format!("TEXT-{version}"));
+    doc["provenance"]["db_versions"]["cpic"] = json!(version);
+    doc["facts"] = json!([fact]);
+    doc
+}
+
+/// A household with a server, to ask for a drug over HTTP and with the agent tool.
+struct Asked {
+    db: TestDb,
+    _dir: tempfile::TempDir,
+    rt: ownhealth_core::Runtime,
+    fam: ownhealth_core::demo::Family,
+    token: String,
+}
+
+impl Asked {
+    async fn new() -> anyhow::Result<Self> {
+        use ownhealth_auth::tokens::{TokenIn, create_token};
+        let db = TestDb::new().await?;
+        let dir = tempfile::tempdir()?;
+        let mut settings = db.settings(dir.path())?;
+        settings.dev_auth = true;
+        let rt = ownhealth_core::Runtime::with_pool(settings, db.pool.clone())?;
+        let mut c = db.pool.acquire().await?;
+        let fam = create_rivera_family(&mut c, "Rivera").await?;
+        let token = TokenIn {
+            user_id: fam.user("alex"),
+            label: "text-source",
+            profile_ids: vec![fam.profile("alex")],
+            scopes: all_scopes().into_iter().collect(),
+            default_profile: None,
+            days: 90,
+            identity_mode: "full",
+            lang: "en",
+            units: "as_reported",
+        };
+        let token = create_token(&mut c, &token).await?.plaintext;
+        Ok(Self {
+            db,
+            _dir: dir,
+            rt,
+            fam,
+            token,
+        })
+    }
+
+    /// Import a file and give the source of its only finding, which is the one that an answer names.
+    async fn seed(&self, doc: &Value) -> anyhow::Result<String> {
+        let mut c = self.db.pool.acquire().await?;
+        let (home, pid) = (self.fam.household_id, self.fam.profile("alex"));
+        let name = "genome-facts.json";
+        let (id, _) = synthetic::seed_genome(&mut c, &self.rt.blobs, home, pid, doc, &[], name, None).await?;
+        let src = "select f.src_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+                   where d.document_id = $1";
+        Ok(sqlx::query_scalar(src).bind(id).fetch_one(&mut *c).await?)
+    }
+
+    /// The answer over HTTP, after a check that the agent tool gives the same results and texts, and the sources
+    /// that the audit entry of each names.
+    async fn ask(&self, drug: &str) -> anyhow::Result<(Value, [Vec<String>; 2])> {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode, header};
+        use tower::ServiceExt;
+        let api = axum::Router::new()
+            .nest("/api", ownhealth_api::router())
+            .with_state(self.rt.clone());
+        let uri = format!("/api/profiles/alex/drug-check?drug={drug}&lang=en");
+        let res = api.oneshot(Request::get(uri).body(Body::empty())?).await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        let page: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 24).await?)?;
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "check_drug",
+                "arguments": {"profile": "alex", "drug": drug},
+                "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
+                          "io.modelcontextprotocol/clientInfo": {"name": "ownhealth-tests", "version": "1"}},
+            }
+        });
+        let req = Request::post("/mcp")
+            .header("host", "127.0.0.1:8080")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "check_drug")
+            .body(Body::from(call.to_string()))?;
+        let res = ownhealth_mcp::router(self.rt.clone()).oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        let raw: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 24).await?)?;
+        let agent = &raw["result"]["structuredContent"]["data"];
+        assert!(agent.is_object(), "{raw}");
+        assert_eq!(agent["pgx"], page["pgx"]);
+        assert_eq!(agent["guidance"], page["guidance"]);
+        let mut audits = [Vec::new(), Vec::new()];
+        for (tool, srcs) in ["GET /api/profiles/{p}/drug-check", "check_drug"]
+            .iter()
+            .zip(&mut audits)
+        {
+            let last = "select coalesce(src_ids, '{}') from audit_event where tool = $1 order by id desc limit 1";
+            *srcs = sqlx::query_scalar(last).bind(*tool).fetch_one(&self.db.pool).await?;
+        }
+        Ok((page, audits))
+    }
+}
+
+/// What the answer quotes from the files: each text and the sources it names.
+fn file_quotes(out: &Value) -> Vec<(&str, Value)> {
+    out["guidance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["source"] == "DPWG")
+        .filter_map(|g| Some((g["quote"]["text"].as_str()?, g["based_on"].clone())))
+        .collect()
+}
+
+/// One file gives the result and another the text. The result keeps its source, the text names both, and both
+/// audit entries list them. A text of the result's own file names that file only.
+#[tokio::test]
+async fn a_text_from_another_file_names_that_file() -> R {
+    let cases = [
+        ("allopurinol", "HLA-B", hla(OWN, true), hla(OWN, true)),
+        ("allopurinol", "HLA-B", hla(OWN, true), pgx(OWN, true)),
+        ("codeine", "CYP2D6", cyp2d6(), cyp2d6()),
+    ];
+    for (drug, gene, one, two) in cases {
+        for own_is_newer in [false, true] {
+            let version = if own_is_newer { "2027-06" } else { "2026-09" };
+            let result = text_file(&one, drug, "high", "Text of the result", version);
+            let other = text_file(&two, drug, "medium", "Text of the other", "2026-12");
+            for result_first in [true, false] {
+                let e = Asked::new().await?;
+                let (a, b) = if result_first {
+                    let a = e.seed(&result).await?;
+                    (a, e.seed(&other).await?)
+                } else {
+                    let b = e.seed(&other).await?;
+                    (e.seed(&result).await?, b)
+                };
+                assert_ne!(a, b);
+                let (out, audits) = e.ask(drug).await?;
+                let what = format!("{drug} {} {own_is_newer} {result_first}: {out}", two["category"]);
+                let row = out["pgx"].as_array().into_iter().flatten().find(|p| p["gene"] == gene);
+                assert_eq!(row.map(|r| &r["src"]), Some(&json!(a)), "{what}");
+                let want = if own_is_newer {
+                    ("Text of the result", json!([a]))
+                } else {
+                    ("Text of the other", json!([a, b]))
+                };
+                assert_eq!(file_quotes(&out), [want], "{what}");
+                for srcs in &audits {
+                    assert!(srcs.contains(&a), "{srcs:?} {what}");
+                    assert_eq!(srcs.contains(&b), !own_is_newer, "{srcs:?} {what}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A file that the reader may not see lends no text and is named nowhere.
+#[tokio::test]
+async fn a_hidden_file_lends_no_text_and_is_not_named() -> R {
+    for (drug, fact) in [("allopurinol", hla(OWN, true)), ("codeine", cyp2d6())] {
+        let mut hidden = text_file(&fact, drug, "medium", "Hidden text", "2026-12");
+        hidden["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+        let shown = text_file(&fact, drug, "high", "Shown text", "2026-09");
+        for hidden_first in [true, false] {
+            let e = Asked::new().await?;
+            let (a, b) = if hidden_first {
+                let b = e.seed(&hidden).await?;
+                (e.seed(&shown).await?, b)
+            } else {
+                let a = e.seed(&shown).await?;
+                (a, e.seed(&hidden).await?)
+            };
+            let (out, audits) = e.ask(drug).await?;
+            assert_eq!(file_quotes(&out), [("Shown text", json!([a]))], "{drug}: {out}");
+            assert!(!out.to_string().contains(&b), "{drug}: {out}");
+            for srcs in &audits {
+                assert!(srcs.contains(&a) && !srcs.contains(&b), "{drug}: {srcs:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Store the text of the one entry of a file as the object form, which the importer does not write.
+async fn store_text(e: &Asked, src: &str, text: &Value) -> R {
+    let mut tx = e.db.pool.begin().await?;
+    sqlx::query("alter table genome_finding disable trigger genome_finding_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    let set = "update genome_finding set fact = jsonb_set(fact, '{drug_guidance,0,recommendation}', $2) \
+               where src_id = $1";
+    let done = sqlx::query(set).bind(src).bind(text).execute(&mut *tx).await?;
+    assert_eq!(done.rows_affected(), 1);
+    sqlx::query("alter table genome_finding enable trigger genome_finding_lifecycle")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A newer file whose entry has no usable text does not hide the text of an older one, and the quoted version is
+/// the one of the file that gave the text. A newer usable text still wins.
+#[tokio::test]
+async fn a_newer_file_without_a_usable_text_hides_no_older_text() -> R {
+    use ownhealth_genome::pgx_for_drug;
+    let newer = [
+        (Value::Null, false),
+        (json!(""), false),
+        (json!(" \n "), false),
+        (json!({"text": Value::Null}), false),
+        (json!({"text": ""}), false),
+        (json!({"text": " \n "}), false),
+        (json!("Newer text"), true),
+        (json!({"text": "Newer text"}), true),
+    ];
+    for (drug, code, gene, fact) in [
+        ("allopurinol", "RxNorm:519", "HLA-B", hla(OWN, true)),
+        ("codeine", "RxNorm:2670", "CYP2D6", cyp2d6()),
+    ] {
+        // the newer file has another usable text: of another guideline, or for another drug
+        for beside in [None, Some((drug, "CPIC")), Some(("another-drug", "DPWG"))] {
+            for (text, usable) in &newer {
+                if beside.is_some() && *text != "" && *text != "Newer text" {
+                    continue;
+                }
+                let e = Asked::new().await?;
+                let old = e.seed(&text_file(&fact, drug, "high", "Older text", "2026-09")).await?;
+                let mut doc = text_file(&fact, drug, "medium", "", "2026-12");
+                let entries = &mut doc["facts"][0]["drug_guidance"];
+                match text {
+                    Value::Null => entries[0] = json!({"drug":drug,"source":"DPWG","level":"A"}),
+                    Value::String(_) => entries[0]["recommendation"] = text.clone(),
+                    _ => {}
+                }
+                if let (Some((drug, source)), Some(all)) = (beside, entries.as_array_mut()) {
+                    all.push(json!({"drug":drug,"source":source,"level":"A","recommendation":"Beside text"}));
+                }
+                let new = e.seed(&doc).await?;
+                if text.is_object() {
+                    store_text(&e, &new, text).await?;
+                }
+                let (out, _) = e.ask(drug).await?;
+                let what = format!("{drug} {beside:?} {text}: {out}");
+                let (want, version) = if *usable {
+                    (("Newer text", json!([old, new])), "2026-12")
+                } else {
+                    (("Older text", json!([old])), "2026-09")
+                };
+                assert_eq!(file_quotes(&out), [want], "{what}");
+                assert!(!out["not_assessed"].to_string().contains("DPWG"), "{what}");
+                let mut c = e.db.pool.acquire().await?;
+                let rows = pgx_for_drug(&mut c, e.fam.profile("alex"), code, None).await?;
+                let versions: Vec<_> = rows
+                    .iter()
+                    .filter(|r| r["gene"] == gene)
+                    .map(|r| &r["guidance_cpic_version"])
+                    .collect();
+                assert!(
+                    !versions.is_empty() && versions.iter().all(|v| **v == version),
+                    "{what} {versions:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// When no file has a usable text, the answer still says that it is missing.
+#[tokio::test]
+async fn no_usable_text_in_any_file_is_said_to_be_missing() -> R {
+    for (drug, fact) in [("allopurinol", hla(OWN, true)), ("codeine", cyp2d6())] {
+        let e = Asked::new().await?;
+        let a = e.seed(&text_file(&fact, drug, "high", " ", "2026-09")).await?;
+        let b = e.seed(&text_file(&fact, drug, "medium", "", "2026-12")).await?;
+        let (out, audits) = e.ask(drug).await?;
+        assert!(file_quotes(&out).is_empty(), "{drug}: {out}");
+        assert!(out["not_assessed"].to_string().contains("DPWG"), "{drug}: {out}");
+        for srcs in &audits {
+            assert!(srcs.contains(&a) && !srcs.contains(&b), "{drug}: {srcs:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A newer file with the same result but no entry for the drug leaves the older text, with the older version.
+#[tokio::test]
+async fn a_newer_file_without_an_entry_for_the_drug_hides_no_older_text() -> R {
+    use ownhealth_genome::pgx_for_drug;
+    for (drug, code, gene, fact) in [
+        ("allopurinol", "RxNorm:519", "HLA-B", hla(OWN, true)),
+        ("codeine", "RxNorm:2670", "CYP2D6", cyp2d6()),
+    ] {
+        for empty in [false, true] {
+            let old = text_file(&fact, drug, "high", "Older text", "2026-09");
+            let mut new = text_file(&fact, "another-drug", "medium", "Other text", "2026-12");
+            if empty {
+                new["facts"][0]["drug_guidance"] = json!([]);
+            }
+            for old_first in [true, false] {
+                let e = Asked::new().await?;
+                let (first, second) = if old_first { (&old, &new) } else { (&new, &old) };
+                let srcs = [e.seed(first).await?, e.seed(second).await?];
+                let own = &srcs[usize::from(!old_first)];
+                let (out, _) = e.ask(drug).await?;
+                let what = format!("{drug} {empty} {old_first}: {out}");
+                assert_eq!(file_quotes(&out), [("Older text", json!([own]))], "{what}");
+                let mut c = e.db.pool.acquire().await?;
+                let rows = pgx_for_drug(&mut c, e.fam.profile("alex"), code, None).await?;
+                let row = rows.iter().find(|r| r["gene"] == gene && r["src"] == **own);
+                assert_eq!(
+                    row.map(|r| &r["guidance_cpic_version"]),
+                    Some(&json!("2026-09")),
+                    "{what}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

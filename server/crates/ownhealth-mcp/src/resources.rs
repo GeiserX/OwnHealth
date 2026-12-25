@@ -300,10 +300,14 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
         Option<String>,
         Option<i32>,
         Option<Value>,
+        Option<String>,
     );
+    // an entry about a minor's genome shows no count (#561)
+    let aom = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
+    let minor = perm.profile.is_minor(ownhealth_core::access::today(), aom);
     // a trace of the cycle history shows only to a token that reads it on this profile
     let sql = format!(
-        "select ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld from {} \
+        "select ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld, resource_type from {} \
          where profile_id = $1 and ts > now() - interval '30 days' order by id desc limit 200",
         ownhealth_core::cycle_reach::audit_rows_sql("e", "$2")
     );
@@ -313,12 +317,12 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
         .fetch_all(&mut *conn)
         .await?;
     let mut entries = Vec::new();
-    for (ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld) in rows {
+    for (ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld, about) in rows {
         let client = match client.as_deref().filter(|c| !c.is_empty()) {
             Some(c) => untrusted(Some(c), "person_note")?,
             None => Value::Null,
         };
-        entries.push(json!({
+        let mut entry = json!({
             "ts": z_time(&ts),
             "actor_kind": actor_kind,
             "client": client,
@@ -328,7 +332,11 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
             "result_kind": result_kind,
             "rows_out": rows_out,
             "withheld": withheld,
-        }));
+        });
+        if minor {
+            ownhealth_core::audit::show_for_a_minor(&mut entry, about.as_deref());
+        }
+        entries.push(entry);
     }
     Ok(json!({"entries": entries, "days": 30}))
 }

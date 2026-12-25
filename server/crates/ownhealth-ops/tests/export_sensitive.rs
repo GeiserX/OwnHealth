@@ -1308,11 +1308,13 @@ const TRACES: [&str; 6] = ["", "-CHANGE", "-WITHDRAWN", "-NOTE", "-REVIEW", "-LO
 fn assert_genome(all: &str, genes: &[&str], file: bool, who: &str) {
     for (fact, gene, ..) in FINDINGS {
         let shown = genes.contains(&gene);
+        // only a minor's archive shows one finding alone. Its log keeps every entry, without the ids
+        let minor = genes.len() == 1;
         assert_eq!(all.contains(fact), shown, "{who}: the fact id of {gene}");
         for trace in TRACES {
             assert_eq!(
                 all.contains(&format!("\"{gene}{trace}\"")),
-                shown,
+                shown || (minor && trace == "-LOG"),
                 "{who}: {gene}{trace}"
             );
         }
@@ -1393,10 +1395,10 @@ async fn an_export_opens_the_genome_on_the_day_of_majority() -> R {
     Ok(())
 }
 
-/// A minor's archive says that the genome files stay out, whether or not there is one, and keeps the
-/// counts the caller may read.
+/// A minor's archive says that the genome files stay out, whether or not there is one, and no entry of its log
+/// counts what was left out (issue 561). An adult's log keeps the counts the caller may read.
 #[tokio::test]
-async fn an_export_of_a_minor_says_the_rule_and_keeps_the_counts_the_caller_may_read() -> R {
+async fn an_export_of_a_minor_says_the_rule_and_counts_nothing_it_left_out() -> R {
     let mut e = Env::new().await?;
     let left_out = async |pid: Uuid| -> anyhow::Result<Value> {
         let mut c = e.db.pool.acquire().await?;
@@ -1439,11 +1441,8 @@ async fn an_export_of_a_minor_says_the_rule_and_keeps_the_counts_the_caller_may_
         let row = rows.into_iter().find(|row| row["action"] == "search");
         Ok(row.map_or(Value::Null, |row| row["withheld"].clone()))
     };
-    assert_eq!(logged(ExportReach::FULL).await?, withheld);
-    assert_eq!(
-        logged(e.guardian(&PLAIN).await?).await?,
-        json!({"sensitive": 0, "by_scope": [], "minor_rule": 3})
-    );
+    assert_eq!(logged(ExportReach::FULL).await?, json!({"by_scope": ["sensitive"]}));
+    assert_eq!(logged(e.guardian(&PLAIN).await?).await?, json!({"by_scope": []}));
     Ok(())
 }
 
@@ -1978,5 +1977,112 @@ async fn an_item_about_an_ordinary_shared_relative_stays_in_an_export() -> R {
     let items = e.archive(guardian).await?["ownhealth/review_item.ndjson"].join("\n");
     assert_eq!(items.lines().count(), 2, "{items}");
     assert!(!items.contains(&ancestor.to_string()), "{items}");
+    Ok(())
+}
+
+/// Issue 561: a daily state of a minor from an older version holds the number of hidden results, and its hash
+/// covers that number. Every state of a minor reads the same, and an adult's keeps what it says.
+#[tokio::test]
+async fn a_daily_state_of_a_minor_tells_an_export_nothing_of_a_hidden_result() -> R {
+    let mut e = Env::new().await?;
+    for (slug, minor) in [("lucia", true), ("alex", false)] {
+        e.pid = e.family.profile(slug);
+        sqlx::query(
+            "insert into state_snapshot (profile_id, as_of, rules_version, rules_sha256, derivation_version, state_hash, \
+             body) select $1, day::timestamptz, 'test', decode('00', 'hex'), 'test', decode(hash, 'hex'), body::jsonb \
+             from (values ('2026-05-01', '01', '{\"state_hash\": \"01\", \"withheld\": {\"sensitive\": 2, \"minor_rule\": 3}}'), \
+                          ('2026-05-02', '02', '{\"state_hash\": \"02\", \"withheld\": null}')) as s(day, hash, body)",
+        )
+        .bind(e.pid)
+        .execute(&e.db.pool)
+        .await?;
+        let mut states: Vec<Value> = e.archive(ExportReach::FULL).await?["ownhealth/state_snapshot.ndjson"]
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?;
+        states.sort_by_key(|row| row["as_of"].to_string());
+        let told: Vec<Value> = states
+            .iter()
+            .map(|row| json!([row["state_hash"], row["body"]["state_hash"], row["body"]["withheld"]]))
+            .collect();
+        let same = json!([null, null, {"sensitive": 0, "minor_rule": 1}]);
+        let expected = if minor {
+            vec![same.clone(), same]
+        } else {
+            vec![
+                json!(["\\x01", "01", {"sensitive": 2, "minor_rule": 3}]),
+                json!(["\\x02", "02", null]),
+            ]
+        };
+        assert_eq!(told, expected, "{slug}");
+    }
+    Ok(())
+}
+
+/// Issue 561: the log of a minor loses the ids of every entry that can hold genome results. An entry about another
+/// sensitive record still stays out for a caller who may not read that record, and an entry about a hidden finding
+/// stays in, without its ids.
+#[tokio::test]
+async fn an_entry_about_another_sensitive_record_of_a_minor_stays_out_of_an_export() -> R {
+    let mut e = Env::new().await?;
+    e.pid = e.family.profile("lucia");
+    genome(&e).await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let (secret_src, plain_src) = (e.src(&mut c, "secret").await?, e.src(&mut c, "plain").await?);
+    let mut records = Vec::new();
+    for (src, labels) in [(&secret_src, json!(["mental_health"])), (&plain_src, json!([]))] {
+        let fields = json!({"text": "Synthetic condition", "sensitivity": labels, "src_id": src, "fhir": {}});
+        records.push(e.row(&mut c, "condition", fields).await?.to_string());
+    }
+    let hidden: (Uuid, String) =
+        sqlx::query_as("select id, src_id from genome_finding where profile_id = $1 and gene = 'GENECARRIER'")
+            .bind(e.pid)
+            .fetch_one(&mut *c)
+            .await?;
+    let finding = hidden.0.to_string();
+    for (tool, resource, ids, srcs) in [
+        ("GET /api/sources", Some("src"), vec![], vec![&secret_src]),
+        ("get_source", None, vec![], vec![&secret_src]),
+        ("get_health_status", None, vec![&records[0]], vec![]),
+        // it names a hidden finding too
+        ("get_health_status", None, vec![&records[0], &finding], vec![&hidden.1]),
+        ("GET /api/sources", Some("src"), vec![], vec![&plain_src]),
+        ("get_source", None, vec![], vec![&hidden.1]),
+        ("get_health_status", None, vec![&records[1], &finding], vec![&hidden.1]),
+    ] {
+        write_audit(
+            &mut c,
+            &AuditEvent {
+                profile_id: Some(e.pid),
+                tool: Some(tool.into()),
+                resource_type: resource.map(str::to_string),
+                resource_ids: Some(ids.into_iter().cloned().collect()),
+                src_ids: Some(srcs.into_iter().cloned().collect()),
+                ..AuditEvent::new("user", "ui", "opened")
+            },
+        )
+        .await?;
+    }
+    drop(c);
+    let logged = async |reach: ExportReach| -> anyhow::Result<Vec<String>> {
+        let mut tools = Vec::new();
+        for line in &e.archive(reach).await?["ownhealth/audit_event.ndjson"] {
+            let row: Value = serde_json::from_str(line)?;
+            if row["action"] == "opened" {
+                assert_eq!(json!([row["resource_ids"], row["src_ids"]]), json!([[], []]), "{row}");
+                tools.push(row["tool"].as_str().unwrap_or_default().to_string());
+            }
+        }
+        tools.sort();
+        Ok(tools)
+    };
+    let open = ["GET /api/sources", "get_health_status", "get_source"];
+    assert_eq!(logged(guardian).await?, open);
+    assert_eq!(
+        logged(ExportReach::FULL).await?.len(),
+        7,
+        "who reads the record reads the log about it"
+    );
     Ok(())
 }

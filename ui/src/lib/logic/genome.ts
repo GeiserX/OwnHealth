@@ -73,13 +73,14 @@ function markerWord(p: unknown, t: T): string {
 	return p === true ? t('i2_present') : p === false ? t('i2_absent') : t('gen_grid_marker_unknown');
 }
 
-/** The call of one gene box, or why there is none. */
-export function gridCall(r: GridRow, t: T): string {
+/** The call of one gene box, or why there is none. For a minor the box never says that the file holds no
+ *  call: the minor rule may keep one back, and the words are the same for every child. */
+export function gridCall(r: GridRow, t: T, minor = false): string {
 	if (r.status === 'withheld') return t('gen_grid_withheld');
 	if (r.status === 'not_assessed') {
 		// the gene was read, in whole or in part, and the file holds no call: the coverage says how far
 		const why = r.coverage?.reason;
-		if (r.coverage?.state === 'assessed') return isUnread(r.call_state) ? coverageText('not_assessed', r.call_state, t) : t('gen_grid_no_finding');
+		if (r.coverage?.state === 'assessed') return isUnread(r.call_state) ? coverageText('not_assessed', r.call_state, t) : t(minor ? 'gen_grid_not_shown' : 'gen_grid_no_finding');
 		if (r.coverage?.state === 'partial') return coverageText('partial', why, t);
 		return why === 'not_in_coverage_map' ? t('gen_grid_not_in_map') : coverageText('not_assessed', why, t);
 	}

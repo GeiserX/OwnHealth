@@ -284,6 +284,7 @@ pub async fn get_document_page(call: &mut Call<'_>) -> ToolResult<Answer> {
         )
         .into());
     }
+    call.majority = majority;
     call.perm = Some(perm.clone());
     let pages = doc.pages.unwrap_or(if doc.mime.starts_with("image/") { 1 } else { 0 });
     if page_no < 1 || (pages > 0 && page_no > pages) || (pages == 0 && page_no != 1) {

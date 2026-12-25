@@ -914,7 +914,7 @@ pub async fn read_for(
             };
             ownhealth_genome::list_findings(&mut *conn, profile_id, &Gate::new(true, false), &q).await?
         } else {
-            crate::genome::list_findings(&mut *conn, profile_id, ev.minor, opts.as_of).await?
+            crate::genome::list_findings(&mut *conn, profile_id, ev.minor, opts.as_of, false).await?
         };
         genome = genome_rows(&findings, &l, lang);
         w_sensitive = findings["withheld_sensitive"].as_i64().unwrap_or(0);

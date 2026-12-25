@@ -940,6 +940,8 @@ export interface DrugCheckView {
 		call_state: CallState | null;
 		cpic_level: string | null;
 		src: string;
+		// Set while another genome file gives a result that does not lead to the usual-dose text of this one.
+		usual_dose_not_quoted?: boolean;
 	}[];
 	phenoconversion: { gene: string; by: string; inhibitor_strength: string; computed: boolean; functional_phenotype: string | null; rule: string | null; src: string; text: string }[];
 	current_medications_relevant: { name: string; kind: 'medication' | 'supplement'; since: IsoDate | null; relation: string; relation_text: string; src: string }[];
@@ -955,7 +957,7 @@ export interface DrugCheckView {
 		src: string | null;
 	}[];
 	// CPIC rows quote the bundled snapshot; DPWG rows quote the genome file, as untrusted text.
-	guidance: { source: string; level: string | null; strength: string | null; applies_to: string; population: string | null; quote: string | UntrustedText | null; url: string | null; origin: 'cpic_snapshot' | 'genome_facts' }[];
+	guidance: { source: string; level: string | null; strength: string | null; applies_to: string; population: string | null; quote: string | UntrustedText | null; url: string | null; origin: 'cpic_snapshot' | 'genome_facts'; based_on?: string[]; confidence?: string | null; results?: Record<string, string | null> }[];
 	not_assessed: string[];
 	limitations: string[];
 	withheld: { by_scope: string[] };

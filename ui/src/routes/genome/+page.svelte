@@ -359,7 +359,7 @@
 							{#if r.stale}<span class="pill p-stale" title={staleTitle(r.stale)}><i aria-hidden="true"></i>{t('gen_stale')}</span>{/if}
 							{#if r.status === 'found' && r.confidence && r.confidence !== 'high'}<span class="pill {conf(r.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + r.confidence)}</span>{/if}
 						</div>
-						<div class="gcall">{gridCall(r, t)}{#if r.actionable}<span class="sr-only"> · {t('gen_grid_act')}</span>{/if}</div>
+						<div class="gcall">{gridCall(r, t, g.is_minor)}{#if r.actionable}<span class="sr-only"> · {t('gen_grid_act')}</span>{/if}</div>
 						{#if svNote(r, t)}<div class="gsv dim">{svNote(r, t)}</div>{/if}
 						{#if r.meds?.length}<div class="gmeds">{tf('gen_grid_on', { meds: r.meds.map((m) => m.name).join(', ') })}</div>{/if}
 					</li>
@@ -442,7 +442,7 @@
 					{/if}
 				{/if}
 				{#if g.withheld.minor_rule}
-					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{tp('i2_minor_rule', g.withheld.minor_rule)}</span></div>
+					<div class="lockline"><span class="muted"><span aria-hidden="true">{'🔒 '}</span>{t('i2_minor_rule')}</span></div>
 				{/if}
 			</div>
 		{/if}

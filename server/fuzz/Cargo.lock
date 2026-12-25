@@ -2126,6 +2126,7 @@ dependencies = [
  "hex",
  "image",
  "ownhealth-core",
+ "ownhealth-genome",
  "ownhealth-ingest-pdf",
  "ownhealth-ingest-structured",
  "ownhealth-normalize",

@@ -1605,6 +1605,12 @@ async fn finish_envelope(
         let hidden = gate::hidden_reasons_for(&mut *call.conn, perm, g, &ids, false, call.as_of.at_utc()).await?;
         data = gate::prune(data, &hidden, &mut withheld);
     }
+    // whether the minor rule applies to this person, never how much it hides: with a hidden result and without
+    // one the answer is the same
+    if let Some(perm) = call.perm.as_ref() {
+        let minor = gate::genome_gate(perm, access::today(), call.majority).minor;
+        withheld.minor_rule = i64::from(minor && perm.has("read:genome"));
+    }
     let page_keys: Option<Vec<_>> = answer.keyset.as_ref().map(|page| {
         answer
             .pageable
