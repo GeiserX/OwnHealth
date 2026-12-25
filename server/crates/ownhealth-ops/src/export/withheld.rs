@@ -143,6 +143,14 @@ fn always_sensitive(kind: &str) -> bool {
     health_log::kind(kind).is_some_and(|spec| !spec.forced_labels.is_empty())
 }
 
+/// A log entry without the document and the job of an accepted upload ([`documents::import_transfer`], #635).
+fn without_landed(entry: &mut Value) {
+    let [action, about] = ["action", "resource_type"].map(|key| entry[key].as_str().map(str::to_string));
+    if let Some(ids) = entry.get_mut("resource_ids").and_then(Value::as_array_mut) {
+        documents::import_transfer::without_landed_ids(action.as_deref(), about.as_deref(), ids);
+    }
+}
+
 impl Withheld {
     /// List what `reach` may not read on `profile` and hide its ids in `hidden`, which the writer
     /// checks every line against.
@@ -555,6 +563,9 @@ impl Withheld {
 
     /// A stored row as the caller may have it, or None when it traces a hidden record.
     pub(super) fn raw_row(&self, table: &str, mut row: Value) -> Option<Value> {
+        if table == "audit_event" {
+            without_landed(&mut row);
+        }
         let Some(reach) = self.reach else {
             return Some(row);
         };
@@ -773,6 +784,38 @@ mod tests {
         );
         withheld.forget_documents(&mut resource, true, true);
         assert_eq!(resource, json!({"text": text, "flags": flags}));
+    }
+
+    /// #635: no archive names the document and the job of an accepted upload, also not a full one. Without them the
+    /// entry stays when the document is hidden: its absence would tell that there is one.
+    #[test]
+    fn a_hidden_document_keeps_the_entry_of_its_accepted_upload() {
+        let closed = Uuid::from_u128(7);
+        let mut hidden = ProfileIds::default();
+        hidden.hide(closed.to_string());
+        for reach in [None, Some(NO_RECORDS)] {
+            let withheld = Withheld {
+                documents: HashSet::from([closed]),
+                reach,
+                ..Withheld::default()
+            };
+            let shown = |action: &str, ids: Value| {
+                let entry = json!({"action": action, "resource_type": "import_transfer", "resource_ids": ids});
+                withheld.raw_row("audit_event", entry).unwrap_or_default()
+            };
+            for ids in [
+                json!(["upload", "proposal", closed, "9"]),
+                json!(["upload", "proposal"]),
+            ] {
+                let entry = shown("mcp_change_apply", ids);
+                assert_eq!(entry["resource_ids"], json!(["upload", "proposal"]), "{reach:?}");
+                assert!(!hidden.names(&entry), "{reach:?}");
+            }
+            let other = json!(["upload", "proposal", closed]);
+            let entry = shown("import_status", other.clone());
+            assert_eq!(entry["resource_ids"], other, "{reach:?}");
+            assert!(hidden.names(&entry), "{reach:?}");
+        }
     }
 
     #[test]
