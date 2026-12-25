@@ -877,8 +877,9 @@ pub struct StoredNow {
 }
 
 /// The result `observation` as it is stored now: its current version, or the named one when none is on file any more.
-/// None when it is gone. Ask it for a reader of the result in its later versions only.
-pub async fn stored_now(conn: &mut PgConnection, observation: Uuid) -> Result<Option<StoredNow>> {
+/// Without `later` always the named one. None when it is gone. A caller shows it only when the reader may read the
+/// result in its later versions, and checks that after this read: a version can be stored in between.
+pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool) -> Result<Option<StoredNow>> {
     #[derive(sqlx::FromRow)]
     struct Live {
         id: Uuid,
@@ -891,7 +892,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid) -> Result<Op
     let live: Option<Live> = sqlx::query_as(
         "with recursive line (id, depth) as ( \
            select id, 0 from observation where id = $1 \
-           union all select o.id, line.depth + 1 from line join observation o on o.supersedes = line.id) \
+           union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
          select o.id, o.document_id, o.candidate_row_id, \
            coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
            o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum \
@@ -899,6 +900,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid) -> Result<Op
          order by o.status in ('current', 'provisional') desc, line.depth limit 1",
     )
     .bind(observation)
+    .bind(later)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(live) = live else { return Ok(None) };

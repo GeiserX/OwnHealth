@@ -11935,6 +11935,8 @@ async fn a_changed_value_does_not_replace_a_result_of_another_day() -> R {
 /// version only.
 #[tokio::test]
 async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
+    use ownhealth_api::routes::review::render_review_item_for_test;
+    use ownhealth_core::access::{Principal, effective_permission};
     let earlier = async |a: &App, item: Uuid| -> anyhow::Result<Uuid> {
         Ok(
             sqlx::query_scalar("select observation_id from review_item where id = $1")
@@ -11985,6 +11987,13 @@ async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
         .await?;
     tx.commit().await?;
     assert_eq!(shown(&a, item).await?, json!(["92", 89, true]));
+    // once accepted, the card still names the result that was replaced, not the one that replaced it
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+    assert_eq!(shown(&a, item).await?, json!(["92", 89, true]));
 
     // a later correction is a new version of the result
     let (a, _, item, _) = glucose_amendment(None).await?;
@@ -12009,6 +12018,13 @@ async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
     let (s, v) = a.get("alex", &format!("/review/{item}")).await?;
     assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     assert!(!v.to_string().contains("89"), "{v}");
+    // nor when that version was stored after the check that let the card show
+    let mut c = a.conn().await?;
+    let principal = Principal::session(a.family.user("alex"), a.family.household_id);
+    let perm = effective_permission(&mut c, &principal, a.family.profile("carmen")).await?;
+    let card = ownhealth_core::review::get_item(&mut c, item).await?.expect("the item");
+    let late = render_review_item_for_test(&mut c, std::slice::from_ref(&perm), &card).await?;
+    assert!(late.is_none(), "{late:?}");
     Ok(())
 }
 
