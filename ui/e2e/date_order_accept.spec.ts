@@ -384,8 +384,8 @@ for (const [lang, value, note] of [
 }
 
 for (const [lang, accept, why] of [
-	['en', 'Accept', 'The earlier result has changed since this card was made, so it was not replaced. Reject this card and correct the value by hand.'],
-	['es', 'Aceptar', 'El resultado anterior ha cambiado desde que se creó esta tarjeta, así que no se ha sustituido. Rechaza esta tarjeta y corrige el valor a mano.']
+	['en', 'Accept', 'The saved result has changed since this card was made, so nothing was stored. Look at the saved result first. If the value on this card is right, reject the card and correct the saved result by hand.'],
+	['es', 'Aceptar', 'El resultado guardado ha cambiado desde que se creó esta tarjeta, así que no se ha guardado nada. Mira primero el resultado guardado. Si el valor de esta tarjeta es el correcto, rechaza la tarjeta y corrige a mano el resultado guardado.']
 ] as const) {
 	test(`a changed value whose earlier result changed meanwhile says what to do, in ${lang}`, async ({ page }) => {
 		const amended = {

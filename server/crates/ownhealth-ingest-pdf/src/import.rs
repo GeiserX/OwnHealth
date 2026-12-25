@@ -1527,17 +1527,18 @@ fn merge(base: &Value, over: Option<&Value>) -> Value {
     Value::Object(m)
 }
 
-/// The refusal of an accept on another day than the one of the result it replaces.
-pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earlier result it would replace. To \
-     replace that result, accept the value with the day of that result. To keep both, reject the value and enter it \
-     by hand.";
-
 /// The code of the refusal to replace a result that has a newer version by now.
 pub const EARLIER_RESULT_CHANGED: &str = "earlier_result_changed";
 
 /// Its message. A person can have corrected the result, and replacing that version would drop the correction.
-pub const EARLIER_RESULT_CHANGED_MESSAGE: &str = "The earlier result has changed since this card was made, so it was not \
-     replaced. Reject this card and correct the value by hand.";
+pub const EARLIER_RESULT_CHANGED_MESSAGE: &str = "The saved result has changed since this card was made, so nothing \
+     was stored. Look at the saved result first. If the value on this card is right, reject the card and correct the \
+     saved result by hand.";
+
+/// The refusal of an accept on another day than the one of the result it replaces.
+pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earlier result it would replace. To \
+     replace that result, accept the value with the day of that result. To keep both, reject the value and enter it \
+     by hand.";
 
 /// The same while the date order of the document can still be chosen, which moves the row to its own day.
 pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value has another day than \

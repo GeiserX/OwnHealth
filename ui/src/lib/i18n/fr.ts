@@ -1989,7 +1989,7 @@ export const fr: Table = {
 	err_future_date: "La date est dans le futur. Une valeur porte la date du jour où elle a été mesurée.",
 	err_date_order_unanswered: "La date de ce résultat n'est pas encore fixée. Choisissez d'abord l'ordre des dates du rapport.",
 	err_review_item_changed: "Ce résultat a changé après son affichage : l'ordre des dates a reçu une nouvelle réponse. Vérifiez-le avant de l'accepter.",
-	err_earlier_result_changed: "Le résultat précédent a changé depuis la création de cette carte et n'a pas été remplacé. Rejetez cette carte et corrigez la valeur à la main.",
+	err_earlier_result_changed: "Le résultat enregistré a changé depuis la création de cette carte, et rien n'a été enregistré. Regardez d'abord le résultat enregistré. Si la valeur de cette carte est la bonne, rejetez la carte et corrigez le résultat enregistré à la main.",
 	i2_inbox_tile: "Boîte de réception",
 	fu_tile_sources: "{n} sources",
 	fu_tile_sources_one: "{n} source",

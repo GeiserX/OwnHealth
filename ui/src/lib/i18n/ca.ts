@@ -1989,7 +1989,7 @@ export const ca: Table = {
 	err_future_date: "La data és en el futur. Un valor porta la data del dia en què es va mesurar.",
 	err_date_order_unanswered: "La data d'aquest resultat no està decidida. Tria primer l'ordre de les dates de l'informe.",
 	err_review_item_changed: "Aquest resultat ha canviat després de mostrar-se a la pàgina: s'ha tornat a respondre l'ordre de les dates. Revisa'l abans d'acceptar-lo.",
-	err_earlier_result_changed: "El resultat anterior ha canviat des que es va crear aquesta targeta, així que no s'ha substituït. Rebutja aquesta targeta i corregeix el valor a mà.",
+	err_earlier_result_changed: "El resultat desat ha canviat des que es va crear aquesta targeta, així que no s'ha desat res. Mira primer el resultat desat. Si el valor d'aquesta targeta és el correcte, rebutja la targeta i corregeix a mà el resultat desat.",
 	i2_inbox_tile: "Safata d'entrada",
 	fu_tile_sources: "{n} orígens",
 	fu_tile_sources_one: "1 origen",
