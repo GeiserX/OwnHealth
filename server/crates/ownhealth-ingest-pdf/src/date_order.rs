@@ -10,9 +10,11 @@
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use ownhealth_core::acceptance::{Check, auto_accept, failed_reasons};
 use ownhealth_core::dedup::{ObservationMatch, match_observation, match_observations};
-use ownhealth_core::observations::ObservationIn;
+use ownhealth_core::observations::{EffectivePrecision, ObservationIn};
 use ownhealth_core::provenance::region_label;
-use ownhealth_core::review::{PRECISION_KEY, ReviewItem, STORED_MATCHES, put_precision};
+use ownhealth_core::review::{
+    DATE_CLEAR, DATE_READ_IN, PRECISION_KEY, ReviewItem, STORED_MATCHES, date_read_in, payload_precision, put_precision,
+};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row as _};
@@ -60,6 +62,28 @@ fn readings(printed: &PrintedDates, order: DateOrder) -> Value {
         "collected": day_of(c.collected_at),
         "reported": day_of(c.reported_at),
     })
+}
+
+/// How the date of the rows of a classified page was read, for [`DATE_READ_IN`] (#655). The date is the collection
+/// date, or the report date when no collection date reads in an order. It is clear when no order gives another day:
+/// the printed value has one reading (`2025-03-11`, a month in words, `25/03/2025`) or two that agree
+/// (`03/03/2025`). `25/03/2025` is not clear beside a report date that gives another day month first. None when the
+/// order used gives no day.
+pub(crate) fn read_in(cls: &Classification) -> Option<&'static str> {
+    let day = |order| {
+        let c = reading(&cls.printed_dates, false, order);
+        c.collected_at.or(c.reported_at).map(|d| d.date())
+    };
+    let used = day(cls.date_order)?;
+    let clear = day(other_order(cls.date_order)).is_none_or(|d| d == used);
+    Some(if clear { DATE_CLEAR } else { cls.date_order.as_str() })
+}
+
+fn other_order(order: DateOrder) -> DateOrder {
+    match order {
+        DateOrder::DayFirst => DateOrder::MonthFirst,
+        DateOrder::MonthFirst => DateOrder::DayFirst,
+    }
 }
 
 /// `flags.date_order` for a classified page: the printed values, the order the import read them in,
@@ -121,7 +145,7 @@ pub struct DateOrderChange {
     pub changed: bool,
     /// The collection instant in the chosen order (the report date when no collection date reads).
     pub collected_at: Option<DateTime<Utc>>,
-    /// The `dates` check every held row of the document now carries.
+    /// The `dates` check of every held row that the choice dated.
     pub dates: Check,
     /// Rows that waited only for their dates and are now accepted.
     pub released: Vec<Uuid>,
@@ -133,9 +157,12 @@ pub struct DateOrderChange {
 /// caller who may review it. Stores the choice, dates the document's open candidate rows again in it,
 /// and accepts in `user_id`'s name each row that `may_see` admits and that the import's own rule
 /// would now auto-accept, unless the same or a different value is already stored for its new date.
-/// Accepted and rejected rows stay as they are. A second call with the same order dates only the open rows that
-/// `may_see` admits and that still have the day of the other order, such as one rejected before the answer and
-/// reopened after it (#647). With no such row it changes nothing.
+/// Accepted and rejected rows stay as they are. A row whose clear date passed its check keeps its day, and is left
+/// alone when another page printed it (#655).
+/// A second call with the same order dates only the open rows that `may_see` admits and that have another day than
+/// this order gives, when their date check failed or their date was read in the other order. A row that does not say
+/// how it was read counts as read in the other order when it has the day of that order. An example is a row that was
+/// rejected before the answer and reopened after it (#647). With no such row the call changes nothing.
 /// Only rows `may_see` admits are named in the answer: a row the caller cannot see is dated again,
 /// never accepted, and never listed.
 pub async fn set_date_order(
@@ -172,18 +199,18 @@ pub async fn set_date_order(
     .bind(document_id)
     .fetch_all(&mut *conn)
     .await?;
-    let other = reading(
-        &stored.printed,
-        stored.short_year,
-        match order {
-            DateOrder::DayFirst => DateOrder::MonthFirst,
-            DateOrder::MonthFirst => DateOrder::DayFirst,
-        },
-    );
+    let other = reading(&stored.printed, stored.short_year, other_order(order));
     let days = [when, other.collected_at.or(other.reported_at)].map(|d| d.map(|d| d.date()));
+    // what the document prints clearly now, as the import stores it. The orders can agree on the day and not on the
+    // time: `25/03/2025 10:00` does not read month first, and the report date of that day counts then
+    let clear_times: Vec<_> = [&c, &other]
+        .into_iter()
+        .filter(|r| read_in(r) == Some(DATE_CLEAR))
+        .filter_map(|r| Some((r.collected_at.or(r.reported_at)?, printed_timing(r).0)))
+        .collect();
     let again = stored.chosen == Some(order);
     // the same answer again: a row the caller cannot see waits for somebody who can
-    let repairs = |item: &ReviewItem| may_see(item) && dated_by(item, days) && row_day(item) != days[0];
+    let repairs = |item: &ReviewItem| may_see(item) && dated_by(item, order, days) && row_day(item) != days[0];
     let mut out = DateOrderChange {
         order,
         changed: !again || (when.is_some() && open.iter().any(&repairs)),
@@ -215,7 +242,7 @@ pub async fn set_date_order(
     let (precision, timing) = printed_timing(&c);
     let time_known = timing == ownhealth_core::archive::PrintedTiming::Exact;
     for item in open {
-        if again && !repairs(&item) {
+        if keeps_its_day(&item, &clear_times) || (again && !repairs(&item)) {
             if may_see(&item) {
                 out.held.push(item.id);
             }
@@ -244,6 +271,9 @@ pub async fn set_date_order(
             payload.shift_remove(PRECISION_KEY);
             payload.shift_remove(DATE_KEY);
             put_precision(&mut payload, precision);
+            if let Some(read) = read_in(&c) {
+                payload.insert(DATE_READ_IN.into(), json!(read));
+            }
             if let Some(page_no) = payload
                 .get("page_no")
                 .and_then(Value::as_i64)
@@ -318,15 +348,40 @@ fn row_day(item: &ReviewItem) -> Option<NaiveDate> {
     at.get(..10)?.parse().ok()
 }
 
-/// Whether the printed dates of the document gave the row its day. `days` are the days of the two orders.
-/// Only rows that the PDF import dated carry its `dates` check. A failed check waits for this choice. A date
-/// that passed was settled by an earlier choice when it is one of `days`; otherwise another page printed it.
-fn dated_by(item: &ReviewItem, days: [Option<NaiveDate>; 2]) -> bool {
-    let check = item.payload["checks"]
-        .as_array()
-        .and_then(|checks| checks.iter().find(|c| c["name"] == "dates"));
-    let day = row_day(item);
-    check.is_some_and(|c| c["ok"] == false || (day.is_some() && days.contains(&day)))
+/// Whether the date check of the row passed. None for a row without one: only the PDF import writes it.
+fn date_passed(item: &ReviewItem) -> Option<bool> {
+    let checks = item.payload["checks"].as_array()?;
+    let check = checks.iter().find(|c| c["name"] == "dates")?;
+    Some(check["ok"] != false)
+}
+
+/// The time a held row is stored with, and its precision, as its payload keeps them.
+fn row_time(item: &ReviewItem) -> Option<(NaiveDateTime, EffectivePrecision)> {
+    let at = item.payload["observation"]["effective_at"].as_str()?;
+    let at = DateTime::parse_from_rfc3339(at).ok()?.naive_utc();
+    Some((at, payload_precision(&item.payload).ok()?))
+}
+
+/// Whether the choice leaves the row alone (#655): its date passed, its page printed it clearly, and it is none of
+/// `clear_times`, what the document prints clearly now in either order. Another page printed it then, so the dates of
+/// the document say nothing about it. A row with one of these times is checked again, as the birth or the report date
+/// beside it can still read two ways.
+fn keeps_its_day(item: &ReviewItem, clear_times: &[(NaiveDateTime, EffectivePrecision)]) -> bool {
+    let clear = date_passed(item) == Some(true) && date_read_in(&item.payload) == Some(DATE_CLEAR);
+    clear && row_time(item).is_none_or(|time| !clear_times.contains(&time))
+}
+
+/// Whether the printed dates of the document gave the row its day, for the choice of `order`. `days` are the days of
+/// this order and of the other one. A failed check waits for this choice. A date that passed was settled by an
+/// earlier choice when it was read in the other order. A row that does not say how it was read is judged by its day:
+/// one of `days` came from an earlier choice, and any other one from another page.
+fn dated_by(item: &ReviewItem, order: DateOrder, days: [Option<NaiveDate>; 2]) -> bool {
+    match (date_passed(item), date_read_in(&item.payload)) {
+        (None, _) | (Some(true), Some(DATE_CLEAR)) => false,
+        (Some(false), _) => true,
+        (Some(true), Some(used)) => used != order.as_str(),
+        (Some(true), None) => row_day(item).is_some_and(|day| days.contains(&Some(day))),
+    }
 }
 
 /// The import's `report_key` (`provider:YYYY-MM-DD:tail`) with the draw's new day.
@@ -371,6 +426,42 @@ mod tests {
             birth: Some(birth.into()),
             collected: Some(collected.into()),
             reported: None,
+        }
+    }
+
+    /// #655: a date is clear when no order gives another day, and else it keeps the order it was read in.
+    #[test]
+    fn a_printed_date_is_clear_when_no_order_gives_another_day() {
+        use DateOrder::{DayFirst, MonthFirst};
+        let read = |collected: Option<&str>, reported: Option<&str>, order| {
+            let printed = PrintedDates {
+                birth: Some("04/05/1979".into()),
+                collected: collected.map(String::from),
+                reported: reported.map(String::from),
+            };
+            read_in(&reading(&printed, false, order))
+        };
+        for order in [DayFirst, MonthFirst] {
+            for clear in ["2025-03-11", "11 March 2025", "03/03/2025", "03/03/2025 08:15"] {
+                assert_eq!(read(Some(clear), None, order), Some("clear"), "{clear}");
+                assert_eq!(read(Some(clear), Some("11/04/2025"), order), Some("clear"), "{clear}");
+                assert_eq!(read(None, Some(clear), order), Some("clear"), "{clear}");
+            }
+            assert_eq!(read(Some("11/03/2025"), None, order), Some(order.as_str()));
+            assert_eq!(read(None, Some("11/03/2025"), order), Some(order.as_str()));
+            assert_eq!(read(None, None, order), None);
+        }
+        // `25/03/2025` reads day first only
+        assert_eq!(read(Some("25/03/2025"), None, DayFirst), Some("clear"));
+        assert_eq!(read(Some("25/03/2025"), None, MonthFirst), None);
+        assert_eq!(read(Some("25/03/2025"), Some("2025-03-25"), MonthFirst), Some("clear"));
+        // the report date gives another day where the collection date does not read
+        for reported in ["04/05/2025", "2025-03-26"] {
+            assert_eq!(read(Some("25/03/2025"), Some(reported), DayFirst), Some("day_first"));
+            assert_eq!(
+                read(Some("25/03/2025"), Some(reported), MonthFirst),
+                Some("month_first")
+            );
         }
     }
 

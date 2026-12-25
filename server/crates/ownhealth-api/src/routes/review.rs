@@ -1495,7 +1495,7 @@ fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
 /// later import; the document's held rows are dated again in it, and those that waited only for their
 /// dates and pass every other check are accepted in the caller's name, as the import would have
 /// accepted them. Accepted and rejected rows stay as they are. The same order again dates only the open rows
-/// that still have the day of the other order.
+/// on another day than it gives whose date check failed or whose date was read in the other order.
 /// Needs `review` on the document's profile and the document's category on the caller's own grant,
 /// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
 /// and never named in `held` or `released`.

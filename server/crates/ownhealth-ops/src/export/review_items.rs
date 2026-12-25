@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::Result;
 use ownhealth_core::family::intake;
-use ownhealth_core::review::{HIDDEN_CHECKS, MCP_CHANGE_KIND, RECORD_SOURCE_ACCESS, STORED_MATCHES};
+use ownhealth_core::review::{DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, RECORD_SOURCE_ACCESS, STORED_MATCHES};
 use ownhealth_normalize::{RefBasis, ResultReader};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
@@ -198,11 +198,18 @@ async fn relative_shows(conn: &mut PgConnection, caller: &Caller<'_>, ancestor: 
     Ok(sensitive == Some(false))
 }
 
-/// The lists of checks an item keeps for the card's rules. They have been read by now ([`Items`]).
-const KEPT_CHECKS: [&str; 4] = [HIDDEN_CHECKS, STORED_MATCHES, "routing_checks", "unassessed_checks"];
+/// The lists of checks an item keeps for the card's rules, which have been read by now ([`Items`]), and how the date
+/// of a held row was read, which only the question about the date order uses.
+const KEPT_CHECKS: [&str; 5] = [
+    HIDDEN_CHECKS,
+    STORED_MATCHES,
+    "routing_checks",
+    "unassessed_checks",
+    DATE_READ_IN,
+];
 
 /// Take out of an item what the review card shows nobody: the relatives and fields only the family preview
-/// lists, which sources an agent could read, and the lists its checks were chosen from.
+/// lists, which sources an agent could read, the lists its checks were chosen from, and how its date was read.
 pub(super) fn without_internal_fields(item: &mut Value) {
     let kind = item["kind"].as_str().unwrap_or_default().to_string();
     if intake::is_family_kind(&kind) {

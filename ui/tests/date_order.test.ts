@@ -2,7 +2,7 @@
 // review, and its words exist in every language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { asksDateOrder, dateOrderChoice, dateWaits, rowDate } from '../src/lib/logic/date_order.ts';
+import { asksDateOrder, dateOrderChoice, dateWaits, rowDate, type RowDate } from '../src/lib/logic/date_order.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
@@ -45,8 +45,8 @@ test('a settled order, no flag or a flag that reads one way only offers nothing'
 });
 
 test('a row waits while its date is only one reading, by the rule of the server', () => {
-	const row = (day: string, failed: boolean) => ({ day, failed });
-	const waits = (extra: object, day: string, failed: boolean) => dateWaits({ date_order: { ...flag, ...extra } }, row(day, failed));
+	const row = (day: string, failed: boolean, readIn: RowDate['readIn'] = null) => ({ day, failed, readIn });
+	const waits = (extra: object, day: string, failed: boolean, readIn: RowDate['readIn'] = null) => dateWaits({ date_order: { ...flag, ...extra } }, row(day, failed, readIn));
 	assert.equal(waits({}, '2025-03-11', true), true);
 	// a date that passed was printed by another page
 	assert.equal(waits({}, '2025-03-11', false), false);
@@ -70,6 +70,29 @@ test('a row waits while its date is only one reading, by the rule of the server'
 	assert.deepEqual(rowDate({ observation, checks: [{ name: 'range', ok: false }, { name: 'dates', ok: false }] }), row('2025-03-11', true));
 	assert.equal(rowDate({ observation, checks: [{ name: 'range', ok: false }] }), null);
 	assert.equal(rowDate({ observation }), null);
+
+	// #655: a page read later replaced the printed dates, so neither order reads the day of the row
+	const chosen = { chosen: 'month_first' };
+	assert.equal(waits(chosen, '2025-05-05', false, 'day_first'), true);
+	assert.equal(waits(chosen, '2025-05-05', false, 'month_first'), false);
+	assert.equal(waits(chosen, '2025-11-03', false, 'day_first'), false);
+	assert.equal(waits({ unclear: false, read_as: 'month_first' }, '2025-05-05', false, 'day_first'), false);
+	// a clear date can be the day of the other order, and a check that failed waits all the same
+	assert.equal(waits(chosen, '2025-03-11', false, 'clear'), false);
+	// and so can a day that was read in the chosen order
+	assert.equal(waits(chosen, '2025-03-11', false, 'month_first'), false);
+	assert.equal(waits(chosen, '2025-03-11', false, 'day_first'), true);
+	assert.equal(waits(chosen, '2025-05-05', true, 'clear'), true);
+	const checks = [{ name: 'dates', ok: true }];
+	for (const read of ['clear', 'day_first', 'month_first'] as const) {
+		assert.deepEqual(rowDate({ observation, checks, date_read_in: read }), row('2025-03-11', false, read));
+	}
+	// a value nobody knows is no value: the question is not skipped
+	for (const read of ['both', '', true, { clear: true }, null]) {
+		const unknown = rowDate({ observation, checks, date_read_in: read });
+		assert.deepEqual(unknown, row('2025-03-11', false));
+		assert.equal(dateWaits({ date_order: { ...flag, ...chosen } }, unknown), true);
+	}
 });
 
 test('the choice is offered while a row waits for it, whatever a later page printed', () => {
@@ -79,7 +102,7 @@ test('the choice is offered while a row waits for it, whatever a later page prin
 	// #647: the order was chosen, and the later page leaves one clear date: both orders read the same day
 	const read = { birth: null, collected: '2025-11-03', reported: null };
 	const clear = { date_order: { ...flag, unclear: false, chosen: 'month_first', read_as: 'month_first', printed: read, readings: { day_first: read, month_first: read } } };
-	assert.equal(dateWaits(clear, { day: '2025-03-11', failed: true }), true);
+	assert.equal(dateWaits(clear, { day: '2025-03-11', failed: true, readIn: null }), true);
 	assert.equal(dateOrderChoice(clear, 'en'), null);
 	assert.deepEqual(dateOrderChoice(clear, 'en', true), {
 		lines: [{ field: 'collected', printed: '2025-11-03', day_first: '3 November 2025', month_first: '3 November 2025' }],

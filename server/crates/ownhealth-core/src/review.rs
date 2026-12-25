@@ -548,6 +548,26 @@ pub const STORED_MATCHES: &str = "stored_matches";
 /// place of the one it hides (issue 586). One a stored item has is never read.
 const CARD_RANGE: &str = "card_range";
 
+/// The field of a row a PDF import holds that says how the printed value that gave the row its day was read (#655):
+/// [`DATE_CLEAR`], or the order it was read in, `day_first` or `month_first`. Only the import and the answer to the
+/// question about the date order write it. It stays with the row, as the document's printed dates can be those of a
+/// page read later.
+///
+/// On a closed row it still says how the page was read. An accept that names the day does not change it, and nobody
+/// reads it again: only a rejected row can be reopened, so nobody is asked about a day that a person named.
+pub const DATE_READ_IN: &str = "date_read_in";
+
+/// The value of [`DATE_READ_IN`] for a printed value that gives one day only, whichever order is chosen.
+pub const DATE_CLEAR: &str = "clear";
+
+/// How the date of a held row was read ([`DATE_READ_IN`]). None for a row held before the field was there, and for a
+/// value nobody knows: the day of the row then decides alone.
+pub fn date_read_in(payload: &Value) -> Option<&str> {
+    payload[DATE_READ_IN]
+        .as_str()
+        .filter(|read| matches!(*read, DATE_CLEAR | "day_first" | "month_first"))
+}
+
 /// The field of a proposed change that says which sources its agent could read when it proposed it. It decides who
 /// sees the item, and never shows.
 pub const RECORD_SOURCE_ACCESS: &str = "record_source_access";
@@ -782,8 +802,11 @@ pub const DATE_ORDER_UNANSWERED_MESSAGE: &str = "The collection date of this res
 /// Refuse to store the date of a held result while it is only a guess (#647): its `dates` check failed,
 /// the document's printed dates read as two different days (`flags.date_order.unclear`), nobody chose the
 /// order, and the accept names no `effective_at`. An accept that names the date the card shows confirms it.
-/// A row that still has the day of the order that was not chosen is refused too, whatever its `dates` check
-/// says: an earlier version did not date every row again. The same answer, given once more, does.
+/// Once an order is chosen, a row on another day than it gives is refused when its check failed, or when its date
+/// was read in the order that was not chosen, also after a page read later replaced the printed dates (#655). A row
+/// that does not say how it was read is refused on the day of that other order: an earlier version did not date
+/// every row again. A clear date that passed its check is not refused. The same answer, given once more, dates the
+/// row.
 ///
 /// Call it under the decision's locks: a choice locks the document against every decision on its rows, so
 /// an accept sees either no answer, or the answer together with the row's new date.
@@ -808,7 +831,7 @@ async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: 
         .await?
         .flatten();
     let stored = item.payload["observation"]["effective_at"].as_str().unwrap_or_default();
-    if order.is_some_and(|order| guessed_day(&order, stored, dates["ok"] == false)) {
+    if order.is_some_and(|order| guessed_day(&order, stored, dates["ok"] == false, date_read_in(&item.payload))) {
         return Err(Error::coded(
             DATE_ORDER_UNANSWERED,
             DATE_ORDER_UNANSWERED_MESSAGE,
@@ -828,9 +851,11 @@ async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: 
 /// A page read later (OCR) can settle the order of a document that nobody was asked about yet. The rows read
 /// before it keep the first reading, so they are held to that order as to a chosen one.
 ///
-/// `failed` says that the row's `dates` check failed. A date that passed is a guess only when it is the day of
-/// the order that was not chosen: any other day comes from another page of the document.
-fn guessed_day(order: &Value, stored: &str, failed: bool) -> bool {
+/// `failed` says that the row's `dates` check failed. For a date that passed, `read_in` ([`date_read_in`]) says how it
+/// was read. A clear one is no guess. Once an order is chosen, a date read in that order is no guess either, and one
+/// read in the other order is, when the chosen one now gives another day. Without `read_in`, a date that passed is a
+/// guess only on the day of the order that was not chosen: any other day comes from another page of the document.
+fn guessed_day(order: &Value, stored: &str, failed: bool, read_in: Option<&str>) -> bool {
     let day_in = |o: &str| {
         let read = &order["readings"][o];
         read["collected"].as_str().or_else(|| read["reported"].as_str())
@@ -846,7 +871,12 @@ fn guessed_day(order: &Value, stored: &str, failed: bool) -> bool {
         } else {
             "day_first"
         };
-        return day_in(settled).is_some_and(|d| d != day) && (failed || day_in(other) == Some(day));
+        let misread = match read_in {
+            Some(DATE_CLEAR) => false,
+            Some(used) if order["chosen"].is_string() => used != settled,
+            _ => day_in(other) == Some(day),
+        };
+        return day_in(settled).is_some_and(|d| d != day) && (failed || misread);
     }
     if !failed || order["unclear"] != true {
         return false;
@@ -1639,6 +1669,10 @@ mod tests {
     /// same day in both orders, or in one order only, is not, and neither is the day of the chosen order.
     #[test]
     fn a_date_is_a_guess_only_when_it_can_be_another_day() {
+        // rows held before #655 do not say how their date was read
+        fn guessed_day(order: &Value, stored: &str, failed: bool) -> bool {
+            super::guessed_day(order, stored, failed, None)
+        }
         let order = |collected: [Value; 2], reported: [Value; 2]| {
             let [c_day, c_month] = collected;
             let [r_day, r_month] = reported;
@@ -1712,5 +1746,55 @@ mod tests {
         assert!(guessed_day(&clear, "2025-05-05T00:00:00+00:00", true));
         assert!(!guessed_day(&clear, "2025-05-05T00:00:00+00:00", false));
         assert!(!guessed_day(&Value::Null, stored, true));
+    }
+
+    /// #655: a page read later replaced the printed dates of the document, so neither order reads the day of the
+    /// row. How the row was read says whether the day is that of the order that was not chosen.
+    #[test]
+    fn a_day_read_in_the_order_not_chosen_is_a_guess_whatever_is_printed_now() {
+        let order = |chosen: Value| {
+            json!({"unclear": true, "read_as": "month_first", "chosen": chosen, "readings": {
+                "day_first": {"collected": "2025-05-06", "reported": null},
+                "month_first": {"collected": "2025-06-05", "reported": null},
+            }})
+        };
+        let chosen = order(json!("month_first"));
+        let stored = "2025-03-11T00:00:00+00:00";
+        assert!(guessed_day(&chosen, stored, false, Some("day_first")));
+        assert!(!guessed_day(&chosen, stored, false, Some("month_first")));
+        assert!(!guessed_day(&chosen, stored, false, Some(DATE_CLEAR)));
+        assert!(!guessed_day(&chosen, stored, false, None));
+        // it has the day of the chosen order already
+        let same = "2025-06-05T00:00:00+00:00";
+        assert!(!guessed_day(&chosen, same, false, Some("day_first")));
+        // a clear date can be the day of the other order
+        let other = "2025-05-06T00:00:00+00:00";
+        assert!(!guessed_day(&chosen, other, false, Some(DATE_CLEAR)));
+        // and so can a day that was read in the chosen order
+        assert!(!guessed_day(&chosen, other, false, Some("month_first")));
+        assert!(guessed_day(&chosen, other, false, Some("day_first")));
+        assert!(guessed_day(&chosen, other, false, None));
+        // a check that failed waits, however the date was read
+        assert!(guessed_day(&chosen, stored, true, Some(DATE_CLEAR)));
+        // nobody chose an order
+        let mut settled = order(Value::Null);
+        assert!(!guessed_day(&settled, stored, false, Some("day_first")));
+        settled["unclear"] = json!(false);
+        assert!(!guessed_day(&settled, stored, false, Some("day_first")));
+
+        // a value nobody knows is no value: the question is not skipped
+        for unknown in [
+            json!("both"),
+            json!(""),
+            json!(true),
+            json!({"clear": true}),
+            Value::Null,
+        ] {
+            let payload = json!({"date_read_in": unknown});
+            assert_eq!(date_read_in(&payload), None, "{payload}");
+            assert!(guessed_day(&chosen, other, false, date_read_in(&payload)));
+        }
+        assert_eq!(date_read_in(&json!({})), None);
+        assert_eq!(date_read_in(&json!({"date_read_in": "clear"})), Some(DATE_CLEAR));
     }
 }

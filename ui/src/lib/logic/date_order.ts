@@ -22,10 +22,12 @@ export interface DateOrderChoice {
 	chosen: DateOrder | null;
 }
 
-/** The day of a waiting row (`YYYY-MM-DD`), and whether its `dates` check failed. */
+/** The day of a waiting row (`YYYY-MM-DD`), whether its `dates` check failed, and how the printed date was read. */
 export interface RowDate {
 	day: string;
 	failed: boolean;
+	/** `clear`, or the order the date was read in (#655). Null when the row does not say, or says a value nobody knows. */
+	readIn: 'clear' | DateOrder | null;
 }
 
 function isOrder(v: unknown): v is DateOrder {
@@ -64,11 +66,11 @@ export function dateOrderChoice(flags: Record<string, unknown> | null | undefine
 
 /** The date of a review row, or null when its import did not date it from the printed dates (it has no `dates` check). */
 export function rowDate(payload: Record<string, unknown>): RowDate | null {
-	const { checks, observation } = payload as { checks?: { name?: string; ok?: boolean }[]; observation?: { effective_at?: unknown } };
+	const { checks, observation, date_read_in: read } = payload as { checks?: { name?: string; ok?: boolean }[]; observation?: { effective_at?: unknown }; date_read_in?: unknown };
 	const dates = Array.isArray(checks) ? checks.find((c) => c.name === 'dates') : undefined;
 	if (!dates) return null;
 	const at = observation?.effective_at;
-	return { day: typeof at === 'string' ? at.slice(0, 10) : '', failed: dates.ok === false };
+	return { day: typeof at === 'string' ? at.slice(0, 10) : '', failed: dates.ok === false, readIn: read === 'clear' || isOrder(read) ? read : null };
 }
 
 /**
@@ -82,7 +84,11 @@ export function dateWaits(flags: Record<string, unknown> | null | undefined, row
 	const settled = f.chosen ?? (f.unclear === false ? f.read_as : null);
 	if (isOrder(settled)) {
 		const day = dayIn(settled);
-		return !!day && day !== row.day && (row.failed || dayIn(settled === 'day_first' ? 'month_first' : 'day_first') === row.day);
+		if (!day || day === row.day) return false;
+		if (row.failed) return true;
+		if (row.readIn === 'clear') return false;
+		if (f.chosen && row.readIn) return row.readIn !== settled;
+		return dayIn(settled === 'day_first' ? 'month_first' : 'day_first') === row.day;
 	}
 	if (!row.failed || f.unclear !== true) return false;
 	const read = DATE_ORDERS.map(dayIn).filter((day) => day != null);

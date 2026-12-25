@@ -20,7 +20,7 @@ use ownhealth_core::observations::{
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
-    CandidateIn, ReviewItem, ReviewItemIn, STORED_MATCHES, create_extraction_run, create_item, dismiss,
+    CandidateIn, DATE_READ_IN, ReviewItem, ReviewItemIn, STORED_MATCHES, create_extraction_run, create_item, dismiss,
     finish_extraction_run, payload_precision, put_precision, submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::review_locks::DocumentState;
@@ -491,6 +491,7 @@ async fn import_locked(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
+    let date_read_in = crate::date_order::read_in(&ext.cls);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     let (effective_precision, timing) = printed_timing(&ext.cls);
@@ -653,6 +654,7 @@ async fn import_locked(
             } else {
                 submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
             };
+            keep_date_read_in(&mut *conn, result.review_item_id, date_read_in).await?;
             if !doc.reviewed_ingest {
                 // an archive row is compared here only by the normalizer
                 let others = normalizer_matches(&mut *conn, &input).await?;
@@ -819,6 +821,7 @@ async fn import_locked(
         if result.state == "auto_accepted" {
             summary.accepted += 1;
         } else {
+            keep_date_read_in(&mut *conn, result.review_item_id, date_read_in).await?;
             let facts = match_observations(&mut *conn, &cand.observation, provider.as_deref(), time_known).await?;
             let same = same_fact_checks(&mut *conn, facts, sample_hash.as_deref()).await?;
             let others = normalizer_matches(&mut *conn, &input).await?;
@@ -1345,6 +1348,20 @@ fn equal_results<'a>(results: &[&'a OldObs], obs: &ObservationIn) -> (Option<&'a
     let mut equal = results.iter().copied().filter(|old| same_edition_result(old, obs));
     let first = equal.next();
     (first, first.filter(|_| equal.next().is_none()))
+}
+
+/// Keeps on the review item of a held row how its printed date was read ([`DATE_READ_IN`]).
+async fn keep_date_read_in(conn: &mut PgConnection, item: Option<Uuid>, read_in: Option<&str>) -> Result<()> {
+    let (Some(item), Some(read_in)) = (item, read_in) else {
+        return Ok(());
+    };
+    sqlx::query("update review_item set payload = payload || jsonb_build_object($2::text, $3::text) where id = $1")
+        .bind(item)
+        .bind(DATE_READ_IN)
+        .bind(read_in)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// What an earlier edition's result says of a row of the same analyte.
