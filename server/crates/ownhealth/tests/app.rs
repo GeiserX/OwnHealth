@@ -3,8 +3,11 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use ownhealth::app::{build_app, check_secret_key, start};
-use ownhealth_core::Runtime;
+use ownhealth_core::demo::create_rivera_family;
+use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
+use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::testing::TestDb;
+use ownhealth_core::{Runtime, jobs};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -576,5 +579,60 @@ async fn ow_callback_passes_the_query_only_and_keeps_the_result_under_ow() -> R 
         assert_eq!(call(&app, head).await?.0, want, "{path}");
     }
     task.abort();
+    Ok(())
+}
+
+/// Issue 391: a server started after an upgrade brings a result an earlier version stored to the tables in
+/// force. The made-up result was stored without a code or a canonical value.
+#[tokio::test]
+async fn a_start_rederives_a_result_an_earlier_version_stored() -> R {
+    ownhealth::register_lanes();
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let rt = runtime(&db, dir.path(), false).await?;
+    let old = {
+        let mut tx = db.pool.begin().await?;
+        let alex = create_rivera_family(&mut tx, "Rivera").await?.profile("alex");
+        let row = ObservationIn::from_json(json!({
+            "profile_id": alex,
+            "printed_name": "Colesterol LDL",
+            "printed_value": "3,4",
+            "printed_unit": "mmol/L",
+            "value_num": "3.4",
+            "alias_group": "ldl_c",
+            "derivation_version": "norm-0.0.1+told",
+            "effective_at": "2026-09-14T08:00:00+00:00",
+        }))?;
+        let src = SrcRef::New(SrcIn::manual(None));
+        let stored = commit_observation(&mut tx, &row, &src, CommitOptions::new("person")).await?;
+        tx.commit().await?;
+        stored.id
+    };
+    let current = || async {
+        let row: (uuid::Uuid, Option<uuid::Uuid>, Option<String>, Option<String>, String) = sqlx::query_as(
+            "select id, supersedes, loinc, unit_canonical, derivation_version from observation \
+             where status = 'current' and superseded_at is null",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        anyhow::Ok(row)
+    };
+    let before = (old, None, None, None, "norm-0.0.1+told".to_string());
+    assert_eq!(current().await?, before, "as the earlier version stored it");
+
+    // the job workers are off in tests, so the job the start queued runs here, through its own handler
+    let kinds = ["normalize.rederive".to_string()];
+    start(&rt).await?.stop().await;
+    let ran = jobs::drain(&rt.job_context(), "core", 10, Some(&kinds)).await?;
+    assert_eq!(ran, 1, "the start queued no re-derivation");
+    let (id, supersedes, loinc, unit, version) = current().await?;
+    assert_ne!(id, old);
+    assert_eq!(supersedes, Some(old));
+    assert_eq!((loinc.as_deref(), unit.as_deref()), (Some("39469-2"), Some("mg/dL")));
+    assert_eq!(version, ownhealth_normalize::derivation_version());
+
+    start(&rt).await?.stop().await;
+    let again = jobs::drain(&rt.job_context(), "core", 10, Some(&kinds)).await?;
+    assert_eq!(again, 0, "a second start queued it again");
     Ok(())
 }

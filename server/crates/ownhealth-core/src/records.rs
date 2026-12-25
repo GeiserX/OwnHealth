@@ -893,11 +893,6 @@ pub async fn supersede_record_with_decision(
             "a correction cannot move a record to another profile".into(),
         ));
     }
-    // A migration can land after startup. Once the row is locked, a change to the
-    // encounter table must wait until this correction commits.
-    if matches!(new, RecordIn::Visit(_)) {
-        crate::migrate::check_schema_known_on(&mut tx).await?;
-    }
     lifecycle::mark_superseded(&mut tx, table, old_id, Some(reason)).await?;
     // A new version that says nothing of the decision (a source update, a correction from a form
     // without it) keeps the person's recorded decision, as the label photos below do.

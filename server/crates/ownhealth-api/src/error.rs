@@ -118,6 +118,15 @@ impl From<Error> for ApiError {
                     "The server cannot use its encryption keys, so it stores no new file. Its administrator must fix this: the server log says what to change (deploy/README.md, \"The keyring\").",
                 )
             }
+            // a newer version upgraded the database while this server ran: the change rolled back whole
+            Error::SchemaNewer(_) => {
+                tracing::error!(error = %e, "a write was refused");
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "schema_newer",
+                    "A newer version of OwnHealth has updated the database, so this server saved nothing. Its administrator must start the current version.",
+                )
+            }
             Error::NotImplemented(what) => ApiError::new(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_implemented",

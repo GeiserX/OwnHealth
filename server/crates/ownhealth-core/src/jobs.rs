@@ -39,6 +39,8 @@ pub const WAIT_SECONDS: f64 = 3600.0;
 /// switch, which the owner's next run makes, instead of spending its attempts.
 pub const PARTITION_BOUND: &str = "wearable_sample_hist_bound";
 const REAP_EVERY_SECONDS: u64 = 60;
+/// The type name of a job error that says a newer version has upgraded the database.
+const SCHEMA_NEWER: &str = "SchemaNewerError";
 
 /// The job kinds the Python backend registers; the Rust lanes register the same names.
 pub const JOB_KINDS: [&str; 6] = [
@@ -191,8 +193,14 @@ impl From<crate::Error> for JobError {
                 )
             };
         }
+        if let E::SchemaNewer(_) = &e {
+            return JobError {
+                waits: true,
+                ..JobError::typed(SCHEMA_NEWER, e.to_string())
+            };
+        }
         let type_name = match &e {
-            E::PartitionState(_) => "RuntimeError",
+            E::PartitionState(_) | E::SchemaNewer(_) => "RuntimeError",
             E::AccessDenied { .. } => "AccessDenied",
             E::Review(_) => "ReviewError",
             E::Lifecycle(_) => "LifecycleError",
@@ -390,13 +398,17 @@ pub async fn follow_rederivation(conn: &mut PgConnection, profile_id: Uuid) -> s
 pub(crate) const PREVIOUS_POLL_SUFFIX: &str = ":previous";
 
 /// Claim the next ready job on `queue` (optionally only these kinds) with SKIP LOCKED. A source
-/// poll that follows a previous job waits through any retries of that job.
+/// poll that follows a previous job waits through any retries of that job. A process older than the
+/// database's schema claims nothing: its rules are not the ones in force, so the job stays queued, with
+/// its attempts, for a worker of the current version (#520).
 pub async fn claim(pool: &PgPool, queue: &str, worker_id: &str, kinds: Option<&[String]>) -> sqlx::Result<Option<Job>> {
+    let known = crate::migrate::known_versions().map_err(|e| sqlx::Error::Protocol(e.0))?;
     sqlx::query_as(
         "with next as (select j.id from job j where j.queue = $1 and j.state = 'queued' and j.run_after <= now() \
          and ($4::text[] is null or j.kind = any($4::text[])) \
          and (j.kind <> 'source.poll' or not exists (select 1 from job previous \
            where previous.dedupe_key = j.dedupe_key || $5 and previous.state in ('queued', 'running'))) \
+         and not exists (select 1 from schema_migrations m where m.version <> all($6)) \
          order by j.priority, j.id for update of j skip locked limit 1) \
          update job set state = 'running', attempts = attempts + 1, locked_by = $2, \
          locked_until = now() + make_interval(secs => $3) from next where job.id = next.id \
@@ -407,6 +419,7 @@ pub async fn claim(pool: &PgPool, queue: &str, worker_id: &str, kinds: Option<&[
     .bind(LEASE_SECONDS)
     .bind(kinds)
     .bind(PREVIOUS_POLL_SUFFIX)
+    .bind(known)
     .fetch_optional(pool)
     .await
 }
@@ -475,9 +488,17 @@ async fn record_failure(
     }
     let text = err.text();
     if !dead {
-        // a wait gives back the attempt the claim took
+        // a wait gives back the attempt the claim took; a worker of the current version can take a job an
+        // older one gave back at once, and the older one claims none
         let (backoff, given_back) = if err.waits {
-            (WAIT_SECONDS, 1)
+            (
+                if err.type_name == SCHEMA_NEWER {
+                    0.0
+                } else {
+                    WAIT_SECONDS
+                },
+                1,
+            )
         } else {
             (2f64.powi(job.attempts) * BACKOFF_BASE_SECONDS, 0)
         };
@@ -819,6 +840,11 @@ pub async fn drain(ctx: &JobContext, queue: &str, limit: usize, kinds: Option<&[
     Ok(n)
 }
 
+async fn newer_schema(pool: &PgPool) -> crate::Result<()> {
+    let mut conn = pool.acquire().await?;
+    crate::migrate::refuse_newer_schema(&mut conn).await
+}
+
 /// One worker: reap expired leases every minute, run jobs, sleep `poll_seconds` when idle.
 pub async fn worker_loop(ctx: JobContext, queue: String, mut stop: watch::Receiver<bool>, poll_seconds: f64) {
     let mut last_reap: Option<tokio::time::Instant> = None;
@@ -827,6 +853,9 @@ pub async fn worker_loop(ctx: JobContext, queue: String, mut stop: watch::Receiv
         if last_reap.is_none_or(|t| t.elapsed() > Duration::from_secs(REAP_EVERY_SECONDS)) {
             if let Err(e) = reap_expired(&ctx.pool).await {
                 tracing::error!(error = %e, "job reaper error");
+            }
+            if let Err(e) = newer_schema(&ctx.pool).await {
+                tracing::warn!(error = %e, queue, "this worker takes no jobs");
             }
             last_reap = Some(tokio::time::Instant::now());
         }

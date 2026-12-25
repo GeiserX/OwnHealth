@@ -4315,6 +4315,41 @@ async fn i584_a_lost_rederivation_is_marked_dead_only_with_its_repair() -> R {
     Ok(())
 }
 
+/// Issue 520: a newer version upgraded the database while this process ran. Its reaper still queues the repair
+/// of a lost re-derivation, but none of its workers takes it: a worker of the current version does.
+#[tokio::test]
+async fn i520_the_repair_an_older_reaper_queued_waits_for_a_current_worker() -> R {
+    use ownhealth_core::jobs::{claim, reap_expired};
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let key = format!("normalize.rederive:identity:{sam}");
+    let lost = past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+    worker_died(&mut c, lost, 5).await?;
+    sqlx::query("insert into schema_migrations (version, name, checksum) values (9999, 'future', 'synthetic')")
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(reap_expired(&db.pool).await?, 1);
+    let repair = [("queued".to_string(), Some(format!("{key}:repair:{lost}")))];
+    assert_eq!(jobs_after(&mut c, lost).await?, repair);
+    let kinds = ["normalize.rederive".to_string()];
+    let taken = claim(&db.pool, "core", "older", Some(&kinds)).await?;
+    assert!(taken.is_none(), "an older worker took the repair: {taken:?}");
+    assert_eq!(jobs_after(&mut c, lost).await?, repair);
+
+    // control: a worker that knows every migration takes it
+    sqlx::query("delete from schema_migrations where version = 9999")
+        .execute(&mut *c)
+        .await?;
+    let taken = claim(&db.pool, "core", "current", Some(&kinds)).await?;
+    assert_eq!(
+        taken.map(|job| (job.dedupe_key, job.attempts)),
+        Some((repair[0].1.clone(), 1))
+    );
+    Ok(())
+}
+
 /// Issue 391: a start after an upgrade queues one re-derivation per profile whose rows an earlier
 /// version derived, and only once per version: a row the job leaves unchanged keeps its old
 /// version, and its job keeps later starts from queueing the profile again.

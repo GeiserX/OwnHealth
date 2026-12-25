@@ -291,6 +291,29 @@ async fn rerun_supersedes_the_previous_file() -> R {
     Ok(())
 }
 
+/// The database was upgraded by a newer version while the file was being read (#520).
+#[tokio::test]
+async fn a_file_is_not_imported_on_a_newer_schema() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let mut newer = synthetic::alex_facts();
+    newer["provenance"]["generated_utc"] = json!("2026-11-01T09:00:00Z");
+    let mut tx = c.begin().await?;
+    sqlx::query("insert into schema_migrations (version, name, checksum) values (9999, 'future', 'synthetic')")
+        .execute(&mut *tx)
+        .await?;
+    let refused = e.seed(&mut tx, "alex", &newer, &[]).await;
+    let refused = refused.map(|(_, summary)| summary.accepted);
+    assert!(matches!(refused, Err(Error::SchemaNewer(_))), "{refused:?}");
+    tx.rollback().await?;
+
+    // control: the same file is imported on the schema this process knows
+    e.seed(&mut c, "alex", &newer, &[]).await?;
+    assert_eq!(count(&mut c, "genome_dataset", e.profile("alex")).await?, 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn fingerprint_mismatch_blocks_a_second_source() -> R {
     let e = env().await?;

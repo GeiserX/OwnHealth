@@ -947,6 +947,7 @@ pub async fn import(
         imported_at,
     };
     let raised = insert_facts(&mut *conn, &to, &facts, &previous).await?;
+    ownhealth_core::migrate::refuse_newer_schema(&mut *conn).await?;
     summary.accepted = facts.len() as i64;
     if raised > 0 {
         summary.reasons.insert("sensitivity_raised_by_gene_list".into(), raised);
