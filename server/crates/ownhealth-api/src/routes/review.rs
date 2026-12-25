@@ -18,6 +18,7 @@
 //!      `candidate_row` or back)
 //!      "day" is the day of a `candidate_row` or `amended_report` as the caller saw it, the first ten characters of its
 //!      `payload.observation.effective_at`. 409 `review_item_changed` when the row has another one now
+//!      or, for null (the caller saw no day), when it has one. It is compared before the edits
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -1045,7 +1046,8 @@ async fn accept(
         }
     };
     let mut e = Errors::new();
-    let saw_day = body_day(&mut e, &body, "day");
+    // a card that shows no day sends null, which is not the same as a caller that sends no day
+    let saw_day = body.contains_key("day").then(|| body_day(&mut e, &body, "day"));
     e.done()?;
     use ownhealth_core::documents::import_transfer;
     let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;

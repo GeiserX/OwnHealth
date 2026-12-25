@@ -2,7 +2,7 @@
 // review, and its words exist in every language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { asksDateOrder, dateOrderChoice, dateWaits, rowDate, type RowDate } from '../src/lib/logic/date_order.ts';
+import { asksDateOrder, dateOrderChoice, dateWaits, rowDate, shownDay, type RowDate } from '../src/lib/logic/date_order.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
@@ -25,6 +25,14 @@ test('an unclear order shows each date that reads two ways, in both readings, lo
 		chosen: null
 	});
 	assert.equal(dateOrderChoice({ date_order: flag }, 'es')?.lines[0].month_first, '3 de noviembre de 2025');
+});
+
+test('a row shows the day as it is written, whatever its time and offset, or none', () => {
+	const shown = (effective_at: unknown) => shownDay({ observation: { effective_at } });
+	assert.equal(shown('2025-03-11T23:30:00-05:00'), '2025-03-11');
+	assert.equal(shown('2025-03-11'), '2025-03-11');
+	for (const none of [undefined, null, '', '11/03/2025']) assert.equal(shown(none), null);
+	assert.equal(shownDay({}), null);
 });
 
 test('a chosen order stays changeable, and reads as the current one', () => {

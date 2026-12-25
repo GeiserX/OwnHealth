@@ -36,7 +36,7 @@
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
 	import { amendedAsks, amendedValue } from '#lib/logic/amended_report';
-	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate } from '#lib/logic/date_order';
+	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate, shownDay } from '#lib/logic/date_order';
 	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -492,7 +492,7 @@
 			.catch(() => undefined);
 	}
 	const acceptPicked = () =>
-		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const { id, kind } of picked) await acceptReview(id, undefined, kind); });
+		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const { id, kind, payload } of picked) await acceptReview(id, undefined, kind, shownDay(payload)); });
 	const acceptReady = () => (anyWaits(bulkRows) ? toDateQuestion() : docId && act(() => bulkAccept(docId, THRESHOLD)));
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
@@ -971,7 +971,7 @@
 					onselect={() => pick(it.id)}
 					onaccept={(edits) =>
 						rowAct(async () => {
-							await acceptReview(it.id, edits, it.kind);
+							await acceptReview(it.id, edits, it.kind, shownDay(it.payload));
 							// the row leaves the list: say where its value went
 							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
 						})}
@@ -1146,7 +1146,7 @@
 								{#if it.document_id && amendedAsks(it.payload, here && orderKnown ? waiting.has(it.id) : null)}
 									{#if here}<button class="btn sm ok" onclick={toDateQuestion} disabled={busy || !orderKnown}>{t('i2_accept')}</button>{/if}
 								{:else}
-									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, undefined, it.kind), false, it)} disabled={busy}>{t('i2_accept')}</button>
+									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, undefined, it.kind, shownDay(it.payload)), false, it)} disabled={busy}>{t('i2_accept')}</button>
 								{/if}
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if it.kind === 'source_gap'}
