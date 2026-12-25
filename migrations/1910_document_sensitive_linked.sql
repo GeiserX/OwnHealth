@@ -41,6 +41,14 @@ $$;
 -- Up to 1.0.6 a corrected result did not take over the links of the version it replaced, so a copy linked before a
 -- correction cites only the old version and would miss a label the correction added. Give every later version the
 -- links of the earlier ones, as a correction does now (carry_observation_links).
+--
+-- A server of an older version may be storing a correction right now, and the insert reads only what was committed
+-- before it started. So this waits for every open transaction that writes results or links, and no other starts until
+-- the update is done. Reads go on. A weaker lock would not do: a writer that has locked the old version but not
+-- stored the new one yet would wait for this transaction, while the insert waits for that row.
+-- A version that an older server stores after this update still lacks the links: stop older servers first.
+lock table observation in exclusive mode;
+
 with recursive carried(observation_id, src_id, document_id, linked_at) as (
   select observation_id, src_id, document_id, linked_at from observation_link
   union

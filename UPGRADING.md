@@ -20,7 +20,9 @@ docker compose run --rm -T -v "$PWD/backups:/backups" admin ownhealth backup "/b
 
 Like every backup, it leaves the profile keys out. They stay in `keyring/<project>/keyring.json`, and [Backups](deploy/README.md#backups) says how to keep that file. Never copy the database volume instead: it holds the profile keys, so a copy can reopen a profile you delete later.
 
-Then change the image tag of the `admin` and `app` services in `compose.yaml` to the new version, and the `ocr` service's tag to `<version>-ocr`, and start it:
+Then change the image tag of the `admin` and `app` services in `compose.yaml` to the new version, and the `ocr` service's tag to `<version>-ocr`. Before you start it, stop every older server and worker that uses this database (`docker compose stop`). One that still runs when the migrations are done can store records without what the new version needs: a second copy of a report could then stay open to someone who may not read sensitive data.
+
+Then start it:
 
 ```sh
 docker compose pull && docker compose up -d

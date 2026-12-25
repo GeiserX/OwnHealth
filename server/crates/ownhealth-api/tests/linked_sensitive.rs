@@ -10,6 +10,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::dedup::link_observation;
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document, document_is_sensitive};
+use ownhealth_core::migrate::migrate_embedded;
 use ownhealth_core::observations::{CommitOptions, commit_observation, retract_observation, supersede_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use ownhealth_ops::export::{ExportReach, export_profile_for};
@@ -542,5 +543,214 @@ async fn i614_the_update_closes_a_copy_whose_link_an_older_version_did_not_carry
     assert!(carried);
     drop(c);
     assert!(closed(&a, original, copy, "after the update").await?);
+    Ok(())
+}
+
+/// A report of Carmen's and its second copy, on a database the update has not reached yet.
+struct Copied {
+    first: Uuid,
+    copy: Uuid,
+    /// The versions of the LDL result both print, oldest first.
+    versions: Vec<Uuid>,
+}
+
+/// The LDL result was corrected once if `corrected`, and the copy is linked to its first version only.
+async fn before_the_update(a: &App, corrected: Option<&[&str]>) -> anyhow::Result<Copied> {
+    let ldl = || LabRow::new("Colesterol LDL", "97", "mg/dL", "< 130");
+    let first = report(a, vec![ldl()]).await?;
+    let copy = report(a, vec![ldl(), LabRow::new("Sodio", "141", "mmol/L", "136 - 145")]).await?;
+    let linked: Vec<Uuid> = sqlx::query_scalar("select observation_id from observation_link where document_id = $1")
+        .bind(copy)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    anyhow::ensure!(linked.len() == 1, "the copy is linked to {linked:?}");
+    let mut stored = Copied {
+        first,
+        copy,
+        versions: linked,
+    };
+    if let Some(labels) = corrected {
+        let mut tx = a.rt.pool.begin().await?;
+        older_correction(a, &mut tx, &mut stored, labels).await?;
+        tx.commit().await?;
+    }
+    sqlx::raw_sql(
+        "delete from schema_migrations where version = 1910; \
+         create or replace function oh_document_is_sensitive(doc uuid) returns boolean language sql stable \
+         as 'select false';",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    Ok(stored)
+}
+
+/// A correction as release 1.0.6 makes it: the new version does not take over the links.
+async fn older_correction(a: &App, conn: &mut sqlx::PgConnection, stored: &mut Copied, labels: &[&str]) -> R {
+    let new = lane_i::obs(
+        a.family.profile("carmen"),
+        "98",
+        json!({"document_id": stored.first, "sensitivity": labels, "day": "2026-05-05"}),
+    );
+    let cited = SrcRef::New(cites(a, stored.first));
+    let last = stored.versions[stored.versions.len() - 1];
+    let next = supersede_observation(conn, last, &new, &cited, "person", "synthetic correction", None)
+        .await?
+        .id;
+    sqlx::query("delete from observation_link where observation_id = $1")
+        .bind(next)
+        .execute(conn)
+        .await?;
+    stored.versions.push(next);
+    Ok(())
+}
+
+type Update = tokio::task::JoinHandle<ownhealth_core::Result<Vec<i32>>>;
+
+fn start_the_update(a: &App) -> Update {
+    let pool = a.rt.pool.clone();
+    tokio::spawn(async move { migrate_embedded(&pool).await })
+}
+
+/// The session of the update, once it waits for a lock that the session `writer` holds.
+async fn waits_for(a: &App, writer: i32, update: &Update) -> anyhow::Result<i32> {
+    for _ in 0..200 {
+        let waiting: Option<i32> = sqlx::query_scalar(
+            "select pid from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid))",
+        )
+        .bind(writer)
+        .fetch_optional(&a.rt.pool)
+        .await?;
+        if let Some(pid) = waiting {
+            return Ok(pid);
+        }
+        anyhow::ensure!(!update.is_finished(), "the update did not wait for the writer");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("the update never waited for the writer")
+}
+
+async fn pid(conn: &mut sqlx::PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(conn).await?)
+}
+
+/// How many of the result's versions the copy is linked to.
+async fn linked_versions(a: &App, stored: &Copied) -> anyhow::Result<usize> {
+    let linked: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct observation_id from observation_link where document_id = $1 and observation_id = any($2)",
+    )
+    .bind(stored.copy)
+    .bind(&stored.versions)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    Ok(linked.len())
+}
+
+async fn in_export(a: &App, doc: Uuid) -> anyhow::Result<bool> {
+    let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    Ok(export(a).await?.0.iter().any(|name| name.contains(&sha)))
+}
+
+/// An older server corrects the result while the update starts. `stored_already`: it has stored the new version and
+/// not committed. Otherwise it has only locked the old one, and stores the new one while the update waits. The copy
+/// is linked to the version it corrects, or only to an earlier one. The update waits, and the new version gets the
+/// link: a sensitive one closes the copy, an ordinary one does not.
+async fn update_during_a_correction(stored_already: bool) -> R {
+    for link_on_earlier in [true, false] {
+        for labels in [&["mental_health"][..], &[][..]] {
+            let case = format!("link on an earlier version {link_on_earlier}, new labels {labels:?}");
+            let a = app().await?;
+            alex_on_carmen(&a, &PLAIN).await?;
+            let mut stored = before_the_update(&a, link_on_earlier.then_some(&[][..])).await?;
+            assert_eq!(linked_versions(&a, &stored).await?, 1, "{case}");
+
+            let mut writer = a.rt.pool.begin().await?;
+            let writer_pid = pid(&mut writer).await?;
+            if stored_already {
+                older_correction(&a, &mut writer, &mut stored, labels).await?;
+            } else {
+                sqlx::query("select 1 from observation where id = $1 for update")
+                    .bind(stored.versions[stored.versions.len() - 1])
+                    .execute(&mut *writer)
+                    .await?;
+            }
+            let update = start_the_update(&a);
+            waits_for(&a, writer_pid, &update).await?;
+            if !stored_already {
+                older_correction(&a, &mut writer, &mut stored, labels).await?;
+            }
+            assert!(!update.is_finished(), "{case}: the update did not wait for the commit");
+            writer.commit().await?;
+            assert_eq!(update.await??, [1910], "{case}");
+
+            assert_eq!(
+                linked_versions(&a, &stored).await?,
+                stored.versions.len(),
+                "{case}: every version cites the copy"
+            );
+            let sensitive = !labels.is_empty();
+            assert_eq!(closed(&a, stored.first, stored.copy, &case).await?, sensitive, "{case}");
+            assert_eq!(in_export(&a, stored.copy).await?, !sensitive, "{case}: the export");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn i614_the_update_links_a_version_that_is_stored_but_not_committed() -> R {
+    update_during_a_correction(true).await
+}
+
+#[tokio::test]
+async fn i614_the_update_links_a_version_that_is_about_to_be_stored() -> R {
+    update_during_a_correction(false).await
+}
+
+/// The connection of the update is lost after it stored the links and before it committed. Nothing of it stays: not
+/// the record, not the links, not the new rule. The next start does all of it.
+#[tokio::test]
+async fn i614_an_update_that_is_cut_off_leaves_nothing_and_runs_again() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &PLAIN).await?;
+    let stored = before_the_update(&a, Some(&["mental_health"])).await?;
+
+    // the check of the new link's document waits for this lock, when the insert has run
+    let mut other = a.rt.pool.begin().await?;
+    let other_pid = pid(&mut other).await?;
+    sqlx::query("select 1 from document where id = $1 for update")
+        .bind(stored.copy)
+        .execute(&mut *other)
+        .await?;
+    let update = start_the_update(&a);
+    let waiting = waits_for(&a, other_pid, &update).await?;
+    let holds_results: bool = sqlx::query_scalar(
+        "select exists (select 1 from pg_locks where pid = $1 and relation = 'observation'::regclass \
+         and mode = 'ExclusiveLock' and granted)",
+    )
+    .bind(waiting)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert!(holds_results, "the update is past its table lock");
+    let cut: bool = sqlx::query_scalar("select pg_terminate_backend($1)")
+        .bind(waiting)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert!(cut);
+    assert!(update.await?.is_err(), "the start fails");
+    other.rollback().await?;
+
+    let recorded = "select count(*) from schema_migrations where version = 1910";
+    assert_eq!(a.count(recorded).await?, 0);
+    assert_eq!(linked_versions(&a, &stored).await?, 1);
+    assert!(!closed(&a, stored.first, stored.copy, "cut off").await?, "the old rule");
+
+    assert_eq!(start_the_update(&a).await??, [1910]);
+    assert_eq!(a.count(recorded).await?, 1);
+    assert_eq!(linked_versions(&a, &stored).await?, 2);
+    assert!(closed(&a, stored.first, stored.copy, "the next start").await?);
+    assert!(!in_export(&a, stored.copy).await?);
     Ok(())
 }
