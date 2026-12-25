@@ -118,6 +118,9 @@ async fn limits_release_1_0_6_stored_judge_only_the_person_they_fit() -> anyhow:
     }
     assert_eq!(now["reviewed-range-removed"], judged("", None, None));
 
+    tx.commit().await?;
+
+    let mut tx = db.pool.begin().await?;
     // a result 1.0.6 queued with the women's limits and a person accepts now is judged as a man's (issue 573)
     sqlx::query("update profile set sex_at_birth = 'male' where slug = 'alex'")
         .execute(&mut *tx)

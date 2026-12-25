@@ -18,9 +18,11 @@ on:
 permissions:
   contents: read
 
+# A newer push or manual run on a PR or a scratch branch cancels the older one. A run that has
+# started on main is never cancelled: it saves the build caches every other run reads.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   RUST_TOOLCHAIN: "1.98.1" # the Dockerfile's rust image; bump both together
@@ -29,12 +31,9 @@ env:
 jobs:
   # The server (server/): format, lints, every crate's tests against a throwaway Postgres, and the
   # deploy checks (crates/ownhealth/tests/deploy.rs: the app role, the compose files).
-  #
-  # With the repository variable STUDIO_RUNNER set to "on", our own PRs and manual runs off main use
-  # the arm64 Linux runner `studio-ci`. Everything else stays on ubuntu-latest: main (so every merge is
-  # also checked on x64), forks, Dependabot, and every run while the variable is unset.
   server:
-    runs-on: ${{ vars.STUDIO_RUNNER == 'on' && github.ref != 'refs/heads/main' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'GeiserX')) && 'studio-ci' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
     services:
       postgres:
         image: postgres:17.11
@@ -56,6 +55,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Each test creates, migrates and drops its own database, and no data outlives the job, so the
+      # crash-safety settings go off, as scripts/test-db.sh sets them for a local run
+      - name: Postgres without crash safety, as in scripts/test-db.sh
+        working-directory: .
+        env:
+          PG_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          for setting in fsync synchronous_commit full_page_writes; do
+            docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qc "alter system set $setting = off"
+          done
+          docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qAtc "select pg_reload_conf()"
+          sleep 1
+          for setting in fsync synchronous_commit full_page_writes; do
+            test "$(docker exec "$PG_CONTAINER_ID" psql -U postgres -qAtc "show $setting")" = off
+          done
       - name: Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
@@ -130,6 +144,7 @@ jobs:
   # canary passes in both targets. A build or database failure catches nothing.
   family-model-mutants:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17.11
@@ -151,6 +166,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Each test creates, migrates and drops its own database, and no data outlives the job, so the
+      # crash-safety settings go off, as scripts/test-db.sh sets them for a local run
+      - name: Postgres without crash safety, as in scripts/test-db.sh
+        working-directory: .
+        env:
+          PG_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          for setting in fsync synchronous_commit full_page_writes; do
+            docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qc "alter system set $setting = off"
+          done
+          docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qAtc "select pg_reload_conf()"
+          sleep 1
+          for setting in fsync synchronous_commit full_page_writes; do
+            test "$(docker exec "$PG_CONTAINER_ID" psql -U postgres -qAtc "show $setting")" = off
+          done
       - name: Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
@@ -224,6 +254,7 @@ jobs:
 
   ui:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: ui
@@ -298,6 +329,7 @@ jobs:
   # fresh demo database in the shared test Postgres that scripts/test-db.sh starts.
   contract:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

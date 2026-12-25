@@ -2016,6 +2016,9 @@ async fn rederive_preserves_the_interpretation_of_annotated_pdf_results() -> R {
             (interpretation.map(String::from), Some(code.into()), Some(value.into())),
             "{value}"
         );
+        // a re-derivation holds its documents until its transaction ends, so the next file gets its own
+        tx.commit().await?;
+        tx = db.pool.begin().await?;
     }
     Ok(())
 }
@@ -3966,6 +3969,349 @@ async fn a_malformed_lost_rederivation_does_not_stop_the_others() -> R {
         .execute(&mut *tx)
         .await?;
     assert_eq!(enqueue_outdated(&mut tx).await?, 0, "it is queued at every start");
+    Ok(())
+}
+
+/// Issue 584: the server stopped while a re-derivation ran for the last time. The start finds the job
+/// still running and queues the profile again; the reaper marks it dead only later. No later start
+/// queues it once more, and a job with attempts left needs no other.
+#[tokio::test]
+async fn a_rederivation_left_running_on_its_last_attempt_is_queued_again_at_start() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let identity = format!("normalize.rederive:identity:{sam}");
+    let version = format!("normalize.rederive:{}:{sam}", derivation_version());
+    let mut queued = Vec::new();
+    for (case, key, attempts, lease) in [
+        ("lease over", Some(&identity), 5, -60),
+        ("lease not over", Some(&identity), 5, 240),
+        ("no key", None, 5, 240),
+        ("of a version", Some(&version), 5, 240),
+        ("attempts left", Some(&identity), 4, 240),
+    ] {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        let job = past_job(&mut c, sam, key.map(String::as_str), "running", 30, None).await?;
+        let lock = "update job set attempts = $2, max_attempts = 5, locked_by = 'stopped', \
+                    locked_until = now() + make_interval(secs => $3) where id = $1";
+        sqlx::query(lock)
+            .bind(job)
+            .bind(attempts)
+            .bind(f64::from(lease))
+            .execute(&mut *c)
+            .await?;
+        let start = enqueue_outdated(&mut c).await?;
+        sqlx::query(lock)
+            .bind(job)
+            .bind(attempts)
+            .bind(-1.0)
+            .execute(&mut *c)
+            .await?;
+        assert_eq!(ownhealth_core::jobs::reap_expired(&db.pool).await?, 1, "{case}");
+        let state: String = sqlx::query_scalar("select state from job where id = $1")
+            .bind(job)
+            .fetch_one(&mut *c)
+            .await?;
+        let waiting = enqueue_outdated(&mut c).await?;
+        sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
+            .execute(&mut *c)
+            .await?;
+        let ran = enqueue_outdated(&mut c).await?;
+        queued.push((case, start, state, waiting, ran));
+    }
+    let dead = || "dead".to_string();
+    assert_eq!(
+        queued,
+        [
+            ("lease over", 1, dead(), 0, 0),
+            ("lease not over", 1, dead(), 0, 0),
+            ("no key", 1, dead(), 0, 0),
+            ("of a version", 1, dead(), 0, 0),
+            ("attempts left", 0, "queued".to_string(), 0, 0),
+        ]
+    );
+    Ok(())
+}
+
+/// Leaves `job` running on try `attempts` of 5, for a worker whose lease ended.
+async fn worker_died(c: &mut PgConnection, job: i64, attempts: i32) -> R {
+    sqlx::query(
+        "update job set state = 'running', attempts = $2, max_attempts = 5, locked_by = 'stopped', \
+         finished_at = null, locked_until = now() - interval '1 minute' where id = $1",
+    )
+    .bind(job)
+    .bind(attempts)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// The state and key of every job but `lost`, oldest first.
+async fn jobs_after(c: &mut PgConnection, lost: i64) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    Ok(
+        sqlx::query_as("select state, dedupe_key from job where id <> $1 order by id")
+            .bind(lost)
+            .fetch_all(c)
+            .await?,
+    )
+}
+
+/// Issue 584: a worker dies on the last attempt while the service runs. No start comes, so the reaper that
+/// marks the job dead queues the profile again, once, and a job that is a repair itself gets no other.
+#[tokio::test]
+async fn i584_the_reaper_queues_a_rederivation_that_lost_its_last_worker() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let identity = format!("normalize.rederive:identity:{sam}");
+    let next = format!("{identity}:next");
+    let version = format!("normalize.rederive:{}:{sam}", derivation_version());
+    let repair = format!("{identity}:repair:1");
+    for (case, key, attempts, repaired) in [
+        ("identity", Some(&identity), 5, true),
+        ("follow-up", Some(&next), 5, true),
+        ("no key", None, 5, true),
+        ("of a version", Some(&version), 5, true),
+        ("a repair", Some(&repair), 5, false),
+        ("attempts left", Some(&identity), 4, false),
+    ] {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        let lost = past_job(&mut c, sam, key.map(String::as_str), "running", 30, None).await?;
+        worker_died(&mut c, lost, attempts).await?;
+        assert_eq!(reap_expired(&db.pool).await?, 1, "{case}");
+        let expected = if repaired {
+            vec![("queued".to_string(), Some(format!("{identity}:repair:{lost}")))]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(jobs_after(&mut c, lost).await?, expected, "{case}");
+        assert_eq!(reap_expired(&db.pool).await?, 0, "{case}");
+        assert_eq!(jobs_after(&mut c, lost).await?, expected, "{case}: reaped twice");
+    }
+
+    // another kind of job, and one that names no profile on file, get nothing
+    sqlx::query("delete from job").execute(&mut *c).await?;
+    let other = past_job(&mut c, sam, None, "running", 30, None).await?;
+    worker_died(&mut c, other, 5).await?;
+    sqlx::query("update job set kind = 'synthetic.other' where id = $1")
+        .bind(other)
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(reap_expired(&db.pool).await?, 1);
+    assert!(jobs_after(&mut c, other).await?.is_empty());
+    for payload in [
+        json!({}),
+        json!({"profile_id": "not-a-uuid"}),
+        json!({"profile_id": Uuid::new_v4().to_string()}),
+    ] {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        let bad = past_job(&mut c, sam, None, "running", 30, None).await?;
+        worker_died(&mut c, bad, 5).await?;
+        sqlx::query("update job set payload = $2 where id = $1")
+            .bind(bad)
+            .bind(&payload)
+            .execute(&mut *c)
+            .await?;
+        assert_eq!(reap_expired(&db.pool).await?, 1, "{payload}");
+        assert!(jobs_after(&mut c, bad).await?.is_empty(), "{payload}");
+    }
+    Ok(())
+}
+
+/// Issue 584: a re-derivation that kills every worker ends. Its repair is not repaired by the reaper; the
+/// next start queues one more, as it always did.
+#[tokio::test]
+async fn i584_a_rederivation_that_kills_every_worker_ends() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let key = format!("normalize.rederive:identity:{sam}");
+    past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+    let mut rounds = 0;
+    loop {
+        // every job left dies on its last attempt
+        let left: Vec<i64> = sqlx::query_scalar("select id from job where state in ('queued', 'running') order by id")
+            .fetch_all(&mut *c)
+            .await?;
+        if left.is_empty() {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds <= 2, "the reaper queues a re-derivation without end");
+        for job in left {
+            worker_died(&mut c, job, 5).await?;
+        }
+        reap_expired(&db.pool).await?;
+    }
+    assert_eq!(rounds, 2, "the lost job, then its one repair");
+    assert_eq!(enqueue_outdated(&mut c).await?, 1);
+    Ok(())
+}
+
+/// Issue 584: the start and the reaper both see the lost job. Whichever is first queues the repair, and the
+/// other adds none, whatever became of the repair meanwhile.
+#[tokio::test]
+async fn i584_a_start_and_the_reaper_queue_one_repair_in_either_order() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let key = format!("normalize.rederive:identity:{sam}");
+    for state in ["queued", "running", "done", "dead"] {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        let lost = past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+        worker_died(&mut c, lost, 5).await?;
+        assert_eq!(enqueue_outdated(&mut c).await?, 1, "{state}");
+        sqlx::query(
+            "update job set state = $2, finished_at = case when $2 in ('done', 'dead') then now() end, \
+             locked_until = case when $2 = 'running' then now() + interval '4 minutes' end where id <> $1",
+        )
+        .bind(lost)
+        .bind(state)
+        .execute(&mut *c)
+        .await?;
+        assert_eq!(reap_expired(&db.pool).await?, 1, "{state}");
+        let after = jobs_after(&mut c, lost).await?;
+        assert_eq!(after, [(state.to_string(), Some(format!("{key}:repair:{lost}")))]);
+    }
+    // the reaper first
+    sqlx::query("delete from job").execute(&mut *c).await?;
+    let lost = past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+    worker_died(&mut c, lost, 5).await?;
+    assert_eq!(reap_expired(&db.pool).await?, 1);
+    assert_eq!(enqueue_outdated(&mut c).await?, 0, "the start queued a second repair");
+    sqlx::query("update job set state = 'done', finished_at = now() where state = 'queued'")
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(
+        enqueue_outdated(&mut c).await?,
+        0,
+        "the start repeats a repair that ran"
+    );
+    assert_eq!(jobs_after(&mut c, lost).await?.len(), 1);
+    Ok(())
+}
+
+/// Issue 584: the reaper meets a start whose repair is queued, and even over, before the start commits. It
+/// waits for the start and finds that repair.
+#[tokio::test]
+async fn i584_the_reaper_waits_for_a_start_that_repairs_the_same_job() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let key = format!("normalize.rederive:identity:{sam}");
+    let lost = past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+    worker_died(&mut c, lost, 5).await?;
+
+    let mut start = db.pool.begin().await?;
+    let starter: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *start)
+        .await?;
+    assert_eq!(enqueue_outdated(&mut start).await?, 1);
+    sqlx::query("update job set state = 'done', finished_at = now() where id <> $1")
+        .bind(lost)
+        .execute(&mut *start)
+        .await?;
+    let committing = async {
+        let mut waited = false;
+        for _ in 0..200 {
+            waited = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(starter)
+            .fetch_one(&mut *c)
+            .await?;
+            if waited {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        start.commit().await?;
+        Ok::<_, anyhow::Error>(waited)
+    };
+    let (reaped, waited) = tokio::join!(reap_expired(&db.pool), committing);
+    assert_eq!(reaped?, 1);
+    assert_eq!(
+        jobs_after(&mut c, lost).await?,
+        [("done".to_string(), Some(format!("{key}:repair:{lost}")))],
+        "the lost job was repaired twice"
+    );
+    assert!(waited?, "the reaper did not wait for the start");
+    Ok(())
+}
+
+/// Issue 584: two reapers and a start at once queue one repair for each lost job.
+#[tokio::test]
+async fn i584_two_reapers_and_a_start_at_once_queue_one_repair_each() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    for round in 0..10 {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        let mut expected = Vec::new();
+        for slug in ["alex", "sam", "carmen"] {
+            let profile = f.profile(slug);
+            let key = format!("normalize.rederive:identity:{profile}");
+            let lost = past_job(&mut c, profile, Some(&key), "running", 30, None).await?;
+            worker_died(&mut c, lost, 5).await?;
+            expected.push(format!("{key}:repair:{lost}"));
+        }
+        let mut start = db.pool.acquire().await?;
+        let (one, two, started) = tokio::join!(
+            reap_expired(&db.pool),
+            reap_expired(&db.pool),
+            enqueue_outdated(&mut start)
+        );
+        started?;
+        assert_eq!(one? + two?, 3, "round {round}");
+        let queued: Vec<String> = sqlx::query_scalar("select dedupe_key from job where state <> 'dead' order by id")
+            .fetch_all(&mut *c)
+            .await?;
+        let sorted = |mut keys: Vec<String>| {
+            keys.sort();
+            keys
+        };
+        assert_eq!(sorted(queued), sorted(expected), "round {round}");
+    }
+    Ok(())
+}
+
+/// Issue 584: the job is dead and its repair queued, or neither. A repair that cannot be stored leaves the job
+/// expired for the next pass.
+#[tokio::test]
+async fn i584_a_lost_rederivation_is_marked_dead_only_with_its_repair() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let key = format!("normalize.rederive:identity:{sam}");
+    let lost = past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+    worker_died(&mut c, lost, 5).await?;
+    sqlx::query("alter table job add constraint no_repair check (dedupe_key not like '%:repair:%')")
+        .execute(&mut *c)
+        .await?;
+    let state = "select state from job where id = $1";
+    assert_eq!(reap_expired(&db.pool).await?, 0);
+    let left: String = sqlx::query_scalar(state).bind(lost).fetch_one(&mut *c).await?;
+    assert_eq!(left, "running", "dead without its repair");
+    sqlx::query("alter table job drop constraint no_repair")
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(reap_expired(&db.pool).await?, 1);
+    let left: String = sqlx::query_scalar(state).bind(lost).fetch_one(&mut *c).await?;
+    assert_eq!(left, "dead");
+    assert_eq!(jobs_after(&mut c, lost).await?.len(), 1);
     Ok(())
 }
 

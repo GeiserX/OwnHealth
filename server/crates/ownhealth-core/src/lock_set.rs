@@ -101,7 +101,11 @@
 //! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
 //! `Rank::closes_the_order`). Step 9 rows are taken outside this file and not recorded: a path that
 //! saves a version of a record it locked (a correction) takes the writer lock of its table first, so
-//! it never waits for that lock while it holds a row an archive batch waits for.
+//! it never waits for that lock while it holds a row an archive batch waits for. A correction of a result
+//! takes the documents its new version names before that row too
+//! (`review_locks::lock_correction_documents`): a move of one holds it and waits for the row. A
+//! re-derivation does the same for every result it reads, after their profiles
+//! (`review_locks::lock_rederived_documents`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

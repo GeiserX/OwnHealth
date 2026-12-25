@@ -22,6 +22,8 @@ use crate::review::{MCP_CHANGE_KIND, ReviewItem, family_approval_profile, get_it
 use crate::{Error, Result};
 
 pub const MAX_REASSIGN_RETRIES: usize = MAX_LOCK_ATTEMPTS;
+/// Why a re-derivation stops: a result it would replace names a profile or a document it does not hold.
+pub const RESULTS_ARRIVED: &str = "new results arrived while the stored ones were derived again; try again";
 pub const SOURCE_CHANGED: &str = "the review item's source changed repeatedly during the decision";
 
 /// The ordinary-family documents profile `$1` holds for the files of digests `$2` (lower-case hex),
@@ -1665,6 +1667,81 @@ pub async fn lock_mcp_change_documents(
         }
     }
     Ok(())
+}
+
+/// The documents a correction of `observation` names in the version it stores: the one the result came
+/// from and those that cite it. The insert checks them, and that check waits for a move or a retraction
+/// of the document, which in turn waits for the result to withdraw it. So a correction takes them before
+/// the result's row (step 3 before step 9); one that waited then reads the row as the move left it.
+pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
+    let documents: Vec<Uuid> = sqlx::query_scalar(
+        "select document_id from observation where id = $1 and document_id is not null \
+         union select document_id from observation_link where observation_id = $1 and document_id is not null",
+    )
+    .bind(observation)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut set = LockSet::new();
+    for document in documents {
+        set.document(document, RowMode::KeyShare);
+    }
+    set.acquire(conn).await?;
+    Ok(())
+}
+
+/// The profiles and documents of the current lab results a re-derivation reads.
+struct RederivedResults<'p> {
+    /// None reads every profile.
+    profiles: Option<&'p [Uuid]>,
+}
+
+impl LockPlan for RederivedResults<'_> {
+    type Out = LockSet;
+
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, LockSet> {
+        Box::pin(async move {
+            let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                "with result as (select id, profile_id, document_id from observation \
+                   where status = 'current' and superseded_at is null and category = 'laboratory' \
+                   and ($1::uuid[] is null or profile_id = any($1))) \
+                 select profile_id, document_id from result \
+                 union select r.profile_id, l.document_id from result r \
+                 join observation_link l on l.observation_id = r.id",
+            )
+            .bind(self.profiles)
+            .fetch_all(conn)
+            .await?;
+            let mut set = LockSet::new();
+            for &profile in self.profiles.unwrap_or_default() {
+                set.profile(profile, RowMode::KeyShare);
+            }
+            for (profile, document) in rows {
+                set.profile(profile, RowMode::KeyShare);
+                if let Some(document) = document {
+                    set.document(document, RowMode::KeyShare);
+                }
+            }
+            Ok(Some((set.clone(), set)))
+        })
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::Lifecycle(RESULTS_ARRIVED.into())
+    }
+}
+
+/// Lock what a re-derivation of `profiles` (every profile when none) names in the results it stores:
+/// their profiles, then the documents they came from and those that cite them. The insert checks each
+/// one, and that check waits for a move of the document or a deletion of the profile, which in turn
+/// waits for the result. So a re-derivation takes them before any result (steps 1 and 3 before step 9).
+/// Returns the set it holds. A result stored later can name a profile or a document outside it, and the
+/// caller must not replace that result ([`RESULTS_ARRIVED`]).
+pub async fn lock_rederived_documents(conn: &mut PgConnection, profiles: Option<&[Uuid]>) -> Result<LockSet> {
+    let mut plan = RederivedResults { profiles };
+    Ok(lock_planned(conn, &mut plan)
+        .await?
+        .map(|(set, _)| set)
+        .unwrap_or_default())
 }
 
 /// Finish locking a queued decision after taking any document locks the decision needs.
