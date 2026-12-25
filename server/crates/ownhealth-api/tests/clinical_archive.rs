@@ -1140,7 +1140,8 @@ async fn a_corrected_archive_row_is_compared_after_waiting_for_a_manual_entry() 
 #[tokio::test]
 async fn an_archive_row_on_the_misread_day_is_not_linked() -> R {
     let app = app().await?;
-    // the saved result and the row are on 10 September, one of the two days of the printed date
+    // the saved result and the row are on 10 September, one of the two days of the printed date. The earlier version
+    // did not keep how the date was read.
     let day = "2026-09-10T00:00:00Z";
     let mut saved = lab_observation(&app, "92")?;
     saved.effective_at = day.parse()?;
@@ -1148,7 +1149,8 @@ async fn an_archive_row_on_the_misread_day_is_not_linked() -> R {
     let (file, _) = original(&app).await?;
     let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
     sqlx::query(
-        "update review_item set payload = jsonb_set(payload, '{observation,effective_at}', $2) where document_id = $1",
+        "update review_item set payload = jsonb_set(payload - 'date_read_in', '{observation,effective_at}', $2) \
+         where document_id = $1",
     )
     .bind(doc)
     .bind(json!(day))
@@ -1209,6 +1211,11 @@ async fn a_rejected_archive_row_keeps_its_match_when_the_order_changes_and_chang
             "read_as": "day_first", "chosen": null,
             "readings": {"day_first": read("2026-09-10"), "month_first": read("2026-10-09")},
         }}))
+        .execute(&app.rt.pool)
+        .await?;
+    // the file itself prints a clear date, which the row says
+    sqlx::query("update review_item set payload = payload - 'date_read_in' where document_id = $1")
+        .bind(doc)
         .execute(&app.rt.pool)
         .await?;
     let row: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'candidate_row'")
