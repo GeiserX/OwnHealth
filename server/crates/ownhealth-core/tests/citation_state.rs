@@ -66,7 +66,7 @@ async fn a_correction_changes_only_the_citations_of_that_record() -> R {
         HashMap::from([
             (first.src_id.clone(), corrected(&second.src_id)),
             (other.src_id.clone(), SourceState::Unchanged),
-            (withdrawn.src_id.clone(), SourceState::Withdrawn),
+            (withdrawn.src_id.clone(), SourceState::Withdrawn { by: vec![] }),
             (page.clone(), SourceState::NoRecord),
         ])
     );
@@ -94,8 +94,11 @@ async fn a_chain_of_corrections_ends_at_the_version_in_use() -> R {
 
     retract_observation(&mut c, third.id, "wrong person").await?;
     let states = source_states(&mut c, &ids).await?;
-    for id in ids {
-        assert_eq!(states[id], SourceState::Withdrawn, "{id}");
-    }
+    let newest = SourceState::Withdrawn {
+        by: vec![third.src_id.clone()],
+    };
+    assert_eq!(states[&first.src_id], newest);
+    assert_eq!(states[&second.src_id], newest);
+    assert_eq!(states[&third.src_id], SourceState::Withdrawn { by: vec![] });
     Ok(())
 }

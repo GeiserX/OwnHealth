@@ -6,7 +6,11 @@
 //!
 //! This module decides nothing about access. [`source_states`] answers for every id it gets, and the
 //! `by` ids it returns can lie behind a gate that the cited id does not. The caller passes both, the
-//! cited ids and the `by` ids, through the gate of its own surface before it shows anything.
+//! cited ids and the `by` ids, through the gate of its own surface before it shows anything. When a
+//! `by` id is behind that gate, what happened to that version is hidden too.
+//!
+//! A withdrawn genome finding reads as unchanged here: its row stays as imported, the withdrawal lies
+//! beside it, and the source gate hides the finding itself.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -27,8 +31,9 @@ pub enum SourceState {
     /// A newer version replaced the cited one. `by` holds the sources of the versions in use now, in
     /// order and without repeats. It is empty when the newer version has no source of its own.
     Corrected { by: Vec<String> },
-    /// The record, or the newest version of it, was withdrawn.
-    Withdrawn,
+    /// The record was withdrawn. `by` is empty when it was the cited version itself. Otherwise the
+    /// cited version was corrected first, and `by` holds the sources of the withdrawn newest versions.
+    Withdrawn { by: Vec<String> },
 }
 
 /// The newest version of one record that left the current view.
@@ -87,13 +92,18 @@ async fn newest_versions(conn: &mut PgConnection, table: &'static str, roots: Ve
 
 /// One source can stand behind several records. A correction of any of them counts first, then a
 /// withdrawal, because the reader has to look again in both cases.
+///
+/// A comment saved with a value shares the source of the value and has its own versions. An edit of
+/// the comment is no change of the value, so a note counts only when nothing else has the source.
 fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &HashMap<(&'static str, Uuid), Newest>) -> SourceState {
     if facts.is_empty() {
         return SourceState::NoRecord;
     }
-    let mut by = BTreeSet::new();
+    let is_note = |fact: &&Map<String, Value>| text(fact, "table") == Some("note");
+    let only_notes = facts.iter().all(|fact| is_note(&fact));
+    let (mut by, mut withdrawn_by) = (BTreeSet::new(), BTreeSet::new());
     let (mut corrected, mut withdrawn) = (false, false);
-    for fact in facts {
+    for fact in facts.iter().filter(|fact| only_notes || !is_note(fact)) {
         match text(fact, "status") {
             Some("retracted") => withdrawn = true,
             Some("superseded") => {
@@ -104,7 +114,11 @@ fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &HashMap<(&'stat
                     newest.get(&(table, id))
                 });
                 match next {
-                    Some(n) if n.status == "retracted" => withdrawn = true,
+                    // without a source of its own no gate can decide on it, so only the correction counts
+                    Some(n) if n.status == "retracted" && n.src_id.is_some() => {
+                        withdrawn = true;
+                        withdrawn_by.extend(n.src_id.clone());
+                    }
                     // the same source stands behind the version in use, so it opens the right value
                     Some(n) if n.src_id.as_deref() == Some(src_id) => {}
                     Some(n) => {
@@ -122,7 +136,9 @@ fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &HashMap<(&'stat
             by: by.into_iter().collect(),
         }
     } else if withdrawn {
-        SourceState::Withdrawn
+        SourceState::Withdrawn {
+            by: withdrawn_by.into_iter().collect(),
+        }
     } else {
         SourceState::Unchanged
     }
@@ -143,8 +159,12 @@ mod tests {
     use super::*;
 
     fn fact(id: Uuid, status: &str) -> Map<String, Value> {
+        fact_in("observation", id, status)
+    }
+
+    fn fact_in(table: &str, id: Uuid, status: &str) -> Map<String, Value> {
         let mut fact = Map::new();
-        fact.insert("table".into(), json!("observation"));
+        fact.insert("table".into(), json!(table));
         fact.insert("id".into(), json!(id.to_string()));
         fact.insert("status".into(), json!(status));
         fact
@@ -165,6 +185,12 @@ mod tests {
         }
     }
 
+    fn withdrawn(by: &[&str]) -> SourceState {
+        SourceState::Withdrawn {
+            by: by.iter().map(|id| (*id).to_string()).collect(),
+        }
+    }
+
     #[test]
     fn one_record_gives_its_own_state() {
         let id = Uuid::from_u128(1);
@@ -177,10 +203,7 @@ mod tests {
                 "{status}"
             );
         }
-        assert_eq!(
-            state_of("src_a", &[fact(id, "retracted")], &none),
-            SourceState::Withdrawn
-        );
+        assert_eq!(state_of("src_a", &[fact(id, "retracted")], &none), withdrawn(&[]));
         // the row says that it was replaced, and no newer row is on file
         assert_eq!(state_of("src_a", &[fact(id, "superseded")], &none), corrected(&[]));
     }
@@ -192,7 +215,8 @@ mod tests {
         let state = |src_id, status| state_of("src_a", &old, &HashMap::from([after(id, src_id, status)]));
         assert_eq!(state(Some("src_b"), "current"), corrected(&["src_b"]));
         assert_eq!(state(None, "current"), corrected(&[]));
-        assert_eq!(state(Some("src_b"), "retracted"), SourceState::Withdrawn);
+        assert_eq!(state(Some("src_b"), "retracted"), withdrawn(&["src_b"]));
+        assert_eq!(state(None, "retracted"), corrected(&[]));
         assert_eq!(state(Some("src_a"), "current"), SourceState::Unchanged);
     }
 
@@ -212,7 +236,31 @@ mod tests {
             fact(Uuid::from_u128(5), "current"),
         ];
         assert_eq!(state_of("src_a", &facts, &newest), corrected(&["src_b", "src_z"]));
-        assert_eq!(state_of("src_a", &facts[3..], &newest), SourceState::Withdrawn);
+        assert_eq!(state_of("src_a", &facts[3..], &newest), withdrawn(&[]));
         assert_eq!(state_of("src_a", &facts[4..], &newest), SourceState::Unchanged);
+    }
+
+    #[test]
+    fn an_edited_comment_is_no_change_of_its_value() {
+        let (value, comment) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let newest = HashMap::from([
+            (
+                ("note", comment),
+                Newest {
+                    root: comment,
+                    src_id: Some("src_comment".into()),
+                    status: "current".into(),
+                },
+            ),
+            after(value, Some("src_value"), "current"),
+        ]);
+        for status in ["superseded", "retracted"] {
+            let facts = [fact(value, "current"), fact_in("note", comment, status)];
+            assert_eq!(state_of("src_a", &facts, &newest), SourceState::Unchanged, "{status}");
+        }
+        // controls: the value itself, and a source that only a note has
+        let both = [fact(value, "superseded"), fact_in("note", comment, "superseded")];
+        assert_eq!(state_of("src_a", &both, &newest), corrected(&["src_value"]));
+        assert_eq!(state_of("src_a", &both[1..], &newest), corrected(&["src_comment"]));
     }
 }
