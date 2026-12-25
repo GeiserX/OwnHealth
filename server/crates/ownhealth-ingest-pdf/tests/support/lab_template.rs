@@ -190,9 +190,15 @@ fn parse(raw: &str) -> Result<Definition> {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     };
     ensure!(
-        d.id.split_once('/')
-            .is_some_and(|(country, lab)| country.len() == 2 && id_part(country) && id_part(lab)),
-        "id must be <country>/<lab> in lowercase letters, digits and hyphens, such as es/laboratorio-ejemplo"
+        d.id.split_once('/').is_some_and(|(country, lab)| {
+            country.len() == 2
+                && country.chars().all(|c| c.is_ascii_lowercase())
+                && id_part(lab)
+                && !lab.starts_with('-')
+                && !lab.ends_with('-')
+        }),
+        "id must be <country>/<lab>: two lowercase letters, then lowercase letters, digits and hyphens, such as \
+         es/laboratorio-ejemplo"
     );
     check_words("lab", &d.lab)?;
     ensure!(

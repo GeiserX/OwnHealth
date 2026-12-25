@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use lab_template::{Bundle, EXPECTED, MANIFEST, SAMPLE, TEMPLATE};
-use ownhealth_ingest_pdf::extract::{Extraction, extract, extract_with_templates};
-use ownhealth_ingest_pdf::templates::{load_templates, parse_template};
+use ownhealth_ingest_pdf::extract::{Extraction, extract_with_templates};
+use ownhealth_ingest_pdf::templates::{Template, load_templates, parse_template};
 use ownhealth_ingest_pdf::textlayer::read_pdf;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -73,6 +73,17 @@ fn read_with_own_template(b: &Bundle) -> Extraction {
     extract_with_templates(pdf, &[template]).expect("an extraction")
 }
 
+/// What a template that ships reads from the sample. A template names a real lab and a sample never
+/// does, so the made-up name stands in for the words that must all be on the page.
+fn read_with_shipped_template(b: &Bundle, shipped: &Template) -> Extraction {
+    let template = Template {
+        all_words: parse_template(template_text(b)).expect("a template").all_words,
+        ..shipped.clone()
+    };
+    let pdf = read_pdf(b.file(SAMPLE)).expect("a readable PDF");
+    extract_with_templates(pdf, &[template]).expect("an extraction")
+}
+
 fn assert_reads_expected(name: &str, b: &Bundle, e: &Extraction) {
     let id = json_of(b, EXPECTED)["id"].clone();
     assert_eq!(json!(e.template.as_ref().map(|t| t.id.as_str())), id, "{name}");
@@ -106,12 +117,21 @@ fn every_definition_gives_a_passing_fixture() {
         let b = lab_template::build(raw).unwrap_or_else(|e| panic!("{name}: {e:#}"));
         assert_reads_expected(name, &b, &read_with_own_template(&b));
         let id = json_of(&b, EXPECTED)["id"].as_str().expect("an id").to_string();
-        // Once the template ships, the importer itself must read the sample too.
-        if builtin.iter().any(|t| t.id == id) {
-            assert_reads_expected(name, &b, &extract(b.file(SAMPLE)).expect("an extraction"));
+        // Once the template ships, it must read the sample too.
+        if let Some(shipped) = builtin.iter().find(|t| t.id == id) {
+            assert_reads_expected(name, &b, &read_with_shipped_template(&b, shipped));
         }
         assert!(ids.insert(id), "{name}: another definition has this id");
     }
+}
+
+/// The sample of a real lab's template prints a made-up lab name, and the template still reads it.
+#[test]
+fn a_shipped_template_is_checked_without_its_lab_name_in_the_sample() {
+    let b = built(BLANK);
+    let mut shipped = parse_template(template_text(&b)).expect("a template");
+    shipped.all_words = vec!["otro laboratorio".into()];
+    assert_reads_expected("blank.yaml", &b, &read_with_shipped_template(&b, &shipped));
 }
 
 #[test]

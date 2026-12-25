@@ -61,7 +61,7 @@ A template teaches the PDF importer one lab's layout. With a template, rows from
 
 2. **Check the fingerprint.** A template is used when its score on page 1 is 0.8 or more: every `all` word present, and enough `any` words. Pick words that appear on every report from that lab and on no other lab's.
 
-3. **Make a synthetic slip.** Real reports never enter the repo. Describe the layout in a small definition file (header words in Spanish and English, column positions, tests) under a made-up lab name that contains the template's `all` words, and the kit makes up the rest. From `server/`, with PDFium fetched once (`bash ../scripts/fetch-pdfium.sh`):
+3. **Make a synthetic slip.** Real reports never enter the repo. Describe the layout in a small definition file (header words in Spanish and English, column positions, tests) under a made-up lab name, and the kit makes up the rest. From `server/`, with PDFium fetched once (`bash ../scripts/fetch-pdfium.sh`):
 
    ```sh
    cp ../fixtures/labtemplates/blank.yaml ../fixtures/labtemplates/es-mylab.yaml   # then change every line
@@ -69,7 +69,7 @@ A template teaches the PDF importer one lab's layout. With a template, rows from
    cargo test -p ownhealth-ingest-pdf --test lab_template
    ```
 
-   The second command writes `sample.pdf` (one page per language), `expected.json` (its rows), `template.yaml` (a first template for step 1) and `bundle.json` (the list of the files). The same definition always gives the same files. The kit reads only the definition and sends nothing anywhere. The third command tests every definition in the folder, so commit the definition, not the generated files. For wrapped names, two columns or other layouts the definition cannot describe, add a `Layout` to `layouts()` in [generate.rs](server/crates/ownhealth-ingest-pdf/tests/support/generate.rs).
+   The second command writes `sample.pdf` (one page per language), `expected.json` (its rows), `template.yaml` (a first template for step 1, with the made-up lab name: put the lab's own words in `all`) and `bundle.json` (the list of the files). The same definition always gives the same files. The kit reads only the definition and sends nothing anywhere. The third command tests every definition in the folder, so commit the definition, not the generated files. For wrapped names, two columns or other layouts the definition cannot describe, add a `Layout` to `layouts()` in [generate.rs](server/crates/ownhealth-ingest-pdf/tests/support/generate.rs).
 
 4. **Test everything.**
 
@@ -77,7 +77,7 @@ A template teaches the PDF importer one lab's layout. With a template, rows from
    cargo test -p ownhealth-ingest-pdf
    ```
 
-   [eval.rs](server/crates/ownhealth-ingest-pdf/tests/eval.rs) scores every slip of `generate.rs` against its ground truth: no row may be dropped, and no wrong row may be accepted without review. Once your template is in `VENDOR_FILES` under the same id, the `lab_template` test also reads your sample with the built-in templates and asserts that yours read every row.
+   [eval.rs](server/crates/ownhealth-ingest-pdf/tests/eval.rs) scores every slip of `generate.rs` against its ground truth: no row may be dropped, and no wrong row may be accepted without review. Once your template is in `VENDOR_FILES` under the same id, the `lab_template` test also asserts that the shipped template reads every row of your sample. It uses the made-up lab name in place of the template's `all` words.
 
 ## How to add an alias
 
