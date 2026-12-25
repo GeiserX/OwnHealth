@@ -197,6 +197,17 @@ impl Call<'_> {
             })
     }
 
+    /// The instant at which the source rule asks whether a genome finding is withdrawn: the one the answer read the
+    /// store as of. A tool that reads whole days reads the genome at the end of the `as_of` day, so its sources are
+    /// judged there too. Judged at the exact time, a result withdrawn then and restored later that day lost its row,
+    /// while a sentence or a hash made from it stayed (#623, #628). Who may read what is judged as of now.
+    pub fn withdrawn_at(&self) -> Option<DateTime<Utc>> {
+        if [status::SPEC.name, drug::SPEC.name].contains(&self.tool.as_str()) {
+            return ownhealth_genome::findings::as_of_bound(Some(self.as_of.day));
+        }
+        self.as_of.at_utc()
+    }
+
     pub fn perm(&self) -> ToolResult<&Permission> {
         self.perm
             .as_ref()
@@ -1577,15 +1588,8 @@ async fn prune_v2(call: &mut Call<'_>, data: Value, withheld: &mut Withheld) -> 
         .has("read:summary")
         .then(|| v2_contract::profile_source(&call.rt.settings.secret_key, call.principal, perm.profile.id));
     let ids = collect_src_ids(&data);
-    let hidden = gate::hidden_v2_reasons(
-        &mut *call.conn,
-        &perm,
-        policy,
-        &ids,
-        profile_source.as_deref(),
-        call.as_of.at_utc(),
-    )
-    .await?;
+    let at = call.withdrawn_at();
+    let hidden = gate::hidden_v2_reasons(&mut *call.conn, &perm, policy, &ids, profile_source.as_deref(), at).await?;
     Ok(gate::prune_v2(data, &hidden, withheld))
 }
 
@@ -1612,7 +1616,8 @@ async fn finish_envelope(
         let g = gate::genome_gate(perm, access::today(), call.majority);
         let ids = collect_src_ids(&data);
         // withdrawn as of the instant the answer reads the store, as its rows were read
-        let hidden = gate::hidden_reasons_for(&mut *call.conn, perm, g, &ids, false, call.as_of.at_utc()).await?;
+        let at = call.withdrawn_at();
+        let hidden = gate::hidden_reasons_for(&mut *call.conn, perm, g, &ids, false, at).await?;
         data = gate::prune(data, &hidden, &mut withheld);
     }
     let page_keys: Option<Vec<_>> = answer.keyset.as_ref().map(|page| {
