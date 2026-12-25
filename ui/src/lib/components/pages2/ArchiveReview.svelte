@@ -40,6 +40,8 @@
 	let busy = $state(false);
 	let error = $state('');
 	let accepted = $state<number>();
+	/** The preview that the server refused with the question about a saved result. A "yes" to it counts for that preview only. */
+	let askedOn: string | undefined;
 	function load() { return data.run(() => previewArchive(id), id); }
 	function refresh() {
 		error = '';
@@ -53,6 +55,7 @@
 		busy = true;
 		error = '';
 		const at = id;
+		const version = data.data?.version;
 		try {
 			accepted = await action();
 			selected = undefined;
@@ -61,9 +64,15 @@
 			await load();
 			ondone();
 		} catch (e) {
-			const asks = e instanceof Error && (e as { code?: unknown }).code === 'result_may_be_saved';
+			let asks = e instanceof Error && (e as { code?: unknown }).code === 'result_may_be_saved';
 			if (!asks) error = asksDateOrder(e) ? errText(e) : t('arc_error');
 			await load();
+			if (asks) {
+				askedOn = version;
+				// the rows changed meanwhile: a question about the earlier ones is no question about these
+				asks = data.data?.version === version;
+				if (!asks) error = t('arc_error');
+			}
 			// the page still has the document as it was before its date order was open
 			if (asksDateOrder(e)) ondone(at);
 			return asks;
@@ -75,6 +84,10 @@
 	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>, separate?: boolean) {
 		const version = data.data?.version;
 		if (!version) return Promise.resolve();
+		if (separate && version !== askedOn) {
+			error = t('arc_error');
+			return Promise.resolve();
+		}
 		// a correction that is open already is sent: the server says when its date waits
 		if (onask && !edits && (row ? waits(row.key) : rows.some((r) => r.outcome === 'exact' && waits(r.key)))) {
 			onask();

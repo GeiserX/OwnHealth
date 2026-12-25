@@ -325,6 +325,74 @@ test('a correction that may be saved already asks before it is stored', async ({
 	]);
 });
 
+test('a "yes" to the question counts only for the rows it was asked about', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	const key = '19c7430c-bb62-429e-b311-92286a9ca5e5';
+	let version = 'first';
+	let afterRefusal: string | undefined;
+	const sent: { version: string; separate?: boolean }[] = [];
+	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
+	await page.route(`**/api/review/${key}`, route => route.fulfill({ json: {
+		id: key, document_id: docId, kind: 'candidate_row', status: 'open', reasons: [], row_conf: 1,
+		payload: { archive_pdf: true, observation: {
+			printed_name: 'Glucose', printed_value: '92', printed_unit: 'mg/dL', value_num: '92', unit_ucum: 'mg/dL', alias_group: 'glucose'
+		} }
+	} }));
+	await page.route(`**/api/documents/${docId}/archive`, route => {
+		if (route.request().method() === 'POST') {
+			const { version: on, separate } = route.request().postDataJSON();
+			sent.push({ version: on, separate });
+			if (separate) return route.fulfill({ json: { accepted: 1 } });
+			version = afterRefusal ?? version;
+			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused' } } });
+		}
+		return route.fulfill({ json: { version, facts: {}, rows: [{
+			key, line: null, kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL',
+			date: version === 'first' ? '2026-09-14' : '2026-09-15', detail: null, matches: [], outcome: 'conflict', reasons: [],
+			page: 1, document_id: docId, can_edit: true
+		}] } });
+	});
+	await page.goto(`/import-review?lang=en&doc=${docId}`);
+	const section = page.getByRole('region', { name: 'Review archive' });
+	await section.getByRole('button', { name: /Glucose/ }).click();
+	await section.getByRole('button', { name: 'Edit', exact: true }).click();
+	const value = section.getByRole('textbox', { name: 'Value', exact: true });
+	const save = section.getByRole('button', { name: 'Save and accept' });
+	const separate = section.getByRole('button', { name: 'Save as a separate result' });
+	const failed = section.getByText('The preview or decision could not be saved. Refresh and try again.');
+
+	// the row changes while the question is on screen
+	await value.fill('94');
+	await save.click();
+	await expect(separate).toBeEnabled();
+	version = 'second';
+	await section.getByRole('button', { name: 'Refresh preview' }).click();
+	await expect(section.getByText(/2026-09-15/)).toBeVisible();
+	await separate.click();
+	await expect(failed).toBeVisible();
+	await expect(separate).toHaveCount(0);
+
+	// the row changes before the page has read it again: the question is not asked about the new one
+	afterRefusal = 'third';
+	await save.click();
+	await expect.poll(() => sent.length).toBe(2);
+	await expect(save).toBeEnabled();
+	await expect(failed).toBeVisible();
+	await expect(separate).toHaveCount(0);
+
+	// asked and answered on the same rows
+	afterRefusal = undefined;
+	await save.click();
+	await separate.click();
+	await expect.poll(() => sent).toEqual([
+		{ version: 'first', separate: undefined },
+		{ version: 'second', separate: undefined },
+		{ version: 'third', separate: undefined },
+		{ version: 'third', separate: true }
+	]);
+});
+
 test('the question about a correction goes away when the correction changes or closes', async ({ page, request }) => {
 	const me = await (await request.get('/api/me')).json();
 	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
