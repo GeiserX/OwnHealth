@@ -10,7 +10,8 @@
 //!      409 without it then, and when the range has changed since the card. An edit on a card that hides
 //!      the range replaces it whole, with or without "shown_range"
 //!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
-//!      the edits name no "effective_at"
+//!      the edits name no "effective_at". A changed value (`amended_report`) replaces a result of its own day:
+//!      409 when the edits name another day
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -1495,7 +1496,8 @@ fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
 /// later import; the document's held rows are dated again in it, and those that waited only for their
 /// dates and pass every other check are accepted in the caller's name, as the import would have
 /// accepted them. Accepted and rejected rows stay as they are. The same order again dates only the open rows
-/// that still have the day of the other order.
+/// that still have the day of the other order. A changed value that would replace an earlier result keeps that link
+/// only on the day of that result; on another day it waits as a result of its own, and a person decides on it.
 /// Needs `review` on the document's profile and the document's category on the caller's own grant,
 /// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
 /// and never named in `held` or `released`.
@@ -1544,13 +1546,22 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
     }
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
+    // a row that would replace a result, or did before an earlier answer, is named only to who may read that one
+    let replaced = ownhealth_ingest_pdf::date_order::replaced_results(&mut tx, document_id).await?;
+    let ids: Vec<Uuid> = replaced.iter().filter_map(|(_, old)| *old).collect();
+    let unreadable = ownhealth_normalize::unreadable_observations(&mut tx, &own, &ids).await?;
+    let closed: HashSet<Uuid> = replaced
+        .into_iter()
+        .filter(|(_, old)| old.is_none_or(|old| unreadable.contains(&old)))
+        .map(|(item, _)| item)
+        .collect();
     let change = ownhealth_ingest_pdf::date_order::set_date_order(
         &mut tx,
         document_id,
         order,
         principal.user_id.unwrap_or_default(),
         rt.settings.auto_accept_threshold,
-        &|item| visible(item, &own),
+        &|item| visible(item, &own) && !closed.contains(&item.id),
     )
     .await?;
     if change.changed {

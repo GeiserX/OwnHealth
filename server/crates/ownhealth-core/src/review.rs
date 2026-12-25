@@ -792,7 +792,7 @@ async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: 
         .and_then(|e| e.get("effective_at"))
         .and_then(Value::as_str)
         .is_some_and(|at| !at.trim().is_empty());
-    if names_a_date || item.kind != "candidate_row" {
+    if names_a_date || !matches!(item.kind.as_str(), "candidate_row" | "amended_report") {
         return Ok(());
     }
     // only the PDF import writes this check: no other row takes its date from the printed ones

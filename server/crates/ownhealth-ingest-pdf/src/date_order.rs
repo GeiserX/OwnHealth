@@ -6,6 +6,14 @@
 //! document in `flags.date_order`, so a person can choose the order later. The choice reads the stored
 //! values again (no new extraction), dates the document's held rows again and releases the ones that
 //! waited only for their dates. Every later import of the document keeps the choice.
+//!
+//! A changed value (`amended_report`) would replace an earlier result of its day (#647). It keeps that link only
+//! while the chosen order gives it that day. On any other day it waits as a result of its own, a `candidate_row`,
+//! and the earlier result stays. `amended_row_original` keeps the row as the import wrote it, and every answer
+//! starts from there, so a changed answer brings the link back and no answer builds on the result of another.
+//! Nothing but this file reads that table.
+
+use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use ownhealth_core::acceptance::{Check, auto_accept, failed_reasons};
@@ -20,8 +28,8 @@ use uuid::Uuid;
 
 use crate::classify::{Classification, DateOrder, PrintedDates, order_matters};
 use crate::import::{
-    ALREADY_STORED, MAYBE_SAME, OldObs, date_check, day_results, latest_conflict, match_check, printed_timing,
-    same_fact_checks, stored_matches,
+    ALREADY_STORED, AMENDED_KIND, AMENDED_REASON, MAYBE_SAME, OldObs, date_check, day_results, latest_conflict,
+    match_check, printed_timing, same_fact_checks, stored_matches,
 };
 
 /// The key under `document.flags`.
@@ -113,6 +121,131 @@ impl Stored {
     }
 }
 
+/// The payload keys of a changed value that name the result it replaces.
+const OLD_KEYS: [&str; 3] = ["old_observation_id", "old_printed_value", "old_document_id"];
+
+/// The earlier result a changed value replaces, or None when its payload names none that can be read.
+fn replaced_id(payload: &Value) -> Option<Uuid> {
+    payload["old_observation_id"].as_str()?.parse().ok()
+}
+
+/// The open rows of `document_id` that replace an earlier result, or did before an answer moved them, each with
+/// that result. A caller who may not read the result is told of neither ([`set_date_order`]'s `may_see`).
+pub async fn replaced_results(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<(Uuid, Option<Uuid>)>> {
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "select i.id, coalesce(o.payload, i.payload) from review_item i \
+         left join amended_row_original o on o.review_item_id = i.id \
+         where i.document_id = $1 and i.status = 'open' and (i.kind = $2 or o.review_item_id is not null)",
+    )
+    .bind(document_id)
+    .bind(AMENDED_KIND)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, payload)| (id, replaced_id(&payload)))
+        .collect())
+}
+
+/// The rows of the document's open items as the import wrote them, for the items an answer moved.
+async fn originals(conn: &mut PgConnection, document_id: Uuid) -> Result<HashMap<Uuid, Value>> {
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "select o.review_item_id, o.payload from amended_row_original o \
+         join review_item i on i.id = o.review_item_id where i.document_id = $1 and i.status = 'open'",
+    )
+    .bind(document_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The result a changed value replaces, as it is stored now.
+struct Earlier {
+    id: Uuid,
+    day: NaiveDate,
+    /// Whether it still counts: not replaced or withdrawn since the import.
+    live: bool,
+    /// The sensitive labels of it and of its later versions.
+    labels: Vec<String>,
+}
+
+async fn earlier_result(conn: &mut PgConnection, original: &Value, profile_id: Uuid) -> Result<Option<Earlier>> {
+    let Some(id) = replaced_id(original) else {
+        return Ok(None);
+    };
+    let row: Option<(NaiveDate, bool, Vec<String>)> = sqlx::query_as(
+        "with recursive version as ( \
+             select id, sensitivity from observation where id = $1 \
+             union select o.id, o.sensitivity from observation o join version v on o.supersedes = v.id) \
+         select (effective_at at time zone 'UTC')::date, status in ('current', 'provisional'), \
+             array(select distinct label from version, unnest(version.sensitivity) as label order by label) \
+         from observation where id = $1 and profile_id = $2",
+    )
+    .bind(id)
+    .bind(profile_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|(day, live, labels)| Earlier { id, day, live, labels }))
+}
+
+/// How a changed value goes on under an answer.
+struct Amended {
+    /// The row the answer's day is put in.
+    payload: Map<String, Value>,
+    /// The result it replaces, while it is linked.
+    replaces: Option<Uuid>,
+    /// The row as the import wrote it, when it has to be kept now.
+    keep: Option<Value>,
+}
+
+/// A changed value under an answer that reads `day`. `original` is the row as the import wrote it, `kept` when it
+/// comes from `amended_row_original`, and `readings` are the days of the two orders.
+///
+/// It replaces the earlier result only while both have the day of the import and that result still counts. On
+/// any other day it is a result of its own, and takes the sensitive labels of the earlier one along: whoever may
+/// not read that one was not shown the row, and is not shown it now. A row that cannot be the import's own reading
+/// (its day is neither reading, or not the day of the earlier result) is not kept, as nothing could bring it back.
+async fn amended_on(
+    conn: &mut PgConnection,
+    original: Value,
+    kept: bool,
+    readings: [Option<NaiveDate>; 2],
+    day: NaiveDate,
+    profile_id: Uuid,
+) -> Result<Amended> {
+    let earlier = earlier_result(conn, &original, profile_id).await?;
+    let own = payload_day(&original);
+    let same_day = earlier.as_ref().is_some_and(|old| own == Some(old.day));
+    let linked = earlier
+        .as_ref()
+        .filter(|old| old.live && same_day && own == Some(day))
+        .map(|old| old.id);
+    let mut payload = original.as_object().cloned().unwrap_or_default();
+    if linked.is_some() {
+        return Ok(Amended {
+            payload,
+            replaces: linked,
+            keep: None,
+        });
+    }
+    for key in OLD_KEYS {
+        payload.shift_remove(key);
+    }
+    if let Some(old) = earlier
+        && let Some(held) = payload.get_mut("observation").and_then(Value::as_object_mut)
+    {
+        let own: Vec<String> =
+            serde_json::from_value(held.get("sensitivity").cloned().unwrap_or(Value::Null)).unwrap_or_default();
+        let labels: BTreeSet<String> = own.into_iter().chain(old.labels).collect();
+        held.insert("sensitivity".into(), json!(labels));
+    }
+    Ok(Amended {
+        payload,
+        replaces: None,
+        keep: (!kept && same_day && readings.contains(&own)).then_some(original),
+    })
+}
+
 /// What a choice did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DateOrderChange {
@@ -136,6 +269,8 @@ pub struct DateOrderChange {
 /// Accepted and rejected rows stay as they are. A second call with the same order dates only the open rows that
 /// `may_see` admits and that still have the day of the other order, such as one rejected before the answer and
 /// reopened after it (#647). With no such row it changes nothing.
+/// A changed value keeps the earlier result it replaces only on the day of that result ([`amended_on`]). It is
+/// never accepted here: a person decides on it, on whichever day it waits.
 /// Only rows `may_see` admits are named in the answer: a row the caller cannot see is dated again,
 /// never accepted, and never listed.
 pub async fn set_date_order(
@@ -166,10 +301,11 @@ pub async fn set_date_order(
     // order reads as another day than the profile's is not this person's until a person says so
     let birth_mismatch = matches!((c.birth_date, birth), (Some(read), Some(own)) if read != own);
     let open: Vec<ReviewItem> = sqlx::query_as(
-        "select * from review_item where document_id = $1 and kind = 'candidate_row' and status = 'open' \
+        "select * from review_item where document_id = $1 and kind in ('candidate_row', $2) and status = 'open' \
          order by created_at, id",
     )
     .bind(document_id)
+    .bind(AMENDED_KIND)
     .fetch_all(&mut *conn)
     .await?;
     let other = reading(
@@ -214,6 +350,7 @@ pub async fn set_date_order(
     }
     let (precision, timing) = printed_timing(&c);
     let time_known = timing == ownhealth_core::archive::PrintedTiming::Exact;
+    let mut originals = originals(&mut *conn, document_id).await?;
     for item in open {
         if again && !repairs(&item) {
             if may_see(&item) {
@@ -221,7 +358,29 @@ pub async fn set_date_order(
             }
             continue;
         }
-        let mut payload = item.payload.as_object().cloned().unwrap_or_default();
+        let kept = originals.remove(&item.id);
+        // a changed value, also one that an answer moved
+        let changed_value = kept.is_some() || item.kind == AMENDED_KIND;
+        let row = match when {
+            // every answer starts from the row the import wrote
+            Some(w) if changed_value => {
+                let was_kept = kept.is_some();
+                let original = kept.unwrap_or_else(|| item.payload.clone());
+                amended_on(&mut *conn, original, was_kept, days, w.date(), profile_id).await?
+            }
+            // an order that reads no day leaves the row where it is
+            _ => Amended {
+                payload: item.payload.as_object().cloned().unwrap_or_default(),
+                replaces: item.observation_id.filter(|_| item.kind == AMENDED_KIND),
+                keep: None,
+            },
+        };
+        let Amended {
+            mut payload,
+            replaces,
+            keep,
+        } = row;
+        let stays = item.kind == AMENDED_KIND && when.is_none();
         // an older item's checks may say a recorded pregnancy left it unjudged, which holds nothing now
         ownhealth_core::review::settle_legacy_checks(&mut payload);
         let mut checks: Vec<Check> =
@@ -234,9 +393,13 @@ pub async fn set_date_order(
             continue;
         };
         *slot = dates.clone();
-        // a stored result the import found on the old date says nothing about the new one: the
-        // duplicate and conflict checks are made again below, on the new date
-        checks.retain(|ch| !matches!(ch.name.as_str(), "duplicate" | "conflict"));
+        if let Some(original) = keep {
+            sqlx::query("insert into amended_row_original (review_item_id, payload) values ($1, $2)")
+                .bind(item.id)
+                .bind(original)
+                .execute(&mut *conn)
+                .await?;
+        }
         let mut obs = ObservationIn::from_json(payload.get("observation").cloned().unwrap_or(Value::Null))?;
         if let Some(w) = when {
             obs.effective_at = w.and_utc().fixed_offset();
@@ -254,10 +417,37 @@ pub async fn set_date_order(
                 src.insert("label".into(), json!(label));
             }
         }
+        let visible = may_see(&item);
+        if replaces.is_some() || stays {
+            // it still replaces the earlier result: only its dates check is new
+            let mut reasons: BTreeSet<String> = failed_reasons(&checks).into_iter().collect();
+            reasons.insert(AMENDED_REASON.into());
+            if birth_mismatch {
+                reasons.insert("identity_mismatch".into());
+            }
+            payload.insert("observation".into(), serde_json::to_value(&obs)?);
+            payload.insert("checks".into(), serde_json::to_value(&checks)?);
+            let reasons: Vec<String> = reasons.into_iter().collect();
+            store_row(&mut *conn, &item, AMENDED_KIND, replaces, payload, &reasons, &checks).await?;
+            if visible {
+                out.held.push(item.id);
+            }
+            continue;
+        }
+        // a stored result the import found on the old date says nothing about the new one: the
+        // duplicate and conflict checks are made again below, on the new date
+        checks.retain(|ch| !matches!(ch.name.as_str(), "duplicate" | "conflict"));
         let text = |p: &Map<String, Value>, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let allowance = text(&payload, "allowance");
+        // the import links only rows of a report whose person matched, and a person decides on each of them
+        let allowance = if changed_value {
+            "manual".to_string()
+        } else {
+            text(&payload, "allowance")
+        };
         let identity = if birth_mismatch {
             "mismatch".to_string()
+        } else if changed_value {
+            "matched".to_string()
         } else {
             text(&payload, "identity")
         };
@@ -284,24 +474,21 @@ pub async fn set_date_order(
             payload.insert(STORED_MATCHES.into(), serde_json::to_value(&matches)?);
         }
         let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
-        let visible = may_see(&item);
         let release = decision.auto && visible && !ownhealth_core::review::archive_pdf(&item);
         payload.insert("observation".into(), serde_json::to_value(&obs)?);
         payload.insert("checks".into(), serde_json::to_value(&checks)?);
         payload.insert("why_not".into(), json!(decision.why_not));
-        sqlx::query("update review_item set payload = $2, reasons = $3 where id = $1")
-            .bind(item.id)
-            .bind(Value::Object(payload))
-            .bind(&decision.reasons)
-            .execute(&mut *conn)
-            .await?;
-        if let Some(row_id) = item.candidate_row_id {
-            sqlx::query("update candidate_row set reasons = $2 where id = $1")
-                .bind(row_id)
-                .bind(failed_reasons(&checks))
-                .execute(&mut *conn)
-                .await?;
-        }
+        let replaced = item.observation_id.filter(|_| !changed_value);
+        store_row(
+            &mut *conn,
+            &item,
+            "candidate_row",
+            replaced,
+            payload,
+            &decision.reasons,
+            &checks,
+        )
+        .await?;
         if release {
             ownhealth_core::review::accept(&mut *conn, item.id, user_id, None).await?;
             out.released.push(item.id);
@@ -312,9 +499,41 @@ pub async fn set_date_order(
     Ok(out)
 }
 
+/// Writes a row that an answer dated: its kind, the result it replaces, its payload and its reasons.
+async fn store_row(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    kind: &str,
+    replaces: Option<Uuid>,
+    payload: Map<String, Value>,
+    reasons: &[String],
+    checks: &[Check],
+) -> Result<()> {
+    sqlx::query("update review_item set payload = $2, reasons = $3, kind = $4, observation_id = $5 where id = $1")
+        .bind(item.id)
+        .bind(Value::Object(payload))
+        .bind(reasons)
+        .bind(kind)
+        .bind(replaces)
+        .execute(&mut *conn)
+        .await?;
+    if let Some(row_id) = item.candidate_row_id {
+        sqlx::query("update candidate_row set reasons = $2 where id = $1")
+            .bind(row_id)
+            .bind(failed_reasons(checks))
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// The day a held row is dated, as its payload keeps it.
 fn row_day(item: &ReviewItem) -> Option<NaiveDate> {
-    let at = item.payload["observation"]["effective_at"].as_str()?;
+    payload_day(&item.payload)
+}
+
+fn payload_day(payload: &Value) -> Option<NaiveDate> {
+    let at = payload["observation"]["effective_at"].as_str()?;
     at.get(..10)?.parse().ok()
 }
 
@@ -416,6 +635,36 @@ mod tests {
         assert_eq!(flag(&clear, false, None), None);
         assert!(flag(&clear, false, Some(DateOrder::DayFirst)).is_some());
         assert_eq!(Stored::from_flags(&json!({})), None);
+    }
+
+    /// #647: the copy of a moved row can name a result its reader may not read, so no other code may show it. The
+    /// export names the table to leave it out.
+    #[test]
+    fn only_the_date_order_reads_the_kept_rows() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        let mut left: Vec<std::path::PathBuf> = std::fs::read_dir(crates)
+            .expect("crates")
+            .map(|krate| krate.expect("entry").path().join("src"))
+            .filter(|src| src.is_dir())
+            .collect();
+        while let Some(dir) = left.pop() {
+            for entry in std::fs::read_dir(dir).expect("sources") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    left.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && std::fs::read_to_string(&path)
+                        .expect("source")
+                        .contains("amended_row_original")
+                {
+                    let name = path.file_name().expect("name").to_string_lossy().into_owned();
+                    found.push(name);
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(found, ["date_order.rs", "export.rs"]);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::RwLock;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
 use ownhealth_core::archive::PrintedTiming;
@@ -1438,6 +1438,10 @@ async fn link_confirmed_row(
     Ok(true)
 }
 
+/// The kind of a row that would replace a result of an earlier edition, and the reason it waits.
+pub(crate) const AMENDED_KIND: &str = "amended_report";
+pub(crate) const AMENDED_REASON: &str = "amended_value";
+
 async fn amended_item(
     conn: &mut PgConnection,
     run_id: Uuid,
@@ -1463,7 +1467,7 @@ async fn amended_item(
     }
     .validate()?;
     let mut reasons: BTreeSet<String> = failed_reasons(&cand.checks).into_iter().collect();
-    reasons.insert("amended_value".into());
+    reasons.insert(AMENDED_REASON.into());
     let mut payload = json!({
         "observation": serde_json::to_value(&obs)?,
         "src": serde_json::to_value(&src)?,
@@ -1482,7 +1486,7 @@ async fn amended_item(
     create_item(
         conn,
         &ReviewItemIn {
-            kind: "amended_report".into(),
+            kind: AMENDED_KIND.into(),
             household_id: Some(doc.household_id),
             profile_id: doc.profile_id,
             payload,
@@ -1507,6 +1511,40 @@ fn merge(base: &Value, over: Option<&Value>) -> Value {
     Value::Object(m)
 }
 
+/// The refusal of an accept that names another day than the one of the result it replaces.
+pub const AMENDED_ANOTHER_DAY: &str = "This value replaces an earlier result of the same day. To store it on another \
+     day, reject it and enter it by hand.";
+
+/// The same while the date order of the document can still be chosen, which moves the row to its own day.
+pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value replaces an earlier \
+     result of the same day. To store it on another day, reject it and enter it by hand.";
+
+/// An amended value replaces a result of its own day, so an accept cannot store it on another `day` (#647): the
+/// earlier result would leave the record, and it was not the same test.
+async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, day: NaiveDate) -> Result<()> {
+    let old_day: Option<NaiveDate> =
+        sqlx::query_scalar("select (effective_at at time zone 'UTC')::date from observation where id = $1")
+            .bind(old)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if old_day.is_none_or(|old_day| old_day == day) {
+        return Ok(()); // a missing result is refused by the write itself
+    }
+    let unanswered: Option<bool> = sqlx::query_scalar(
+        "select coalesce((flags #>> '{date_order,unclear}')::boolean, false) \
+           and flags #>> '{date_order,chosen}' is null from document where id = $1",
+    )
+    .bind(item.document_id)
+    .fetch_optional(conn)
+    .await?;
+    let message = if unanswered == Some(true) {
+        AMENDED_CHOOSE_ORDER
+    } else {
+        AMENDED_ANOTHER_DAY
+    };
+    Err(Error::Review(message.into()))
+}
+
 /// Accepting an amended value supersedes the earlier edition's observation.
 pub(crate) async fn accept_amended(
     conn: &mut PgConnection,
@@ -1521,7 +1559,7 @@ pub(crate) async fn accept_amended(
     let obs = ObservationIn::from_json(p["observation"].clone())?;
     let precision = payload_precision(p)?;
     let (obs, edit) = ownhealth_core::review::shown_for_edit(&mut *conn, p, obs, edit).await?;
-    let (obs, _, reread) = edit.apply(obs, precision)?;
+    let (obs, edited, reread) = edit.apply(obs, precision)?;
     let timing = ownhealth_core::observations::EffectiveTiming::new(obs.effective_at, precision);
     let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &reread).await?;
     let src_v = merge(
@@ -1544,6 +1582,15 @@ pub(crate) async fn accept_amended(
         return Err(Error::Review(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));
+    }
+    if edited.contains("effective_at") {
+        refuse_another_day(
+            &mut *conn,
+            item,
+            old_id,
+            obs.effective_at.with_timezone(&Utc).date_naive(),
+        )
+        .await?;
     }
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"
