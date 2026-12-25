@@ -1552,10 +1552,7 @@ async fn add_alias(State(rt): State<Runtime>, caller: Caller, body: axum::body::
         other => Failure::Api(other.into()),
     })?;
     // re-derive exactly the profiles the alias now applies to
-    let mut changed = 0i64;
-    for id in targets {
-        changed += normalize::rederive(&mut tx, Some(id), None).await?;
-    }
+    let changed = normalize::rederive_profiles(&mut tx, &targets).await?;
     let mut ev = AuditEvent::new(principal.actor_kind(), via(principal), "alias_add");
     ev.actor_id = principal.user_id;
     ev.token_id = principal.token_id;

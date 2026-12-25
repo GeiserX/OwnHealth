@@ -412,23 +412,33 @@ pub fn held_result(payload: &Value) -> Option<(ObservationIn, EffectiveTiming, O
 }
 
 /// `obs`, the result of `payload`, as its review card shows it, for the edits its reviewer made there
-/// ([`crate::observations::ObservationEdit::against_shown`]).
+/// ([`crate::observations::ObservationEdit::against_shown`]), and those edits as they apply to it.
 pub async fn shown_for_edit(
     conn: &mut PgConnection,
     payload: &Value,
     obs: ObservationIn,
-    edit: &crate::observations::ObservationEdit,
-) -> Result<ObservationIn> {
+    edit: crate::observations::ObservationEdit,
+) -> Result<(ObservationIn, crate::observations::ObservationEdit)> {
     if !edit.reads_shown_range() {
-        return Ok(obs);
+        return Ok((obs, edit));
     }
     let Some((held, timing, part)) = held_result(payload) else {
-        return Ok(obs);
+        return Ok((obs, edit));
     };
+    let hidden: Option<crate::observations::ShownRange> = payload
+        .get(CARD_RANGE)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
     let as_it_stands = crate::observations::Edited::default();
     match crate::observations::judged(conn, held, timing, part, &as_it_stands).await {
-        Ok(now) => edit.against_shown(obs, now),
-        Err(Error::Invalid(_)) => Ok(obs),
+        Ok(now) => edit.against_shown(obs, now, hidden),
+        // the card shows a result that cannot be judged as it was queued
+        Err(Error::Invalid(_)) if hidden.is_some() => {
+            let now = obs.clone();
+            edit.against_shown(obs, now, hidden)
+        }
+        Err(Error::Invalid(_)) => Ok((obs, edit)),
         Err(e) => Err(e),
     }
 }
@@ -533,6 +543,10 @@ pub const HIDDEN_CHECKS: &str = "hidden_checks";
 /// says never depends on the other results, so the review card shows a reviewer exactly those of the results
 /// they may read, in place of the row's own checks, and an archive holds the same. Never shown under this name.
 pub const STORED_MATCHES: &str = "stored_matches";
+
+/// The field [`accept_on_card`] gives the item it accepts, in memory only: the range its reviewer's card shows in
+/// place of the one it hides (issue 586). One a stored item has is never read.
+const CARD_RANGE: &str = "card_range";
 
 /// The field of a proposed change that says which sources its agent could read when it proposed it. It decides who
 /// sees the item, and never shows.
@@ -782,7 +796,7 @@ async fn accept_candidate(
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
     let precision = payload_precision(payload)?;
-    let obs = shown_for_edit(conn, payload, obs, &edit).await?;
+    let (obs, edit) = shown_for_edit(conn, payload, obs, edit).await?;
     let (mut obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
     let mut timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
     // Recover a legacy measurement time without replacing a reviewer edit or promoting issued.
@@ -886,12 +900,29 @@ async fn accept_candidate(
 struct AcceptOpts {
     archive_reexpression: bool,
     can_touch_cycle: bool,
+    card_range: Option<Value>,
 }
 
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
 /// accept moves files needs the blob store: [`accept_with`].
 pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits: Option<&Value>) -> Result<Vec<Uuid>> {
     accept_in(conn, None, item_id, user_id, edits, None, AcceptOpts::default()).await
+}
+
+/// [`accept`] for a reviewer whose card hides the range of the result: `card_range` is the range it shows
+/// (`ownhealth_normalize::hidden_card_range`), which edits of the range are made on (issue 586).
+pub async fn accept_on_card(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    user_id: Uuid,
+    edits: Option<&Value>,
+    card_range: Value,
+) -> Result<Vec<Uuid>> {
+    let opts = AcceptOpts {
+        card_range: Some(card_range),
+        ..AcceptOpts::default()
+    };
+    accept_in(conn, None, item_id, user_id, edits, None, opts).await
 }
 
 /// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
@@ -911,7 +942,7 @@ pub async fn accept_archive_pdf(
         None,
         AcceptOpts {
             archive_reexpression: true,
-            can_touch_cycle: false,
+            ..AcceptOpts::default()
         },
     )
     .await
@@ -937,8 +968,8 @@ pub async fn accept_with(
         edits,
         prelocked,
         AcceptOpts {
-            archive_reexpression: false,
             can_touch_cycle,
+            ..AcceptOpts::default()
         },
     )
     .await
@@ -1059,6 +1090,7 @@ async fn accept_in(
     let AcceptOpts {
         archive_reexpression,
         can_touch_cycle,
+        card_range,
     } = opts;
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
@@ -1067,8 +1099,14 @@ async fn accept_in(
     if let Some(existing) = get_item(&mut *conn, item_id).await? {
         lock_history_for(&mut *conn, &existing).await?;
     }
-    let LockedDecision { item, change } =
+    let LockedDecision { mut item, change } =
         lock_item_with(&mut *conn, item_id, "open", Decision::Accept(edits), prelocked).await?;
+    if let Some(payload) = item.payload.as_object_mut() {
+        payload.shift_remove(CARD_RANGE);
+        if let Some(range) = card_range {
+            payload.insert(CARD_RANGE.into(), range);
+        }
+    }
     if archive_reexpression && !archive_pdf(&item) {
         return Err(Error::Review(
             "archive approval only applies to clinical archive PDF review items".into(),

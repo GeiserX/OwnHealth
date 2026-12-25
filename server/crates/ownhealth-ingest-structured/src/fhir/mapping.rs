@@ -18,7 +18,7 @@ use ownhealth_core::records::{
     WEEKDAYS,
 };
 use ownhealth_normalize as normalize;
-use ownhealth_normalize::units::received_code;
+use ownhealth_normalize::units::{is_absent_unit, received_code};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -545,7 +545,8 @@ fn value(src: &Value) -> Option<ValueFields> {
         let code = (q.get("system").and_then(Value::as_str) == Some(UCUM))
             .then(|| q.get("code").filter(|c| !c.is_null()).map(text_of))
             .flatten()
-            .filter(|c| !c.is_empty());
+            // a placeholder (`-`, `--`, `.`) is no code (issue 431)
+            .filter(|c| !is_absent_unit(Some(c)));
         // The received code is evidence. A valid UCUM code keeps its meaning (`uS`, `m/uL`), with
         // the litre spelled `L` (`mg/dl` is `mg/dL`); only a code UCUM rejects is read as a printed
         // unit, so `bil/L` is stored as `10*9/L`, never as sent.

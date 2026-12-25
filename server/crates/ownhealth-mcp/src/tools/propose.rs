@@ -1663,15 +1663,16 @@ async fn replay(call: &mut Call<'_>, payload: &Payload, stored: Value) -> ToolRe
         return Err(Error::Invalid("Invalid stored proposal receipt".into()).into());
     };
     let mut limitations = stored["limitations"].as_array().cloned().unwrap_or_default();
-    let status: Option<String> = match item {
+    let queued: Option<(String, Option<String>)> = match item {
         Some(id) => {
-            sqlx::query_scalar("select status from review_item where id = $1")
+            sqlx::query_as("select status, payload->>'match_id' from review_item where id = $1")
                 .bind(id)
                 .fetch_optional(&mut *call.conn)
                 .await?
         }
         None => None,
     };
+    let (status, match_id) = queued.unzip();
     // None for a receipt from before it was kept: nothing says for sure what that answer tells of
     let basis: Option<Basis> = stored
         .get("basis")
@@ -1727,6 +1728,18 @@ async fn replay(call: &mut Call<'_>, payload: &Payload, stored: Value) -> ToolRe
         data = fresh;
         limitations = vec![json!(LIMITATION)];
         limitations.extend(out.limitations.iter().map(|l| json!(l)));
+    }
+    // Approval changes the record the queued proposal holds. The name can match another one by now, and
+    // `matched` never tells of that one (issue 583).
+    if let Some(told) = data.get("matched").map(|matched| matched["id"].clone()) {
+        let secret = &call.rt.settings.secret_key;
+        let held = match_id
+            .flatten()
+            .and_then(|id| Uuid::parse_str(&id).ok())
+            .map(|id| crate::v2_contract::record_handle(secret, call.principal, "medication", id));
+        if told.as_str() != held.as_deref() {
+            data.shift_remove("matched");
+        }
     }
     // a page never continues rows other than those the cursor was made for
     if call.offset > 0 {

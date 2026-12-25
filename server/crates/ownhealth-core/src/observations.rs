@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::lifecycle;
 use crate::provenance::{SrcRef, ensure_src};
 use crate::pyjson::{self, row};
+use crate::text::is_absent_unit;
 
 pub const CATEGORIES: [&str; 5] = ["laboratory", "vital-signs", "survey", "exam", "activity"];
 pub const SOURCE_KINDS: [&str; 5] = ["clinical", "consumer", "device", "self_reported", "agent_written"];
@@ -310,6 +311,14 @@ pub struct ObservationIn {
 }
 
 impl ObservationIn {
+    /// Outside the laboratory, a row whose code is a placeholder (`-`, `--`, `.`) has no code (issue
+    /// 593). A laboratory row keeps the text for its judge, which refuses a code it cannot read.
+    pub fn drop_placeholder_code(&mut self) {
+        if self.category != "laboratory" && is_absent_unit(self.unit_ucum.as_deref()) {
+            self.unit_ucum = None;
+        }
+    }
+
     /// The Literal checks of the pydantic model.
     pub fn validate(&self) -> Result<()> {
         let bad = |field: &str, v: &str| Err(Error::Invalid(format!("{field}: unknown value {v:?}")));
@@ -736,13 +745,23 @@ pub struct ObservationEdit {
 /// against a range that is no longer the one shown is refused.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ShownRange {
+pub(crate) struct ShownRange {
     #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
     ref_low: Option<Decimal>,
     #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
     ref_high: Option<Decimal>,
     #[serde(default)]
     printed_ref_range: Option<String>,
+}
+
+impl ShownRange {
+    fn of(obs: &ObservationIn) -> Self {
+        Self {
+            ref_low: obs.ref_low,
+            ref_high: obs.ref_high,
+            printed_ref_range: obs.printed_ref_range.clone(),
+        }
+    }
 }
 
 /// The answer to an edit of a range that is no longer the one its reviewer was shown.
@@ -821,16 +840,38 @@ impl ObservationEdit {
     /// does not say it is refused when the range moved since the item was queued: what it typed, left out or
     /// sent back could be read against a range its reviewer never saw. A range that moved and came back is
     /// not told apart without it.
-    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
+    ///
+    /// `hidden` is what the reviewer's card shows in place of a range it hides (issue 586). The edits are then
+    /// made on that: what it shows, sent back, is no edit, and the hidden range is replaced whole, so no limit
+    /// the reviewer never saw is stored beside a typed one or refuses it. Edits that do not say what the card
+    /// showed are made on what it shows now, whichever range was queued. Answers `obs` with the edits to apply to
+    /// it.
+    pub(crate) fn against_shown(
+        mut self,
+        mut obs: ObservationIn,
+        now: ObservationIn,
+        hidden: Option<ShownRange>,
+    ) -> Result<(ObservationIn, ObservationEdit)> {
+        let hides = hidden.is_some();
+        let card = hidden.unwrap_or_else(|| ShownRange::of(&now));
         let shown = match &self.shown_range {
-            Some(shown) => (shown.ref_low, shown.ref_high, &shown.printed_ref_range),
-            None => (obs.ref_low, obs.ref_high, &obs.printed_ref_range),
+            Some(shown) => shown.clone(),
+            None if hides => card.clone(),
+            None => ShownRange::of(&obs),
         };
-        if shown != (now.ref_low, now.ref_high, &now.printed_ref_range) {
+        if shown != card {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
+        if hides
+            && self.printed_ref_range != Some(None)
+            && changed(&self.printed_ref_range, &card.printed_ref_range).is_none()
+            && changed(&self.ref_low, &card.ref_low).is_none()
+            && changed(&self.ref_high, &card.ref_high).is_none()
+        {
+            (self.printed_ref_range, self.ref_low, self.ref_high) = (None, None, None);
+        }
         if !self.touches_range() {
-            return Ok(obs);
+            return Ok((obs, self));
         }
         let received = now
             .ref_basis
@@ -838,13 +879,13 @@ impl ObservationEdit {
             .is_some_and(|basis| basis.source == BoundsSource::Received);
         let picked_again =
             (now.ref_low, now.ref_high, &now.ref_applies) != (obs.ref_low, obs.ref_high, &obs.ref_applies);
-        obs.printed_ref_range = now.printed_ref_range;
-        if received && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
+        obs.printed_ref_range = card.printed_ref_range;
+        if (received || hides) && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
             // an empty text, so that clearing it differs from what is there
             obs.printed_ref_range = Some(String::new());
         }
-        obs.ref_low = now.ref_low;
-        obs.ref_high = now.ref_high;
+        obs.ref_low = card.ref_low;
+        obs.ref_high = card.ref_high;
         obs.ref_applies = now.ref_applies;
         // the limits of an item queued with no basis do not say their unit, and a basis judged now would
         // claim it is known: only limits picked again now bring theirs, when their source stated one. An
@@ -854,7 +895,7 @@ impl ObservationEdit {
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
-        Ok(obs)
+        Ok((obs, self))
     }
 
     /// Whether the edits name a reference limit or the range text.
@@ -991,7 +1032,19 @@ impl ObservationEdit {
         // authoritative; otherwise `previous_display` decides.
         let previous_unit_ucum = obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.clone());
         let previous_display = obs.printed_unit.clone();
-        let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
+        // Outside the laboratory a placeholder (`-`, `--`, `.`) is no code (issue 593). A queued one is
+        // dropped before the edit is compared with it, or clearing it would clear the printed unit
+        // too; a typed one is a code the reviewer did not send. A blank code clears it, as null does.
+        obs.drop_placeholder_code();
+        let mut typed_code = self.unit_ucum.clone();
+        if obs.category != "laboratory" {
+            typed_code = match typed_code {
+                Some(Some(c)) if c.trim().is_empty() => Some(None),
+                Some(Some(c)) if is_absent_unit(Some(&c)) => None,
+                sent => sent,
+            };
+        }
+        let ucum = changed(&typed_code, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
         if ucum.is_some() || display.is_some() {
             edited.unit = true;
@@ -1000,7 +1053,7 @@ impl ObservationEdit {
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
             // (a code it cannot read, or one on another scale than the display, is refused); a
             // display edited with no code sent drops the old code, which named the old display
-            edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
+            edited.ucum = typed_code.flatten().filter(|c| !c.trim().is_empty());
             edited.display_unit_sent = self.printed_unit.is_some();
             let prev_printed_unit = obs.printed_unit.clone();
             obs.printed_unit = match (&self.printed_unit, &ucum) {
@@ -1395,6 +1448,7 @@ pub async fn correct_observation(
     replacement.sensitivity = labels;
 
     let mut tx = sqlx::Connection::begin(conn).await?;
+    crate::review_locks::lock_correction_documents(&mut tx, previous.id).await?;
     let saved = supersede_observation_with_options(
         &mut tx,
         previous.id,
@@ -1672,5 +1726,87 @@ mod tests {
             edit.apply(vital, EffectivePrecision::Exact),
             Err(Error::Invalid(_))
         ));
+    }
+
+    /// Issue 593: outside the laboratory a placeholder is no unit code, typed or queued.
+    #[test]
+    fn a_placeholder_code_on_a_non_lab_result_is_a_code_not_sent() {
+        // (queued code, edits, printed unit and code stored, whether the unit counts as edited)
+        let cases = [
+            (
+                "kg",
+                serde_json::json!({"unit_ucum": "-"}),
+                Some("kg"),
+                Some("kg"),
+                false,
+            ),
+            (
+                "kg",
+                serde_json::json!({"unit_ucum": "－"}),
+                Some("kg"),
+                Some("kg"),
+                false,
+            ),
+            (
+                "kg",
+                serde_json::json!({"printed_unit": "g", "unit_ucum": "--"}),
+                Some("g"),
+                None,
+                true,
+            ),
+            ("kg", serde_json::json!({"unit_ucum": null}), None, None, true),
+            ("kg", serde_json::json!({"unit_ucum": " "}), None, None, true),
+            ("kg", serde_json::json!({"unit_ucum": "g"}), Some("g"), Some("g"), true),
+            // queued before the import read a placeholder as no code
+            ("-", serde_json::json!({}), Some("kg"), None, false),
+            ("-", serde_json::json!({"unit_ucum": "-"}), Some("kg"), None, false),
+            ("-", serde_json::json!({"unit_ucum": null}), Some("kg"), None, false),
+            ("-", serde_json::json!({"unit_ucum": ""}), Some("kg"), None, false),
+            (
+                "-",
+                serde_json::json!({"printed_unit": "g", "unit_ucum": "-"}),
+                Some("g"),
+                None,
+                true,
+            ),
+            (
+                ".",
+                serde_json::json!({"unit_ucum": "kg"}),
+                Some("kg"),
+                Some("kg"),
+                true,
+            ),
+        ];
+        for (code, edits, printed, stored, unit_edited) in cases {
+            for archive in [false, true] {
+                let mut vital = queued();
+                vital.category = "vital-signs".into();
+                vital.printed_unit = Some("kg".into());
+                vital.unit_ucum = Some(code.into());
+                let (obs, _, edited) = ObservationEdit::from_json(Some(&edits))
+                    .expect("edit")
+                    .apply_with_archive(vital, EffectivePrecision::Exact, archive)
+                    .expect("applied");
+                // an archive approval keeps what the paper printed when only the code is edited
+                let code_alone = unit_edited && edits.get("printed_unit").is_none();
+                let printed = if archive && code_alone { Some("kg") } else { printed };
+                let what = format!("queued {code}, {edits}, archive {archive}");
+                assert_eq!(obs.printed_unit.as_deref(), printed, "{what}");
+                assert_eq!(obs.unit_ucum.as_deref(), stored, "{what}");
+                assert_eq!(
+                    edited.ucum.as_deref().filter(|_| edited.unit),
+                    stored.filter(|_| unit_edited),
+                    "{what}"
+                );
+                assert_eq!(edited.unit, unit_edited, "{what}");
+            }
+        }
+        // a laboratory row keeps the text: its judge refuses a code it cannot read
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({"unit_ucum": "-"}))).expect("edit");
+        let (obs, _, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert_eq!(
+            (obs.unit_ucum.as_deref(), edited.ucum.as_deref()),
+            (Some("-"), Some("-"))
+        );
     }
 }

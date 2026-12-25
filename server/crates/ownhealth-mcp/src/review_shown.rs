@@ -25,6 +25,9 @@ pub const PDF_JOB: &str = "import.pdf";
 /// The item a re-derivation lists what it changed in ([`ownhealth_normalize::rederive`]).
 pub const REDERIVE_DIFF: &str = "rederive_diff";
 
+/// The item that names an earlier document this one is probably the same as (`dedup::flag_near_duplicate`).
+const NEAR_DUPLICATE: &str = "near_duplicate";
+
 /// Who may read a job's filename and error: the one rule behind `GET /api/jobs` and a failed job's
 /// review item ([`visible`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +270,16 @@ async fn opens_documents_of(
         // finding 2)
         ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
+        // it says that the document reads like an earlier one, so each tells what the other holds: it shows
+        // only to who may open both files, as the full export leaves it out too (issue 560)
+        (NEAR_DUPLICATE, document) => match (document, item.ref_id) {
+            (Some(document), Some(earlier)) => {
+                let both = [document, earlier];
+                let open = ownhealth_core::documents::files_open(conn, perm, &both).await?;
+                Ok(both.iter().all(|id| open.contains(id)))
+            }
+            _ => Ok(false),
+        },
         _ => match replaced_result(item) {
             Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,
             None => Ok(true),
@@ -430,6 +443,7 @@ async fn opens_document_once(
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
+        || item.kind == NEAR_DUPLICATE
         || item.payload["projection"] == "health_log"
         || replaced_result(item).is_some()
         || ownhealth_core::family::intake::is_family_kind(&item.kind)
