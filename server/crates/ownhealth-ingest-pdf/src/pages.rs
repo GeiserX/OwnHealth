@@ -109,8 +109,38 @@ fn render_size(width: f64, height: f64, scale: f64) -> (i32, i32) {
     )
 }
 
-/// A PNG of one page, scale clamped to 0.5..4 and the size to `MAX_RENDER_PIXELS` (CPU work: call it
-/// from `spawn_blocking`). A page out of range is `Error::NotFound`.
+/// A PDF read from the blob store and opened once, to render several of its pages. It owns the file's
+/// bytes and the open document, and keeps nothing of a page once that page is rendered. Opening and
+/// rendering are CPU work: open, use and drop it inside one `spawn_blocking`. PDFium's process-wide lock
+/// is taken per call, never held while a document is open.
+pub struct OpenPdf(PdfDocument<'static>);
+
+impl OpenPdf {
+    pub fn open(blobs: &BlobStore, owner: BlobOwner, blob_sha256: &str) -> Result<OpenPdf> {
+        let data = blobs.get_bytes(owner, blob_sha256)?;
+        let doc = pdfium()?.load_pdf_from_byte_vec(data, None).map_err(pdf_error)?;
+        Ok(OpenPdf(doc))
+    }
+
+    /// A PNG of one page, scale clamped to 0.5..4 and the size to `MAX_RENDER_PIXELS`. A page out of
+    /// range is `Error::NotFound`.
+    pub fn render_png(&self, page_no: i32, scale: f64) -> Result<Vec<u8>> {
+        let n = self.0.pages().len() as i32;
+        if !(1..=n).contains(&page_no) {
+            return Err(Error::NotFound(format!("page {page_no} out of range")));
+        }
+        let page = self.0.pages().get((page_no - 1) as _).map_err(pdf_error)?;
+        let (w, h) = render_size(page.width().value as f64, page.height().value as f64, scale);
+        let cfg = PdfRenderConfig::new().set_target_width(w).set_target_height(h);
+        let bitmap = page.render_with_config(&cfg).map_err(pdf_error)?;
+        let rgba = bitmap.as_rgba_bytes();
+        let (bw, bh) = (bitmap.width() as u32, bitmap.height() as u32);
+        png_rgb(&rgba, bw, bh)
+    }
+}
+
+/// [`OpenPdf::render_png`] of one page of a stored PDF, opened for this page alone (CPU work: call it
+/// from `spawn_blocking`).
 pub fn render_page_png(
     blobs: &BlobStore,
     owner: BlobOwner,
@@ -118,19 +148,7 @@ pub fn render_page_png(
     page_no: i32,
     scale: f64,
 ) -> Result<Vec<u8>> {
-    let data = blobs.get_bytes(owner, blob_sha256)?;
-    let doc = pdfium()?.load_pdf_from_byte_slice(&data, None).map_err(pdf_error)?;
-    let n = doc.pages().len() as i32;
-    if !(1..=n).contains(&page_no) {
-        return Err(Error::NotFound(format!("page {page_no} out of range")));
-    }
-    let page = doc.pages().get((page_no - 1) as _).map_err(pdf_error)?;
-    let (w, h) = render_size(page.width().value as f64, page.height().value as f64, scale);
-    let cfg = PdfRenderConfig::new().set_target_width(w).set_target_height(h);
-    let bitmap = page.render_with_config(&cfg).map_err(pdf_error)?;
-    let rgba = bitmap.as_rgba_bytes();
-    let (bw, bh) = (bitmap.width() as u32, bitmap.height() as u32);
-    png_rgb(&rgba, bw, bh)
+    OpenPdf::open(blobs, owner, blob_sha256)?.render_png(page_no, scale)
 }
 
 /// The pixel width of the render a page's pHash is taken from (the hash itself reads 32x32).

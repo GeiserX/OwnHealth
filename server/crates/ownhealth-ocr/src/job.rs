@@ -20,8 +20,9 @@ use ownhealth_core::blobs::{BlobOwner, BlobStore, Claim};
 use ownhealth_core::config::Settings;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_core::review_locks::{lock_document_writing, lock_files_owner, lock_pending_pages};
+use ownhealth_ingest_pdf::pages::OpenPdf;
 use ownhealth_ingest_pdf::textlayer::{PWord, PageModel, injection_hits};
-use ownhealth_ingest_pdf::{OcrPages, Word, add_pending_pages, decode_image, import_ocr, render_page_png};
+use ownhealth_ingest_pdf::{OcrPages, Word, add_pending_pages, decode_image, import_ocr};
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
@@ -128,27 +129,23 @@ async fn pages_to_read(conn: &mut PgConnection, document_id: Uuid, pages: &[i32]
         .collect())
 }
 
-/// One page as RGB pixels and the dpi they stand for.
-fn page_image(
-    blobs: &BlobStore,
-    owner: BlobOwner,
-    doc_sha: &str,
-    pdf: bool,
-    page_no: i32,
-) -> Result<(Vec<u8>, u32, u32, f64), OcrError> {
-    let (img, dpi) = if pdf {
-        let png = render_page_png(blobs, owner, doc_sha, page_no, OCR_DPI / 72.0)?;
-        let img = image::load_from_memory(&png).map_err(|e| OcrError::Engine(e.to_string()))?;
-        (img, OCR_DPI)
-    } else {
-        let data = blobs.get_bytes(owner, doc_sha).map_err(Error::from)?;
-        // upright (EXIF orientation applied) and size-capped, like the pHash of the same photo
-        let img = decode_image(&data)?;
-        // a photo has no dpi worth trusting: scale it to an A4-wide page, which is what the table
-        // reader's tolerances (in points) expect
-        let dpi = (f64::from(img.width()) / 8.27).max(72.0);
-        (img, dpi)
-    };
+/// One page of an open PDF at `OCR_DPI`, as RGB pixels.
+fn pdf_page(pdf: &OpenPdf, page_no: i32) -> Result<(Vec<u8>, u32, u32), OcrError> {
+    let png = pdf.render_png(page_no, OCR_DPI / 72.0)?;
+    let img = image::load_from_memory(&png).map_err(|e| OcrError::Engine(e.to_string()))?;
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    Ok((rgb.into_raw(), w, h))
+}
+
+/// A photo as RGB pixels and the dpi they stand for.
+fn photo_page(blobs: &BlobStore, owner: BlobOwner, doc_sha: &str) -> Result<(Vec<u8>, u32, u32, f64), OcrError> {
+    let data = blobs.get_bytes(owner, doc_sha).map_err(Error::from)?;
+    // upright (EXIF orientation applied) and size-capped, like the pHash of the same photo
+    let img = decode_image(&data)?;
+    // a photo has no dpi worth trusting: scale it to an A4-wide page, which is what the table
+    // reader's tolerances (in points) expect
+    let dpi = (f64::from(img.width()) / 8.27).max(72.0);
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     Ok((rgb.into_raw(), w, h, dpi))
@@ -156,6 +153,24 @@ fn page_image(
 
 /// One page and what reading it gave: the OCR page, or why it failed.
 type PageRead = (i32, Result<OcrPage, String>);
+
+/// Read the pages of a PDF that `open` opens: once for all of them, and one page rendered and read at a
+/// time. A PDF that does not open fails every page with the same reason.
+fn read_pdf_pages(read: &Reader, pages: &[i32], open: impl Fn() -> ownhealth_core::Result<OpenPdf>) -> Vec<PageRead> {
+    let pdf = open().map_err(|e| e.to_string());
+    pages
+        .iter()
+        .map(|&p| {
+            let page = match &pdf {
+                Ok(pdf) => pdf_page(pdf, p)
+                    .and_then(|(rgb, w, h)| read(&rgb, w, h, OCR_DPI, p))
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.clone()),
+            };
+            (p, page)
+        })
+        .collect()
+}
 
 /// Read every page off the async workers: per page, the OCR page or why it failed; and the models hash.
 fn read_pages(
@@ -173,13 +188,17 @@ fn read_pages(
             return (pages.iter().map(|p| (*p, Err(msg.clone()))).collect(), String::new());
         }
     };
-    let out = pages
-        .iter()
-        .map(|&p| {
-            let page = page_image(blobs, owner, doc_sha, pdf, p).and_then(|(rgb, w, h, dpi)| read(&rgb, w, h, dpi, p));
-            (p, page.map_err(|e| e.to_string()))
-        })
-        .collect();
+    let out = if pdf {
+        read_pdf_pages(&read, pages, || OpenPdf::open(blobs, owner, doc_sha))
+    } else {
+        pages
+            .iter()
+            .map(|&p| {
+                let page = photo_page(blobs, owner, doc_sha).and_then(|(rgb, w, h, dpi)| read(&rgb, w, h, dpi, p));
+                (p, page.map_err(|e| e.to_string()))
+            })
+            .collect()
+    };
     (out, sha)
 }
 
@@ -570,7 +589,13 @@ pub fn register() {
 }
 
 #[cfg(test)]
+#[path = "../../ownhealth-ingest-pdf/tests/support/sized_pages.rs"]
+mod sized_pages;
+
+#[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use ownhealth_core::observations::ObservationIn;
     use ownhealth_ingest_pdf::tables::{Cell, Cells, Row};
 
@@ -687,8 +712,112 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let blobs = BlobStore::new(dir.path())?;
         let sha = blobs.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, &photo)?;
-        let (rgb, w, h, _) = page_image(&blobs, BlobOwner::Profile(Uuid::nil()), &sha, false, 1)?;
+        let (rgb, w, h, _) = photo_page(&blobs, BlobOwner::Profile(Uuid::nil()), &sha)?;
         assert_eq!((w, h, rgb.len()), (200, 300, 200 * 300 * 3));
+        Ok(())
+    }
+
+    /// What a reader was handed for one page.
+    type Seen = (i32, u32, u32, u64, Vec<u8>);
+
+    /// A stand-in reader that keeps the pixels it is handed.
+    fn keeping_reader() -> (Reader, Arc<Mutex<Vec<Seen>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        let read: Reader = Arc::new(move |rgb, w, h, dpi, page_no| {
+            kept.lock().map_err(|_| OcrError::Engine("poisoned".into()))?.push((
+                page_no,
+                w,
+                h,
+                dpi.to_bits(),
+                rgb.to_vec(),
+            ));
+            Ok(OcrPage { page_no, ..page() })
+        });
+        (read, seen)
+    }
+
+    /// `read_pdf_pages` on a stored file, and how often it opened it.
+    fn read_counted(read: &Reader, blobs: &BlobStore, sha: &str, pages: &[i32]) -> (Vec<PageRead>, usize) {
+        let opens = AtomicUsize::new(0);
+        let out = read_pdf_pages(read, pages, || {
+            opens.fetch_add(1, Ordering::SeqCst);
+            OpenPdf::open(blobs, BlobOwner::Reference, sha)
+        });
+        (out, opens.into_inner())
+    }
+
+    #[test]
+    fn a_pdf_is_opened_once_for_all_its_pages_and_each_page_reaches_the_reader_as_before()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::new(dir.path())?;
+        let pdf = sized_pages::pdf(&[
+            Some((144.0, 216.0, 0)),
+            Some((144.0, 216.0, 90)),
+            Some((200.5, 99.25, 270)),
+        ]);
+        let sha = blobs.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, &pdf)?;
+        let (read, seen) = keeping_reader();
+        let (out, opens) = read_counted(&read, &blobs, &sha, &[1, 2, 3]);
+        assert_eq!(opens, 1, "one open for three pages");
+        assert_eq!(out.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(out.iter().all(|(_, r)| r.is_ok()), "{out:?}");
+        let seen = seen.lock().map_err(|_| "poisoned")?;
+        assert_eq!(seen.len(), 3);
+        for (page_no, w, h, dpi, rgb) in seen.iter() {
+            // the page as the job rendered it before: its own open, a PNG, and the PNG decoded
+            let png =
+                ownhealth_ingest_pdf::render_page_png(&blobs, BlobOwner::Reference, &sha, *page_no, OCR_DPI / 72.0)?;
+            let was = image::load_from_memory(&png)?.to_rgb8();
+            assert_eq!((*w, *h), was.dimensions(), "page {page_no}");
+            assert_eq!(f64::from_bits(*dpi), OCR_DPI);
+            assert!(rgb == was.as_raw(), "page {page_no}: other pixels");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_that_fails_fails_alone_and_a_pdf_that_does_not_open_fails_every_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::new(dir.path())?;
+        // the reason a page gave when it was rendered on its own
+        let alone = |sha: &str, page_no: i32| {
+            ownhealth_ingest_pdf::render_page_png(&blobs, BlobOwner::Reference, sha, page_no, OCR_DPI / 72.0)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let page = Some((144.0, 216.0, 0));
+        let sha = blobs.write_bytes(
+            &Claim::unclaimed("test"),
+            BlobOwner::Reference,
+            &sized_pages::pdf(&[page, None, page]),
+        )?;
+        let (read, seen) = keeping_reader();
+        let (out, opens) = read_counted(&read, &blobs, &sha, &[1, 2, 3, 4]);
+        assert_eq!(opens, 1);
+        let failed: Vec<(i32, Option<String>)> = out.iter().map(|(p, r)| (*p, r.as_ref().err().cloned())).collect();
+        assert_eq!(failed, [1, 2, 3, 4].map(|p| (p, alone(&sha, p))));
+        assert!(failed[0].1.is_none() && failed[2].1.is_none(), "{failed:?}");
+        assert!(failed[1].1.is_some(), "page 2 is broken: {failed:?}");
+        assert_eq!(failed[3].1.as_deref(), Some("page 4 out of range"));
+        assert_eq!(
+            seen.lock().map_err(|_| "poisoned")?.len(),
+            2,
+            "only the pages that rendered are read"
+        );
+
+        // not a PDF, and a file that is not in the store
+        let text = blobs.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, b"not a PDF")?;
+        for sha in [text, "0".repeat(64)] {
+            let (out, opens) = read_counted(&read, &blobs, &sha, &[1, 2]);
+            assert_eq!(opens, 1);
+            let reason = alone(&sha, 1).ok_or("it rendered")?;
+            for (page_no, r) in &out {
+                assert_eq!(r.as_ref().err(), Some(&reason), "page {page_no}");
+            }
+        }
         Ok(())
     }
 }

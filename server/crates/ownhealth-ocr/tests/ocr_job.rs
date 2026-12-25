@@ -6,7 +6,7 @@ mod eval;
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ownhealth_core::acceptance::DEFAULT_THRESHOLD;
 use ownhealth_ingest_pdf::textlayer::read_pdf;
@@ -882,7 +882,9 @@ async fn a_scan_moved_while_ocr_reads_it_keeps_its_word_layers_for_the_new_profi
 /// still to read. Every page is still read, as the profile the scan has now; none waits as
 /// `ocr_failed`, and every layer opens for that profile. `from` None: the scan had no profile and is
 /// assigned (OCR is queued only by an import, which waits for a profile, so the test queues it).
-async fn moved_and_dropped_while_ocr_reads(from: Option<&str>) -> anyhow::Result<()> {
+/// `lose_page_2`: the first reading of page 2, after the move, fails. The open file still serves the
+/// other pages; page 2 is read again from the copy the new profile holds.
+async fn moved_and_dropped_while_ocr_reads(from: Option<&str>, lose_page_2: bool) -> anyhow::Result<()> {
     use ownhealth_core::blobs::{BlobOwner, BlobStore};
     use ownhealth_core::documents::{DROP_MOVED_JOB, NewDocument, create_document};
     use sha2::{Digest, Sha256};
@@ -934,6 +936,7 @@ async fn moved_and_dropped_while_ocr_reads(from: Option<&str>) -> anyhow::Result
     let (pool, app, user, jobs) = (e.db.pool.clone(), e.blobs.clone(), e.fam.user("alex"), e.job_context());
     let handle = tokio::runtime::Handle::current();
     let once = Arc::new(std::sync::Once::new());
+    let lose = AtomicBool::new(lose_page_2);
     let moving: Reader = Arc::new(move |rgb, w, h, dpi, page_no| {
         once.call_once(|| {
             handle
@@ -955,6 +958,9 @@ async fn moved_and_dropped_while_ocr_reads(from: Option<&str>) -> anyhow::Result
                 })
                 .expect("the move and its drop job");
         });
+        if page_no == 2 && lose.swap(false, Ordering::SeqCst) {
+            return Err(OcrError::Engine("page 2 unreadable once".into()));
+        }
         read(rgb, w, h, dpi, page_no)
     });
     use_reader(Some((moving, "test-models".into())));
@@ -1017,10 +1023,73 @@ async fn moved_and_dropped_while_ocr_reads(from: Option<&str>) -> anyhow::Result
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scan_moved_while_ocr_reads_it_reads_every_page_after_the_old_copies_go() -> anyhow::Result<()> {
-    moved_and_dropped_while_ocr_reads(Some("alex")).await
+    moved_and_dropped_while_ocr_reads(Some("alex"), false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scan_assigned_while_ocr_reads_it_reads_every_page_after_the_old_copies_go() -> anyhow::Result<()> {
-    moved_and_dropped_while_ocr_reads(None).await
+    moved_and_dropped_while_ocr_reads(None, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_failed_while_the_scan_moved_is_read_again_for_the_new_profile() -> anyhow::Result<()> {
+    moved_and_dropped_while_ocr_reads(Some("alex"), true).await
+}
+
+/// The files under `dir`, at any depth.
+fn files_under(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            out.extend(files_under(&path)?);
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// The job reads the scan from the store once: with the file out of the store from page 1 until page 3
+/// is read, pages 2 and 3 are read all the same. (The import after OCR reads the file again.)
+#[tokio::test]
+async fn a_scan_is_read_from_the_store_once_for_all_its_pages() -> anyhow::Result<()> {
+    let _turn = TURN.lock().await;
+    let e = setup().await?;
+    let mut c = e.conn().await?;
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    let doc = e
+        .store(&mut c, &scan(&pdf), "alex", "application/pdf", "scan.pdf")
+        .await?;
+    // the new store holds one sealed file, the scan
+    let files = files_under(&e.settings.blobs_path().join("enc"))?;
+    assert_eq!(files.len(), 1, "{files:?}");
+    let file = files[0].clone();
+    let read = text_reader(&pdf, 0.995, Arc::new(AtomicUsize::new(0)));
+    let aside = e.dir.path().join("scan-out-of-the-store");
+    let hiding: Reader = Arc::new(move |rgb, w, h, dpi, page_no| {
+        let moved = match page_no {
+            1 => std::fs::rename(&file, &aside),
+            3 => std::fs::rename(&aside, &file),
+            _ => Ok(()),
+        };
+        moved.map_err(|e| OcrError::Engine(e.to_string()))?;
+        read(rgb, w, h, dpi, page_no)
+    });
+    use_reader(Some((hiding, "test-models".into())));
+    let out = ownhealth_ocr::ocr_document(&e.job_context(), doc, &[1, 2, 3]).await;
+    use_reader(None);
+    let out = out.map_err(|e| anyhow::anyhow!("the job needed the file again before page 3: {e}"))?;
+    let runs: Vec<(i32, String, Option<String>)> =
+        sqlx::query_as("select page_no, status, error from ocr_run where document_id = $1 order by page_no")
+            .bind(doc)
+            .fetch_all(&mut *c)
+            .await?;
+    assert_eq!(
+        runs.iter().map(|(p, s, _)| (*p, s.as_str())).collect::<Vec<_>>(),
+        vec![(1, "done"), (2, "done"), (3, "done")],
+        "{runs:?}"
+    );
+    assert_eq!(out["pages_read"], 3, "{out}");
+    Ok(())
 }
