@@ -255,14 +255,9 @@ async fn faults(
             found.push("the card names the file that left".into());
         }
         let mut sp = sqlx::Connection::begin(&mut *conn).await?;
-        // A refusal that says a record is already there is as good as a replacement.
+        // An unchanged copy may be refused. A refused update is found below: it was not stored.
         match review::accept(&mut sp, card.id, fam.user("alex"), None).await {
-            Ok(ids) => {
-                sp.commit().await?;
-                if updated && (ids.is_empty() || current(conn, kind, profile).await? == [corrected]) {
-                    found.push("the approved update was not stored".into());
-                }
-            }
+            Ok(_) => sp.commit().await?,
             Err(Error::Lifecycle(_)) => sp.rollback().await?,
             Err(e) => return Err(e.into()),
         }
@@ -270,6 +265,8 @@ async fn faults(
     let after = current(conn, kind, profile).await?;
     if after.len() != 1 {
         found.push(format!("{} current records after the approval", after.len()));
+    } else if updated && after == [corrected] {
+        found.push("the approved update was not stored".into());
     } else if !updated && after != [corrected] {
         found.push("an unchanged copy replaced the corrected record".into());
     }
