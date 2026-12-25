@@ -698,6 +698,7 @@ pub async fn import(
             .map(|(_, fact, _)| fact)
             .collect();
         if status != "current" || unread.is_empty() {
+            ownhealth_core::migrate::refuse_newer_schema(&mut *conn).await?;
             summary.skipped = facts.len() as i64;
             summary.reasons.insert("duplicate_facts_file".into(), 1);
             return Ok(summary);
@@ -716,6 +717,7 @@ pub async fn import(
             imported_at,
         };
         let raised = insert_facts(&mut *conn, &to, &unread, &HashMap::new()).await?;
+        ownhealth_core::migrate::refuse_newer_schema(&mut *conn).await?;
         summary.accepted = unread.len() as i64;
         summary.skipped = (facts.len() - unread.len()) as i64;
         summary
@@ -947,6 +949,7 @@ pub async fn import(
         imported_at,
     };
     let raised = insert_facts(&mut *conn, &to, &facts, &previous).await?;
+    ownhealth_core::migrate::refuse_newer_schema(&mut *conn).await?;
     summary.accepted = facts.len() as i64;
     if raised > 0 {
         summary.reasons.insert("sensitivity_raised_by_gene_list".into(), raised);

@@ -712,15 +712,20 @@ pub async fn day_sources(
     let plain =
         "w.t >= cast($5 as timestamptz) - interval '2 days' and w.t < cast($6 as timestamptz) + interval '2 days'";
     // Hold the parent's lock across the catalog check and the read, as the rollup rebuild does, so
-    // staging cannot be switched away between them. A role that cannot read staging cites from the
-    // live samples only.
+    // staging cannot be switched away between them. A role that cannot read staging gets no answer:
+    // a day would cite too few imports, and one of them may be hidden from the reader.
     let mut tx = conn.begin().await?;
     sqlx::query("lock table only wearable_sample in access share mode")
         .execute(&mut *tx)
         .await?;
     let table = match staging_access(&mut tx, false).await? {
+        StagingAccess::Absent => "wearable_sample".to_string(),
         StagingAccess::Usable => with_staged(),
-        StagingAccess::Absent | StagingAccess::Denied => "wearable_sample".to_string(),
+        StagingAccess::Denied => {
+            return Err(ownhealth_core::Error::PartitionState(format!(
+                "cannot look up the imports of wearable days without SELECT on {STAGED_SAMPLES}"
+            )));
+        }
     };
     let sql = format!(
         "select d.source_id, d.t, array_agg(c.id order by c.created_at, c.id) \

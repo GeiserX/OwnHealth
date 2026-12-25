@@ -2684,6 +2684,410 @@ async fn a_correction_waits_for_a_batch_that_holds_the_record_writer_lock() -> R
     Ok(())
 }
 
+/// A kind of record that keeps its versions, with the values of one record of it (issue 626).
+struct Versioned {
+    kind: &'static str,
+    table: &'static str,
+    /// Its collection, and one record's `correct` route below it.
+    path: &'static str,
+    label: (&'static str, &'static str),
+    date: (&'static str, &'static str),
+    /// What the agent proposes to change.
+    proposed: (&'static str, &'static str),
+}
+
+const VERSIONED: [Versioned; 3] = [
+    Versioned {
+        kind: "appointment",
+        table: "appointment",
+        path: "/profiles/alex/appointments",
+        label: ("title", "Synthetic review"),
+        date: ("starts_at", "2027-02-12T10:30:00Z"),
+        proposed: ("location", "Room 2"),
+    },
+    Versioned {
+        kind: "supplement_plan",
+        table: "supplement_plan",
+        path: "/profiles/alex/supplement-plans",
+        label: ("name", "Omega-3"),
+        date: ("starts_on", "2027-01-15"),
+        proposed: ("dose_text", "500 mg"),
+    },
+    Versioned {
+        kind: "condition",
+        table: "condition",
+        path: "/profiles/alex/records/condition",
+        label: ("text", "Dermatitis"),
+        date: ("onset", "2026-09-14"),
+        proposed: ("text", "Contact dermatitis"),
+    },
+];
+
+impl Versioned {
+    /// The record as a person types it, `extra` on top.
+    fn typed(&self, extra: Value) -> Value {
+        let mut body = json!({ self.label.0: self.label.1, self.date.0: self.date.1 });
+        if self.kind == "supplement_plan" {
+            body["decision"] = json!("planned");
+        }
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            body[key] = value.clone();
+        }
+        body
+    }
+
+    async fn add(&self, app: &App) -> anyhow::Result<Uuid> {
+        let (status, saved) = app.post("alex", self.path, Some(self.typed(json!({})))).await?;
+        anyhow::ensure!(status == StatusCode::CREATED, "{}: {status} {saved}", self.kind);
+        Ok(serde_json::from_value(saved["id"].clone())?)
+    }
+
+    async fn status(&self, app: &App, id: Uuid) -> anyhow::Result<String> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select status from {} where id = $1",
+            self.table
+        )))
+        .bind(id)
+        .fetch_one(&app.rt.pool)
+        .await?)
+    }
+
+    /// An agent's change of the one record of this kind, queued for review.
+    async fn propose(&self, app: &App) -> anyhow::Result<String> {
+        let token = app.pat().await?;
+        let listed = call_mcp(
+            app,
+            &token,
+            "list_records",
+            json!({"profile": "alex", "kind": self.kind}),
+        )
+        .await?;
+        let rows = listed["data"]["records"].as_array().context("records")?;
+        anyhow::ensure!(rows.len() == 1, "{}: {listed}", self.kind);
+        let queued = call_mcp(
+            app,
+            &token,
+            "propose_change",
+            json!({
+                "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": self.kind, "op": "correct",
+                "target": {"id": rows[0]["id"], "version": rows[0]["version"]},
+                "reason": "synthetic", "fields": { self.proposed.0: self.proposed.1 },
+            }),
+        )
+        .await?;
+        let proposal = queued["data"]["proposal_id"].as_str();
+        Ok(proposal.with_context(|| format!("{}: {queued}", self.kind))?.to_owned())
+    }
+}
+
+/// One MCP tool call that has to succeed: its structured answer.
+async fn call_mcp(app: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
+    use tower::ServiceExt;
+    ownhealth_mcp::register();
+    let payload = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": name, "arguments": args,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let req = Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", name)
+        .body(Body::from(payload.to_string()))?;
+    let res = ownhealth_mcp::router(app.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(
+        status == StatusCode::OK && body["result"]["isError"] == json!(false),
+        "{name}: {status} {body}"
+    );
+    Ok(body["result"]["structuredContent"].clone())
+}
+
+/// Wait until `count` backends of this database wait for a lock at the same time.
+async fn lock_waits(pool: &sqlx::PgPool, count: i64) -> anyhow::Result<()> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity where datname = current_database() \
+                 and pid <> pg_backend_pid() and wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if waiting >= count {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("fewer than {count} backends waited for a lock"))?
+}
+
+/// Issue 626: a person corrects a record by hand while a person accepts an agent's change of the same record.
+/// The correction takes the record-writer lock and then the record. An accept that takes the record first waits
+/// for that lock while the correction waits for the record, until the server aborts one of the two.
+#[tokio::test]
+async fn an_agent_change_and_a_hand_correction_of_one_record_take_turns() -> R {
+    let mut wrong = Vec::new();
+    for of in &VERSIONED {
+        let app = app().await?;
+        let record = of.add(&app).await?;
+        let proposal = of.propose(&app).await?;
+        // The gate holds the record: the accept stops at it first, the correction comes second.
+        let mut gate = app.rt.pool.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select 1 from {} where id = $1 for update",
+            of.table
+        )))
+        .bind(record)
+        .execute(&mut *gate)
+        .await?;
+        let accept = format!("/review/{proposal}/accept");
+        let correct = format!("{}/{record}/correct", of.path);
+        let (accepted, corrected, released) = tokio::join!(
+            app.post("alex", &accept, Some(json!({}))),
+            async {
+                lock_waits(&app.rt.pool, 1).await?;
+                app.post("alex", &correct, Some(of.typed(json!({"reason": "synthetic"}))))
+                    .await
+            },
+            async {
+                let waited = lock_waits(&app.rt.pool, 2).await;
+                gate.rollback().await?;
+                waited
+            }
+        );
+        released.with_context(|| of.kind)?;
+        let (accepted, corrected) = (accepted?, corrected?);
+        // the accept came first; the correction then finds a record that was replaced
+        if (accepted.0, corrected.0) != (StatusCode::OK, StatusCode::CONFLICT) {
+            wrong.push(format!("{}: accept {accepted:?}, correction {corrected:?}", of.kind));
+            continue;
+        }
+        assert_eq!(of.status(&app, record).await?, "superseded", "{}", of.kind);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The other pair of issue 626: an archive batch that cites the record. Both hold the profile, in modes that
+/// exclude each other, before either takes the record-writer lock or the record, so the second waits for the first
+/// with neither lock in hand.
+#[tokio::test]
+async fn an_agent_change_and_an_archive_batch_take_turns_on_the_profile() -> R {
+    for of in &VERSIONED {
+        for batch_first in [true, false] {
+            let what = format!("{}, batch first {batch_first}", of.kind);
+            let app = app().await?;
+            let lab = saved_lab(&app, "92").await?;
+            let record = of.add(&app).await?;
+            let proposal = of.propose(&app).await?;
+            // the date as the archive comparison reads it from the saved record
+            let date: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select to_jsonb(r)->>'{}' from {} r where id = $1",
+                of.date.0, of.table
+            )))
+            .bind(record)
+            .fetch_one(&app.rt.pool)
+            .await?;
+            let (file, _) = original(&app).await?;
+            let row = json!({
+                "kind": of.kind, "source": {"sha256": file["sha256"], "page": 1},
+                "fields": { of.label.0: of.label.1, of.date.0: date },
+            });
+            let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92"), row]).await?;
+            let (_, preview) = app.get("alex", &path).await?;
+            for row in 0..2_usize {
+                assert_eq!(preview["rows"][row]["outcome"], "exact", "{what}: {preview}");
+            }
+            // The gate stops the first of the two: the batch at the lab row, with the record-writer lock taken and
+            // the record still to come; the accept at the record.
+            let (gated, gated_id) = if batch_first {
+                ("observation", lab)
+            } else {
+                (of.table, record)
+            };
+            let mut gate = app.rt.pool.begin().await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "select 1 from {gated} where id = $1 for update"
+            )))
+            .bind(gated_id)
+            .execute(&mut *gate)
+            .await?;
+            let accept = format!("/review/{proposal}/accept");
+            let (accept_after, batch_after) = (i64::from(batch_first), i64::from(!batch_first));
+            let (accepted, batch, released) = tokio::join!(
+                async {
+                    lock_waits(&app.rt.pool, accept_after).await?;
+                    app.post("alex", &accept, Some(json!({}))).await
+                },
+                async {
+                    lock_waits(&app.rt.pool, batch_after).await?;
+                    app.post("alex", &path, Some(json!({"version": preview["version"]})))
+                        .await
+                },
+                async {
+                    let waited = lock_waits(&app.rt.pool, 2).await;
+                    let on_profile: i64 = sqlx::query_scalar(
+                        "select count(*) from pg_stat_activity where datname = current_database() \
+                         and wait_event_type = 'Lock' and query like 'select id from profile where id = $1%'",
+                    )
+                    .fetch_one(&app.rt.pool)
+                    .await?;
+                    gate.rollback().await?;
+                    waited?;
+                    anyhow::Ok(on_profile)
+                }
+            );
+            assert_eq!(
+                released.with_context(|| what.clone())?,
+                1,
+                "{what}: the second waits for the profile"
+            );
+            let (accepted, batch) = (accepted?, batch?);
+            assert_eq!(accepted.0, StatusCode::OK, "{what}: {}", accepted.1);
+            // a batch that comes second finds the record its preview showed replaced
+            let expected = if batch_first {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            };
+            assert_eq!(batch.0, expected, "{what}: {}", batch.1);
+        }
+    }
+    Ok(())
+}
+
+/// A medicine, for the label photo tests of issue 641.
+const MEDICINE: Versioned = Versioned {
+    kind: "medication",
+    table: "medication_statement",
+    path: "/profiles/alex/records/medication",
+    label: ("name", "Synthetic medicine"),
+    date: ("started", "2026-09-14"),
+    proposed: ("dose_text", "1 capsule"),
+};
+
+/// Add a label photo to a medicine of Alex, as the app sends it.
+async fn add_label_photo(app: &App, medicine: Uuid) -> anyhow::Result<(StatusCode, Value)> {
+    let boundary = "ownhealth-label-boundary";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"label.png\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(b"\x89PNG\r\n\x1a\nsynthetic label");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let req = Request::post(format!("{}/{medicine}/label", MEDICINE.path))
+        .header(header::COOKIE, app.cookie("alex").await?)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))?;
+    app.send(req).await
+}
+
+/// Hold the medicine's row until two backends wait for a lock, then let it go.
+async fn hold_medicine_until_two_wait(app: &App, medicine: Uuid, held: tokio::sync::oneshot::Sender<()>) -> R {
+    let mut gate = app.rt.pool.begin().await?;
+    sqlx::query("select 1 from medication_statement where id = $1 for update")
+        .bind(medicine)
+        .execute(&mut *gate)
+        .await?;
+    let _ = held.send(());
+    let waited = lock_waits(&app.rt.pool, 2).await;
+    gate.rollback().await?;
+    waited
+}
+
+/// Issue 641: a person adds a label photo to a medicine while a person accepts an agent's change of it. The
+/// photo needs the profile and the medicine. If it takes the medicine first, it waits for the profile, which the
+/// accept holds while the accept waits for the medicine, until the server aborts one of the two.
+#[tokio::test]
+async fn a_label_photo_and_an_agent_change_of_one_medicine_take_turns() -> R {
+    let app = app().await?;
+    let medicine = MEDICINE.add(&app).await?;
+    let proposal = MEDICINE.propose(&app).await?;
+    let accept = format!("/review/{proposal}/accept");
+    let (held, gate) = tokio::sync::oneshot::channel();
+    // The gate holds the medicine: the photo stops at it first, the accept comes second.
+    let (released, photo, accepted) = tokio::join!(
+        hold_medicine_until_two_wait(&app, medicine, held),
+        async {
+            gate.await?;
+            add_label_photo(&app, medicine).await
+        },
+        async {
+            lock_waits(&app.rt.pool, 1).await?;
+            app.post("alex", &accept, Some(json!({}))).await
+        }
+    );
+    released?;
+    let (photo, accepted) = (photo?, accepted?);
+    assert_eq!(
+        (photo.0, accepted.0),
+        (StatusCode::CREATED, StatusCode::OK),
+        "photo {}, accept {}",
+        photo.1,
+        accepted.1
+    );
+    assert_eq!(MEDICINE.status(&app, medicine).await?, "superseded");
+    assert_eq!(
+        app.count(
+            "select count(*) from medication_label l join medication_statement m on m.id = l.medication_id \
+             where m.status = 'current'"
+        )
+        .await?,
+        1,
+        "the version the accept made keeps the photo"
+    );
+    Ok(())
+}
+
+/// The same with the deletion of the profile, which holds the profile while it waits for the medicine.
+#[tokio::test]
+async fn a_label_photo_and_the_deletion_of_its_profile_take_turns() -> R {
+    let app = app().await?;
+    let medicine = MEDICINE.add(&app).await?;
+    let (held, gate) = tokio::sync::oneshot::channel();
+    let (released, photo, deleted) = tokio::join!(
+        hold_medicine_until_two_wait(&app, medicine, held),
+        async {
+            gate.await?;
+            add_label_photo(&app, medicine).await
+        },
+        async {
+            lock_waits(&app.rt.pool, 1).await?;
+            let mut tx = app.rt.pool.begin().await?;
+            ownhealth_auth::household::delete_profile(&mut tx, app.family.profile("alex")).await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+    );
+    released?;
+    let photo = photo?;
+    assert!(
+        photo.0 == StatusCode::CREATED && deleted.is_ok(),
+        "photo {photo:?}, deletion {deleted:?}"
+    );
+    assert_eq!(app.count("select count(*) from medication_statement").await?, 0);
+    assert_eq!(app.count("select count(*) from medication_label").await?, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn archive_mode_refuses_to_read_a_removed_fhir_file_again() -> R {
     use ownhealth_core::jobs::{JobContext, run_one};

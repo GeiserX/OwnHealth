@@ -1948,6 +1948,7 @@ pub async fn supersede_edge(
     .bind(reason)
     .execute(&mut *tx)
     .await?;
+    crate::migrate::refuse_newer_schema(&mut tx).await?;
     let committed = add_edge(&mut tx, new, src, accepted_by, Some(old_id)).await?;
     tx.commit().await?;
     Ok(committed)
@@ -2142,6 +2143,7 @@ async fn repoint_edges_for_member(
         .bind(&why)
         .execute(&mut *conn)
         .await?;
+        crate::migrate::refuse_newer_schema(&mut *conn).await?;
         let (from_id, to_id) = match change {
             EdgeMove::Moved { from, to } => (from, to),
             EdgeMove::Dropped => {

@@ -342,6 +342,11 @@ impl Withheld {
             "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false),
              exists (select 1 from observation o left join src s on s.id = o.src_id
                      where (o.document_id = d.id or s.document_id = d.id) and cardinality(o.sensitivity) > 0)
+             or exists (select 1 from observation_link l join observation o on o.id = l.observation_id
+                        where l.document_id = d.id and cardinality(o.sensitivity) > 0)
+             or exists (select 1 from src s join observation_link l on l.src_id = s.id
+                        join observation o on o.id = l.observation_id
+                        where s.document_id = d.id and cardinality(o.sensitivity) > 0)
              or exists (select 1 from review_item r
                         where r.document_id = d.id and oh_held_is_sensitive(r.payload->'observation'))
              or coalesce(d.flags ? 'unprojected', false)

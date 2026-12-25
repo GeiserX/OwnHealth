@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{R, env};
+use common::{R, assert_waits_for_a_newer_worker, count, env, run_import, run_import_without_the_upgrade};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_genome::couple::{join, load_person, text};
 use ownhealth_genome::{Gate, fact_id, synthetic};
@@ -103,6 +103,42 @@ async fn a_file_read_before_structural_facts_existed_is_read_again_for_them() ->
     // Read once: the next import of the same bytes is a plain duplicate again.
     let (_, again) = e.seed(&mut c, "alex", &doc, &[]).await?;
     assert_eq!(again.reasons.get("duplicate_facts_file"), Some(&1), "{again:?}");
+    Ok(())
+}
+
+/// The database is upgraded after the worker took the job that reads those findings late (#520). They are not stored,
+/// and the job goes back to the queue with the attempt it had. A worker of the current version stores them.
+#[tokio::test]
+async fn structural_findings_are_not_read_late_on_a_newer_schema() -> R {
+    let e = env().await?;
+    let alex = e.profile("alex");
+    let doc = with(
+        synthetic::alex_facts(),
+        smn1_deletion("ga4gh:CN.synthetic-smn1-exon7-del"),
+    );
+    let fid = doc["structural_facts"][0]["id"].as_str().unwrap_or_default();
+    let mut c = e.conn().await?;
+    let (document, _) = e.seed(&mut c, "alex", &doc, &[]).await?;
+    let gone = sqlx::query("delete from genome_finding where profile_id = $1 and fact_id = $2")
+        .bind(alex)
+        .bind(fid)
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(gone.rows_affected(), 1);
+    let read = count(&mut c, "genome_finding", alex).await?;
+    let (ctx, job) = e.import_that_meets_an_upgrade(&mut c, "alex", document).await?;
+    run_import(&ctx, job).await?;
+    assert_eq!(
+        count(&mut c, "genome_finding", alex).await?,
+        read,
+        "a finding was stored on a newer schema"
+    );
+    assert_waits_for_a_newer_worker(&mut c, job).await?;
+
+    // control: the same job reads them late on the schema this process knows
+    let result = run_import_without_the_upgrade(&mut c, &ctx, job).await?;
+    assert_eq!(result["reasons"]["structural_facts_read_late"], 1, "{result}");
+    assert_eq!(count(&mut c, "genome_finding", alex).await?, read + 1);
     Ok(())
 }
 

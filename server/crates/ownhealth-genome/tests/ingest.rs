@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
-use common::{R, count, env};
+use common::{R, assert_waits_for_a_newer_worker, count, env, run_import, run_import_without_the_upgrade};
 use ownhealth_core::demo::create_rivera_family;
 use ownhealth_core::documents::{StoredFile, dispatch_upload};
 use ownhealth_core::jobs::{JobContext, run_one};
@@ -288,6 +288,69 @@ async fn rerun_supersedes_the_previous_file() -> R {
             .await?;
     assert!(!current.iter().any(|(g, _)| g.as_deref() == Some("LCT")));
     assert!(current.iter().all(|(_, sup)| sup.is_some())); // each re-run fact points at its previous version
+    Ok(())
+}
+
+/// The database was upgraded by a newer version while the file was being read (#520).
+#[tokio::test]
+async fn a_file_is_not_imported_on_a_newer_schema() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    let mut newer = synthetic::alex_facts();
+    newer["provenance"]["generated_utc"] = json!("2026-11-01T09:00:00Z");
+    let mut tx = c.begin().await?;
+    sqlx::query("insert into schema_migrations (version, name, checksum) values (9999, 'future', 'synthetic')")
+        .execute(&mut *tx)
+        .await?;
+    let refused = e.seed(&mut tx, "alex", &newer, &[]).await;
+    let refused = refused.map(|(_, summary)| summary.accepted);
+    assert!(matches!(refused, Err(Error::SchemaNewer(_))), "{refused:?}");
+    tx.rollback().await?;
+
+    // control: the same file is imported on the schema this process knows
+    e.seed(&mut c, "alex", &newer, &[]).await?;
+    assert_eq!(count(&mut c, "genome_dataset", e.profile("alex")).await?, 2);
+    Ok(())
+}
+
+/// The database is upgraded after the worker took a job that imports the same file again (#520). The newer version
+/// may keep more in the dataset's two file lists: this one writes neither its own over them nor the new upload.
+#[tokio::test]
+async fn a_reimport_does_not_rewrite_the_file_lists_on_a_newer_schema() -> R {
+    const LISTS: &str = "select files, inputs from genome_dataset where profile_id = $1";
+    const UPLOADS: &str = "select count(*) from document_source where document_id = $1";
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let alex = e.profile("alex");
+    let (document, _, _) = e.alex_genome(&mut c).await?;
+    let own: (Value, Value) = sqlx::query_as(LISTS).bind(alex).fetch_one(&mut *c).await?;
+    let newer = (
+        json!([{"role": "calls_vcf", "path": "vcf/AR-01.vcf.gz", "synthetic_newer": true}]),
+        json!([{"kind": "cram", "path": "/data/AR-01.cram", "synthetic_newer": true}]),
+    );
+    sqlx::query("update genome_dataset set files = $2, inputs = $3 where profile_id = $1")
+        .bind(alex)
+        .bind(&newer.0)
+        .bind(&newer.1)
+        .execute(&mut *c)
+        .await?;
+    let uploads: i64 = sqlx::query_scalar(UPLOADS).bind(document).fetch_one(&mut *c).await?;
+    let (ctx, job) = e.import_that_meets_an_upgrade(&mut c, "alex", document).await?;
+    run_import(&ctx, job).await?;
+    let kept: (Value, Value) = sqlx::query_as(LISTS).bind(alex).fetch_one(&mut *c).await?;
+    assert_eq!(kept, newer, "the file lists were rewritten on a newer schema");
+    let after: i64 = sqlx::query_scalar(UPLOADS).bind(document).fetch_one(&mut *c).await?;
+    assert_eq!(after, uploads, "the upload was stored on a newer schema");
+    assert_waits_for_a_newer_worker(&mut c, job).await?;
+
+    // control: the same job writes the lists of the file on the schema this process knows
+    let result = run_import_without_the_upgrade(&mut c, &ctx, job).await?;
+    assert_eq!(result["reasons"]["duplicate_facts_file"], 1, "{result}");
+    let written: (Value, Value) = sqlx::query_as(LISTS).bind(alex).fetch_one(&mut *c).await?;
+    assert_eq!(written, own);
+    let after: i64 = sqlx::query_scalar(UPLOADS).bind(document).fetch_one(&mut *c).await?;
+    assert_eq!(after, uploads + 1);
     Ok(())
 }
 

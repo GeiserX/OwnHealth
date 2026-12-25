@@ -537,6 +537,7 @@ pub async fn correct_interval(
     .bind(&reason)
     .execute(&mut *conn)
     .await?;
+    crate::migrate::refuse_newer_schema(&mut *conn).await?;
     insert_interval(conn, perm.profile.id, &valid, &src_id, accepted_by, Some(id)).await
 }
 
