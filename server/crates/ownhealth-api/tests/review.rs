@@ -2143,6 +2143,63 @@ async fn an_accept_during_the_answer_stores_the_chosen_day() -> R {
     Ok(())
 }
 
+/// The same accept, from a caller who says which day the row had on their page. An answer that gives the row another
+/// day leaves its kind, so only the day tells the two apart, before the answer is saved and after it.
+#[tokio::test]
+async fn an_accept_stores_no_other_day_than_the_one_its_caller_saw() -> R {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_ingest_pdf::{classify::DateOrder, date_order::set_date_order};
+    let a = app().await?;
+    let held = vec![Check::fail("range", "range_parse")];
+    let (doc, rows) = two_way_document(&a, "alex", None, vec![("97", json!({}), held)]).await?;
+    keep_both_readings(&a, doc, "2025-11-03").await?;
+    let path = format!("/review/{}", rows[0]);
+    let seen = async || -> anyhow::Result<(Value, String)> {
+        let (s, card) = a.get("alex", &path).await?;
+        assert_eq!(s, StatusCode::OK, "{card}");
+        let at = card["payload"]["observation"]["effective_at"]
+            .as_str()
+            .unwrap_or_default();
+        Ok((card["kind"].clone(), at.get(..10).unwrap_or_default().to_string()))
+    };
+    let accept = async |body: Value| a.post("alex", &format!("{path}/accept"), Some(body)).await;
+    let (kind, day) = seen().await?;
+    assert_eq!((&kind, day.as_str()), (&json!("candidate_row"), "2025-03-11"));
+
+    let mut answer = a.rt.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *answer)
+        .await?;
+    ownhealth_core::review_locks::lock_document_for_change(&mut answer, doc, None).await?;
+    let user = a.family.user("alex");
+    set_date_order(&mut answer, doc, DateOrder::MonthFirst, user, 0.95, &|_| true).await?;
+    let save = async {
+        let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+        answer.commit().await?;
+        waits
+    };
+    let (waited, saved) = tokio::join!(accept(json!({"kind": kind, "day": day})), save);
+    saved?;
+    for refused in [waited?, accept(json!({"kind": kind, "day": day})).await?] {
+        let (s, v) = refused;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["detail"]["code"], "review_item_changed", "{v}");
+        assert_eq!(status_of(&a, rows[0]).await?, "open");
+        assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+    }
+    for wrong in [json!("11/03/2025"), json!(20250311)] {
+        let (s, v) = accept(json!({"kind": kind, "day": wrong})).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    }
+
+    let (now, day) = seen().await?;
+    assert_eq!((&now, day.as_str()), (&kind, "2025-11-03"));
+    let (s, v) = accept(json!({"kind": now, "day": day})).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
+    Ok(())
+}
+
 /// #647: an answer that arrives while an accept with its own day is being saved waits for it, and leaves
 /// the accepted row as the person decided it.
 #[tokio::test]
