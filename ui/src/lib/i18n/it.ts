@@ -1989,6 +1989,7 @@ export const it: Table = {
 	err_future_date: "La data è nel futuro. Un valore porta la data del giorno in cui è stato misurato.",
 	err_date_order_unanswered: "La data di questo risultato non è ancora stabilita. Scegli prima l'ordine delle date del referto.",
 	err_review_item_changed: "Questo risultato è cambiato dopo che la pagina lo ha mostrato: è stata data una nuova risposta sull'ordine delle date. Controllalo prima di accettarlo.",
+	err_earlier_result_changed: "Il risultato precedente è cambiato da quando è stata creata questa scheda, quindi non è stato sostituito. Rifiuta questa scheda e correggi il valore a mano.",
 	i2_inbox_tile: "Posta in arrivo",
 	fu_tile_sources: "{n} fonti",
 	fu_tile_sources_one: "1 fonte",

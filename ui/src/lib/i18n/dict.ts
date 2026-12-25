@@ -2002,6 +2002,7 @@ export const dict = {
 		err_future_date: "The date is in the future. A value is dated on the day it was measured.",
 		err_date_order_unanswered: "The date of this result is not settled. Choose the date order of the report first.",
 		err_review_item_changed: "This result changed after the page showed it: the date order was answered again. Check it before you accept it.",
+		err_earlier_result_changed: "The earlier result has changed since this card was made, so it was not replaced. Reject this card and correct the value by hand.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Inbox",
 		fu_tile_sources: "{n} sources",
@@ -5495,6 +5496,7 @@ export const dict = {
 		err_future_date: "La fecha está en el futuro. Un valor lleva la fecha del día en que se midió.",
 		err_date_order_unanswered: "La fecha de este resultado no está decidida. Elige primero el orden de las fechas del informe.",
 		err_review_item_changed: "Este resultado cambió después de mostrarse en la página: se volvió a responder al orden de las fechas. Revísalo antes de aceptarlo.",
+		err_earlier_result_changed: "El resultado anterior ha cambiado desde que se creó esta tarjeta, así que no se ha sustituido. Rechaza esta tarjeta y corrige el valor a mano.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Bandeja de entrada",
 		fu_tile_sources: "{n} orígenes",

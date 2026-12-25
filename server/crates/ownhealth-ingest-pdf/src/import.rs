@@ -1532,6 +1532,13 @@ pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earli
      replace that result, accept the value with the day of that result. To keep both, reject the value and enter it \
      by hand.";
 
+/// The code of the refusal to replace a result that has a newer version by now.
+pub const EARLIER_RESULT_CHANGED: &str = "earlier_result_changed";
+
+/// Its message. A person can have corrected the result, and replacing that version would drop the correction.
+pub const EARLIER_RESULT_CHANGED_MESSAGE: &str = "The earlier result has changed since this card was made, so it was not \
+     replaced. Reject this card and correct the value by hand.";
+
 /// The same while the date order of the document can still be chosen, which moves the row to its own day.
 pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value has another day than \
      the earlier result it would replace.";
@@ -1588,12 +1595,19 @@ pub(crate) async fn accept_amended(
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
     ownhealth_core::review_locks::hold_replaced_result(&mut *conn, old_id).await?;
-    let withdrawn: bool =
-        sqlx::query_scalar("select exists (select 1 from observation where id = $1 and status = 'retracted')")
-            .bind(old_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    if withdrawn {
+    let status: Option<String> = sqlx::query_scalar("select status from observation where id = $1")
+        .bind(old_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if status.as_deref() == Some("superseded") {
+        return Err(Error::coded(
+            EARLIER_RESULT_CHANGED,
+            EARLIER_RESULT_CHANGED_MESSAGE,
+            json!({}),
+            true,
+        ));
+    }
+    if status.as_deref() == Some("retracted") {
         return Err(Error::Review(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));

@@ -12008,6 +12008,15 @@ async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
     assert_eq!(stored_as(&a, old).await?.0, "superseded");
     assert_eq!(shown(&a, item).await?, json!(["89", 89, true]));
 
+    // an accept would drop the correction, so it is refused and says what to do
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], ownhealth_ingest_pdf::EARLIER_RESULT_CHANGED, "{v}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert_eq!(shown(&a, item).await?, json!(["89", 89, true]));
+
     // who may not read that version is not shown the card
     let mut tx = editing_stored(&a).await?;
     sqlx::query("update observation set sensitivity = '{mental_health}' where supersedes = $1")
@@ -12025,6 +12034,39 @@ async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
     let card = ownhealth_core::review::get_item(&mut c, item).await?.expect("the item");
     let late = render_review_item_for_test(&mut c, std::slice::from_ref(&perm), &card).await?;
     assert!(late.is_none(), "{late:?}");
+    Ok(())
+}
+
+/// #650: the review that accepted the earlier result can hold a reading of another shape. It counts as not there, and
+/// the list still answers.
+#[tokio::test]
+async fn an_accepted_review_of_another_shape_does_not_break_the_list() -> R {
+    let (a, second, item, _) = glucose_amendment(None).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let mut tx = editing_stored(&a).await?;
+    let filed = sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, candidate_row_id, payload, status, \
+           decided_at) \
+         select r.household_id, r.profile_id, 'candidate_row', o.document_id, o.candidate_row_id, \
+           '{\"observation\": {\"printed_value\": 92, \"value_num\": {}}}', 'accepted', now() \
+         from review_item r join observation o on o.id = r.observation_id \
+         where r.id = $1 and o.candidate_row_id is not null",
+    )
+    .bind(item)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(filed.rows_affected(), 1);
+    tx.commit().await?;
+    let (s, v) = a.get("alex", &format!("/review?document_id={second}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let card = v["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|card| card["id"] == json!(item));
+    let payload = &card.expect("the changed value is listed")["payload"];
+    assert_eq!(payload["old_value"]["printed_value"], "92", "{payload}");
+    assert_eq!(payload["old_corrected"], false, "{payload}");
     Ok(())
 }
 

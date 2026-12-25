@@ -915,8 +915,9 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
     .bind(live.candidate_row_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let read: ResultValue = match reviewed {
-        Some(read) => serde_json::from_value(read).map_err(|e| Error::Invalid(e.to_string()))?,
+    // one of another shape counts as not there: it must not take the whole review list with it
+    let read: ResultValue = match reviewed.and_then(|read| serde_json::from_value(read).ok()) {
+        Some(read) => read,
         // a row that needed no review: its first version is what was read
         None => {
             sqlx::query_as(

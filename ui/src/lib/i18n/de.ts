@@ -1989,6 +1989,7 @@ export const de: Table = {
 	err_future_date: "Das Datum liegt in der Zukunft. Ein Wert trägt das Datum des Tages, an dem er gemessen wurde.",
 	err_date_order_unanswered: "Das Datum dieses Ergebnisses steht noch nicht fest. Wähle zuerst die Reihenfolge der Daten im Bericht.",
 	err_review_item_changed: "Dieses Ergebnis hat sich geändert, nachdem die Seite es angezeigt hat: Die Reihenfolge der Daten wurde neu beantwortet. Prüfe es, bevor du es annimmst.",
+	err_earlier_result_changed: "Das frühere Ergebnis hat sich geändert, seit diese Karte erstellt wurde, und wurde deshalb nicht ersetzt. Lehne diese Karte ab und korrigiere den Wert von Hand.",
 	i2_inbox_tile: "Posteingang",
 	fu_tile_sources: "{n} Quellen",
 	fu_tile_sources_one: "1 Quelle",

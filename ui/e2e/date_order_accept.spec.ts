@@ -383,6 +383,27 @@ for (const [lang, value, note] of [
 	});
 }
 
+for (const [lang, accept, why] of [
+	['en', 'Accept', 'The earlier result has changed since this card was made, so it was not replaced. Reject this card and correct the value by hand.'],
+	['es', 'Aceptar', 'El resultado anterior ha cambiado desde que se creó esta tarjeta, así que no se ha sustituido. Rechaza esta tarjeta y corrige el valor a mano.']
+] as const) {
+	test(`a changed value whose earlier result changed meanwhile says what to do, in ${lang}`, async ({ page }) => {
+		const amended = {
+			...item, kind: 'amended_report', reasons: ['amended_value'],
+			payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '90', old_effective_date: '2025-03-11' }
+		};
+		await page.route('**/api/documents/19c7430c-*', (route) => route.fulfill({ json: { ...report, flags: {} } }));
+		await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
+		await page.route(`**/api/review/${itemId}/accept`, (route) =>
+			route.fulfill({ status: 409, json: { detail: { code: 'earlier_result_changed', message: 'Raw server words.' } } }));
+		await page.goto(`/import-review?profile=alex&lang=${lang}&doc=${docId}`);
+		const row = page.locator(`[data-row="${itemId}"]`);
+		await row.getByRole('button', { name: accept, exact: true }).click();
+		await expect(page.getByText(why)).toBeVisible();
+		await expect(row).toBeVisible();
+	});
+}
+
 test('a refused accept of a changed value opens the question of its own document', async ({ page }) => {
 	// its date check passed, so the page learns from the refusal that the date waits
 	const amended = {
