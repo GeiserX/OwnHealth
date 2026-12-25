@@ -24,8 +24,10 @@ use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_of};
 use ownhealth_ingest_pdf::pages::{OpenPdf, render_page_png};
 use ownhealth_ocr::OCR_DPI;
 
-/// `per-page` is how the job rendered before: the file read and opened for each page.
-const WAYS: &[&str] = &["per-page", "open-once"];
+/// `per-page` is how the job rendered before: the file read and opened for each page, and the page
+/// encoded as a PNG and decoded again. `open-once` opens the file once and keeps the PNG; `direct`, what
+/// the job does, also leaves out the PNG.
+const WAYS: &[&str] = &["per-page", "open-once", "direct"];
 
 /// The targets on the longest document: at most this share of the `per-page` time, and on every
 /// document at most this share of its peak memory.
@@ -53,7 +55,7 @@ fn render(
     let started = Instant::now();
     let open = match way {
         "per-page" => None,
-        "open-once" => Some(OpenPdf::open(blobs, BlobOwner::Reference, sha)?),
+        "open-once" | "direct" => Some(OpenPdf::open(blobs, BlobOwner::Reference, sha)?),
         other => anyhow::bail!("unknown way {other:?}"),
     };
     let mut spent = started.elapsed();
@@ -61,6 +63,7 @@ fn render(
         let started = Instant::now();
         let page = match &open {
             None => decoded(&render_page_png(blobs, BlobOwner::Reference, sha, page_no, SCALE)?)?,
+            Some(pdf) if way == "direct" => pdf.render_rgb(page_no, SCALE)?,
             Some(pdf) => decoded(&pdf.render_png(page_no, SCALE)?)?,
         };
         spent += started.elapsed();

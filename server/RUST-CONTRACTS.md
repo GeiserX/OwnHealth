@@ -244,7 +244,7 @@ Each crate's `src/lib.rs` documents them. The shapes:
 | ingest-pdf (B) | `import_pdf(conn, blobs, document_id, force) -> Result<ImportSummary>` | job `import.pdf` |
 | | `page_words(conn, blobs, document_id, page_no) -> Result<Vec<Word>>` | F, I |
 | | `render_page_png(blobs, sha, page_no, scale) -> Result<Vec<u8>>` (blocking) | I |
-| | `pages::OpenPdf::open(blobs, owner, sha) -> Result<OpenPdf>`; `render_png(page_no, scale)`: one open for several pages (blocking) | ocr |
+| | `pages::OpenPdf::open(blobs, owner, sha) -> Result<OpenPdf>`; `render_png(page_no, scale)`, `render_rgb(page_no, scale) -> Result<(Vec<u8>, u32, u32)>`: one open for several pages (blocking) | ocr |
 | | `ground_value(conn, blobs, document_id, page_no, name, value) -> Result<Option<[f64; 4]>>` | F |
 | ingest-structured (C) | `fhir::import_fhir`, `apple_health::import_apple_health` `-> Result<ImportSummary>` | jobs |
 | | `fhir::import_pull(conn, blobs, source_id, document_id) -> Result<PullSummary>`: a connector's stored bundle; `source_item` keyed `<type>/<id>@<versionId or sha>` (the sha leaves out `meta.lastUpdated`, `versionId`, `source`), an Observation keyed row by row (`#component<n>`), a medicine named by reference keyed with its Medication's sha (or `unresolved`), one `fhir_unmapped_summary` per type with no table; `flags.unprojected` and `flags.sensitive` (any entry labelled or mapped sensitive, read before the ledger skips it) make the bundle sensitive. The caller owns the transaction and runs one pull per source at a time (the `source.poll` dedupe key) | connector pollers |

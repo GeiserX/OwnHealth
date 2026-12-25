@@ -1,4 +1,5 @@
-//! `OpenPdf`: one open document renders every page exactly as a document opened for that page alone.
+//! `OpenPdf`: one open document renders every page, as a PNG or as plain pixels, exactly as a document
+//! opened for that page alone.
 //! The reference below is the render as it was when every page opened the file, kept here on purpose:
 //! `render_page_png` shares its code with `OpenPdf`, so comparing only those two would miss a change
 //! made to both.
@@ -77,6 +78,11 @@ fn an_open_pdf_renders_each_page_as_a_document_opened_for_it_did() -> anyhow::Re
             let want = reference(&pdf, page_no, scale)?;
             assert!(want.0.iter().any(|b| *b != 255), "{what}: a blank page proves nothing");
             assert_same(&decoded(&open.render_png(page_no, scale)?)?, &want, &what);
+            assert_same(
+                &open.render_rgb(page_no, scale)?,
+                &want,
+                &format!("{what}, without a PNG"),
+            );
             let alone = render_page_png(&blobs, BlobOwner::Reference, &sha, page_no, scale)?;
             assert_same(&decoded(&alone)?, &want, &format!("{what}, on its own"));
         }
@@ -100,6 +106,7 @@ fn a_page_over_the_pixel_cap_is_scaled_down_as_before() -> anyhow::Result<()> {
     assert!(f64::from(want.1) * f64::from(want.2) <= MAX_RENDER_PIXELS);
     assert!(want.1 < 40_000, "the cap did not apply: {} wide", want.1);
     assert_same(&decoded(&open.render_png(1, scale)?)?, &want, "the capped page");
+    assert_same(&open.render_rgb(1, scale)?, &want, "the capped page, without a PNG");
     Ok(())
 }
 
@@ -110,17 +117,18 @@ fn a_bad_page_fails_with_the_same_reason_and_the_pages_after_it_still_render() -
     let (_dir, blobs, sha) = stored(&pdf)?;
     let open = OpenPdf::open(&blobs, BlobOwner::Reference, &sha)?;
     for page_no in [0, -1, 4, i32::MAX] {
-        let e = open.render_png(page_no, 1.0);
-        assert!(
-            matches!(&e, Err(Error::NotFound(m)) if *m == format!("page {page_no} out of range")),
-            "page {page_no}: {:?}",
-            e.err()
-        );
+        for e in [open.render_png(page_no, 1.0).err(), open.render_rgb(page_no, 1.0).err()] {
+            assert!(
+                matches!(&e, Some(Error::NotFound(m)) if *m == format!("page {page_no} out of range")),
+                "page {page_no}: {e:?}"
+            );
+        }
     }
     let reason = |r: ownhealth_core::Result<Vec<u8>>| r.err().map(|e| e.to_string());
     let alone = reason(render_page_png(&blobs, BlobOwner::Reference, &sha, 2, 1.0));
     assert!(alone.is_some(), "page 2 is missing from the file");
     assert_eq!(reason(open.render_png(2, 1.0)), alone);
+    assert_eq!(reason(open.render_rgb(2, 1.0).map(|(rgb, _, _)| rgb)), alone);
     for page_no in [1, 3] {
         let got = decoded(&open.render_png(page_no, 1.0)?)?;
         assert_same(&got, &reference(&pdf, page_no, 1.0)?, &format!("page {page_no}"));

@@ -129,15 +129,6 @@ async fn pages_to_read(conn: &mut PgConnection, document_id: Uuid, pages: &[i32]
         .collect())
 }
 
-/// One page of an open PDF at `OCR_DPI`, as RGB pixels.
-fn pdf_page(pdf: &OpenPdf, page_no: i32) -> Result<(Vec<u8>, u32, u32), OcrError> {
-    let png = pdf.render_png(page_no, OCR_DPI / 72.0)?;
-    let img = image::load_from_memory(&png).map_err(|e| OcrError::Engine(e.to_string()))?;
-    let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    Ok((rgb.into_raw(), w, h))
-}
-
 /// A photo as RGB pixels and the dpi they stand for.
 fn photo_page(blobs: &BlobStore, owner: BlobOwner, doc_sha: &str) -> Result<(Vec<u8>, u32, u32, f64), OcrError> {
     let data = blobs.get_bytes(owner, doc_sha).map_err(Error::from)?;
@@ -162,7 +153,9 @@ fn read_pdf_pages(read: &Reader, pages: &[i32], open: impl Fn() -> ownhealth_cor
         .iter()
         .map(|&p| {
             let page = match &pdf {
-                Ok(pdf) => pdf_page(pdf, p)
+                Ok(pdf) => pdf
+                    .render_rgb(p, OCR_DPI / 72.0)
+                    .map_err(OcrError::from)
                     .and_then(|(rgb, w, h)| read(&rgb, w, h, OCR_DPI, p))
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e.clone()),

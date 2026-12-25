@@ -125,6 +125,30 @@ impl OpenPdf {
     /// A PNG of one page, scale clamped to 0.5..4 and the size to `MAX_RENDER_PIXELS`. A page out of
     /// range is `Error::NotFound`.
     pub fn render_png(&self, page_no: i32, scale: f64) -> Result<Vec<u8>> {
+        self.draw(page_no, scale, |bitmap| {
+            let rgba = bitmap.as_rgba_bytes();
+            png_rgb(&rgba, bitmap.width() as u32, bitmap.height() as u32)
+        })?
+    }
+
+    /// The pixels [`OpenPdf::render_png`] would store, as 8-bit RGB rows without padding, with the
+    /// width and height. Alpha is dropped as in the PNG: pages render on white.
+    pub fn render_rgb(&self, page_no: i32, scale: f64) -> Result<(Vec<u8>, u32, u32)> {
+        self.draw(page_no, scale, |bitmap| {
+            let rgba = bitmap.as_rgba_bytes();
+            let (w, h) = (bitmap.width() as u32, bitmap.height() as u32);
+            // PDFium's own copy goes before the RGB one is made
+            drop(bitmap);
+            let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+            for px in rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            (rgb, w, h)
+        })
+    }
+
+    /// Render one page at the size `render_size` gives and hand its bitmap to `take`.
+    fn draw<T>(&self, page_no: i32, scale: f64, take: impl FnOnce(PdfBitmap<'_>) -> T) -> Result<T> {
         let n = self.0.pages().len() as i32;
         if !(1..=n).contains(&page_no) {
             return Err(Error::NotFound(format!("page {page_no} out of range")));
@@ -132,10 +156,7 @@ impl OpenPdf {
         let page = self.0.pages().get((page_no - 1) as _).map_err(pdf_error)?;
         let (w, h) = render_size(page.width().value as f64, page.height().value as f64, scale);
         let cfg = PdfRenderConfig::new().set_target_width(w).set_target_height(h);
-        let bitmap = page.render_with_config(&cfg).map_err(pdf_error)?;
-        let rgba = bitmap.as_rgba_bytes();
-        let (bw, bh) = (bitmap.width() as u32, bitmap.height() as u32);
-        png_rgb(&rgba, bw, bh)
+        Ok(take(page.render_with_config(&cfg).map_err(pdf_error)?))
     }
 }
 
