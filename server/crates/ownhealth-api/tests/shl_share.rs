@@ -1375,7 +1375,9 @@ async fn another_manager_never_reads_the_sensitive_count_of_a_link() -> R {
         .filter(|e| e["action"] == "shl.create")
         .collect();
     assert_eq!(rows.len(), 1, "a control that can fail: the log has the row: {log}");
-    assert!(rows[0]["withheld"].get("sensitive").is_none(), "{}", rows[0]);
+    // the stored entry holds both counts; an agent sees them only for its own calls (#625)
+    assert_eq!(rows[0]["rows_out"], Value::Null, "{}", rows[0]);
+    assert_eq!(rows[0]["withheld"], Value::Null, "{}", rows[0]);
     Ok(())
 }
 
