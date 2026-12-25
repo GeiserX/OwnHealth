@@ -10604,20 +10604,27 @@ async fn a_changed_value_is_not_accepted_on_another_day() -> R {
         assert_eq!(stored_as(&c.app, c.old).await?.0, "superseded", "{at}");
     }
 
-    // the earlier result was stored on a day that a person named: the day the card shows is another one
-    let c = ChangedValue::waiting("99").await?;
-    let mut tx = editing_stored(&c.app).await?;
-    sqlx::query(
-        "update observation set effective_at = '2025-11-03T00:00:00Z', \
-         effective_date = case when effective_date is not null then date '2025-11-03' end where id = $1",
-    )
-    .bind(c.old)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    let (s, v) = c.accept(on("2025-03-11")).await?;
-    assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert_eq!(c.stored().await?, [dated("2025-11-03", "92")]);
+    // the earlier result was stored on a day that a person named: the day the card shows is another one. The second
+    // accept names that day at the very instant of the row, which would still store the value on 11 March
+    for (day, at) in [
+        ("2025-11-03", "2025-03-11T00:00:00+00:00"),
+        ("2025-03-10", "2025-03-10T19:00:00-05:00"),
+    ] {
+        let c = ChangedValue::waiting("99").await?;
+        let mut tx = editing_stored(&c.app).await?;
+        sqlx::query(
+            "update observation set effective_at = $2::date::timestamp at time zone 'UTC', \
+             effective_date = case when effective_date is not null then $2::date end where id = $1",
+        )
+        .bind(c.old)
+        .bind(day.parse::<chrono::NaiveDate>()?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let (s, v) = c.accept(json!({"effective_at": at})).await?;
+        assert_eq!(s, StatusCode::CONFLICT, "{at}: {v}");
+        assert_eq!(c.stored().await?, [dated(day, "92")], "{at}");
+    }
     Ok(())
 }
 
@@ -10635,6 +10642,7 @@ async fn a_changed_value_does_not_replace_a_result_of_another_day() -> R {
     let (s, card) = a.get("alex", &path).await?;
     assert_eq!(s, StatusCode::OK, "{card}");
     assert_eq!(card["payload"]["old_effective_date"], json!("2026-05-05"), "{card}");
+    assert_eq!(card["payload"]["old_printed_unit"], json!("mg/dL"), "{card}");
     let mut tx = editing_stored(&a).await?;
     sqlx::query(
         "update observation set effective_at = '2026-06-01T00:00:00Z', \

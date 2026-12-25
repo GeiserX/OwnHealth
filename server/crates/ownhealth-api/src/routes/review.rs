@@ -248,8 +248,9 @@ async fn item_out(
         && let Some(old) = replaced_result(item)
         && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
     {
-        let day = review::stored_day(&mut *conn, old).await?;
+        let (day, unit) = review::stored_day_and_unit(&mut *conn, old).await?.unzip();
         payload.insert("old_effective_date".into(), json!(day));
+        payload.insert("old_printed_unit".into(), json!(unit.flatten()));
     }
     // an amendment names the file of the result it amends to who may open that file only (issue 621)
     if item.kind == "amended_report"
@@ -1593,7 +1594,8 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
 
 /// The open rows of the document that would replace a result `own` does not read, or did before an answer moved
 /// them. Such a row is named to nobody who may not read that result, and none of them decides on it. Call it under
-/// the document's lock.
+/// a lock that keeps every decision off the document, or once the rows to decide on are locked: a row that was
+/// reopened just before is then among them.
 async fn rows_of_unread_results(conn: &mut PgConnection, own: &Permission, document_id: Uuid) -> R<HashSet<Uuid>> {
     let replaced = ownhealth_ingest_pdf::date_order::replaced_results(&mut *conn, document_id).await?;
     let ids: Vec<Uuid> = replaced.iter().filter_map(|(_, old)| *old).collect();
@@ -1667,7 +1669,6 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     }
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
-    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
     let items = review::lock_bulk_candidates(
         &mut tx,
@@ -1675,14 +1676,18 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         profile_id,
         min_row_conf,
         collected_on.is_some(),
-        |item| visible(item, &own) && !closed.contains(&item.id) && !review::archive_pdf(item),
+        |item| visible(item, &own) && !review::archive_pdf(item),
     )
     .await?;
+    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     let mut accepted = Vec::new();
     // the instant the first accepted row moved to: the document takes it, so its collection date
     // is the day picked where the row was taken, whatever the offset (`00:30+02:00` stays that day)
     let mut moved_to: Option<String> = None;
     for item in items {
+        if closed.contains(&item.id) {
+            continue;
+        }
         let moved = collected_on.map(|day| on_day(&item, day));
         let edits = moved.as_ref().map(|at| json!({"effective_at": at}));
         review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;

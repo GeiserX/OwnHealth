@@ -1520,12 +1520,14 @@ pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earli
 pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value has another day than \
      the earlier result it would replace.";
 
-/// An amended value replaces a result of its own day, so an accept cannot store it on another `day` (#647): the
-/// earlier result would leave the record, and it was not the same test. Both days are calendar days where the
+/// An amended value replaces a result of its own day, so each of `days` has to be that day (#647): on another
+/// one the earlier result would leave the record, and it was not the same test. All are calendar days where the
 /// sample was taken, as a stored result shows its own.
-async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, day: NaiveDate) -> Result<()> {
-    let old_day = ownhealth_core::review::stored_day(&mut *conn, old).await?;
-    if old_day.is_none_or(|old_day| old_day == day) {
+async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, days: &[NaiveDate]) -> Result<()> {
+    let old_day = ownhealth_core::review::stored_day_and_unit(&mut *conn, old)
+        .await?
+        .map(|(day, _)| day);
+    if old_day.is_none_or(|old_day| days.iter().all(|day| *day == old_day)) {
         return Ok(()); // a missing result is refused by the write itself
     }
     let unanswered: Option<bool> = sqlx::query_scalar(
@@ -1581,13 +1583,13 @@ pub(crate) async fn accept_amended(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));
     }
-    // the day the accept names, else the one the row holds: a person can have dated the earlier result anew
+    // the day the value is stored on, and the one the accept names: at an equal instant they can differ
     let named = match precision {
         EffectivePrecision::Date => ownhealth_core::review::named_day(edits),
         EffectivePrecision::Exact | EffectivePrecision::Unspecified => None,
     };
-    let day = named.unwrap_or_else(|| timing.calendar_date());
-    refuse_another_day(&mut *conn, item, old_id, day).await?;
+    let days: Vec<NaiveDate> = std::iter::once(timing.calendar_date()).chain(named).collect();
+    refuse_another_day(&mut *conn, item, old_id, &days).await?;
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"
     } else {

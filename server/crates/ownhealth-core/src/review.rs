@@ -799,10 +799,14 @@ pub fn named_day(edits: Option<&Value>) -> Option<NaiveDate> {
     Some(crate::pyjson::parse_datetime(at).ok()?.date_naive())
 }
 
-/// The calendar day a stored result shows, or None when it is gone.
-pub async fn stored_day(conn: &mut PgConnection, observation: Uuid) -> Result<Option<NaiveDate>> {
-    Ok(sqlx::query_scalar(
-        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date) from observation where id = $1",
+/// The calendar day and the printed unit a stored result shows, or None when it is gone.
+pub async fn stored_day_and_unit(
+    conn: &mut PgConnection,
+    observation: Uuid,
+) -> Result<Option<(NaiveDate, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date), printed_unit \
+         from observation where id = $1",
     )
     .bind(observation)
     .fetch_optional(conn)
