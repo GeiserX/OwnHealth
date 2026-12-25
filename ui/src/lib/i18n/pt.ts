@@ -1,7 +1,9 @@
 // UI strings, Portuguese (pt): every key of dict.en (langs.ts). Beta until a native speaker reviews it.
 import type { Table } from './langs.ts';
+import { cited_pt } from './cited.ts';
 
 export const pt: Table = {
+	...cited_pt,
 	i2_recheck_unavailable: "O conteúdo FHIR guardado não é suficiente para uma nova verificação.",
 	i2_recheck_button: "Nova verificação",
 	i2_recheck_results: "Verificações atuais",

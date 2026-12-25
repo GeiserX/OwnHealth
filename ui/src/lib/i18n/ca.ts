@@ -1,7 +1,9 @@
 // UI strings, Catalan (ca): every key of dict.en (langs.ts). Beta until a native speaker reviews it.
 import type { Table } from './langs.ts';
+import { cited_ca } from './cited.ts';
 
 export const ca: Table = {
+	...cited_ca,
 	i2_recheck_unavailable: "El contingut FHIR desat no és suficient per tornar a comprovar aquest element.",
 	i2_recheck_button: "Nova comprovació",
 	i2_recheck_results: "Comprovacions actuals",

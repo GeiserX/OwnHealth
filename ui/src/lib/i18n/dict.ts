@@ -1,8 +1,11 @@
 // UI strings, es and en. Keys and English/Spanish text come from docs/mockup/index.html; add keys to both.
 // Lanes add their own keys in a block marked with the lane name, keeping both languages in step.
 
+import { cited_en, cited_es } from './cited.ts';
+
 export const dict = {
 	en: {
+		...cited_en,
 		i2_recheck_unavailable: "This item has insufficient saved FHIR content for a new check.",
 		i2_recheck_button: "New check",
 		i2_recheck_results: "Current checks",
@@ -3489,6 +3492,7 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		...cited_es,
 		i2_recheck_unavailable: "El contenido FHIR guardado no es suficiente para comprobar este elemento de nuevo.",
 		i2_recheck_button: "Nueva comprobación",
 		i2_recheck_results: "Comprobaciones actuales",

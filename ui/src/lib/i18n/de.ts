@@ -1,7 +1,9 @@
 // UI strings, German (de): every key of dict.en (langs.ts). Beta until a native speaker reviews it.
 import type { Table } from './langs.ts';
+import { cited_de } from './cited.ts';
 
 export const de: Table = {
+	...cited_de,
 	i2_recheck_unavailable: "Der gespeicherte FHIR-Inhalt reicht für eine erneute Prüfung nicht aus.",
 	i2_recheck_button: "Neue Prüfung",
 	i2_recheck_results: "Aktuelle Prüfungen",

@@ -1,7 +1,9 @@
 // UI strings, Italian (it): every key of dict.en (langs.ts). Beta until a native speaker reviews it.
 import type { Table } from './langs.ts';
+import { cited_it } from './cited.ts';
 
 export const it: Table = {
+	...cited_it,
 	i2_recheck_unavailable: "Il contenuto FHIR salvato non è sufficiente per una nuova verifica.",
 	i2_recheck_button: "Nuova verifica",
 	i2_recheck_results: "Verifiche attuali",

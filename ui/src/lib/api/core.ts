@@ -4,7 +4,7 @@ import { bulkAcceptBody } from '#lib/logic/date_problems';
 import { validationDetail } from '#lib/logic/errors';
 import { jobQueries } from '#lib/logic/poll';
 import { app } from '#lib/state/app.svelte';
-import type { DateOrder, DateOrderChange, FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, ReviewRecheck, SourceDetail, Uuid } from './types';
+import type { DateOrder, DateOrderChange, FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, ReviewRecheck, SourceDetail, SourcePrinted, Uuid } from './types';
 
 export class ApiError extends Error {
 	constructor(
@@ -91,6 +91,8 @@ export const getMe = () => get<Me>('/me');
 export const getProfiles = () => get<ProfileSummary[]>('/profiles');
 export const getSource = (srcId: string, includeText = false) =>
 	get<SourceDetail>(`/sources/${encodeURIComponent(srcId)}`, { include_text: includeText || undefined });
+/** What is printed on file behind a source. The request holds the source id alone. */
+export const getSourcePrinted = (srcId: string) => get<SourcePrinted>(`/sources/${encodeURIComponent(srcId)}/printed`);
 
 export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid } = {}) =>
 	get<{ items: ReviewItem[]; open: number; open_by_kind?: Record<string, number> }>('/review', q);
