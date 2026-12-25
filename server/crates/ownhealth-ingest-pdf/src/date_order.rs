@@ -233,8 +233,8 @@ const REVIEW_ITEM_REDATED_MESSAGE: &str = "An answer about the date order gave t
      saw. Read the row again before you accept it.";
 
 /// Refuses the accept of a row that is dated on another day than its caller `saw`. An answer can give a row another
-/// day and leave its kind, and the accept stores the day the row has now. A caller that names no day accepts that one.
-/// Only the rows that an answer can date are compared.
+/// day and leave its kind. The day of the waiting row is compared, before any edit of it, and only for the rows that
+/// an answer can date. A caller that names no day accepts the row as it is.
 ///
 /// The caller holds the locks of the decision on `item`, as for [`refuse_another_kind`].
 pub fn refuse_another_day(item: &ReviewItem, saw: Option<NaiveDate>) -> Result<()> {

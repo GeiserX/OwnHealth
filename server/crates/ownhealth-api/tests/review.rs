@@ -2206,8 +2206,12 @@ async fn an_accept_stores_no_other_day_than_the_one_its_caller_saw() -> R {
     let proposal = json!({"kind": "observations", "rows": []});
     let proposal = item(&a, "alex", "agent_proposal", Some(proposal), json!({})).await?;
     let path = format!("/review/{proposal}/accept");
-    let (_, v) = a.post("alex", &path, Some(json!({"day": "2025-03-11"}))).await?;
-    assert_ne!(v["detail"]["code"], "review_item_changed", "{v}");
+    let (s, v) = a.post("alex", &path, Some(json!({"day": "2025-03-11"}))).await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::CONFLICT, &json!("conflict")),
+        "{v}"
+    );
     Ok(())
 }
 
