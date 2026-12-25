@@ -1535,6 +1535,7 @@ pub(crate) async fn accept_amended(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
+    ownhealth_core::review_locks::hold_replaced_result(&mut *conn, old_id).await?;
     let withdrawn: bool =
         sqlx::query_scalar("select exists (select 1 from observation where id = $1 and status = 'retracted')")
             .bind(old_id)

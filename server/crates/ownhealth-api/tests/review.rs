@@ -4159,6 +4159,562 @@ async fn review_lock_order_fhir_accept_and_document_move() -> R {
     accept_while_document_changes("fhir_unmapped", false).await
 }
 
+/// Issue 592: two editions of one report. The stored result of the first one is what the amended report
+/// replaces; a `corrected` one was corrected by hand before, so it also cites the document it came from.
+/// Returns (the first document, the stored result, the amended item).
+async fn amended_edition(a: &App, corrected: bool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+    let profile = a.family.profile("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (first, _) = lab_document(&mut setup, a, "alex").await?;
+    let second = second_document(&mut setup, a, "LN-AMENDED").await?;
+    setup.commit().await?;
+    let mut stored = stored_from(a, profile, first).await?;
+    if corrected {
+        let body = json!({"name": "Colesterol LDL", "value": "79", "unit": "mg/dL", "date": "2026-09-14",
+                          "corrects": stored, "reason": "typo"});
+        let (status, body) = a.post("alex", "/profiles/alex/manual-observations", Some(body)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        stored = sqlx::query_scalar("select id from observation where supersedes = $1")
+            .bind(stored)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let own: bool = sqlx::query_scalar(
+            "select exists (select 1 from observation_link where observation_id = $1 and document_id = $2)",
+        )
+        .bind(stored)
+        .bind(first)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert!(own, "a hand correction cites the document of the result it corrects");
+    }
+    let item = amended_item_of(a, second, stored).await?;
+    Ok((first, stored, item))
+}
+
+/// One more PDF of alex.
+async fn second_document(conn: &mut sqlx::PgConnection, a: &App, report: &str) -> anyhow::Result<Uuid> {
+    let pdf = lane_i::glucose_pdf(report);
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Reference, &pdf)?;
+    let new = NewDocument::upload(
+        a.family.household_id,
+        Some(a.family.profile("alex")),
+        &sha,
+        "application/pdf",
+        pdf.len() as i64,
+    );
+    Ok(create_document(conn, &new).await?.id)
+}
+
+/// The item of an amended report in `document` that replaces `stored`.
+async fn amended_item_of(a: &App, document: Uuid, stored: Uuid) -> anyhow::Result<Uuid> {
+    let profile = a.family.profile("alex");
+    let payload = json!({
+        "observation": lane_i::obs(profile, "95", json!({"document_id": document})),
+        "src": {"kind": "document_region", "profile_id": profile, "document_id": document,
+                "page_no": 1, "bbox": [70.0, 120.0, 105.0, 134.0]},
+        "old_observation_id": stored,
+    });
+    let mut c = a.conn().await?;
+    // the import files the row of the page with its item, and an accept locks that row before the item
+    let run: Uuid = sqlx::query_scalar(
+        "insert into extraction_run (document_id, extractor, extractor_version, config_hash, status)
+         values ($1, 'rules', 'test', decode('18', 'hex'), 'done') returning id",
+    )
+    .bind(document)
+    .fetch_one(&mut *c)
+    .await?;
+    let row: Uuid = sqlx::query_scalar(
+        "insert into candidate_row (extraction_run_id, page_no, bbox, cells, row_conf, state)
+         values ($1, 1, array[70, 120, 105, 134]::real[], '{}'::jsonb, 0.9, 'in_review') returning id",
+    )
+    .bind(run)
+    .fetch_one(&mut *c)
+    .await?;
+    let new = ReviewItemIn {
+        kind: "amended_report".into(),
+        household_id: Some(a.family.household_id),
+        profile_id: Some(profile),
+        document_id: Some(document),
+        candidate_row_id: Some(row),
+        payload,
+        ..ReviewItemIn::default()
+    };
+    Ok(create_item(&mut c, &new).await?)
+}
+
+/// What came of an accept that met a change of `document` halfway.
+struct Met {
+    /// The accept's answer.
+    accepted: (StatusCode, Value),
+    /// The move's or the retraction's.
+    changed: Result<(), String>,
+    /// Whether the old result was free while the accept waited for the change.
+    old_was_free: bool,
+}
+
+/// A move to lucia (or a retraction) of `document` takes its locks, then `item` is accepted, and once the
+/// accept waits for those locks the change goes on: it withdraws the document's results.
+async fn accept_meets_document_change(
+    a: &App,
+    item: Uuid,
+    old: Uuid,
+    document: Uuid,
+    retract: bool,
+) -> anyhow::Result<Met> {
+    let (destination, actor) = (a.family.profile("lucia"), a.family.user("alex"));
+    let mut changing = a.rt.pool.begin().await?;
+    sqlx::query("set local deadlock_timeout = '10ms'")
+        .execute(&mut *changing)
+        .await?;
+    let to = (!retract).then_some(destination);
+    ownhealth_core::review_locks::lock_document_for_change(&mut changing, document, to).await?;
+    let changer: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *changing)
+        .await?;
+    let uri = format!("/review/{item}/accept");
+    let accepting = a.post("alex", &uri, Some(json!({})));
+    let changing = async {
+        wait_for_review_lock(&a.rt.pool, changer, None).await?;
+        let mut probe = a.rt.pool.begin().await?;
+        let free = sqlx::query("select 1 from observation where id = $1 for update nowait")
+            .bind(old)
+            .execute(&mut *probe)
+            .await
+            .is_ok();
+        probe.rollback().await?;
+        let changed = if retract {
+            let principal = ownhealth_core::access::Principal::session(actor, a.family.household_id);
+            ownhealth_api::routes::documents::retract_document(&mut changing, &principal, document, "Wrong file")
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+        } else {
+            ownhealth_ingest_pdf::assign_document_as_system(
+                &mut changing,
+                &a.rt.blobs,
+                document,
+                destination,
+                actor,
+                None,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+        };
+        if changed.is_ok() {
+            changing.commit().await?;
+        } else {
+            changing.rollback().await?;
+        }
+        Ok::<_, anyhow::Error>((changed, free))
+    };
+    let (accepted, changed) = tokio::join!(accepting, changing);
+    let (changed, old_was_free) = changed?;
+    Ok(Met {
+        accepted: accepted?,
+        changed,
+        old_was_free,
+    })
+}
+
+/// Issue 592: a hand-corrected result cites its own document, so an amended report that replaces it needs
+/// that document while a move or a retraction of the document withdraws the result. Both finish.
+async fn amended_accept_meets_a_change_of_the_replaced_document(retract: bool) -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let (document, old, item) = amended_edition(&a, true).await?;
+    let met = accept_meets_document_change(&a, item, old, document, retract).await?;
+    let (status, body) = &met.accepted;
+    assert!(
+        met.changed.is_ok(),
+        "the change failed: {:?}; the accept answered {status}: {body}",
+        met.changed
+    );
+    assert!(
+        met.old_was_free,
+        "the accept held the result while it waited for its document"
+    );
+    // the change withdrew the result, so there is nothing left to replace
+    assert_eq!(*status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert_eq!(live_results(&a, document).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn i592_amended_accept_and_move_of_the_replaced_document() -> R {
+    amended_accept_meets_a_change_of_the_replaced_document(false).await
+}
+
+#[tokio::test]
+async fn i592_amended_accept_and_retraction_of_the_replaced_document() -> R {
+    amended_accept_meets_a_change_of_the_replaced_document(true).await
+}
+
+/// Issue 592: a document that only cites the replaced result withdraws nothing of it, so the accept waits
+/// for its move and then stores the amended value with the citation.
+#[tokio::test]
+async fn i592_amended_accept_and_move_of_a_cited_document() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let (_, old, item) = amended_edition(&a, false).await?;
+    let mut c = a.conn().await?;
+    let cited = second_document(&mut c, &a, "LN-CITED").await?;
+    let src: String = sqlx::query_scalar("select src_id from observation where id = $1")
+        .bind(old)
+        .fetch_one(&mut *c)
+        .await?;
+    ownhealth_core::dedup::link_observation(&mut c, old, &src, Some(cited)).await?;
+    drop(c);
+    let met = accept_meets_document_change(&a, item, old, cited, false).await?;
+    let (status, body) = &met.accepted;
+    assert!(met.changed.is_ok(), "the move failed: {:?}", met.changed);
+    assert!(
+        met.old_was_free,
+        "the accept held the result while it waited for a document that cites it"
+    );
+    assert_eq!(*status, StatusCode::OK, "{body}");
+    assert_eq!(owner_of(&a, cited).await?, a.family.profile("lucia"));
+    let carried: i64 = sqlx::query_scalar(
+        "select count(*) from observation_link l join observation o on o.id = l.observation_id
+         where o.supersedes = $1 and l.document_id = $2",
+    )
+    .bind(old)
+    .bind(cited)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(carried, 1);
+    Ok(())
+}
+
+/// Issue 592: the accept route locks its decision, and the accept locks it again. A document linked to the
+/// result between the two was not locked with the others, and the accept holds the page row and the item by
+/// then: it must not wait for a move of that document, which may wait for the result. It answers busy, and
+/// the same request succeeds once the move is done.
+#[tokio::test]
+async fn i592_a_document_linked_between_the_locks_of_an_accept_is_not_waited_for() -> R {
+    use ownhealth_core::review_locks::{Decision, lock_document_for_change, lock_review_item};
+    ownhealth_ingest_pdf::register();
+    for received in [false, true] {
+        let a = app().await?;
+        let (old, item) = if received {
+            let (_, old, item) = changed_export(&a, Format::Ccda, false).await?;
+            (old, item)
+        } else {
+            let (_, old, item) = amended_edition(&a, false).await?;
+            (old, item)
+        };
+        let (destination, actor) = (a.family.profile("lucia"), a.family.user("alex"));
+        let mut accepting = a.rt.pool.begin().await?;
+        sqlx::query("set local lock_timeout = '3s'")
+            .execute(&mut *accepting)
+            .await?;
+        let hint = ownhealth_core::review::get_item(&mut accepting, item)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no item"))?;
+        let locked = lock_review_item(&mut accepting, hint, Decision::Accept(None)).await?;
+        assert!(locked.is_some());
+
+        let mut c = a.conn().await?;
+        let cited = second_document(&mut c, &a, "LN-LINKED-LATE").await?;
+        let src = ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(None));
+        let src = ownhealth_core::provenance::ensure_src(&mut c, &src, Some(a.family.profile("alex"))).await?;
+        ownhealth_core::dedup::link_observation(&mut c, old, &src, Some(cited)).await?;
+        drop(c);
+        let mut moving = a.rt.pool.begin().await?;
+        lock_document_for_change(&mut moving, cited, Some(destination)).await?;
+
+        let refused = ownhealth_core::review::accept(&mut accepting, item, actor, None).await;
+        accepting.rollback().await?;
+        let Err(ownhealth_core::Error::Db(sqlx::Error::Database(error))) = &refused else {
+            anyhow::bail!("received {received}: {refused:?}");
+        };
+        // a wait that ran into the time limit has the same code and another message
+        assert_eq!(error.code().as_deref(), Some("55P03"), "received {received}: {error:?}");
+        assert!(
+            error.message().contains("could not obtain lock"),
+            "received {received}: the accept waited for the document: {error:?}"
+        );
+        ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &a.rt.blobs, cited, destination, actor, None)
+            .await?;
+        moving.commit().await?;
+
+        assert_eq!(status_of(&a, item).await?, "open", "received {received}");
+        let (status, body) = a
+            .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "received {received}: {body}");
+        let carried: i64 = sqlx::query_scalar(
+            "select count(*) from observation_link l join observation o on o.id = l.observation_id
+             where o.supersedes = $1 and l.document_id = $2",
+        )
+        .bind(old)
+        .bind(cited)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(carried, 1, "received {received}");
+    }
+    Ok(())
+}
+
+/// `item` is accepted first, and a move of `document` starts before the accept commits. Returns the move's
+/// answer: it must wait at the accept's locks and then find the replaced result gone.
+async fn move_after_accept(a: &App, item: Uuid, document: Uuid) -> anyhow::Result<Result<(), String>> {
+    let (destination, actor) = (a.family.profile("lucia"), a.family.user("alex"));
+    let mut accepting = a.rt.pool.begin().await?;
+    let accepter: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *accepting)
+        .await?;
+    let stored = ownhealth_core::review::accept(&mut accepting, item, actor, None).await?;
+    assert_eq!(stored.len(), 1);
+    let moving = async {
+        let mut c = a.conn().await?;
+        let moved =
+            ownhealth_ingest_pdf::assign_document_as_system(&mut c, &a.rt.blobs, document, destination, actor, None)
+                .await;
+        Ok::<_, anyhow::Error>(moved.map(|_| ()).map_err(|e| format!("{e:?}")))
+    };
+    let committing = async {
+        let waited = wait_for_review_lock(&a.rt.pool, accepter, None).await;
+        accepting.commit().await?;
+        waited
+    };
+    let (moved, committed) = tokio::join!(moving, committing);
+    committed?;
+    moved
+}
+
+/// Issue 592, the other order: the replaced document's move waits for the accept that came first, and does
+/// not fail on the result the accept replaced.
+#[tokio::test]
+async fn i592_move_of_the_replaced_document_waits_for_an_amended_accept() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    let (document, _, item) = amended_edition(&a, false).await?;
+    let moved = move_after_accept(&a, item, document).await?;
+    assert!(moved.is_ok(), "the move failed: {moved:?}");
+    assert_eq!(status_of(&a, item).await?, "accepted");
+    assert_eq!(live_results(&a, document).await?, 0);
+    assert_eq!(count(&a, "observation", a.family.profile("alex")).await?, 2);
+    assert_eq!(owner_of(&a, document).await?, a.family.profile("lucia"));
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Format {
+    Fhir,
+    Ccda,
+}
+
+/// Alex's glucose in a C-CDA file: the ids of the patient and of the result are the source's own, so a
+/// changed value in a later file is a new version of the same result.
+fn glucose_ccda(value: f64) -> String {
+    format!(
+        r#"<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <recordTarget><patientRole><id root="1.2.3.4" extension="synthetic-alex"/>
+            <patient><name><given>Alex</given><family>Rivera</family></name>
+            <birthTime value="19790514"/></patient></patientRole></recordTarget>
+          <component><structuredBody>
+            <component><section><templateId root="2.16.840.1.113883.10.20.22.2.3.1"/><title>Results</title>
+              <entry><organizer classCode="BATTERY" moodCode="EVN"><id root="1.2.3" extension="lab"/>
+                <statusCode code="completed"/>
+                <component><observation classCode="OBS" moodCode="EVN">
+                  <id root="1.2.3" extension="synthetic-glucose"/>
+                  <code code="2345-7" codeSystem="2.16.840.1.113883.6.1"/>
+                  <statusCode code="completed"/><effectiveTime value="20260512090000+0200"/>
+                  <value xsi:type="PQ" value="{value}" unit="mg/dL"/>
+                </observation></component>
+              </organizer></entry>
+            </section></component>
+          </structuredBody></component></ClinicalDocument>"#
+    )
+}
+
+/// Alex's glucose in one export of a source: the same resource id each time, so a changed value is a
+/// new version of the same result.
+async fn glucose_export(a: &App, format: Format, export: &str, value: f64, reviewed: bool) -> anyhow::Result<Uuid> {
+    ownhealth_ingest_structured::register();
+    let profile = a.family.profile("alex");
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "id": export, "entry": [
+        {"resource": {"resourceType": "Patient", "id": "synthetic-alex", "gender": "male",
+                      "name": [{"family": "Rivera", "given": ["Alex"]}], "birthDate": "1979-05-14"}},
+        {"resource": {"resourceType": "Observation", "id": "synthetic-glucose", "status": "final",
+            "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                                      "code": "laboratory"}]}],
+            "subject": {"reference": "Patient/synthetic-alex"},
+            "code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
+            "effectiveDateTime": "2026-05-12T09:00:00+02:00",
+            "valueQuantity": {"value": value, "unit": "mg/dL", "code": "mg/dL",
+                              "system": "http://unitsofmeasure.org"}}}
+    ]});
+    let (bytes, mime) = match format {
+        Format::Fhir => (serde_json::to_vec(&bundle)?, "application/fhir+json"),
+        Format::Ccda => (
+            glucose_ccda(value).into_bytes(),
+            ownhealth_ingest_structured::ccda::MIME,
+        ),
+    };
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(profile), &bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_core::family::shared::lock_history(&mut tx, a.family.household_id).await?;
+    let new = NewDocument::upload(a.family.household_id, Some(profile), &sha, mime, bytes.len() as i64);
+    let document = create_document(&mut tx, &new).await?.id;
+    if reviewed {
+        ownhealth_core::documents::mark_reviewed_ingest(&mut tx, document).await?;
+    }
+    match format {
+        Format::Fhir => ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &a.rt.blobs, document).await?,
+        Format::Ccda => ownhealth_ingest_structured::ccda::import_ccda(&mut tx, &a.rt.blobs, document).await?,
+    };
+    tx.commit().await?;
+    Ok(document)
+}
+
+/// Two exports of one source with a changed glucose. Returns (the first document, its stored result, the
+/// held item of the second one). A `reviewed` export finds the old result at the accept only; another one
+/// names it in the item. The old result cites its own document as well, the worst case for the locks.
+async fn changed_export(a: &App, format: Format, reviewed: bool) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+    let first = glucose_export(a, format, "synthetic-first", 95.0, false).await?;
+    let second = glucose_export(a, format, "synthetic-second", 97.0, reviewed).await?;
+    let mut c = a.conn().await?;
+    let (old, src): (Uuid, String) =
+        sqlx::query_as("select id, src_id from observation where profile_id = $1 and status = 'current'")
+            .bind(a.family.profile("alex"))
+            .fetch_one(&mut *c)
+            .await?;
+    ownhealth_core::dedup::link_observation(&mut c, old, &src, Some(first)).await?;
+    let (item, named): (Uuid, Option<String>) = sqlx::query_as(
+        "select id, payload->>'supersedes' from review_item
+         where document_id = $1 and kind = 'candidate_row' and status = 'open'",
+    )
+    .bind(second)
+    .fetch_one(&mut *c)
+    .await?;
+    assert_eq!(named, (!reviewed).then(|| old.to_string()));
+    Ok((first, old, item))
+}
+
+/// Issue 592: an accept that replaces a result of a received file, while that file moves or is retracted.
+/// A FHIR file's move writes its owner's profile, which an accept holds in share mode from its first lock
+/// on, so the accept waits there. A C-CDA file's move holds the profile in share mode too: only the lock on
+/// the file itself, before the result, keeps the two from waiting for each other.
+async fn accept_meets_a_change_of_the_replaced_file(format: Format, reviewed: bool, retract: bool) -> R {
+    let a = app().await?;
+    let (document, old, item) = changed_export(&a, format, reviewed).await?;
+    let met = accept_meets_document_change(&a, item, old, document, retract).await?;
+    let (status, body) = &met.accepted;
+    assert!(
+        met.changed.is_ok(),
+        "the change failed: {:?}; the accept answered {status}: {body}",
+        met.changed
+    );
+    assert!(
+        met.old_was_free,
+        "the accept held the result while it waited for its file"
+    );
+    // the old version is withdrawn, so the accepted one is stored as a result of its own
+    assert_eq!(*status, StatusCode::OK, "{body}");
+    let live: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "select printed_value, supersedes from observation where profile_id = $1 and status = 'current'",
+    )
+    .bind(a.family.profile("alex"))
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].1, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn i592_fhir_accept_and_move_of_the_replaced_file() -> R {
+    accept_meets_a_change_of_the_replaced_file(Format::Fhir, false, false).await
+}
+
+#[tokio::test]
+async fn i592_fhir_accept_and_retraction_of_the_replaced_file() -> R {
+    accept_meets_a_change_of_the_replaced_file(Format::Fhir, false, true).await
+}
+
+#[tokio::test]
+async fn i592_reviewed_fhir_accept_and_move_of_the_replaced_file() -> R {
+    accept_meets_a_change_of_the_replaced_file(Format::Fhir, true, false).await
+}
+
+#[tokio::test]
+async fn i592_ccda_accept_and_move_of_the_replaced_file() -> R {
+    accept_meets_a_change_of_the_replaced_file(Format::Ccda, false, false).await
+}
+
+#[tokio::test]
+async fn i592_ccda_accept_and_retraction_of_the_replaced_file() -> R {
+    accept_meets_a_change_of_the_replaced_file(Format::Ccda, false, true).await
+}
+
+/// The item of a reviewed file does not name the result it replaces: the route reads which it may be.
+#[tokio::test]
+async fn i592_reviewed_ccda_accept_and_move_of_the_replaced_file() -> R {
+    accept_meets_a_change_of_the_replaced_file(Format::Ccda, true, false).await
+}
+
+/// Issue 592, the other order: the file's move waits for the accept that came first.
+#[tokio::test]
+async fn i592_move_of_the_replaced_file_waits_for_the_accept() -> R {
+    for (format, reviewed) in [
+        (Format::Fhir, false),
+        (Format::Fhir, true),
+        (Format::Ccda, false),
+        (Format::Ccda, true),
+    ] {
+        let a = app().await?;
+        let (document, _, item) = changed_export(&a, format, reviewed).await?;
+        let moved = move_after_accept(&a, item, document).await?;
+        assert!(
+            moved.is_ok(),
+            "{format:?}, reviewed {reviewed}: the move failed: {moved:?}"
+        );
+        assert_eq!(status_of(&a, item).await?, "accepted");
+        assert_eq!(owner_of(&a, document).await?, a.family.profile("lucia"));
+    }
+    Ok(())
+}
+
+/// Issue 592: a PDF that only cites a FHIR result moves while the result is replaced. Its move holds the
+/// profile in share mode as the accept does, and waits for no result of another file.
+#[tokio::test]
+async fn i592_fhir_accept_and_move_of_a_cited_document() -> R {
+    use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
+    for reviewed in [false, true] {
+        let a = app().await?;
+        let (_, old, item) = changed_export(&a, Format::Fhir, reviewed).await?;
+        let mut c = a.conn().await?;
+        let cited = second_document(&mut c, &a, "LN-CITED").await?;
+        // a source of its own: the result's own source already cites its file
+        let src = SrcRef::New(SrcIn::manual(None));
+        let src = ensure_src(&mut c, &src, Some(a.family.profile("alex"))).await?;
+        ownhealth_core::dedup::link_observation(&mut c, old, &src, Some(cited)).await?;
+        drop(c);
+        let met = accept_meets_document_change(&a, item, old, cited, false).await?;
+        assert!(met.changed.is_ok(), "the move failed: {:?}", met.changed);
+        let (status, body) = &met.accepted;
+        assert_eq!(*status, StatusCode::OK, "reviewed {reviewed}: {body}");
+        assert_eq!(owner_of(&a, cited).await?, a.family.profile("lucia"));
+        let carried: i64 = sqlx::query_scalar(
+            "select count(*) from observation_link l join observation o on o.id = l.observation_id
+             where o.supersedes = $1 and l.document_id = $2",
+        )
+        .bind(old)
+        .bind(cited)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(carried, 1, "reviewed {reviewed}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn review_lock_order_plain_pdf_retract_and_profile_delete() -> R {
     let a = app().await?;

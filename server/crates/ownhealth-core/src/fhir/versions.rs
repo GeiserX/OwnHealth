@@ -398,19 +398,27 @@ pub enum Version {
     New,
 }
 
-/// Resolve identity only at review time and only against versions the reviewer can read.
-/// The caller holds the profile version lock so concurrent decisions also see newly added facts.
-pub async fn reviewed_version(
+/// The upstream identity of a held result that a FHIR or C-CDA file sent: the tail of its reference and the
+/// resource as received. The reference distinguishes components of the same received resource.
+pub(crate) fn received_identity(payload: &Value) -> Option<(std::borrow::Cow<'_, str>, &Value)> {
+    let src = &payload["src"];
+    if src["kind"] != "fhir_import" {
+        return None;
+    }
+    let resource = Some(&payload["observation"]["fhir"]).filter(|r| r["resourceType"] == "Observation")?;
+    let tail = observation_tail(src["import_ref"].as_str()?, src["fhir_bundle_key"].as_str(), resource)?;
+    Some((tail, resource))
+}
+
+/// The import an item of a reviewed file came from. None for any other file: its import compared the
+/// versions already.
+async fn reviewed_source(
     conn: &mut PgConnection,
     item: &ReviewItem,
-    user_id: Uuid,
     identity: &ResourceIdentity<'_>,
-    edited: bool,
-) -> Result<Version> {
-    let (Some(document_id), Some(household_id), Some(profile_id)) =
-        (item.document_id, item.household_id, item.profile_id)
-    else {
-        return Ok(Version::New);
+) -> Result<Option<ImportSource>> {
+    let Some(document_id) = item.document_id else {
+        return Ok(None);
     };
     let src = &item.payload["src"];
     let bundle_key = src["fhir_bundle_key"].as_str();
@@ -421,18 +429,54 @@ pub async fn reviewed_version(
     )
     .bind(document_id)
     .bind(bundle_key)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(conn)
     .await?;
-    let Some((issuer, legacy_issuer)) = source else {
-        return Ok(Version::New);
-    };
-    let incoming = ImportSource {
+    Ok(source.map(|(issuer, legacy_issuer)| ImportSource {
         document_id,
         bundle_key: bundle_key
             .or_else(|| reference_bundle(observation_reference?, identity.tail))
             .map(str::to_owned),
         issuer,
         legacy_issuer,
+    }))
+}
+
+/// The stored results an accept of `item` may replace, for its lock plan: read without a lock and
+/// without the reviewer's rights, so it can name more than [`reviewed_version`] chooses from.
+pub(crate) async fn reviewed_candidates(conn: &mut PgConnection, item: &ReviewItem) -> Result<Vec<Uuid>> {
+    let (Some((tail, resource)), Some(profile_id)) = (received_identity(&item.payload), item.profile_id) else {
+        return Ok(Vec::new());
+    };
+    let identity = ResourceIdentity {
+        table: "observation",
+        tail: &tail,
+        resource,
+        medicine: None,
+    };
+    let Some(incoming) = reviewed_source(&mut *conn, item, &identity).await? else {
+        return Ok(Vec::new());
+    };
+    let versions = resource_versions(conn, profile_id, &incoming, &identity, false).await?;
+    Ok(versions.into_iter().filter(|v| v.same_issuer).map(|v| v.id).collect())
+}
+
+/// Resolve identity only at review time and only against versions the reviewer can read.
+/// The caller holds the profile version lock so concurrent decisions also see newly added facts.
+pub async fn reviewed_version(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    user_id: Uuid,
+    identity: &ResourceIdentity<'_>,
+    edited: bool,
+) -> Result<Version> {
+    let (Some(household_id), Some(profile_id)) = (item.household_id, item.profile_id) else {
+        return Ok(Version::New);
+    };
+    let observation_reference = item.payload["src"]["import_ref"]
+        .as_str()
+        .filter(|_| identity.table == "observation");
+    let Some(incoming) = reviewed_source(&mut *conn, item, identity).await? else {
+        return Ok(Version::New);
     };
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
     let candidates = resource_versions(conn, profile_id, &incoming, identity, true).await?;
