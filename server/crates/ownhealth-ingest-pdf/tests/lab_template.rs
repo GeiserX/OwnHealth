@@ -288,6 +288,9 @@ fn a_definition_that_points_to_a_report_is_refused() {
     // A slash inside a printed header is not a path.
     built(&changed("es: Unidades", "es: Unid./Uds."));
     built(&changed("es: Unidades", "es: Unid. / Uds."));
+    if let Err(e) = lab_template::build(&changed("es: Indicador", "es: +/-")) {
+        assert!(!format!("{e:#}").contains("never an existing report"), "{e:#}");
+    }
     for raw in [
         format!("{BLANK}report: /home/alex/informe.pdf\n"),
         format!("{BLANK}source: {{ file: ../slips/scan.JPG }}\n"),

@@ -151,8 +151,8 @@ fn points_to_a_file(s: &str) -> bool {
         || s.split_whitespace().any(|w| {
             let w = w.trim_start_matches(|c: char| !c.is_alphanumeric() && !"/~.".contains(c));
             let name = w.trim_end_matches(|c: char| !c.is_alphanumeric());
-            // a slash alone only separates two words
-            w.len() > 1 && ["/", "~", "./", "../", "file:"].iter().any(|p| w.starts_with(p))
+            // "/" between two words and "+/-" are no paths
+            w.chars().any(char::is_alphanumeric) && ["/", "~", "./", "../", "file:"].iter().any(|p| w.starts_with(p))
                 || REPORTS.iter().any(|e| name.ends_with(e))
         })
 }
