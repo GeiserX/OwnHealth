@@ -508,6 +508,10 @@ struct Earlier {
     gone: i64,
 }
 
+/// The import, whether it names no result that can be read, the file of the result, a result without a file, and how
+/// many amendments.
+type LeftRow = (Uuid, bool, Option<Uuid>, Option<Uuid>, i64);
+
 /// The [`Earlier`] files of the imports of `documents`.
 async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap<Uuid, Earlier>> {
     let mut out: HashMap<Uuid, Earlier> = HashMap::new();
@@ -523,7 +527,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     }
     // the amendments of a result whose file left the profile, and those that name no result that can be read; one
     // that the date order moved to another day counts as before (`review::MOVED_FROM`)
-    let left: Vec<(Uuid, bool, Option<Uuid>, Option<Uuid>, i64)> = sqlx::query_as(
+    let left: Vec<LeftRow> = sqlx::query_as(
         "select i.document_id, old.id is null, d.id, case when d.id is null then o.id end, count(i.id) from review_item i \
              cross join lateral (select coalesce(i.payload->>'old_observation_id', \
                                                  i.payload->>'moved_from_result') as id) named \
