@@ -10591,6 +10591,9 @@ async fn a_changed_value_is_not_accepted_on_another_day() -> R {
     // the day is the one where the sample was taken: this instant is 11 March in UTC, and 12 March there
     let (s, v) = c.accept(json!({"effective_at": "2025-03-12T00:30:00+02:00"})).await?;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    // and this one is the very instant of the row, named as 10 March
+    let (s, v) = c.accept(json!({"effective_at": "2025-03-10T19:00:00-05:00"})).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
     assert_eq!(c.stored().await?, [dated("2025-03-11", "92")]);
 
     // 10 March in UTC, and 11 March there
@@ -10618,17 +10621,60 @@ async fn a_changed_value_is_not_accepted_on_another_day() -> R {
     Ok(())
 }
 
+/// #647: a person can have dated the earlier result on another day than its report. The card shows that day, and an
+/// accept with no date replaces nothing. One that names the day of the earlier result does.
+#[tokio::test]
+async fn a_changed_value_does_not_replace_a_result_of_another_day() -> R {
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    let old: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let path = format!("/review/{item}");
+    let (s, card) = a.get("alex", &path).await?;
+    assert_eq!(s, StatusCode::OK, "{card}");
+    assert_eq!(card["payload"]["old_effective_date"], json!("2026-05-05"), "{card}");
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query(
+        "update observation set effective_at = '2026-06-01T00:00:00Z', \
+         effective_date = case when effective_date is not null then date '2026-06-01' end where id = $1",
+    )
+    .bind(old)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let (_, card) = a.get("alex", &path).await?;
+    assert_eq!(card["payload"]["old_effective_date"], json!("2026-06-01"), "{card}");
+
+    let accept = format!("{path}/accept");
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v.to_string().contains(ownhealth_ingest_pdf::AMENDED_ANOTHER_DAY), "{v}");
+    assert_eq!(stored_as(&a, old).await?.0, "current");
+    let named = json!({"edits": {"effective_at": "2026-06-01T00:00:00+00:00"}});
+    let (s, v) = a.post("alex", &accept, Some(named)).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+    Ok(())
+}
+
 /// #647: the answer that reads another day takes the row off the earlier result. Both stay, each on its own day.
 #[tokio::test]
 async fn a_changed_value_on_another_day_leaves_the_earlier_result() -> R {
     let c = ChangedValue::waiting("99").await?;
     let v = c.answer("month_first").await?;
     assert!(still_waits(&v, c.item), "{v}");
-    let (kind, old, payload, day) = c.row().await?;
+    let (kind, old, mut payload, day) = c.row().await?;
     assert_eq!(
         (kind.as_str(), old, day.as_str()),
         ("candidate_row", None, "2025-11-03")
     );
+    // one field that no answer shows names the earlier result, for who may see the row
+    let pointer = payload
+        .as_object_mut()
+        .and_then(|p| p.shift_remove("moved_from_result"));
+    assert_eq!(pointer, Some(json!(c.old)));
     assert!(!payload.to_string().contains(&c.old.to_string()), "{payload}");
     assert_eq!(payload.get("old_printed_value"), None, "{payload}");
     assert!(c.kept().await?);
@@ -10719,8 +10765,18 @@ async fn the_same_answer_frees_a_changed_value_whose_result_was_withdrawn() -> R
     Ok(())
 }
 
+/// Every object in `v` that is the item `id` itself.
+fn cards_of<'a>(v: &'a Value, id: &str) -> Vec<&'a Value> {
+    match v {
+        Value::Object(fields) if fields.get("id").is_some_and(|own| own == id) => vec![v],
+        Value::Object(fields) => fields.values().flat_map(|v| cards_of(v, id)).collect(),
+        Value::Array(list) => list.iter().flat_map(|v| cards_of(v, id)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// #647: a changed value shows only to who may read the earlier result, also after the order moved it, and by what
-/// that result is now. Nobody is told which result that was.
+/// that result is now. Nobody else decides on it, one by one or in bulk, and its card does not name that result.
 #[tokio::test]
 async fn a_moved_row_shows_only_to_who_may_read_the_earlier_result() -> R {
     let told = |places: &[(String, Value)], id: Uuid| -> Vec<String> {
@@ -10755,16 +10811,32 @@ async fn a_moved_row_shows_only_to_who_may_read_the_earlier_result() -> R {
     tx.commit().await?;
     let places = review_places(&c.app, &LAB_READER, c.doc, c.item).await?;
     assert!(told(&places, c.item).is_empty(), "{places:?}");
+    let every_row = json!({"document_id": c.doc});
+    for bulk in [
+        every_row.clone(),
+        json!({"document_id": c.doc, "collected_on": "2025-11-03"}),
+    ] {
+        let (s, v) = c.app.post("alex", "/review/bulk-accept", Some(bulk)).await?;
+        assert_eq!((s, &v), (StatusCode::OK, &json!({"accepted": []})));
+        assert_eq!(status_of(&c.app, c.item).await?, "open");
+    }
     let places = review_places(&c.app, &SENSITIVE_READER, c.doc, c.item).await?;
     let shown = told(&places, c.item);
     for place in ["list", "item", "export"] {
         assert!(shown.iter().any(|named| named == place), "{place}: {shown:?}");
     }
-    assert!(told(&places, c.old).is_empty(), "{places:?}");
+    let id = c.item.to_string();
+    let cards: Vec<&Value> = places.iter().flat_map(|(_, v)| cards_of(v, &id)).collect();
+    assert!(cards.len() >= 3, "{cards:?}");
+    let old = c.old.to_string();
+    assert!(cards.iter().all(|card| !card.to_string().contains(&old)), "{cards:?}");
     assert!(
         places.iter().all(|(_, v)| !v.to_string().contains("moved_from_result")),
         "{places:?}"
     );
+    // who may read the earlier result accepts the row with the others
+    let (s, v) = c.app.post("alex", "/review/bulk-accept", Some(every_row)).await?;
+    assert_eq!((s, &v), (StatusCode::OK, &json!({"accepted": [c.item]})));
     Ok(())
 }
 

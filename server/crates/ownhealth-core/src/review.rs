@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, RwLock};
 
 use crate::review_locks::{self, Decision, DocumentState, LockedDecision};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -785,11 +785,28 @@ pub const DATE_ORDER_UNANSWERED_MESSAGE: &str = "The collection date of this res
      Choose the date order of the document first, or accept the result with its collection date.";
 
 /// Whether the edits of an accept name the collection date, also when it is the one the card shows.
-pub fn names_a_date(edits: Option<&Value>) -> bool {
+fn names_a_date(edits: Option<&Value>) -> bool {
     edits
         .and_then(|e| e.get("effective_at"))
         .and_then(Value::as_str)
         .is_some_and(|at| !at.trim().is_empty())
+}
+
+/// The calendar day the edits of an accept name, at the offset they write it with. An edit to an equal instant
+/// at another offset changes no date-only result, so that day can be another one than the result is stored on.
+pub fn named_day(edits: Option<&Value>) -> Option<NaiveDate> {
+    let at = edits?.get("effective_at")?.as_str()?;
+    Some(crate::pyjson::parse_datetime(at).ok()?.date_naive())
+}
+
+/// The calendar day a stored result shows, or None when it is gone.
+pub async fn stored_day(conn: &mut PgConnection, observation: Uuid) -> Result<Option<NaiveDate>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date) from observation where id = $1",
+    )
+    .bind(observation)
+    .fetch_optional(conn)
+    .await?)
 }
 
 /// Refuse to store the date of a held result while it is only a guess (#647): its `dates` check failed,

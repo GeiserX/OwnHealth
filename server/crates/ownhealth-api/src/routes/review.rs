@@ -11,7 +11,7 @@
 //!      the range replaces it whole, with or without "shown_range"
 //!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
 //!      the edits name no "effective_at". A changed value (`amended_report`) replaces a result of its own day:
-//!      409 when the edits name another day
+//!      409 on another day, as the edits name it or as the row holds it
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -42,7 +42,7 @@ use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document_in, opens_review_documents, record_replaced_read, shows_household_items, visible,
+    opens_document_in, opens_review_documents, record_replaced_read, replaced_result, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -242,6 +242,14 @@ async fn item_out(
     // terms of its own document, as the accepted row would show it to this reader
     if let Some(payload) = out.get_mut("payload") {
         shown_payload_issuer(conn, perms, item, payload).await?;
+    }
+    // a person can have dated the earlier result on another day than the report did
+    if item.kind == "amended_report"
+        && let Some(old) = replaced_result(item)
+        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
+    {
+        let day = review::stored_day(&mut *conn, old).await?;
+        payload.insert("old_effective_date".into(), json!(day));
     }
     // an amendment names the file of the result it amends to who may open that file only (issue 621)
     if item.kind == "amended_report"
@@ -1549,15 +1557,7 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
     }
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
-    // a row that would replace a result, or did before an earlier answer, is named only to who may read that one
-    let replaced = ownhealth_ingest_pdf::date_order::replaced_results(&mut tx, document_id).await?;
-    let ids: Vec<Uuid> = replaced.iter().filter_map(|(_, old)| *old).collect();
-    let unreadable = ownhealth_normalize::unreadable_observations(&mut tx, &own, &ids).await?;
-    let closed: HashSet<Uuid> = replaced
-        .into_iter()
-        .filter(|(_, old)| old.is_none_or(|old| unreadable.contains(&old)))
-        .map(|(item, _)| item)
-        .collect();
+    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     let change = ownhealth_ingest_pdf::date_order::set_date_order(
         &mut tx,
         document_id,
@@ -1589,6 +1589,20 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
         "released": change.released,
         "held": change.held,
     })))
+}
+
+/// The open rows of the document that would replace a result `own` does not read, or did before an answer moved
+/// them. Such a row is named to nobody who may not read that result, and none of them decides on it. Call it under
+/// the document's lock.
+async fn rows_of_unread_results(conn: &mut PgConnection, own: &Permission, document_id: Uuid) -> R<HashSet<Uuid>> {
+    let replaced = ownhealth_ingest_pdf::date_order::replaced_results(&mut *conn, document_id).await?;
+    let ids: Vec<Uuid> = replaced.iter().filter_map(|(_, old)| *old).collect();
+    let unreadable = ownhealth_normalize::unreadable_observations(conn, own, &ids).await?;
+    Ok(replaced
+        .into_iter()
+        .filter(|(_, old)| old.is_none_or(|old| unreadable.contains(&old)))
+        .map(|(item, _)| item)
+        .collect())
 }
 
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
@@ -1653,6 +1667,7 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     }
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
+    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
     let items = review::lock_bulk_candidates(
         &mut tx,
@@ -1660,7 +1675,7 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         profile_id,
         min_row_conf,
         collected_on.is_some(),
-        |item| visible(item, &own) && !review::archive_pdf(item),
+        |item| visible(item, &own) && !closed.contains(&item.id) && !review::archive_pdf(item),
     )
     .await?;
     let mut accepted = Vec::new();

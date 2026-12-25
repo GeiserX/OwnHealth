@@ -1511,24 +1511,20 @@ fn merge(base: &Value, over: Option<&Value>) -> Value {
     Value::Object(m)
 }
 
-/// The refusal of an accept that names another day than the one of the result it replaces.
-pub const AMENDED_ANOTHER_DAY: &str = "This value replaces an earlier result of the same day. To store it on another \
-     day, reject it and enter it by hand.";
+/// The refusal of an accept on another day than the one of the result it replaces.
+pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earlier result it would replace. To \
+     replace that result, accept the value with the day of that result. To keep both, reject the value and enter it \
+     by hand.";
 
 /// The same while the date order of the document can still be chosen, which moves the row to its own day.
-pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value replaces an earlier \
-     result of the same day. To store it on another day, reject it and enter it by hand.";
+pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value has another day than \
+     the earlier result it would replace.";
 
 /// An amended value replaces a result of its own day, so an accept cannot store it on another `day` (#647): the
 /// earlier result would leave the record, and it was not the same test. Both days are calendar days where the
 /// sample was taken, as a stored result shows its own.
 async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, day: NaiveDate) -> Result<()> {
-    let old_day: Option<NaiveDate> = sqlx::query_scalar(
-        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date) from observation where id = $1",
-    )
-    .bind(old)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let old_day = ownhealth_core::review::stored_day(&mut *conn, old).await?;
     if old_day.is_none_or(|old_day| old_day == day) {
         return Ok(()); // a missing result is refused by the write itself
     }
@@ -1585,9 +1581,13 @@ pub(crate) async fn accept_amended(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));
     }
-    if ownhealth_core::review::names_a_date(edits) {
-        refuse_another_day(&mut *conn, item, old_id, timing.calendar_date()).await?;
-    }
+    // the day the accept names, else the one the row holds: a person can have dated the earlier result anew
+    let named = match precision {
+        EffectivePrecision::Date => ownhealth_core::review::named_day(edits),
+        EffectivePrecision::Exact | EffectivePrecision::Unspecified => None,
+    };
+    let day = named.unwrap_or_else(|| timing.calendar_date());
+    refuse_another_day(&mut *conn, item, old_id, day).await?;
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"
     } else {
