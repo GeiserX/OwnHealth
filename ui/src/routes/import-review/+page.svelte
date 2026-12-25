@@ -397,6 +397,8 @@
 	async function act(fn: () => Promise<unknown>, inRow = false, decided: ReviewItem | null = null) {
 		const plan = focusPlan();
 		const at = docId;
+		const where = () => `${page.url.href} ${prof?.slug}`;
+		const from = where();
 		busy = true;
 		actionError = null;
 		notice = null;
@@ -406,9 +408,10 @@
 			// the document changed since the page read it: the question comes with its new flags
 			if (asksDateOrder(e)) {
 				askedFor = decided?.document_id ?? at;
-				if (decided && askedFor !== at) void goto(documentLink(decided));
-				else reloadDoc();
-			}
+				if (!decided || askedFor === at) reloadDoc();
+				// somebody who went elsewhere meanwhile stays there
+				else if (where() === from) void goto(documentLink(decided));
+			} else if (e instanceof ApiError && e.code === 'review_item_changed') reloadDoc(); // another answer: show it
 			// a row that is another one by now can leave the list, so the page says it, not the row
 			if (inRow && !(e instanceof ApiError && e.code === 'review_item_changed')) throw e;
 			actionError = {

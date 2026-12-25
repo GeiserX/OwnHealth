@@ -178,7 +178,13 @@ test('a refusal that the page did not expect stays until the question is answere
 
 test('a row that changed after the page showed it is not stored, and the page says so', async ({ page }) => {
 	let changed = false;
-	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
+	let reads = 0;
+	await page.route(`**/api/documents/${docId}`, (route) => {
+		if (changed) reads++;
+		return route.fulfill({ json: { ...report, flags: {} } });
+	});
+	// a report that the list names is read again only because of the refusal
+	await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({ json: { items: [{ ...report, flags: {} }] } }));
 	// somebody answered the date order again: the row now replaces a stored result, so it leaves the rows of the report
 	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: changed ? [] : [item], open: changed ? 0 : 1 } }));
 	await page.route(`**/api/review/${itemId}/accept`, (route) => {
@@ -190,6 +196,7 @@ test('a row that changed after the page showed it is not stored, and the page sa
 	await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
 	await expect(row).toHaveCount(0);
 	await expect(page.getByText('This result changed after the page showed it')).toBeVisible();
+	await expect.poll(() => reads).toBe(1);
 });
 
 test('an archive row that the page did not load brings up the question until an answer is saved', async ({ page, request }) => {
@@ -368,6 +375,36 @@ test('a refused accept of a changed value opens the question of its own document
 	await page.locator(`[data-row="${itemId}"]`).getByRole('button', { name: 'Accept', exact: true }).click();
 	await expect(page).toHaveURL(new RegExp(`doc=${docId}`));
 	await expect(page.locator('#dorder')).toBeVisible();
+});
+
+test('a refusal that comes late leaves the person where they went', async ({ page }) => {
+	const amended = {
+		...item, kind: 'amended_report', reasons: ['amended_value'],
+		payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '90', old_effective_date: '2025-03-11' }
+	};
+	await page.route('**/api/documents/19c7430c-*', (route) => {
+		const id = new URL(route.request().url()).pathname.split('/').pop();
+		return route.fulfill({ json: id === docId ? report : { ...report, id, flags: {} } });
+	});
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
+	let asked = false;
+	await page.route(`**/api/review/${itemId}/accept`, async (route) => {
+		asked = true;
+		await held;
+		await route.fulfill({ status: 409, json: { detail: { code: 'date_order_unanswered', message: 'Choose the date order first.' } } });
+	});
+	await page.goto('/import-review?profile=alex&lang=en&doc=19c7430c-bb62-429e-b311-92286a9ca5f3');
+	await page.locator(`[data-row="${itemId}"]`).getByRole('button', { name: 'Accept', exact: true }).click();
+	await expect.poll(() => asked).toBe(true);
+	await page.locator('a.av[href="/settings"]').click();
+	await expect(page).toHaveURL(/\/settings$/);
+	const refusal = page.waitForResponse(`**/api/review/${itemId}/accept`);
+	release();
+	await (await refusal).finished();
+	await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 500)));
+	await expect(page).toHaveURL(/\/settings$/);
 });
 
 for (const [document, link] of [[null, 0], [docId, 1]] as const) {
