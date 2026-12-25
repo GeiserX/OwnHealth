@@ -3183,10 +3183,9 @@ async fn a_source_of_a_closed_file_shows_no_name_made_of_a_digest() -> R {
             .bind(opens)
             .execute(&e.db.pool)
             .await?;
-        let mut cited = String::new();
         for key in DigestKey::ALL {
             let name = key.of(&part);
-            cited = format!("{name}/Observation/1");
+            let cited = format!("{name}/Observation/1");
             sqlx::query("update src set import_ref = $2, fhir_bundle_key = $3 where id = $1")
                 .bind(&src)
                 .bind(&cited)
@@ -3197,11 +3196,15 @@ async fn a_source_of_a_closed_file_shows_no_name_made_of_a_digest() -> R {
             assert_eq!(status, StatusCode::OK, "{route}");
             let shown = if opens { json!(cited) } else { Value::Null };
             assert_eq!(route["import_ref"], shown, "opens {opens}: {route}");
+            let archive = format!("{:?}", e.archive("alex").await?);
+            assert!(archive.contains(&src));
+            assert_eq!(archive.contains(&cited), opens, "archive, opens {opens}: {name}");
+            assert_eq!(
+                archive.contains("0123456789ab"),
+                opens,
+                "archive, opens {opens}: {name}"
+            );
         }
-        let archive = format!("{:?}", e.archive("alex").await?);
-        assert!(archive.contains(&src));
-        assert_eq!(archive.contains(&cited), opens, "archive, opens {opens}");
-        assert_eq!(archive.contains("0123456789ab"), opens, "archive, opens {opens}");
     }
     Ok(())
 }
