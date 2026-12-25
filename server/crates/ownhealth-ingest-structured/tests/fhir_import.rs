@@ -1472,7 +1472,7 @@ async fn an_update_from_the_source_keeps_the_label_of_a_record() -> R {
     medicine
         .as_object_mut()
         .expect("synthetic medicine")
-        .remove("medicationReference");
+        .shift_remove("medicationReference");
     medicine["medicationCodeableConcept"] = json!({"text": "Enalapril 10 mg"});
     let mut lost = Vec::new();
     for (kind, resource, field, value) in [
