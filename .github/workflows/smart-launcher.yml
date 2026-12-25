@@ -27,7 +27,7 @@ permissions:
 
 concurrency:
   group: smart-launcher-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   standalone:

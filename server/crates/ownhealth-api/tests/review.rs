@@ -9256,7 +9256,8 @@ async fn i621_a_finished_import_tells_of_no_match_with_a_file_that_left() -> R {
                 .await?;
             let mut tx = editing_stored(&a).await?;
             sqlx::query(
-                "update observation set effective_at = effective_at - interval '10 days' where document_id = $1",
+                "update observation set effective_at = effective_at - interval '10 days', \
+                 effective_date = effective_date - 10 where document_id = $1",
             )
             .bind(earlier)
             .execute(&mut *tx)
@@ -9351,10 +9352,16 @@ async fn i621_an_amendment_with_an_unreadable_id_hides_only_its_own_matches() ->
 
 /// Issue 621: rows held because another sample's report holds the same results are counted for who may open that
 /// report. Each check names its result, and the count is settled by those names: a check that names none, as the
-/// imports before issue 551 wrote them, hides the count.
+/// imports before issue 551 wrote them, or that has no detail at all, hides the count.
 #[tokio::test]
 async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_result() -> R {
-    for unnamed in [false, true] {
+    // what one check becomes, or nothing: the earlier file moves then
+    for edit in [
+        None,
+        Some((r#" \([0-9a-f-]{36}\)""#, "\"")),
+        Some((r#""detail": "[^"]*[0-9a-f-]{36}\)?""#, r#""detail": null"#)),
+        Some((r#""detail": "[^"]*[0-9a-f-]{36}\)?", "#, "")),
+    ] {
         let a = app().await?;
         let day = "05/05/2026";
         let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&SIX_TESTS, 0)).await?;
@@ -9371,15 +9378,19 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
         }
         let before = job_result(&a, &SENSITIVE_READER, job).await?;
         assert_eq!(before["reasons"]["duplicate"], json!(SIX_TESTS.len()), "{before}");
-        if unnamed {
-            sqlx::query(
+        if let Some((detail, instead)) = edit {
+            let edited = sqlx::query(
                 "update review_item set payload = \
-                 regexp_replace(payload::text, ' \\([0-9a-f-]{36}\\)\"', '\"', 'g')::jsonb \
-                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1)",
+                 regexp_replace(payload::text, $2, $3, 'g')::jsonb \
+                 where id = (select id from review_item where document_id = $1 and kind = 'candidate_row' limit 1) \
+                   and payload::text ~ $2",
             )
             .bind(doc)
+            .bind(detail)
+            .bind(instead)
             .execute(&a.rt.pool)
             .await?;
+            assert_eq!(edited.rows_affected(), 1, "{detail}");
         } else {
             move_to_lucia(&a, earlier).await?;
             let both = job_result(&a, &SENSITIVE_READER, job).await?;
@@ -9391,16 +9402,225 @@ async fn i621_a_finished_import_counts_matches_only_while_every_check_names_its_
             alex_leaves_lucia(&a).await?;
         }
         let after = job_result(&a, &SENSITIVE_READER, job).await?;
-        assert_eq!(after["reasons"].get("duplicate"), None, "unnamed {unnamed}: {after}");
+        assert_eq!(after["reasons"].get("duplicate"), None, "{edit:?}: {after}");
+        let (_, list) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        let cards = list["items"].as_array().map_or(0, Vec::len);
+        // the rows still wait for a person, and tell of no match
+        assert_eq!(
+            (&after["queued"], cards),
+            (&json!(SIX_TESTS.len()), SIX_TESTS.len()),
+            "{edit:?}: {after} beside {list}"
+        );
+        if edit.is_none() {
+            for item in list["items"].as_array().into_iter().flatten() {
+                let id = item["id"].as_str().unwrap_or_default();
+                let (status, card) = a.get("alex", &format!("/review/{id}")).await?;
+                assert_eq!(status, StatusCode::OK, "{card}");
+                for shown in [item, &card] {
+                    let reasons = shown["reasons"].as_array().cloned();
+                    let reasons = reasons.ok_or_else(|| anyhow::anyhow!("no reasons: {shown}"))?;
+                    assert!(!reasons.contains(&json!("duplicate")), "tells of a match: {shown}");
+                    assert_eq!(told_matches(shown), Vec::<Value>::new(), "tells of a match: {shown}");
+                }
+            }
+            for check in &checks {
+                let result = ownhealth_normalize::matched_observation(check).unwrap_or_default();
+                assert!(
+                    !list.to_string().contains(&result.to_string()),
+                    "names a result that left: {list}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The result of `job` as its import wrote it, without the document's id.
+async fn stored_result(a: &App, job: i64) -> anyhow::Result<Value> {
+    let mut stored: Value = sqlx::query_scalar("select result from job where id = $1")
+        .bind(job)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    if let Some(fields) = stored.as_object_mut() {
+        fields.shift_remove("document_id");
+    }
+    Ok(stored)
+}
+
+/// Reads `document` again, as a new job. Returns the job.
+async fn read_again(a: &App, document: Uuid) -> anyhow::Result<i64> {
+    use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
+    let payload = json!({"document_id": document, "profile_id": a.family.profile("carmen"), "force": true});
+    let mut c = a.conn().await?;
+    let job = enqueue(&mut c, "import.pdf", &payload, EnqueueOptions::default()).await?;
+    drop(c);
+    let job = job.ok_or_else(|| anyhow::anyhow!("no job was queued"))?;
+    drain(&a.rt.job_context(), "core", 5, Some(&["import.pdf".into()])).await?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    Ok(job)
+}
+
+/// Issue 621: a report that prints one test twice, or is read again, matches its own results. That tells of no earlier
+/// file, so everybody who reads the result gets the counts as the import wrote them.
+#[tokio::test]
+async fn i621_a_report_that_repeats_its_own_row_keeps_its_counts() -> R {
+    // the row is linked when the page prints the hour, and waits for a person when it prints the day alone
+    for (collected, counted, reason) in [
+        ("05/05/2026 08:15", "skipped", "duplicate"),
+        ("05/05/2026", "queued", "collection_time_unknown"),
+    ] {
+        let a = app().await?;
+        let rows = day_rows(&["Glucosa", "Creatinina", "Glucosa"], 0);
+        let (doc, job) = imported_by_a_job(&a, "LN-621-6", collected, rows).await?;
+        let stored = stored_result(&a, job).await?;
+        assert_eq!(
+            (&stored["accepted"], &stored[counted], &stored["reasons"][reason]),
+            (&json!(2), &json!(1), &json!(1)),
+            "{collected}: {stored}"
+        );
+        let again = read_again(&a, doc).await?;
+        let stored_again = stored_result(&a, again).await?;
+        assert_eq!(
+            (&stored_again["accepted"], &stored_again["reasons"][reason]),
+            (&json!(0), &json!(3)),
+            "{collected}, read again: {stored_again}"
+        );
+        for role in ["guardian", "owner"] {
+            sqlx::query("update profile_grant set role = $3 where user_id = $1 and profile_id = $2")
+                .bind(a.family.user("alex"))
+                .bind(a.family.profile("carmen"))
+                .bind(role)
+                .execute(&a.rt.pool)
+                .await?;
+            for (job, expected) in [(job, &stored), (again, &stored_again)] {
+                let shown = job_result(&a, &SENSITIVE_READER, job).await?;
+                assert_eq!(&shown, expected, "{collected}, {role}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Issue 621: a report repeats one of its own rows and also matches an earlier file. Once that file has moved, the
+/// counts tell of no match at all: its own one does not keep the others.
+#[tokio::test]
+async fn i621_a_row_repeated_in_its_own_report_shows_no_match_with_a_file_that_left() -> R {
+    let collected = "05/05/2026 08:15";
+    // the earlier file holds another sample, so its row waits, or the same one, so its row is linked
+    for sample in ["LN-621-1", "LN-621-2"] {
+        let a = app().await?;
+        let (earlier, _) = imported_by_a_job(&a, sample, collected, day_rows(&["Creatinina"], 0)).await?;
+        let rows = day_rows(&["Glucosa", "Creatinina", "Glucosa"], 0);
+        let (doc, job) = imported_by_a_job(&a, "LN-621-2", collected, rows).await?;
+        let stored = stored_result(&a, job).await?;
+        assert_eq!(stored["accepted"], json!(1), "{sample}: {stored}");
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, stored, "{sample}");
+
+        move_to_lucia(&a, earlier).await?;
+        assert_eq!(
+            job_result(&a, &SENSITIVE_READER, job).await?,
+            stored,
+            "{sample}: opens both"
+        );
+        alex_leaves_lucia(&a).await?;
+        let after = job_result(&a, &SENSITIVE_READER, job).await?;
+        for reason in ["duplicate", "identical_in_earlier_edition", "amended_value"] {
+            assert_eq!(after["reasons"].get(reason), None, "{sample}: {after}");
+        }
         let (_, list) = a
             .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
             .await?;
         let cards = list["items"].as_array().map_or(0, Vec::len);
         assert_eq!(
-            after["queued"],
-            json!(cards),
-            "unnamed {unnamed}: {after} beside {list}"
+            (&after["queued"], &after["skipped"]),
+            (&json!(cards), &json!(0)),
+            "{sample}: {after}"
         );
+    }
+    Ok(())
+}
+
+/// Issue 621: an accepted amendment is a result of the second report, and a person corrects it afterwards. Both follow
+/// from the first report's result, so the counts show only while that report opens, also when nothing but the
+/// chain of versions is left to tell of it.
+#[tokio::test]
+async fn i621_an_accepted_amendment_tells_of_no_file_that_left() -> R {
+    let day = "05/05/2026";
+    for card_is_gone in [false, true] {
+        let case = format!("card gone {card_is_gone}");
+        let a = app().await?;
+        let (earlier, _) = imported_by_a_job(&a, "LN-621-1", day, day_rows(&["Glucosa"], 0)).await?;
+        sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+            .bind(earlier)
+            .execute(&a.rt.pool)
+            .await?;
+        let (doc, job) = imported_by_a_job(&a, "LN-621-2", day, day_rows(&["Glucosa"], 1)).await?;
+        let stored = stored_result(&a, job).await?;
+        assert_eq!(stored["reasons"]["amended_value"], json!(1), "{case}: {stored}");
+        let item: Uuid =
+            sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'amended_report'")
+                .bind(doc)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let alex = a.family.user("alex");
+        let mut c = a.conn().await?;
+        let accepted = ownhealth_core::review::accept(&mut c, item, alex, None).await?;
+        let [amended] = accepted[..] else {
+            anyhow::bail!("{case}: one result expected, got {accepted:?}");
+        };
+        // the correction by hand: the first report's result is two versions back
+        let previous = ownhealth_core::observations::get_observation(&mut c, amended)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the amended result is gone"))?;
+        let mut replacement = lane_i::obs(a.family.profile("carmen"), "96", json!({}));
+        replacement.printed_name.clone_from(&previous.printed_name);
+        replacement.alias_group.clone_from(&previous.alias_group);
+        replacement.loinc.clone_from(&previous.loinc);
+        ownhealth_core::observations::correct_observation(
+            &mut c,
+            &previous,
+            replacement,
+            &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(Some(alex))),
+            "typo",
+            alex,
+            &previous.timing(),
+        )
+        .await?;
+        drop(c);
+        let own: bool = sqlx::query_scalar(
+            "select exists (select 1 from observation o join observation_link l on l.observation_id = o.id \
+                            where o.document_id = $1 and l.document_id = $1 and o.printed_value = '96')",
+        )
+        .bind(doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert!(
+            own,
+            "{case}: the corrected result belongs to the second report and cites it"
+        );
+        if card_is_gone {
+            let gone = sqlx::query("delete from review_item where document_id = $1")
+                .bind(doc)
+                .execute(&a.rt.pool)
+                .await?;
+            assert_eq!(gone.rows_affected(), 1, "{case}");
+            sqlx::query("update document set supersedes_document = null where id = $1")
+                .bind(doc)
+                .execute(&a.rt.pool)
+                .await?;
+        }
+        assert_eq!(job_result(&a, &SENSITIVE_READER, job).await?, stored, "{case}");
+
+        move_to_lucia(&a, earlier).await?;
+        alex_leaves_lucia(&a).await?;
+        let after = job_result(&a, &SENSITIVE_READER, job).await?;
+        assert_eq!(after["reasons"].get("amended_value"), None, "{case}: {after}");
     }
     Ok(())
 }
