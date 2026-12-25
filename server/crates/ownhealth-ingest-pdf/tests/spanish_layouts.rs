@@ -3586,3 +3586,320 @@ async fn contradictory_ana_pattern_pairs_are_queued() -> anyhow::Result<()> {
     assert!(obs(&mut c, doc).await?.is_empty());
     Ok(())
 }
+
+// ------------------------------------------------- limits written in words ----
+
+/// The words of one printed line, each text with its left edge.
+type Line<'a> = &'a [(f64, &'a str)];
+
+const LIMIT_COLUMNS: Line<'static> = &[
+    (56.0, "Prueba"),
+    (245.0, "Resultado"),
+    (400.0, "Unidades"),
+    (460.0, "Referencia"),
+];
+const LIMIT_FLAG_COLUMNS: Line<'static> = &[
+    (56.0, "Prueba"),
+    (200.0, "Marca"),
+    (245.0, "Resultado"),
+    (400.0, "Unidades"),
+    (460.0, "Referencia"),
+];
+
+/// The name, flag and value of each row below `header`, and whether its confidence lets it be stored
+/// without a person. Each line has its own height on the page.
+fn limit_rows(header: Line<'_>, lines: &[(f64, Line<'_>)]) -> anyhow::Result<Vec<([String; 3], bool)>> {
+    let mut w = report("Informe de análisis clínicos");
+    line(&mut w, 647.0, header);
+    for &(y, cells) in lines {
+        line(&mut w, y, cells);
+    }
+    Ok(checked(w)?
+        .results()
+        .into_iter()
+        .map(|(spec, row)| {
+            let cells = ["name", "flag", "value"].map(|kind| row.text(kind).to_string());
+            (cells, row.conf(spec.prior) >= MIN_THRESHOLD)
+        })
+        .collect())
+}
+
+/// The same for one printed row.
+fn limit_row(header: Line<'_>, row: Line<'_>) -> anyhow::Result<([String; 3], bool)> {
+    let mut rows = limit_rows(header, &[(629.0, row)])?;
+    assert_eq!(rows.len(), 1, "{row:?}");
+    Ok(rows.remove(0))
+}
+
+/// A limit in words stays in the result cell and waits for a person. Before, "Inferior a 0,5" was the
+/// result "0,5" of a test named "Creatinina Inferior a".
+#[test]
+fn a_limit_in_words_stays_with_its_number_and_waits() -> anyhow::Result<()> {
+    for value in [
+        "Inferior a 0,5",
+        "INFERIOR A 0,5",
+        "Menor o igual a 0,5",
+        "Superior a 90",
+        "Less than 0.5",
+        "Less than or equal to 0.5",
+        "Inferior a 1/80",
+        "No superior a 5",
+        "Not less than 5",
+    ] {
+        let row = [(56.0, "Creatinina"), (245.0, value), (400.0, "mg/dL"), (460.0, "< 5")];
+        let (cells, stored) = limit_row(LIMIT_COLUMNS, &row)?;
+        assert_eq!(cells, ["Creatinina", "", value]);
+        assert!(!stored, "{value}");
+    }
+    Ok(())
+}
+
+/// The words of a limit in the column beside the result make the row wait. They stay where they are.
+#[test]
+fn a_limit_beside_the_result_waits() -> anyhow::Result<()> {
+    let remarks_after: Line<'_> = &[
+        (56.0, "Prueba"),
+        (200.0, "Resultado"),
+        (267.0, "Estado"),
+        (340.0, "Unidades"),
+        (433.0, "Referencia"),
+    ];
+    let flag_after: Line<'_> = &[
+        (56.0, "Prueba"),
+        (200.0, "Resultado"),
+        (267.0, "Marca"),
+        (340.0, "Unidades"),
+        (433.0, "Referencia"),
+    ];
+    let name = (56.0, "Creatinina");
+    for words in ["Inferior a", "Less than"] {
+        let row = [name, (196.0, words), (252.0, "0,9"), (400.0, "mg/dL"), (460.0, "< 5")];
+        let (cells, stored) = limit_row(LIMIT_FLAG_COLUMNS, &row)?;
+        assert_eq!(cells, ["Creatinina", words, "0,9"]);
+        assert!(!stored, "{words}");
+    }
+    for words in ["o menos", "o más", "or less"] {
+        let row = [name, (245.0, "0,9"), (262.0, words), (340.0, "mg/dL"), (433.0, "< 1,2")];
+        for (header, flag) in [(remarks_after, ""), (flag_after, words)] {
+            let (cells, stored) = limit_row(header, &row)?;
+            assert_eq!(cells, ["Creatinina", flag, "0,9"]);
+            assert!(!stored, "{words}");
+        }
+    }
+    Ok(())
+}
+
+/// Rows with a plain result are read and stored as before. The name of a test is never judged, and a
+/// flag of one word or a remark is no limit.
+#[test]
+fn ordinary_results_beside_limit_words_do_not_wait() -> anyhow::Result<()> {
+    let remarks: Line<'_> = &[
+        (56.0, "Prueba"),
+        (200.0, "Resultado"),
+        (267.0, "Estado"),
+        (400.0, "Unidades"),
+        (460.0, "Referencia"),
+    ];
+    for (name, flag, value, unit, range) in [
+        ("Glucosa 120 min", "", "130", "mg/dL", "Hasta 140"),
+        ("Tiempo de sangría", "", "5", "min", "2 - 7"),
+        ("Time above", "", "12", "%", "5 - 20"),
+        ("Tiempo inferior a", "", "16", "%", "5 - 20"),
+        ("Lipoproteína a", "", "12", "mg/dL", "< 50"),
+        ("Colesterol no HDL", "", "130", "mg/dL", "Inferior a 160"),
+        ("Glucosa", "Alto", "186", "mg/dL", "70 - 100"),
+        ("Glucosa", "above", "186", "mg/dL", "70 - 100"),
+        ("Glucosa", "H", "186", "mg/dL", "70 - 100"),
+        ("Creatinina", "", "< 0,9", "mg/dL", "< 1,2"),
+    ] {
+        let mut row = vec![(56.0, name), (245.0, value), (400.0, unit), (460.0, range)];
+        if !flag.is_empty() {
+            row.push((200.0, flag));
+        }
+        let (cells, stored) = limit_row(LIMIT_FLAG_COLUMNS, &row)?;
+        assert_eq!(cells, [name, flag, value]);
+        assert!(stored, "{name} {flag}");
+    }
+    for remark in ["Superior a lo normal", "Validado"] {
+        let row = [
+            (56.0, "Glucosa"),
+            (200.0, "186"),
+            (267.0, remark),
+            (400.0, "mg/dL"),
+            (460.0, "70 - 100"),
+        ];
+        let (cells, stored) = limit_row(remarks, &row)?;
+        assert_eq!(cells, ["Glucosa", "", "186"]);
+        assert!(stored, "{remark}");
+    }
+    Ok(())
+}
+
+/// The last words of a long name can start inside the result column. They run on from the name, so
+/// they are no limit.
+#[test]
+fn a_name_that_ends_in_the_result_column_keeps_its_last_words() -> anyhow::Result<()> {
+    for (before, name) in [
+        ("Time ", "Time above"),
+        ("Time ", "Time less than"),
+        ("Tiempo ", "Tiempo inferior a"),
+    ] {
+        let start = 240.0 - text_width(before, Font::Regular, 10.0);
+        let row = [(start, name), (320.0, "12"), (400.0, "%"), (460.0, "5 - 20")];
+        let (cells, stored) = limit_row(LIMIT_COLUMNS, &row)?;
+        assert_eq!(cells, [name, "", "12"]);
+        assert!(!stored, "{name}");
+    }
+    Ok(())
+}
+
+/// A late row whose name column ends in a denied limit stays a row.
+#[test]
+fn a_denied_limit_in_a_late_name_does_not_drop_the_row() -> anyhow::Result<()> {
+    let header: Line<'_> = &[
+        (56.0, "Prueba"),
+        (245.0, "Resultado"),
+        (340.0, "Unidades"),
+        (433.0, "Referencia"),
+    ];
+    let rows = limit_rows(
+        header,
+        &[
+            (
+                629.0,
+                &[(56.0, "Glucosa"), (245.0, "86"), (340.0, "mg/dL"), (433.0, "70 - 100")],
+            ),
+            (
+                611.0,
+                &[(56.0, "Sodio"), (245.0, "142"), (340.0, "mmol/L"), (433.0, "135 - 145")],
+            ),
+            (
+                499.0,
+                &[
+                    (56.0, "Ferritina plasmática"),
+                    (177.0, "No superior a"),
+                    (239.8, "5"),
+                    (340.0, "ng/mL"),
+                    (433.0, "15 - 150"),
+                ],
+            ),
+        ],
+    )?;
+    let read: Vec<_> = rows.iter().map(|(cells, _)| [&cells[0], &cells[2]]).collect();
+    assert_eq!(
+        read,
+        [
+            ["Glucosa", "86"],
+            ["Sodio", "142"],
+            ["Ferritina plasmática No superior a", "5"]
+        ]
+    );
+    Ok(())
+}
+
+/// A note about the method below a result is no result of its own.
+#[test]
+fn a_method_note_with_a_number_adds_no_row() -> anyhow::Result<()> {
+    let header: Line<'_> = &[(245.0, "Resultado"), (340.0, "Unidades"), (433.0, "Referencia")];
+    let glucose: Line<'_> = &[(176.0, "Glucosa"), (245.0, "86"), (340.0, "mg/dL"), (433.0, "70 - 100")];
+    let sodium: Line<'_> = &[
+        (176.0, "Sodio"),
+        (245.0, "142"),
+        (340.0, "mmol/L"),
+        (433.0, "135 - 145"),
+    ];
+    for note in [(191.0, "Creatinina (Jaffé, lote B42)"), (203.0, "Técnica de 2 puntos")] {
+        let rows = limit_rows(header, &[(629.0, glucose), (611.0, &[note]), (593.0, sodium)])?;
+        let names: Vec<_> = rows.iter().map(|(cells, _)| cells[0].as_str()).collect();
+        assert_eq!(names, ["Glucosa", "Sodio"], "{}", note.1);
+    }
+    Ok(())
+}
+
+/// Imports a matched report with `lines` and one plain result below `header`. Only the plain result may
+/// be stored; the limit waits for a person with its words. Returns it as stored once accepted.
+async fn accepted_limit(header: Line<'_>, lines: &[(f64, Line<'_>)]) -> anyhow::Result<Value> {
+    let plain: Line<'_> = &[
+        (56.0, "Bilirrubina total"),
+        (245.0, "1,2"),
+        (340.0, "mg/dL"),
+        (433.0, "< 1,3"),
+    ];
+    let head: [(f64, Line<'_>); 4] = [
+        (752.0, &[(56.0, "Informe de análisis clínicos")]),
+        (
+            734.0,
+            &[(56.0, "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979")],
+        ),
+        (716.0, &[(56.0, "Fecha de toma: 18/06/2026")]),
+        (647.0, header),
+    ];
+    let mut pdf = Pdf::new();
+    for &(y, words) in head.iter().chain(lines).chain(&[(593.0, plain)]) {
+        for &(x, text) in words {
+            pdf.draw_string("Vera", 10.0, x, y, text, None);
+        }
+    }
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let doc = e.store_pdf(&mut c, &pdf.finish(), "held-limit.pdf").await?;
+    let options = ImportOptions {
+        threshold: MIN_THRESHOLD,
+        ocr: false,
+    };
+    let summary = import_pdf_opts(&mut c, &e.blobs, doc, false, options).await?;
+    let stored = obs(&mut c, doc).await?;
+    let stored: Vec<_> = stored.iter().map(|row| row["printed_name"].as_str()).collect();
+    assert_eq!(stored, [Some("Bilirrubina total")], "{:?}", summary.reasons);
+    let mut queued = items(&mut c, doc, Some("candidate_row")).await?;
+    assert_eq!(queued.len(), 1);
+    let id = uuid(&queued[0]["id"]);
+    let held = queued.remove(0)["payload"]["observation"].take();
+    assert_eq!(held["printed_name"], "Creatinina", "{lines:?}");
+    assert_eq!(held["printed_value"], "inferior a 0,9", "{lines:?}");
+    accept(&mut c, id, e.fam.user("alex"), None).await?;
+    let rows = obs(&mut c, doc).await?;
+    let row = rows.iter().find(|row| row["printed_name"] == "Creatinina");
+    Ok(row.cloned().unwrap_or_default())
+}
+
+/// The import never stores a limit in words by itself, wherever a denial of it was printed. A person who
+/// accepts one stores the limit, not an exact number.
+#[tokio::test]
+async fn a_limit_in_words_is_never_stored_without_a_person() -> anyhow::Result<()> {
+    let columns: Line<'_> = &[
+        (56.0, "Prueba"),
+        (245.0, "Resultado"),
+        (340.0, "Unidades"),
+        (433.0, "Referencia"),
+    ];
+    let flagged: Line<'_> = &[
+        (56.0, "Prueba"),
+        (200.0, "Marca"),
+        (245.0, "Resultado"),
+        (340.0, "Unidades"),
+        (433.0, "Referencia"),
+    ];
+    let limit: Line<'static> = &[
+        (56.0, "Creatinina"),
+        (245.0, "inferior a 0,9"),
+        (340.0, "mg/dL"),
+        (433.0, "≤ 1,2"),
+    ];
+    let with = |words: Line<'static>| [&limit[..1], words, &limit[1..]].concat();
+    let split = with(&[(203.0, "H"), (213.0, "N"), (222.5, "o")]);
+    let marked = with(&[(210.0, "No*")]);
+    let above: Line<'_> = &[(224.0, "*"), (238.0, "No")];
+    let cases: [(Line<'_>, Vec<(f64, Line<'_>)>); 4] = [
+        (columns, vec![(617.0, limit)]),
+        (flagged, vec![(617.0, &split[..])]),
+        (flagged, vec![(617.0, &marked[..])]),
+        (columns, vec![(629.0, above), (617.0, limit)]),
+    ];
+    for (header, lines) in cases {
+        let row = accepted_limit(header, &lines).await?;
+        assert_eq!(row["value_cmp"], "<", "{lines:?}");
+        assert_eq!(row["value_num"].to_string(), "0.9", "{lines:?}");
+    }
+    Ok(())
+}
