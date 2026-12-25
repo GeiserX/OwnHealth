@@ -10516,6 +10516,120 @@ async fn delete_lucia(a: &App) -> R {
     Ok(())
 }
 
+/// Two reports of Carmen's of one day, by a job. The second one replaces the first. Returns both and the second job.
+async fn replaced_report(a: &App) -> anyhow::Result<(Uuid, Uuid, i64)> {
+    let day = "05/05/2026";
+    let (first, _) = imported_by_a_job(a, "LN-658-1", day, day_rows(&["Glucosa"], 0)).await?;
+    sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+        .bind(first)
+        .execute(&a.rt.pool)
+        .await?;
+    let (second, job) = imported_by_a_job(a, "LN-658-2", day, day_rows(&["Glucosa"], 1)).await?;
+    Ok((first, second, job))
+}
+
+/// A locked PDF of Carmen's and its unlocked copy, stored as the mailbox import stores them.
+async fn unlocked_copy(a: &App) -> anyhow::Result<(Uuid, Uuid)> {
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let mut stored = Vec::new();
+    for name in ["locked", "unlocked"] {
+        let bytes = format!("Synthetic {name} PDF");
+        let owner = ownhealth_core::blobs::BlobOwner::Profile(carmen);
+        let sha = a.rt.blobs.put_bytes(owner, bytes.as_bytes())?;
+        let new = NewDocument {
+            derived_from: stored.first().copied(),
+            ..NewDocument::upload(
+                a.family.household_id,
+                Some(carmen),
+                &sha,
+                "application/pdf",
+                bytes.len() as i64,
+            )
+        };
+        stored.push(create_document(&mut c, &new).await?.id);
+    }
+    Ok((stored[0], stored[1]))
+}
+
+/// Issue 658: a file that moved to Lucia is still named by one that stayed on Carmen's profile. Lucia's profile can be
+/// deleted all the same. The file that stayed loses the link and nothing else.
+#[tokio::test]
+async fn i658_a_moved_file_goes_with_its_profile_while_another_file_names_it() -> R {
+    for column in ["supersedes_document", "near_duplicate_of", "derived_from"] {
+        let a = app().await?;
+        let (moved, stays) = match column {
+            "supersedes_document" => {
+                let (first, second, _) = replaced_report(&a).await?;
+                (first, second)
+            }
+            "near_duplicate_of" => {
+                let (first, second, _) = two_alike(&a, false, false).await?;
+                (first, second)
+            }
+            _ => unlocked_copy(&a).await?,
+        };
+        let stored = async || -> anyhow::Result<(Option<Uuid>, Value)> {
+            Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select {column}, to_jsonb(d) - '{column}' from document d where id = $1"
+            )))
+            .bind(stays)
+            .fetch_one(&a.rt.pool)
+            .await?)
+        };
+        move_to_lucia(&a, moved).await?;
+        let (named, before) = stored().await?;
+        assert_eq!(named, Some(moved), "{column}: the file that stayed names the moved one");
+        delete_lucia(&a).await?;
+        let gone: bool = sqlx::query_scalar("select not exists (select from document where id = $1)")
+            .bind(moved)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert!(gone, "{column}");
+        let (named, after) = stored().await?;
+        assert_eq!(named, None, "{column}");
+        assert_eq!(after, before, "{column}: nothing else changes");
+    }
+    Ok(())
+}
+
+/// Issue 658: who could not open the moved file does not learn from the review items or from the counts of an import
+/// that it was deleted: they read the same before and after.
+#[tokio::test]
+async fn i658_a_link_that_was_lost_shows_to_nobody() -> R {
+    for replaced in [true, false] {
+        let a = app().await?;
+        let (moved, stays, item, job) = if replaced {
+            let (first, second, job) = replaced_report(&a).await?;
+            let item: Uuid =
+                sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'amended_report'")
+                    .bind(second)
+                    .fetch_one(&a.rt.pool)
+                    .await?;
+            (first, second, item, Some(job))
+        } else {
+            let (first, second, item) = two_alike(&a, false, false).await?;
+            (first, second, item, None)
+        };
+        let shown = async || -> anyhow::Result<Vec<(String, String)>> {
+            let mut out = Vec::new();
+            for scopes in [&LAB_READER[..], &SENSITIVE_READER[..]] {
+                out.extend(amendment_places(&a, scopes, stays, item).await?);
+                if let Some(job) = job {
+                    out.push(("job".into(), job_result(&a, scopes, job).await?.to_string()));
+                }
+            }
+            Ok(out)
+        };
+        move_to_lucia(&a, moved).await?;
+        alex_leaves_lucia(&a).await?;
+        let before = shown().await?;
+        delete_lucia(&a).await?;
+        assert_eq!(shown().await?, before, "replaced {replaced}");
+    }
+    Ok(())
+}
+
 /// Issue 636: a withdrawn result stays in the history when its file is deleted, without a link to it. Nothing says any
 /// more whether that file had moved before, so nobody is told of the match: neither the counts of the import nor
 /// a card. It reads the same when the link was lost without a move, and as an import with no earlier report.
