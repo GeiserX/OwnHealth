@@ -11916,6 +11916,40 @@ async fn an_accept_does_only_what_its_caller_saw() -> R {
         assert_eq!(c.stored().await?, stored, "{saw}");
     }
 
+    // the other answer commits while the accept waits for the row, so the accept reads one kind and locks the other
+    for (seen_after, answered) in [("month_first", "day_first"), ("day_first", "month_first")] {
+        let c = two_reviewers().await?;
+        c.answer(answered).await?;
+        let (now, result, payload, _) = c.row().await?;
+        c.answer(seen_after).await?;
+        let (saw, ..) = c.row().await?;
+        assert_ne!(saw, now);
+        let mut answering = c.app.rt.pool.begin().await?;
+        let blocker: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *answering)
+            .await?;
+        sqlx::query("update review_item set kind = $2, observation_id = $3, payload = $4 where id = $1")
+            .bind(c.item)
+            .bind(&now)
+            .bind(result)
+            .bind(payload)
+            .execute(&mut *answering)
+            .await?;
+        let accept = c.accept_as("sam", json!({"kind": saw}));
+        let commit = async {
+            let waits = wait_for_review_lock(&c.app.rt.pool, blocker, None).await;
+            answering.commit().await?;
+            waits
+        };
+        let (accepted, committed) = tokio::join!(accept, commit);
+        committed?;
+        let (s, v) = accepted?;
+        refused(s, &v);
+        assert_eq!(status_of(&c.app, c.item).await?, "open");
+        assert_eq!(c.row().await?.0, now);
+        assert_eq!(c.stored().await?, [old()], "{saw}");
+    }
+
     // a row on a day of neither order has no copy, and it moved all the same
     let c = two_reviewers().await?;
     sqlx::query(
