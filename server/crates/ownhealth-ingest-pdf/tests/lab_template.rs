@@ -22,6 +22,7 @@ fn definitions() -> Vec<(String, String)> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("the definitions folder")
         .map(|e| e.expect("a folder entry").path())
+        .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
         .collect();
     paths.sort();
     paths
@@ -263,6 +264,8 @@ fn a_definition_that_cannot_make_a_table_is_refused() {
 
 #[test]
 fn a_definition_that_points_to_a_report_is_refused() {
+    // A slash inside a printed header is not a path.
+    built(&changed("es: Unidades", "es: Unid./Uds."));
     for raw in [
         format!("{BLANK}report: /home/alex/informe.pdf\n"),
         format!("{BLANK}source: {{ file: ../slips/scan.JPG }}\n"),

@@ -61,16 +61,23 @@ A template teaches the PDF importer one lab's layout. With a template, rows from
 
 2. **Check the fingerprint.** A template is used when its score on page 1 is 0.8 or more: every `all` word present, and enough `any` words. Pick words that appear on every report from that lab and on no other lab's.
 
-3. **Add a synthetic slip.** Real reports never enter the repo. Add a `Layout` for the lab's layout to `layouts()` in [generate.rs](server/crates/ownhealth-ingest-pdf/tests/support/generate.rs), with a made-up lab name and the Rivera family, and include the template's fingerprint words. The generator writes the PDF and its row-level ground truth.
-
-4. **Test it.**
+3. **Make a synthetic slip.** Real reports never enter the repo. Describe the layout in a small definition file (header words in Spanish and English, column positions, tests) under a made-up lab name that contains the template's `all` words, and the kit makes up the rest. From `server/`, with PDFium fetched once (`bash ../scripts/fetch-pdfium.sh`):
 
    ```sh
-   cd server
+   cp ../fixtures/labtemplates/blank.yaml ../fixtures/labtemplates/es-mylab.yaml   # then change every line
+   cargo run -p ownhealth-ingest-pdf --example lab_template -- ../fixtures/labtemplates/es-mylab.yaml /tmp/es-mylab
+   cargo test -p ownhealth-ingest-pdf --test lab_template
+   ```
+
+   The second command writes `sample.pdf` (one page per language), `expected.json` (its rows), `template.yaml` (a first template for step 1) and `bundle.json` (the list of the files). The same definition always gives the same files. The kit reads only the definition and sends nothing anywhere. The third command tests every definition in the folder, so commit the definition, not the generated files. For wrapped names, two columns or other layouts the definition cannot describe, add a `Layout` to `layouts()` in [generate.rs](server/crates/ownhealth-ingest-pdf/tests/support/generate.rs).
+
+4. **Test everything.**
+
+   ```sh
    cargo test -p ownhealth-ingest-pdf
    ```
 
-   [eval.rs](server/crates/ownhealth-ingest-pdf/tests/eval.rs) scores every slip against its ground truth: no row may be dropped, and no wrong row may be accepted without review. Add a test in `server/crates/ownhealth-ingest-pdf/tests/` that imports your slip and asserts the rows were read by your template (`extractor` is `template:<id>`).
+   [eval.rs](server/crates/ownhealth-ingest-pdf/tests/eval.rs) scores every slip of `generate.rs` against its ground truth: no row may be dropped, and no wrong row may be accepted without review. Once your template is in `VENDOR_FILES` under the same id, the `lab_template` test also reads your sample with the built-in templates and asserts that yours read every row.
 
 ## How to add an alias
 
