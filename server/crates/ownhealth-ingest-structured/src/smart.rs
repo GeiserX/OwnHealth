@@ -43,7 +43,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::arrive::store_bytes;
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::connector_oauth::{self as oauth, OAuthError, SourceHttp};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{DigestKey, NewDocument, create_document};
 use ownhealth_core::jobs::{JobContext, JobError};
 use ownhealth_core::lock_set::RowMode;
 use ownhealth_core::net::{Egress, Fetched, NetError};
@@ -806,7 +806,7 @@ fn bundle(base: &str, entries: Vec<(Option<String>, Value)>) -> (Vec<u8>, i64) {
         })
         .collect();
     let digest = Sha256::digest(serde_json::to_vec(&entries).unwrap_or_default());
-    let id = format!("smart-{}", &hex::encode(digest)[..16]);
+    let id = DigestKey::Pulled.of(&hex::encode(digest));
     let doc = json!({"resourceType": "Bundle", "id": id, "type": "collection", "entry": entries});
     (serde_json::to_vec(&doc).unwrap_or_default(), repeated)
 }

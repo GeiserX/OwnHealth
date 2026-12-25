@@ -512,8 +512,12 @@ impl Withheld {
         self.documents.contains(&id)
     }
 
-    /// Whether a source's reference holds the digest of a closed file, or its start.
-    pub(super) fn names_digest(&self, reference: &str) -> bool {
+    /// Whether a source's reference holds the digest of a closed file, or its start. The source of a closed file names
+    /// it by any digest: that of a part of the file too, such as a health card's.
+    pub(super) fn names_digest(&self, reference: &str, document: Option<Uuid>) -> bool {
+        if document.is_some_and(|id| self.document(id)) && documents::names_file_digest(reference) {
+            return true;
+        }
         documents::digest_starts(reference).any(|start| self.closed_digests.contains(start))
     }
 
@@ -679,6 +683,9 @@ impl Withheld {
         {
             row["args_summary"] = Value::Null;
         }
+        if table == "audit_event" && row["tool"] == documents::import_transfer::APPEND_TOOL {
+            row["arg_bytes"] = Value::Null;
+        }
         if table == "audit_event"
             && row["resource_type"] == "upload"
             && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
@@ -725,8 +732,9 @@ impl Withheld {
             }
             "review_item" => return self.review_row(row),
             "src" => {
+                let file = row["document_id"].as_str().and_then(|id| id.parse().ok());
                 for key in ["import_ref", "fhir_bundle_key"] {
-                    if row[key].as_str().is_some_and(|r| self.names_digest(r)) {
+                    if row[key].as_str().is_some_and(|r| self.names_digest(r, file)) {
                         row[key] = Value::Null;
                     }
                 }
