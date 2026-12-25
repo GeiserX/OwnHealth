@@ -698,6 +698,7 @@ pub async fn import(
             .map(|(_, fact, _)| fact)
             .collect();
         if status != "current" || unread.is_empty() {
+            ownhealth_core::migrate::refuse_newer_schema(&mut *conn).await?;
             summary.skipped = facts.len() as i64;
             summary.reasons.insert("duplicate_facts_file".into(), 1);
             return Ok(summary);
