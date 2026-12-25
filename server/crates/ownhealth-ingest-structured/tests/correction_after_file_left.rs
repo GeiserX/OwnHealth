@@ -257,7 +257,12 @@ async fn faults(
         let mut sp = sqlx::Connection::begin(&mut *conn).await?;
         // A refusal that says a record is already there is as good as a replacement.
         match review::accept(&mut sp, card.id, fam.user("alex"), None).await {
-            Ok(_) => sp.commit().await?,
+            Ok(ids) => {
+                sp.commit().await?;
+                if updated && (ids.is_empty() || current(conn, kind, profile).await? == [corrected]) {
+                    found.push("the approved update was not stored".into());
+                }
+            }
             Err(Error::Lifecycle(_)) => sp.rollback().await?,
             Err(e) => return Err(e.into()),
         }
@@ -276,6 +281,8 @@ async fn check(kinds: &[Kind], first: First, cases: &[(Sender, bool)]) -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
+    // One transaction runs what the app runs in several: every row it locks is its own.
+    ownhealth_core::lock_set::own_rows_only(&mut tx).await?;
     let mut found = Vec::new();
     for kind in kinds {
         for (from, updated) in cases {
