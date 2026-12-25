@@ -1987,6 +1987,7 @@ export const pt: Table = {
 	src_rs_amended: "corrigido",
 	err_future_date: "A data está no futuro. Um valor tem a data do dia em que foi medido.",
 	err_date_order_unanswered: "A data deste resultado ainda não está definida. Escolhe primeiro a ordem das datas do relatório.",
+	err_review_item_changed: "Este resultado mudou depois de a página o mostrar: a ordem das datas foi respondida de novo. Verifica-o antes de o aceitares.",
 	i2_inbox_tile: "Caixa de entrada",
 	fu_tile_sources: "{n} origens",
 	fu_tile_sources_one: "1 origem",

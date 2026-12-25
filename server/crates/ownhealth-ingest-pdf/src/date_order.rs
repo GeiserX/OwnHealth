@@ -191,6 +191,44 @@ pub async fn replaced_results(conn: &mut PgConnection, document_id: Uuid) -> Res
         .collect())
 }
 
+/// The code of the refusal of an accept that would do something else than its caller saw, for a page to say it.
+pub const REVIEW_ITEM_CHANGED: &str = "review_item_changed";
+
+const REVIEW_ITEM_CHANGED_MESSAGE: &str = "An answer about the date order moved this row, and the request does not \
+     say what the row was when you saw it, or it was something else. Read the row again, and send its `kind` with \
+     the accept.";
+
+/// Refuses the accept of a row whose caller saw another `kind` of it (#647). An answer can turn a row that replaces
+/// a stored result into a result of its own, and back, under the same id. An accept does what the row says now, so a
+/// caller who read it before the answer would replace a result they never saw named, or keep one they meant to
+/// replace. A row that an answer moved therefore needs the kind its caller `saw`. For any other row it can be left out.
+///
+/// The caller holds the locks of the decision on `item`, so no answer comes between this check and the accept.
+pub async fn refuse_another_kind(conn: &mut PgConnection, item: &ReviewItem, saw: Option<&str>) -> Result<()> {
+    let same = match saw {
+        Some(kind) => kind == item.kind,
+        // a row that nothing can bring back has no copy, and names the earlier result all the same
+        None if item.payload.get(MOVED_FROM).is_some() => false,
+        None => {
+            let moved: bool =
+                sqlx::query_scalar("select exists (select 1 from amended_row_original where review_item_id = $1)")
+                    .bind(item.id)
+                    .fetch_one(conn)
+                    .await?;
+            !moved
+        }
+    };
+    if same {
+        return Ok(());
+    }
+    Err(Error::coded(
+        REVIEW_ITEM_CHANGED,
+        REVIEW_ITEM_CHANGED_MESSAGE,
+        json!({}),
+        true,
+    ))
+}
+
 /// The rows of the document's open items as the import wrote them, for the items an answer moved.
 async fn originals(conn: &mut PgConnection, document_id: Uuid) -> Result<HashMap<Uuid, Value>> {
     let rows: Vec<(Uuid, Value)> = sqlx::query_as(

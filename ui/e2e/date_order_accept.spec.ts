@@ -133,6 +133,7 @@ test('a refusal that the page did not expect stays until the question is answere
 	const held = new Promise<void>((resolve) => { release = resolve; });
 	let refused = false;
 	let answered = false;
+	const sent: { kind?: string }[] = [];
 	// the page read the document before its dates were found to read two ways
 	await page.route(`**/api/documents/${docId}`, async (route) => {
 		if (!refused) return route.fulfill({ json: { ...report, flags: {} } });
@@ -144,6 +145,7 @@ test('a refusal that the page did not expect stays until the question is answere
 	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [answered ? dated : item], open: 1 } }));
 	await page.route(`**/api/review/${itemId}/accept`, (route) => {
 		refused = true;
+		sent.push(route.request().postDataJSON());
 		return route.fulfill({ status: 409, json: { detail: { code: 'date_order_unanswered', message: 'refused' } } });
 	});
 	await page.route('**/api/review/date-order', (route) => {
@@ -167,8 +169,26 @@ test('a refusal that the page did not expect stays until the question is answere
 	}
 	await expect(question).toBeVisible();
 	await expect(refusal).toBeVisible();
+	// the accept says what the page showed
+	expect(sent.map((body) => body.kind)).toEqual(['candidate_row']);
 	await question.getByRole('button', { name: 'Month first' }).click();
 	await expect(refusal).toHaveCount(0);
+});
+
+test('a row that changed after the page showed it is not stored, and the page says so', async ({ page }) => {
+	let changed = false;
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
+	// somebody answered the date order again: the row now replaces a stored result, so it leaves the rows of the report
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: changed ? [] : [item], open: changed ? 0 : 1 } }));
+	await page.route(`**/api/review/${itemId}/accept`, (route) => {
+		changed = true;
+		return route.fulfill({ status: 409, json: { detail: { code: 'review_item_changed', message: 'refused' } } });
+	});
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const row = page.locator(`[data-row="${itemId}"]`);
+	await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
+	await expect(row).toHaveCount(0);
+	await expect(page.getByText('This result changed after the page showed it')).toBeVisible();
 });
 
 test('an archive row that the page did not load brings up the question until an answer is saved', async ({ page, request }) => {

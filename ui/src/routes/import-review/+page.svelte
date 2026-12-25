@@ -347,7 +347,7 @@
 	const dayValue = $derived((docId && pickedDay[docId]) || dayPick?.chosen || '');
 	const bulkRows = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD));
 	const bulkable = $derived(bulkRows.length);
-	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
+	const picked = $derived(rows.filter((i) => checked[i.id]));
 	// The header box: every row that can be ticked (quarantined rows cannot), all or none.
 	const tickable = $derived(selectableRows(rows));
 	const allPicked = $derived(tickable.length > 0 && tickable.every((id) => checked[id]));
@@ -401,7 +401,8 @@
 				askedFor = at;
 				reloadDoc();
 			}
-			if (inRow) throw e;
+			// a row that is another one by now can leave the list, so the page says it, not the row
+			if (inRow && !(e instanceof ApiError && e.code === 'review_item_changed')) throw e;
 			actionError = {
 				text: errText(e),
 				raw: errRaw(e),
@@ -474,7 +475,7 @@
 			.catch(() => undefined);
 	}
 	const acceptPicked = () =>
-		anyWaits(rows.filter((i) => checked[i.id])) ? toDateQuestion() : act(async () => { for (const id of picked) await acceptReview(id); });
+		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const { id, kind } of picked) await acceptReview(id, undefined, kind); });
 	const acceptReady = () => (anyWaits(bulkRows) ? toDateQuestion() : docId && act(() => bulkAccept(docId, THRESHOLD)));
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
@@ -951,7 +952,7 @@
 					onselect={() => pick(it.id)}
 					onaccept={(edits) =>
 						rowAct(async () => {
-							await acceptReview(it.id, edits);
+							await acceptReview(it.id, edits, it.kind);
 							// the row leaves the list: say where its value went
 							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
 						})}

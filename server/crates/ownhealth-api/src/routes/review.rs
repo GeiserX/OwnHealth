@@ -4,7 +4,7 @@
 //! GET  /api/review                     ?status=open&profile=&kind=&document_id=&limit=100&offset=0
 //! GET  /api/review/{id}
 //! GET  /api/review/{id}/family-preview ?ancestor_id=
-//! POST /api/review/{id}/accept         {"edits": {...} | null}
+//! POST /api/review/{id}/accept         {"edits": {...} | null, "kind": "candidate_row" | null}
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
 //!      409 without it then, and when the range has changed since the card. An edit on a card that hides
@@ -12,6 +12,9 @@
 //!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
 //!      the edits name no "effective_at". A changed value (`amended_report`) replaces a result of its own day:
 //!      409 on another day, as the edits name it or as the row holds it
+//!      "kind" is the item's kind as the caller saw it. 409 `review_item_changed` when the item has another one
+//!      now, and without it on a row that an answer about the date order moved (`amended_report` to
+//!      `candidate_row` or back)
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -1029,6 +1032,15 @@ async fn accept(
             None
         }
     };
+    let saw = match body.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let mut e = Errors::new();
+            let kind = body_str(&mut e, &body, "kind");
+            e.done()?;
+            kind
+        }
+    };
     use ownhealth_core::documents::import_transfer;
     let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;
     if let Some(item) = found.as_ref().filter(|item| {
@@ -1239,6 +1251,7 @@ async fn accept(
     if review::archive_pdf(&item) {
         return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
     }
+    ownhealth_ingest_pdf::date_order::refuse_another_kind(&mut tx, &item, saw.as_deref()).await?;
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
     // the range the caller's card shows in place of one it hides, which their edits of the range are made on. The

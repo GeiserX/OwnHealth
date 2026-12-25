@@ -11635,9 +11635,15 @@ impl ChangedValue {
         Ok(v)
     }
 
+    /// An accept by somebody who saw the row as it is now.
     async fn accept(&self, edits: Value) -> anyhow::Result<(StatusCode, Value)> {
+        let (kind, ..) = self.row().await?;
+        self.accept_as("alex", json!({"edits": edits, "kind": kind})).await
+    }
+
+    async fn accept_as(&self, who: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
         let path = format!("/review/{}/accept", self.item);
-        self.app.post("alex", &path, Some(json!({"edits": edits}))).await
+        self.app.post(who, &path, Some(body)).await
     }
 
     /// The live glucose results of the two reports as (day, value), oldest first.
@@ -11845,6 +11851,92 @@ async fn a_changed_answer_brings_the_earlier_result_back() -> R {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(c.stored().await?, [dated("2025-03-11", "99")]);
     assert!(!c.kept().await?);
+    Ok(())
+}
+
+/// #647: one person reads the card, and another one answers the date order before the first one accepts. The same row
+/// is then something else: it replaces the earlier result, or it no longer does. The accept is refused with what its
+/// caller saw, and also when it does not say what that was. Nothing is stored until the row is read again.
+#[tokio::test]
+async fn an_accept_does_only_what_its_caller_saw() -> R {
+    let old = || dated("2025-03-11", "92");
+    let two_reviewers = async || -> anyhow::Result<ChangedValue> {
+        let c = ChangedValue::waiting("99").await?;
+        sqlx::query(
+            "insert into profile_grant (profile_id, user_id, role, categories, granted_by) \
+             values ($1, $2, 'guardian', $3, $4) \
+             on conflict (profile_id, user_id) do update set role = excluded.role, categories = excluded.categories",
+        )
+        .bind(c.app.family.profile("carmen"))
+        .bind(c.app.family.user("sam"))
+        .bind(&SENSITIVE_READER[..])
+        .bind(c.app.family.user("alex"))
+        .execute(&c.app.rt.pool)
+        .await?;
+        Ok(c)
+    };
+    let refused = |status: StatusCode, answer: &Value| {
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["detail"]["code"], "review_item_changed", "{answer}");
+    };
+    for (seen_after, answered, saw, now, stored) in [
+        // the card showed a result of its own, and the accept would replace the earlier one
+        (
+            "month_first",
+            "day_first",
+            "candidate_row",
+            "amended_report",
+            vec![dated("2025-03-11", "99")],
+        ),
+        // the card showed the earlier result that the value replaces, and the accept would keep both
+        (
+            "day_first",
+            "month_first",
+            "amended_report",
+            "candidate_row",
+            vec![old(), dated("2025-11-03", "99")],
+        ),
+    ] {
+        let c = two_reviewers().await?;
+        c.answer(seen_after).await?;
+        let path = format!("/review/{}", c.item);
+        let (s, card) = c.app.get("sam", &path).await?;
+        assert_eq!((s, &card["kind"]), (StatusCode::OK, &json!(saw)), "{card}");
+        c.answer(answered).await?;
+        for body in [json!({}), json!({"kind": null}), json!({"kind": card["kind"]})] {
+            let (s, v) = c.accept_as("sam", body).await?;
+            refused(s, &v);
+            assert_eq!(status_of(&c.app, c.item).await?, "open");
+            assert_eq!(c.stored().await?, [old()], "{saw}");
+        }
+        let (_, card) = c.app.get("sam", &path).await?;
+        assert_eq!(card["kind"], now, "{card}");
+        let (s, v) = c.accept_as("sam", json!({"kind": card["kind"]})).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(c.stored().await?, stored, "{saw}");
+    }
+
+    // a row on a day of neither order has no copy, and it moved all the same
+    let c = two_reviewers().await?;
+    sqlx::query(
+        "update review_item set payload = \
+         jsonb_set(payload, '{observation,effective_at}', '\"2025-04-01T00:00:00+00:00\"') where id = $1",
+    )
+    .bind(c.item)
+    .execute(&c.app.rt.pool)
+    .await?;
+    c.answer("month_first").await?;
+    assert!(!c.kept().await?);
+    let (s, v) = c.accept_as("sam", json!({})).await?;
+    refused(s, &v);
+    assert_eq!(c.stored().await?, [old()]);
+
+    // no answer moved this one: an accept that names no kind does what every card of it said
+    let c = two_reviewers().await?;
+    c.answer("day_first").await?;
+    let (s, v) = c.accept_as("sam", json!({})).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(c.stored().await?, [dated("2025-03-11", "99")]);
     Ok(())
 }
 
