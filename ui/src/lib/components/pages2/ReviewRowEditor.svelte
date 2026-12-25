@@ -8,16 +8,20 @@
 	let { obs, busy, onsave, oncancel }: {
 		obs: Observation;
 		busy: boolean;
-		onsave: (edits: Record<string, unknown>) => Promise<unknown>;
+		/** Gives `true` when a saved result may already hold the reading: it is then stored only with `separate`. */
+		onsave: (edits: Record<string, unknown>, separate?: boolean) => Promise<unknown>;
 		oncancel: () => void;
 	} = $props();
 	const fields = ['value_num', 'unit_ucum', 'loinc', 'alias_group'] as const;
 	const initial = () => fields.map((key) => String(obs[key] ?? ''));
 	let ed = $state(initial());
 	let invalid = $state(false);
+	/** The question about the fields as they are now. It lives here, so the answer always sends what is on screen. */
+	let asked = $state<'arc_maybe_saved' | 'arc_error'>();
+	let typed = false;
 
-	function save(e: SubmitEvent) {
-		e.preventDefault();
+	async function save(separate?: boolean) {
+		asked = undefined;
 		const value = ed[0].trim() === '' ? '' : decimalText(ed[0]);
 		if (value == null) {
 			invalid = true;
@@ -29,7 +33,9 @@
 		for (const [index, key] of fields.entries()) {
 			if (input[index] !== String(obs[key] ?? '')) edits[key] = input[index] || null;
 		}
-		void onsave(edits);
+		typed = false;
+		// a question about fields that changed meanwhile is no question about these
+		if ((await onsave(edits, separate)) === true) asked = typed ? 'arc_error' : 'arc_maybe_saved';
 	}
 
 	function checkDecimal(e: Event) {
@@ -38,7 +44,8 @@
 	}
 </script>
 
-<form use:appForm class="p2row" onsubmit={save} use:focusOnOpen={{ oncancel }}>
+<form use:appForm class="p2row" onsubmit={(e) => { e.preventDefault(); void save(); }}
+	oninput={() => { typed = true; asked = undefined; }} use:focusOnOpen={{ oncancel }}>
 	{#if obs.printed_name}<span class="dim printed">“{obs.printed_name}”</span>{/if}
 	<label>{t('i2_value')}<input autocomplete="off" class="p2in num" style="width:80px" inputmode="decimal" bind:value={ed[0]} oninput={checkDecimal} /></label>
 	<label>{t('i2_unit')}<input autocomplete="off" class="p2in" style="width:90px" bind:value={ed[1]} /></label>
@@ -47,10 +54,15 @@
 	<button class="btn sm ok" type="submit" disabled={busy}>{t('i2_save_accept')}</button>
 	<button class="btn sm" type="button" onclick={oncancel}>{t('i2_cancel')}</button>
 	{#if invalid}<span role="alert">{t('err_decimal')}</span>{/if}
+	{#if asked}<p role="alert">{t(asked)}</p>{/if}
+	{#if asked === 'arc_maybe_saved'}
+		<button class="btn sm" type="button" disabled={busy} onclick={() => save(true)}>{t('arc_separate')}</button>
+	{/if}
 </form>
 
 <style>
 	form { align-items: end; }
-	.printed { flex-basis: 100%; }
+	.printed, p { flex-basis: 100%; }
+	p { margin: 0; }
 	label { display: grid; gap: 2px; color: var(--muted); }
 </style>

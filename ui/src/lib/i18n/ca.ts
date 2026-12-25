@@ -258,6 +258,8 @@ export const ca: Table = {
 	arc_link_to: "Enllaça aquesta font amb el registre {n}, {record}",
 	arc_conflict_edit: "Compara el resultat desat amb la pàgina d’origen. Si és un altre resultat, edita i desa aquesta fila.",
 	arc_match_changed: "Ha canviat amb què coincideix aquesta fila, així que aquesta correcció no es pot desar. Copia el que necessitis i després cancel·la per veure què pots fer amb la fila.",
+	arc_maybe_saved: "Potser un resultat desat ja té aquest valor, així que no s'ha desat res. Rebutja la fila o desa-la com a resultat a part.",
+	arc_separate: "Desar com a resultat a part",
 	arc_date_order_d: "Les seves dates es llegeixen com dos dies diferents i res a la pàgina ni al perfil diu quin és. L'elecció es desa amb el document i data les files. No n'accepta cap.",
 	arc_conflict_check: "Compara el registre desat amb la pàgina d’origen abans de corregir cap dels dos.",
 	arc_reason_invalid_line: "No s’ha pogut llegir aquesta línia. El format pot ser incorrecte o hi pot faltar un camp obligatori.",

@@ -258,6 +258,8 @@ export const it: Table = {
 	arc_link_to: "Collega questa fonte al dato {n}, {record}",
 	arc_conflict_edit: "Confronta il valore salvato con la pagina di origine. Se è un’altra rilevazione, modifica e salva questa riga.",
 	arc_match_changed: "È cambiato ciò a cui corrisponde questa riga, quindi questa correzione non può essere salvata. Copia ciò che ti serve, poi annulla per vedere che cosa puoi fare con la riga.",
+	arc_maybe_saved: "Forse un risultato salvato ha già questo valore, quindi non è stato salvato nulla. Rifiuta la riga o salvala come risultato separato.",
+	arc_separate: "Salva come risultato separato",
 	arc_date_order_d: "Le sue date si leggono come due giorni diversi e nulla nella pagina o nel profilo dice quale sia. La scelta resta con il documento e data le sue righe. Non ne accetta nessuna.",
 	arc_conflict_check: "Confronta il dato salvato con la pagina di origine prima di correggere uno dei due.",
 	arc_reason_invalid_line: "Non è stato possibile leggere questa riga. Il formato potrebbe essere errato o potrebbe mancare un campo obbligatorio.",

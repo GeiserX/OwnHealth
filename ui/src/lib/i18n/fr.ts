@@ -258,6 +258,8 @@ export const fr: Table = {
 	arc_link_to: "Associer cette source au dossier {n}, {record}",
 	arc_conflict_edit: "Comparez le résultat enregistré à la page source. S’il s’agit d’une autre mesure, modifiez et enregistrez cette ligne.",
 	arc_match_changed: "Ce à quoi cette ligne correspond a changé, cette correction ne peut donc pas être enregistrée. Copiez ce dont vous avez besoin, puis annulez pour voir ce que vous pouvez faire de la ligne.",
+	arc_maybe_saved: "Un résultat enregistré contient peut-être déjà cette valeur, donc rien n'a été enregistré. Rejetez la ligne ou enregistrez-la comme résultat distinct.",
+	arc_separate: "Enregistrer comme résultat distinct",
 	arc_date_order_d: "Ses dates se lisent comme deux jours différents, et rien sur la page ni dans le profil n'indique lequel. Le choix est gardé avec le document et date ses lignes. Il n'en accepte aucune.",
 	arc_conflict_check: "Comparez la donnée enregistrée à la page source avant de corriger l’une des deux.",
 	arc_reason_invalid_line: "Cette ligne est illisible. Le format peut être incorrect ou un champ obligatoire peut manquer.",

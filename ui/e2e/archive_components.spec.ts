@@ -271,6 +271,133 @@ test('a failed decision stays visible through automatic reload until Refresh pre
 	await expect(section.getByRole('alert')).toHaveCount(0);
 });
 
+test('a correction that may be saved already asks before it is stored', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	const key = '19c7430c-bb62-429e-b311-92286a9ca5e3';
+	const sent: { edits?: unknown; separate?: boolean }[] = [];
+	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
+	await page.route(`**/api/review/${key}`, route => route.fulfill({ json: {
+		id: key, document_id: docId, kind: 'candidate_row', status: 'open', reasons: [], row_conf: 1,
+		payload: { archive_pdf: true, observation: {
+			printed_name: 'Glucose', printed_value: '92', printed_unit: 'mg/dL', value_num: '92', unit_ucum: 'mg/dL', alias_group: 'glucose'
+		} }
+	} }));
+	await page.route(`**/api/documents/${docId}/archive`, route => {
+		const saved = sent.some((decision) => decision.separate);
+		if (route.request().method() === 'POST') {
+			const decision = route.request().postDataJSON();
+			sent.push(decision);
+			if (decision.separate) return route.fulfill({ json: { accepted: 1 } });
+			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused' } } });
+		}
+		return route.fulfill({ json: { version: 'preview', facts: {}, rows: saved ? [] : [{
+			key, line: null, kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL',
+			date: '2026-09-14', detail: null, matches: [], outcome: 'conflict', reasons: [],
+			page: 1, document_id: docId, can_edit: true
+		}] } });
+	});
+	await page.goto(`/import-review?lang=en&doc=${docId}`);
+	const section = page.getByRole('region', { name: 'Review archive' });
+	await section.getByRole('button', { name: /Glucose/ }).click();
+	await section.getByRole('button', { name: 'Edit', exact: true }).click();
+	const value = section.getByRole('textbox', { name: 'Value', exact: true });
+	const save = section.getByRole('button', { name: 'Save and accept' });
+	const separate = section.getByRole('button', { name: 'Save as a separate result' });
+	const question = section.getByRole('alert');
+	await value.fill('94');
+	await expect(separate).toHaveCount(0);
+	await save.click();
+	await expect(question).toHaveText(/^A saved result may already hold this value/);
+	await expect(separate).toBeEnabled();
+
+	// another correction is another question
+	await value.fill('95');
+	await expect(separate).toHaveCount(0);
+	await expect(question).toHaveCount(0);
+	await save.click();
+	await separate.click();
+	await expect(section.getByText('There are no archive rows to review for this file.')).toBeVisible();
+	expect(sent.map(({ edits, separate }) => ({ edits, separate }))).toEqual([
+		{ edits: { value_num: '94' }, separate: undefined },
+		{ edits: { value_num: '95' }, separate: undefined },
+		{ edits: { value_num: '95' }, separate: true }
+	]);
+});
+
+test('the question about a correction goes away when the correction changes or closes', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	const key = '19c7430c-bb62-429e-b311-92286a9ca5e4';
+	let answer: Promise<void> | undefined;
+	let previewFails = false;
+	let previewWaits: Promise<void> | undefined;
+	const sent: string[] = [];
+	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
+	await page.route(`**/api/review/${key}`, route => route.fulfill({ json: {
+		id: key, document_id: docId, kind: 'candidate_row', status: 'open', reasons: [], row_conf: 1,
+		payload: { archive_pdf: true, observation: {
+			printed_name: 'Glucose', printed_value: '92', printed_unit: 'mg/dL', value_num: '92', unit_ucum: 'mg/dL', alias_group: 'glucose'
+		} }
+	} }));
+	await page.route(`**/api/documents/${docId}/archive`, async route => {
+		if (route.request().method() === 'POST') {
+			sent.push(route.request().postDataJSON().edits.value_num);
+			await answer;
+			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused' } } });
+		}
+		await previewWaits;
+		if (previewFails) return route.fulfill({ status: 503, json: { detail: 'unavailable' } });
+		return route.fulfill({ json: { version: 'preview', facts: {}, rows: [{
+			key, line: null, kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL',
+			date: '2026-09-14', detail: null, matches: [], outcome: 'conflict', reasons: [],
+			page: 1, document_id: docId, can_edit: true
+		}] } });
+	});
+	await page.goto(`/import-review?lang=en&doc=${docId}`);
+	const section = page.getByRole('region', { name: 'Review archive' });
+	await section.getByRole('button', { name: /Glucose/ }).click();
+	await section.getByRole('button', { name: 'Edit', exact: true }).click();
+	const value = section.getByRole('textbox', { name: 'Value', exact: true });
+	const save = section.getByRole('button', { name: 'Save and accept' });
+	const separate = section.getByRole('button', { name: 'Save as a separate result' });
+	const failed = section.getByText('The preview or decision could not be saved. Refresh and try again.');
+
+	// the value changes before the answer to the first one comes
+	let release!: () => void;
+	answer = new Promise<void>((resolve) => { release = resolve; });
+	await value.fill('94');
+	await save.click();
+	await expect.poll(() => sent).toEqual(['94']);
+	await value.fill('95');
+	release();
+	await expect(failed).toBeVisible();
+	await expect(separate).toHaveCount(0);
+	await expect(value).toHaveValue('95');
+
+	// the preview fails after the answer: the correction opens again with the value of the row
+	previewFails = true;
+	await expect(save).toBeEnabled();
+	await save.click();
+	await expect(value).toHaveCount(0);
+	await expect(failed).toBeVisible();
+	previewFails = false;
+	await section.getByRole('button', { name: 'Refresh preview' }).click();
+	await expect(value).toHaveValue('92');
+	await expect(separate).toHaveCount(0);
+	expect(sent).toEqual(['94', '95']);
+
+	// a refresh that runs already takes no correction: it could close the editor before the answer comes
+	let refreshed!: () => void;
+	previewWaits = new Promise<void>((resolve) => { refreshed = resolve; });
+	await value.fill('94');
+	await section.getByRole('button', { name: 'Refresh preview' }).click();
+	await expect(save).toBeDisabled();
+	refreshed();
+	await expect(save).toBeEnabled();
+	await expect(value).toHaveValue('94');
+});
+
 test('archive upload requires the profile’s own grant even during break glass', async ({ page, request }) => {
 	const me = await (await request.get('/api/me')).json();
 	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
