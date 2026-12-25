@@ -2,7 +2,8 @@
 // review, and its words exist in every language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dateOrderChoice } from '../src/lib/logic/date_order.ts';
+import { asksDateOrder, dateOrderChoice, dateWaits, rowDate } from '../src/lib/logic/date_order.ts';
+import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/langs.ts';
 
 const flag = {
@@ -43,10 +44,75 @@ test('a settled order, no flag or a flag that reads one way only offers nothing'
 	assert.equal(dateOrderChoice({ date_order: { ...flag, unclear: false, chosen: 'year_first' } }, 'en'), null);
 });
 
+test('a row waits while its date is only one reading, by the rule of the server', () => {
+	const row = (day: string, failed: boolean) => ({ day, failed });
+	const waits = (extra: object, day: string, failed: boolean) => dateWaits({ date_order: { ...flag, ...extra } }, row(day, failed));
+	assert.equal(waits({}, '2025-03-11', true), true);
+	// a date that passed was printed by another page
+	assert.equal(waits({}, '2025-03-11', false), false);
+	assert.equal(waits({ readings: { ...flag.readings, month_first: flag.readings.day_first } }, '2025-03-11', true), false);
+	assert.equal(waits({ readings: undefined }, '2025-03-11', true), true);
+	// once an order is chosen or settled, only its own day counts
+	for (const settled of [{ chosen: 'month_first' }, { unclear: false, read_as: 'month_first' }]) {
+		assert.equal(waits(settled, '2025-03-11', true), true);
+		assert.equal(waits(settled, '2025-03-11', false), true);
+		assert.equal(waits(settled, '2025-11-03', true), false);
+		assert.equal(waits(settled, '2025-05-05', true), true);
+		assert.equal(waits(settled, '2025-05-05', false), false);
+	}
+	// the chosen order reads no day
+	const unread = { birth: null, collected: null, reported: null };
+	assert.equal(waits({ chosen: 'month_first', readings: { ...flag.readings, month_first: unread } }, '2025-03-11', true), false);
+	assert.equal(dateWaits({}, row('2025-03-11', true)), false);
+	assert.equal(dateWaits({ date_order: flag }, null), false);
+
+	const observation = { effective_at: '2025-03-11T08:15:00+00:00' };
+	assert.deepEqual(rowDate({ observation, checks: [{ name: 'range', ok: false }, { name: 'dates', ok: false }] }), row('2025-03-11', true));
+	assert.equal(rowDate({ observation, checks: [{ name: 'range', ok: false }] }), null);
+	assert.equal(rowDate({ observation }), null);
+});
+
+test('the choice is offered while a row waits for it, whatever a later page printed', () => {
+	const settled = { date_order: { ...flag, unclear: false, read_as: 'month_first' } };
+	assert.equal(dateOrderChoice(settled, 'en'), null);
+	assert.equal(dateOrderChoice(settled, 'en', true)?.current, 'month_first');
+	// #647: the order was chosen, and the later page leaves one clear date: both orders read the same day
+	const read = { birth: null, collected: '2025-11-03', reported: null };
+	const clear = { date_order: { ...flag, unclear: false, chosen: 'month_first', read_as: 'month_first', printed: read, readings: { day_first: read, month_first: read } } };
+	assert.equal(dateWaits(clear, { day: '2025-03-11', failed: true }), true);
+	assert.equal(dateOrderChoice(clear, 'en'), null);
+	assert.deepEqual(dateOrderChoice(clear, 'en', true), {
+		lines: [{ field: 'collected', printed: '2025-11-03', day_first: '3 November 2025', month_first: '3 November 2025' }],
+		current: 'month_first',
+		chosen: 'month_first'
+	});
+	// the report date still reads two ways: the collection date, which the answer gives the row, is shown with it
+	const reads = (reported: string) => ({ ...read, reported });
+	const report = { ...clear.date_order, printed: reads('11/04/2025'), readings: { day_first: reads('2025-04-11'), month_first: reads('2025-11-04') } };
+	assert.deepEqual(dateOrderChoice({ date_order: report }, 'en', true)?.lines, [
+		{ field: 'collected', printed: '2025-11-03', day_first: '3 November 2025', month_first: '3 November 2025' },
+		{ field: 'reported', printed: '11/04/2025', day_first: '11 April 2025', month_first: '4 November 2025' }
+	]);
+	assert.deepEqual(dateOrderChoice({ date_order: report }, 'en')?.lines.map((line) => line.field), ['reported']);
+});
+
 test('the choice has its words in every language', () => {
 	for (const l of LANGS) {
 		for (const k of ['i2_date_order_title', 'i2_date_order_d', 'i2_date_order_printed', 'i2_date_order_day_first', 'i2_date_order_month_first', 'i2_date_order_birth', 'i2_date_order_collected', 'i2_date_order_reported', 'i2_date_order_now']) {
 			assert.ok((l.table as Record<string, string>)[k]?.trim(), `${l.code} ${k}`);
 		}
+	}
+});
+
+test('an accept refused for the date order is told apart, in words of every language', () => {
+	const refused = Object.assign(new Error('refused'), { code: 'date_order_unanswered' });
+	assert.equal(asksDateOrder(refused), true);
+	assert.equal(asksDateOrder(Object.assign(new Error('refused'), { code: 'conflict' })), false);
+	assert.equal(asksDateOrder(new Error('date_order_unanswered')), false);
+	assert.equal(asksDateOrder(null), false);
+	for (const l of LANGS) {
+		const table = l.table as Record<string, string>;
+		assert.equal(errKey('date_order_unanswered', 'refused', (k) => k in table), 'err_date_order_unanswered', l.code);
+		assert.ok(table.err_date_order_unanswered?.trim(), l.code);
 	}
 });

@@ -258,6 +258,8 @@ export const dict = {
 		arc_batch_help: "Accepting exact matches links the source pages and keeps the saved values.",
 		arc_link_to: "Link this source to record {n}, {record}",
 		arc_conflict_edit: "Compare the saved reading with the source page. If it is a separate reading, edit and save this row.",
+		arc_match_changed: "What this row matches has changed, so this correction cannot be saved. Copy what you need, then cancel to see what you can do with the row.",
+		arc_date_order_d: "Its dates read as two different days, and nothing on the page or in the profile says which one is meant. The choice is kept with the document and dates its rows. It accepts none of them.",
 		arc_conflict_check: "Compare the saved record with the source page before correcting either record.",
 		arc_reason_invalid_line: "This line could not be read. The format may be wrong or a required field may be missing.",
 		arc_reason_unknown_field: "This line contains a field that this kind of record does not use.",
@@ -1995,6 +1997,7 @@ export const dict = {
 		src_rs_final: "final",
 		src_rs_amended: "amended",
 		err_future_date: "The date is in the future. A value is dated on the day it was measured.",
+		err_date_order_unanswered: "The date of this result is not settled. Choose the date order of the report first.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Inbox",
 		fu_tile_sources: "{n} sources",
@@ -3744,6 +3747,8 @@ export const dict = {
 		arc_batch_help: "Al aceptar las coincidencias exactas, se enlazan las páginas de origen y se conservan los valores guardados.",
 		arc_link_to: "Enlazar esta fuente al registro {n}, {record}",
 		arc_conflict_edit: "Compara la medición guardada con la página de origen. Si es otra medición, edita y guarda esta fila.",
+		arc_match_changed: "Ha cambiado con qué coincide esta fila, así que esta corrección no se puede guardar. Copia lo que necesites y después cancela para ver qué puedes hacer con la fila.",
+		arc_date_order_d: "Sus fechas se leen como dos días distintos y nada en la página ni en el perfil dice cuál es. La elección se guarda con el documento y fecha sus filas. No acepta ninguna.",
 		arc_conflict_check: "Compara el registro guardado con la página de origen antes de corregir cualquiera de los dos.",
 		arc_reason_invalid_line: "No se pudo leer esta línea. El formato puede ser incorrecto o puede faltar un campo obligatorio.",
 		arc_reason_unknown_field: "Esta línea contiene un campo que no se usa en este tipo de registro.",
@@ -5481,6 +5486,7 @@ export const dict = {
 		src_rs_final: "final",
 		src_rs_amended: "corregido",
 		err_future_date: "La fecha está en el futuro. Un valor lleva la fecha del día en que se midió.",
+		err_date_order_unanswered: "La fecha de este resultado no está decidida. Elige primero el orden de las fechas del informe.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Bandeja de entrada",
 		fu_tile_sources: "{n} orígenes",

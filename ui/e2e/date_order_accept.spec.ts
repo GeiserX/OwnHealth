@@ -1,0 +1,260 @@
+// #647: the accept and the edit of a result whose date reads two ways lead to the question first.
+import { expect, test } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+
+const db = process.env.OWNHEALTH_E2E_DB ?? '';
+function sql(query: string): string {
+	return execFileSync('docker', ['exec', 'ownhealth-testpg', 'psql', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', db, '-qAtc', query], { encoding: 'utf8' }).trim();
+}
+
+const order = JSON.stringify({
+	printed: { birth: null, collected: '11/03/2025', reported: null },
+	short_year: false,
+	read_as: 'day_first',
+	unclear: true,
+	chosen: null,
+	readings: {
+		day_first: { birth: null, collected: '2025-03-11', reported: null },
+		month_first: { birth: null, collected: '2025-11-03', reported: null }
+	}
+});
+
+for (const lang of ['en', 'es'] as const) {
+	test(`an accept before the date order is answered leads to the question (${lang})`, async ({ page }) => {
+		const doc = sql(`select d.id from document d join profile p on p.id = d.profile_id
+			where p.slug = 'alex' and d.status = 'active' and d.mime = 'application/pdf'
+			and not d.flags ? 'date_order' and not d.flags ? 'clinical_archive' and not d.flags ? 'archive_source'
+			order by d.created_at limit 1`);
+		expect(doc).not.toBe('');
+		const before = sql(`select jsonb_build_object('flags', flags, 'collected', collected_at, 'reported', reported_at) from document where id = '${doc}'`).replaceAll("'", "''");
+		sql(`update document set flags = flags || jsonb_build_object('date_order', '${order}'::jsonb) where id = '${doc}'`);
+		const id = sql(`insert into review_item (kind, household_id, profile_id, document_id, payload, reasons, row_conf)
+			select 'candidate_row', p.household_id, p.id, d.id,
+			jsonb_build_object('page_no', 1, 'observation', jsonb_build_object(
+				'profile_id', p.id, 'printed_name', 'Synthetic date E2E', 'printed_value', '83',
+				'printed_unit', 'mg/dL', 'value_num', '83', 'alias_group', 'synthetic_date_e2e',
+				'effective_at', '2025-03-11T00:00:00+00:00', 'document_id', d.id,
+				'derivation_version', 'test'),
+				'src', jsonb_build_object('kind', 'document_region', 'profile_id', p.id, 'document_id', d.id,
+				'page_no', 1, 'bbox', '[70, 120, 105, 134]'::jsonb),
+				'checks', '[{"name":"dates","ok":false,"reason":"date_invalid"}]'::jsonb),
+			array['date_invalid'], 1 from document d join profile p on p.id = d.profile_id
+			where d.id = '${doc}' returning id`);
+		try {
+			await page.goto(`/import-review?profile=alex&item=${id}&lang=${lang}`);
+			const row = page.locator(`[data-row="${id}"]`);
+			await expect(row).toBeVisible();
+			const question = page.locator('#dorder');
+			const accept = row.getByRole('button', { name: `${lang === 'en' ? 'Accept' : 'Aceptar'} Synthetic date E2E` });
+			const edit = row.getByRole('button', { name: lang === 'en' ? 'Edit' : 'Editar', exact: true });
+			const value = row.getByRole('textbox', { name: lang === 'en' ? 'Value' : 'Valor', exact: true });
+			for (const button of [accept, edit]) {
+				await button.click();
+				await expect(question).toBeFocused();
+				await expect(question).toBeInViewport();
+				await expect(value).toHaveCount(0);
+			}
+			expect(sql(`select status from review_item where id = '${id}'`)).toBe('open');
+
+			// the answer dates the row, and it can be corrected then
+			const monthFirst = question.getByRole('button', { name: lang === 'en' ? 'Month first' : 'Mes primero' });
+			const stored = () => sql(`select status || ' ' || left(payload #>> '{observation,effective_at}', 10) from review_item where id = '${id}'`);
+			await monthFirst.click();
+			await expect.poll(stored).toBe('open 2025-11-03');
+			await expect(async () => {
+				await edit.click();
+				await expect(value).toBeVisible({ timeout: 500 });
+			}).toPass();
+
+			// a row that came back on the other day, after a later page left only one clear date
+			const read = `{"birth": null, "collected": "2025-11-03", "reported": null}`;
+			sql(`update document set flags = jsonb_set(flags, '{date_order}', flags->'date_order' || '{"unclear": false,
+				"printed": ${read}, "readings": {"day_first": ${read}, "month_first": ${read}}}'::jsonb) where id = '${doc}'`);
+			sql(`update review_item set payload = jsonb_set(jsonb_set(payload, '{observation,effective_at}',
+				'"2025-03-11T00:00:00+00:00"'), '{checks}', '[{"name":"dates","ok":false,"reason":"date_invalid"}]')
+				where id = '${id}'`);
+			await page.reload();
+			await expect(question).toBeVisible();
+			await accept.click();
+			await expect(question).toBeFocused();
+			await monthFirst.click();
+			await expect.poll(stored).toBe('open 2025-11-03');
+		} finally {
+			sql(`delete from review_item where id = '${id}'`);
+			sql(`update document d set flags = b.v->'flags', collected_at = (b.v->>'collected')::timestamptz,
+				reported_at = (b.v->>'reported')::timestamptz from (select '${before}'::jsonb as v) b where d.id = '${doc}'`);
+		}
+	});
+}
+
+const docId = '19c7430c-bb62-429e-b311-92286a9ca5f1';
+const itemId = '19c7430c-bb62-429e-b311-92286a9ca5f2';
+const report = {
+	id: docId, filename: 'Synthetic date order.pdf', status: 'active', doc_type: 'lab_report', mime: 'application/pdf',
+	flags: { date_order: JSON.parse(order) }, pages: 0, pages_info: [], open_review: 1
+};
+const item = {
+	id: itemId, document_id: docId, kind: 'candidate_row', status: 'open', reasons: ['date_invalid'], row_conf: 1,
+	payload: {
+		observation: {
+			printed_name: 'Synthetic glucose', printed_value: '92', printed_unit: 'mg/dL', value_num: '92',
+			unit_ucum: 'mg/dL', alias_group: 'glucose', effective_at: '2025-03-11T00:00:00+00:00'
+		},
+		checks: [{ name: 'dates', ok: false, reason: 'date_invalid' }]
+	}
+};
+
+test('a row takes no decision until the page knows whether its date waits', async ({ page }) => {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
+	await page.route(`**/api/documents/${docId}`, async (route) => {
+		await held;
+		await route.fulfill({ json: report });
+	});
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [item], open: 1 } }));
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const row = page.locator(`[data-row="${itemId}"]`);
+	const accept = row.getByRole('button', { name: 'Accept Synthetic glucose' });
+	const edit = row.getByRole('button', { name: 'Edit', exact: true });
+	try {
+		await expect(accept).toBeDisabled();
+		await expect(edit).toBeDisabled();
+	} finally {
+		release();
+	}
+	await expect(edit).toBeEnabled();
+	await edit.click();
+	await expect(page.locator('#dorder')).toBeFocused();
+	await expect(row.getByRole('textbox', { name: 'Value', exact: true })).toHaveCount(0);
+});
+
+test('a refusal that the page did not expect stays until the question is answered', async ({ page }) => {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
+	let refused = false;
+	let answered = false;
+	// the page read the document before its dates were found to read two ways
+	await page.route(`**/api/documents/${docId}`, async (route) => {
+		if (!refused) return route.fulfill({ json: { ...report, flags: {} } });
+		await held;
+		const flag = report.flags.date_order;
+		return route.fulfill({ json: { ...report, flags: { date_order: answered ? { ...flag, chosen: 'month_first', read_as: 'month_first' } : flag } } });
+	});
+	const dated = { ...item, payload: { ...item.payload, observation: { ...item.payload.observation, effective_at: '2025-11-03T00:00:00+00:00' } } };
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [answered ? dated : item], open: 1 } }));
+	await page.route(`**/api/review/${itemId}/accept`, (route) => {
+		refused = true;
+		return route.fulfill({ status: 409, json: { detail: { code: 'date_order_unanswered', message: 'refused' } } });
+	});
+	await page.route('**/api/review/date-order', (route) => {
+		answered = true;
+		return route.fulfill({ json: {} });
+	});
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const row = page.locator(`[data-row="${itemId}"]`);
+	const question = page.locator('#dorder');
+	const accept = row.getByRole('button', { name: 'Accept Synthetic glucose' });
+	const refusal = row.getByText('Choose the date order of the report first.');
+	try {
+		// the list is read again after the refusal, and the document is not yet
+		const listed = page.waitForResponse((response) => refused && response.url().includes('/api/review?'));
+		await accept.click();
+		await listed;
+		await expect(refusal).toBeVisible();
+		await expect(question).toHaveCount(0);
+	} finally {
+		release();
+	}
+	await expect(question).toBeVisible();
+	await expect(refusal).toBeVisible();
+	await question.getByRole('button', { name: 'Month first' }).click();
+	await expect(refusal).toHaveCount(0);
+});
+
+test('an archive row that the page did not load brings up the question until an answer is saved', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	// the order was chosen, and a page read later left one clear date: nothing asks unless a row waits
+	const read = { birth: null, collected: '2025-11-03', reported: null };
+	const flag = { ...report.flags.date_order, unclear: false, read_as: 'month_first', chosen: 'month_first', printed: read, readings: { day_first: read, month_first: read } };
+	// the queue is full of older rows of another document, so the row of this one is not in it
+	const older = Array.from({ length: 100 }, (_, n) => ({
+		...item, id: `19c7430c-bb62-429e-b311-${String(n).padStart(12, '0')}`, document_id: '19c7430c-bb62-429e-b311-92286a9ca5f3'
+	}));
+	let answers = 0;
+	let saved = false;
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, profile_id: profile.id, flags: { date_order: flag, archive_source: true } } }));
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: older, open: 101 } }));
+	await page.route('**/api/review/date-order', (route) => {
+		answers += 1;
+		return answers === 1 ? route.fulfill({ status: 500, json: { detail: 'not saved' } }) : route.fulfill({ json: {} });
+	});
+	await page.route(`**/api/documents/${docId}/archive`, (route) => {
+		if (route.request().method() === 'POST') {
+			if (answers < 2) return route.fulfill({ status: 409, json: { detail: { code: 'date_order_unanswered', message: 'refused' } } });
+			saved = true;
+			return route.fulfill({ json: { accepted: 1 } });
+		}
+		return route.fulfill({ json: { version: 'v', facts: {}, rows: saved ? [] : [{
+			key: itemId, line: null, kind: 'observation', label: 'Synthetic glucose', value: '92', unit: 'mg/dL',
+			date: answers < 2 ? '2025-03-11' : '2025-11-03', detail: null, matches: [], reasons: [], page: 1,
+			document_id: docId, outcome: 'unmatched', can_edit: false
+		}] } });
+	});
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const section = page.getByRole('region', { name: 'Review archive' });
+	const question = page.locator('#dorder');
+	const save = section.getByRole('button', { name: 'Save as a new reading' });
+	await section.getByRole('button', { name: /Synthetic glucose/ }).click();
+	await expect(save).toBeEnabled();
+	await expect(question).toHaveCount(0);
+	await save.click();
+	const monthFirst = question.getByRole('button', { name: 'Month first' });
+	await expect(monthFirst).toBeEnabled();
+
+	// an answer that is not saved leaves the question, and the next one closes it
+	await monthFirst.click();
+	await expect.poll(() => answers).toBe(1);
+	await expect(monthFirst).toBeEnabled();
+	await monthFirst.click();
+	await expect(question).toHaveCount(0);
+	await expect(section.getByText(/2025-11-03/)).toBeVisible();
+	await save.click();
+	await expect.poll(() => saved).toBe(true);
+	await expect(question).toHaveCount(0);
+});
+
+test('an open archive correction stays on screen when the answer changes what the row matches', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	// the date check of the row passed, so it does not wait and its correction opens before the answer
+	const archived = { ...item, payload: { ...item.payload, archive_pdf: true, checks: [{ name: 'dates', ok: true }] } };
+	let answered = false;
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, profile_id: profile.id, flags: { ...report.flags, archive_source: true } } }));
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [archived], open: 1 } }));
+	await page.route(`**/api/review/${itemId}`, (route) => route.fulfill({ json: archived }));
+	await page.route('**/api/review/date-order', (route) => {
+		expect(route.request().postDataJSON()).toEqual({ document_id: docId, order: 'month_first' });
+		answered = true;
+		return route.fulfill({ json: {} });
+	});
+	await page.route(`**/api/documents/${docId}/archive`, (route) =>
+		route.fulfill({ json: { version: answered ? 'after' : 'before', facts: {}, rows: [{
+			key: itemId, line: null, kind: 'observation', label: 'Synthetic glucose', value: '92', unit: 'mg/dL',
+			date: answered ? '2025-11-03' : '2025-03-11', detail: null, matches: [], reasons: [], page: 1,
+			document_id: docId, outcome: answered ? 'unmatched' : 'conflict', can_edit: !answered
+		}] } }));
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const section = page.getByRole('region', { name: 'Review archive' });
+	await section.getByRole('button', { name: /Synthetic glucose/ }).click();
+	await section.getByRole('button', { name: 'Edit', exact: true }).click();
+	const value = section.getByRole('textbox', { name: 'Value', exact: true });
+	await value.fill('94');
+	await page.locator('#dorder').getByRole('button', { name: 'Month first' }).click();
+	await expect(section.getByText(/2025-11-03/)).toBeVisible();
+	await expect(value).toHaveValue('94');
+	await expect(section.getByRole('button', { name: 'Save and accept' })).toBeDisabled();
+	await expect(section.getByText(/this correction cannot be saved/)).toBeVisible();
+	await section.getByRole('button', { name: 'Cancel', exact: true }).click();
+	await expect(section.getByRole('button', { name: 'Save as a new reading' })).toBeEnabled();
+});
