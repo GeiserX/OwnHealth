@@ -689,7 +689,7 @@
 			profile={prof.slug}
 			profileName={prof.display_name}
 			archiveAllowed={prof.archive_intake}
-			rowsOf={(id) => items.filter((i) => i.kind === 'candidate_row' && i.document_id === id).length}
+			rowsOf={(id) => items.filter((i) => (i.kind === 'candidate_row' || i.kind === 'amended_report') && i.document_id === id).length}
 			failedOf={(id) => failedDocs.has(id)}
 			ondone={(ids) => {
 				load();

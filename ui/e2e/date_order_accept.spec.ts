@@ -348,3 +348,23 @@ test('a refused accept of a changed value opens the question of its own document
 	await expect(page).toHaveURL(new RegExp(`doc=${docId}`));
 	await expect(page.locator('#dorder')).toBeVisible();
 });
+
+test('the upload panel counts a changed value that waits for review', async ({ page }) => {
+	const amended = {
+		...item, kind: 'amended_report', reasons: ['amended_value'],
+		payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '90', old_effective_date: '2025-03-11' }
+	};
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
+	await page.route('**/api/imports', (route) =>
+		route.fulfill({ json: { items: [{ filename: 'synthetic.pdf', sha256: 'a'.repeat(64), kind: 'pdf', job_id: 647 }] } }));
+	await page.route('**/api/jobs?ids=647*', (route) =>
+		route.fulfill({ json: { jobs: [{ id: 647, kind: 'import.pdf', state: 'done', document_id: docId, result: {} }] } }));
+	await page.goto('/import-review?profile=alex&lang=en');
+	const upload = page.getByRole('button', { name: 'Upload', exact: true });
+	await expect(page.locator(`[data-row="${itemId}"]`)).toBeVisible();
+	if ((await upload.getAttribute('aria-expanded')) !== 'true') await upload.click();
+	const panel = page.locator('section.up');
+	await panel.locator('input[type=file]').first().setInputFiles({ name: 'synthetic.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4') });
+	await expect(panel.getByRole('link', { name: '1 row to review', exact: true })).toHaveAttribute('href', `?doc=${docId}`);
+});
