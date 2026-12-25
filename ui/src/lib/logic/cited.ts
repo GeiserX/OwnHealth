@@ -85,20 +85,21 @@ const RAISED = '⁰¹²³⁴⁵⁶⁷⁸⁹';
 
 /**
  * One spelling for the ways to write one unit, for the comparison only: '10⁹/L', 'x10^9/L', '10*9/L',
- * 'm²' and 'm2', the two micro signs, spaces. A raised digit stays apart from a plain one, and a space
- * between two numbers stays, so '10⁹/L', '10 9/L' and '109/L' are three texts.
+ * 'm²' and 'm2', 'µg' and 'ug', the two micro signs, spaces. A raised digit stays apart from a plain
+ * one, and a space between two numbers stays, so '10⁹/L', '10 9/L' and '109/L' are three texts. A 'u'
+ * is micro only right before a whole unit: not in a word, in an annotation ('{...}') or alone ('u/L').
  */
 const unitKey = (u: string): string =>
 	u
 		.replaceAll('\u00b5', '\u03bc')
 		.replaceAll('−', '-')
+		.replace(/(?<![A-Za-z\u03bc])u(?=(?:g|l|L|m|mol|M|kat|IU|UI|U|Eq|eq|s|V|Sv|Ci)(?![A-Za-z]))(?![^{]*\})/g, '\u03bc')
 		.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+/g, (s) => '^' + [...s].map((c) => (c === '⁻' ? '-' : RAISED.indexOf(c))).join(''))
 		.replace(/(?<![\d.,]) | (?![\d.,])/g, '')
 		.replace(/(?<![\d.,])10\*(?=-?\d)/g, '10^')
 		.replace(/[x×*](?=10\^)/gi, '×')
 		.replace(/^×/, '')
-		.replace(/(?<![A-Za-z\u03bc])([cdkm\u03bc]?m)([23])(?![\w^])/g, '$1^$2')
-		.replace(/\/uL\b/g, '/\u03bcL');
+		.replace(/(?<![A-Za-z\u03bc])([cdkm\u03bc]?m)([23])(?![\w^])/g, '$1^$2');
 
 export function compareUnit(given: string, file: string | null): FieldResult {
 	const [g, f] = [tidy(given), tidy(file ?? '')];

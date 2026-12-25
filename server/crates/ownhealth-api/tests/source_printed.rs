@@ -159,6 +159,37 @@ async fn a_withdrawn_value_keeps_its_print_and_says_so() -> R {
     Ok(())
 }
 
+/// A version that still waits for review replaced nothing yet, after the first value and after a correction.
+#[tokio::test]
+async fn a_newer_version_that_waits_for_review_is_no_correction() -> R {
+    let a = app().await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let one = add(&a, "alex", "50", json!({})).await?;
+    let two = correct(&a, one.id, "51", json!({}), manual_src().into()).await?;
+    for (old, value) in [(first.id, "98"), (two.id, "52")] {
+        let mut c = a.conn().await?;
+        let row = obs(a.family.profile("alex"), value, json!({}));
+        let options = CommitOptions {
+            status: "provisional",
+            supersedes: Some(old),
+            ..CommitOptions::new("person")
+        };
+        commit_observation(&mut c, &row, &manual_src().into(), options).await?;
+    }
+    for (src, value) in [(&first.src_id, "97"), (&two.src_id, "51")] {
+        assert_eq!(
+            printed(&a, "alex", src).await?,
+            json!({"state": "unchanged", "printed": [ldl(value)], "in_use": []})
+        );
+    }
+    // control: a correction in use is told, and it stays the one in use
+    assert_eq!(
+        printed(&a, "alex", &one.src_id).await?,
+        json!({"state": "corrected", "printed": [ldl("50")], "in_use": [in_use("51", &two.src_id)]})
+    );
+    Ok(())
+}
+
 /// A diagnosis behind the source `src_id`, in the state `status`.
 async fn diagnosis(a: &App, src_id: &str, status: &str, supersedes: Option<Uuid>) -> anyhow::Result<Uuid> {
     Ok(sqlx::query_scalar(

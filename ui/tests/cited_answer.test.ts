@@ -77,24 +77,39 @@ test('a unit: another spelling is the same unit, another unit is never converted
 	for (const [given, printed, verdict, why] of cases) assert.deepEqual(said(compareUnit(given, printed)), [verdict, why], `${given} | ${printed}`);
 });
 
-test('a power of ten, a square and a cube are one unit in each spelling', () => {
+test('a power of ten, a square, a cube and micro are one unit in each spelling', () => {
 	const groups = [
 		['10^9/L', '10⁹/L', 'x10⁹/L', '×10⁹/L', 'X10^9/L', '10*9/L', 'x 10^9 / L', '* 10^9/L'],
 		['10^3/uL', '×10³/µL', 'x10*3/\u03bcL'],
 		['10^-9 mol/L', '10⁻⁹ mol/L', '10*-9 mol/L'],
 		['mL/min/1.73m2', 'mL/min/1.73 m²', 'mL/min/1.73 m^2'],
-		['/mm3', '/mm³', '/mm^3']
+		['/mm3', '/mm³', '/mm^3'],
+		['ug/dL', '\u00b5g/dL', '\u03bcg/dL', 'ug / dL'],
+		['uIU/mL', '\u00b5IU/mL', '\u03bcIU/mL'],
+		['umol/L', '\u00b5mol/L', '\u03bcmol/L'],
+		['ukat/L', '\u00b5kat/L'],
+		['um', '\u00b5m'],
+		['um3', '\u00b5m³', '\u03bcm^3'],
+		['mg/ug creat', 'mg/\u00b5g creat'],
+		// controls with one spelling: milli, and the unit of activity
+		['mg/dL'],
+		['mIU/mL'],
+		['mmol/L'],
+		['U/L']
 	];
-	for (const [i, group] of groups.entries())
+	for (const group of groups)
 		for (const g of group) {
 			for (const f of group) if (g !== f) assert.deepEqual(said(compareUnit(g, f)), ['same', 'unit_spelling'], `${g} | ${f}`);
 			// control: no spelling of one unit is a spelling of another
-			for (const f of groups[(i + 1) % groups.length]) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
+			for (const f of groups.flatMap((other) => (other === group ? [] : other))) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
 		}
 	// two numbers are never joined, a raised digit is no plain one, and another power is another unit
 	const apart = ['10⁹/L', '10 9/L', '109/L', '10⁶/L', '10⁻⁹/L', '9/L'];
 	for (const g of apart) for (const f of apart) if (g !== f) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
 	assert.deepEqual(said(compareUnit('10⁹/l', 'x10^9/L')), ['differs', 'case']);
+	// a 'u' alone, in a word or in an annotation is no micro
+	assert.deepEqual(said(compareUnit('u/L', 'U/L')), ['differs', 'case']);
+	for (const [g, f] of [['u/L', '\u00b5/L'], ['sug/L', 's\u00b5g/L'], ['{ug}/L', '{\u00b5g}/L'], ['ugr/L', '\u00b5gr/L']]) assert.deepEqual(said(compareUnit(g, f)), ['differs', 'unit'], `${g} | ${f}`);
 });
 
 test('a date is compared by what the file holds: a day, or a time with its zone', () => {
