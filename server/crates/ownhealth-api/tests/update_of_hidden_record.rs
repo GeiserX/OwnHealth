@@ -7,6 +7,7 @@
 
 mod lane_i;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 use axum::body::Body;
@@ -222,8 +223,16 @@ async fn current(a: &App, kind: Kind) -> anyhow::Result<Vec<Stored>> {
 }
 
 /// Alex, who reads everything, approved a first file with `kinds`, whose records are then hidden from Sam. Returns
-/// the stored records. With `keep` false the records are gone again: the same profile, only without them.
-async fn hidden_records(a: &App, token: Uuid, kinds: &[Kind], hidden: Hidden, keep: bool) -> anyhow::Result<Vec<Uuid>> {
+/// the stored records. With `keep` false the records are gone again: the same profile, only without them. `closed`
+/// says whether the first file is closed to Sam then, as it is unless Sam reads sensitive records.
+async fn hidden_records(
+    a: &App,
+    token: Uuid,
+    kinds: &[Kind],
+    hidden: Hidden,
+    keep: bool,
+    closed: bool,
+) -> anyhow::Result<Vec<Uuid>> {
     let resources: Vec<Value> = kinds.iter().map(|k| k.resource(false)).collect();
     let first = send(a, token, "first", &resources).await?;
     for card in cards(a, first.document).await? {
@@ -269,11 +278,8 @@ async fn hidden_records(a: &App, token: Uuid, kinds: &[Kind], hidden: Hidden, ke
         .await?;
     tx.commit().await?;
     let file = format!("/documents/{}/file", first.document);
-    assert_eq!(
-        a.get("sam", &file).await?.0,
-        StatusCode::FORBIDDEN,
-        "the first file is closed to Sam"
-    );
+    let expected = if closed { StatusCode::FORBIDDEN } else { StatusCode::OK };
+    assert_eq!(a.get("sam", &file).await?.0, expected, "the first file for Sam");
     Ok(stored)
 }
 
@@ -322,7 +328,7 @@ async fn fault(kind: Kind, hidden: Hidden, bulk: bool) -> R {
     let a = app().await?;
     grant_sam(&a, &REVIEWER).await?;
     let token = agent(&a).await?;
-    let old = hidden_records(&a, token.id, &[kind], hidden, true).await?[0];
+    let old = hidden_records(&a, token.id, &[kind], hidden, true, true).await?[0];
     let update = send(&a, token.id, "second", &[kind.resource(true)]).await?;
     let open = cards(&a, update.document).await?;
     let [card] = open.as_slice() else {
@@ -386,7 +392,7 @@ async fn control_who_reads_the_record_replaces_it() -> R {
         let a = app().await?;
         grant_sam(&a, &REVIEWER).await?;
         let token = agent(&a).await?;
-        let old = hidden_records(&a, token.id, &KINDS, hidden, true).await?;
+        let old = hidden_records(&a, token.id, &KINDS, hidden, true, true).await?;
         let resources = KINDS.map(|k| k.resource(true));
         let update = send(&a, token.id, "second", &resources).await?;
         for card in cards(&a, update.document).await? {
@@ -410,7 +416,7 @@ async fn control_a_rejection_writes_no_record() -> R {
     let a = app().await?;
     grant_sam(&a, &REVIEWER).await?;
     let token = agent(&a).await?;
-    let old = hidden_records(&a, token.id, &KINDS, Hidden::Label, true).await?;
+    let old = hidden_records(&a, token.id, &KINDS, Hidden::Label, true, true).await?;
     let resources = KINDS.map(|k| k.resource(true));
     let update = send(&a, token.id, "second", &resources).await?;
     for card in cards(&a, update.document).await? {
@@ -437,6 +443,8 @@ fn plain(v: &Value) -> anyhow::Result<String> {
         ),
         (r#"src_[^"\\/ ]*"#, "<src>"),
         (r"doc_(undated|[0-9-]{10})_[0-9a-f]{8}", "<doc>"),
+        // the hash of a state holds the ids of its sources
+        (r"sha256:[0-9a-f]{64}", "<hash>"),
         (
             r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})",
             "<instant>",
@@ -529,8 +537,8 @@ async fn see_agent(a: &App, seen: &mut Seen, when: &str, token: &NewToken, sent:
     let state = tool(a, token, "get_import_status", transfer).await?;
     seen.push((format!("{when}: agent get_import_status"), plain(&state)?));
     let health = tool(a, token, "get_health_status", json!({"profile": "alex"})).await?;
-    assert!(health["review_open"].is_number(), "{health}");
-    let open = health["review_open"].to_string();
+    assert!(health["data"]["review_open"].is_number(), "{health}");
+    let open = health["data"]["review_open"].to_string();
     seen.push((format!("{when}: agent get_health_status review_open"), open));
     Ok(())
 }
@@ -587,7 +595,8 @@ async fn walk(hidden: Hidden, keep: bool, sam: &[&str]) -> anyhow::Result<Seen> 
     let a = app().await?;
     grant_sam(&a, sam).await?;
     let token = agent(&a).await?;
-    hidden_records(&a, token.id, &KINDS, hidden, keep).await?;
+    let closed = !sam.contains(&"read:sensitive");
+    hidden_records(&a, token.id, &KINDS, hidden, keep, closed).await?;
     let resources = KINDS.map(|k| k.resource(true));
     let sent = send(&a, token.id, "second", &resources).await?;
     // cards of one import share their time: give each its own, in the order of the file
@@ -658,20 +667,39 @@ async fn walk(hidden: Hidden, keep: bool, sam: &[&str]) -> anyhow::Result<Seen> 
     Ok(seen)
 }
 
-/// The places where the two walks differ, with the first words that do.
+/// What was read at each place. The cards share one place once their ids are gone, so a place counts its reads.
+fn places(seen: &Seen) -> BTreeMap<(&str, usize), &str> {
+    let mut reads: BTreeMap<&str, usize> = BTreeMap::new();
+    seen.iter()
+        .map(|(place, text)| {
+            let read = reads.entry(place.as_str()).or_default();
+            *read += 1;
+            ((place.as_str(), *read), text.as_str())
+        })
+        .collect()
+}
+
+/// The places where the two walks differ, with the first words that do. A place only one of them has differs too.
 fn differences(with: &Seen, without: &Seen) -> Vec<String> {
-    let names = |seen: &Seen| seen.iter().map(|(place, _)| place.clone()).collect::<Vec<_>>();
-    if names(with) != names(without) {
-        return vec![format!("the places: {:?} and {:?}", names(with), names(without))];
-    }
-    with.iter()
-        .zip(without)
-        .filter(|((_, a), (_, b))| a != b)
-        .map(|((place, a), (_, b))| {
-            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (with, without) = (places(with), places(without));
+    let all: BTreeSet<&(&str, usize)> = with.keys().chain(without.keys()).collect();
+    all.into_iter()
+        .filter_map(|key| {
+            let text = |seen: &BTreeMap<(&str, usize), &str>| -> Vec<char> {
+                seen.get(key).copied().unwrap_or("<absent>").chars().collect()
+            };
+            let (a, b) = (text(&with), text(&without));
+            if a == b {
+                return None;
+            }
             let at = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
             let part = |s: &[char]| s.iter().skip(at.saturating_sub(80)).take(240).collect::<String>();
-            format!("{place}\n    with:    {}\n    without: {}", part(&a), part(&b))
+            let (place, read) = key;
+            Some(format!(
+                "{place} ({read})\n    with:    {}\n    without: {}",
+                part(&a),
+                part(&b)
+            ))
         })
         .collect()
 }
@@ -696,7 +724,8 @@ async fn same_review_with_and_without_a_labelled_record() -> R {
 async fn same_review_with_and_without_a_record_of_a_closed_file() -> R {
     // The record itself is open to Sam here, so the export holds it: that is no finding.
     let (review, _) = compare(Hidden::File, &REVIEWER).await?;
-    let review: Vec<String> = review.into_iter().filter(|d| !d.contains(": export ")).collect();
+    let of_export = |d: &String| d.lines().next().is_some_and(|place| place.contains(": export "));
+    let review: Vec<String> = review.into_iter().filter(|d| !of_export(d)).collect();
     assert!(review.is_empty(), "FINDINGS {}:\n{}", review.len(), review.join("\n"));
     Ok(())
 }
