@@ -17,6 +17,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
@@ -879,15 +880,34 @@ pub const RESULT_MAY_BE_SAVED: &str = "result_may_be_saved";
 pub const RESULT_MAY_BE_SAVED_MESSAGE: &str = "A saved result may already hold this value, so nothing was stored. \
      Reject the row, or save it as a separate result.";
 
+/// What a person decided on when they corrected an archive row: the preview, and the question they answered.
+#[derive(Clone, Copy)]
+pub struct ArchiveAnswer<'a> {
+    pub version: &'a str,
+    /// The `question` of the refusal that the person answered with "this is a separate result".
+    pub separate_for: Option<&'a str>,
+}
+
+/// The identity of a question to a person: its kind and what it is about, whatever the order of the keys. It
+/// keeps a "yes" from counting for another question. It is no secret and gives no access.
+fn question_id(kind: &str, mut about: Value) -> String {
+    about.sort_all_objects();
+    format!("v1:{}", hex::encode(Sha256::digest(json!([kind, about]).to_string())))
+}
+
 /// Ask before a corrected archive reading is stored beside a saved result that is, or may be, the same one
 /// (#652), by the rule of the import. A correction can give the row the value, the unit or the test of a saved
 /// result, so `obs` is the reading as it would be stored. `replaced` is the version this accept replaces.
+/// The reading is stored when `answer` is the answer to exactly this question: this row, these edits, this
+/// preview and these saved results.
 ///
 /// Only a caller who may read every lab result can correct an archive row, and only lab results count here, as
 /// in the preview: the question tells nobody about a result that they may not see.
 async fn ask_if_saved(
     conn: &mut PgConnection,
     item: &ReviewItem,
+    edits: Option<&Value>,
+    answer: ArchiveAnswer<'_>,
     obs: &ObservationIn,
     replaced: Option<Uuid>,
 ) -> Result<()> {
@@ -911,19 +931,26 @@ async fn ask_if_saved(
             ObservationMatch::New => None,
         })
         .collect();
-    let saved: bool = sqlx::query_scalar(
-        "select exists (select 1 from observation where id = any($1) and category = 'laboratory'
-         and id is distinct from $2)",
+    let saved: Vec<Uuid> = sqlx::query_scalar(
+        "select id from observation where id = any($1) and category = 'laboratory'
+         and id is distinct from $2 order by id",
     )
     .bind(&matches)
     .bind(replaced)
-    .fetch_one(conn)
+    .fetch_all(conn)
     .await?;
-    if saved {
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let question = question_id(
+        "separate",
+        json!({"row": item.id, "edits": edits, "version": answer.version, "matches": saved}),
+    );
+    if answer.separate_for != Some(question.as_str()) {
         return Err(Error::coded(
             RESULT_MAY_BE_SAVED,
             RESULT_MAY_BE_SAVED_MESSAGE,
-            json!({}),
+            json!({"result_ids": saved, "question": question}),
             true,
         ));
     }
@@ -979,7 +1006,7 @@ fn accept_candidate_boxed<'c>(
     user_id: Uuid,
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
-    Box::pin(accept_candidate(conn, item, user_id, edits, false, false))
+    Box::pin(accept_candidate(conn, item, user_id, edits, false, None))
 }
 
 async fn accept_candidate(
@@ -988,7 +1015,7 @@ async fn accept_candidate(
     user_id: Uuid,
     edits: Option<&Value>,
     archive_reexpression: bool,
-    ask: bool,
+    ask: Option<ArchiveAnswer<'_>>,
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     let received = payload
@@ -1047,8 +1074,8 @@ async fn accept_candidate(
     let received =
         (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
     let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
-    if ask {
-        ask_if_saved(&mut *conn, item, &obs, previous).await?;
+    if let Some(answer) = ask {
+        ask_if_saved(&mut *conn, item, edits, answer, &obs, previous).await?;
     }
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
@@ -1098,9 +1125,9 @@ async fn accept_candidate(
 }
 
 #[derive(Default)]
-struct AcceptOpts {
+struct AcceptOpts<'a> {
     archive_reexpression: bool,
-    ask_if_saved: bool,
+    ask_if_saved: Option<ArchiveAnswer<'a>>,
     can_touch_cycle: bool,
     card_range: Option<Value>,
 }
@@ -1129,13 +1156,14 @@ pub async fn accept_on_card(
 
 /// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
 /// (bound conversion on unit scale changes, analyte-change bound clearing, and keeping chosen identity).
-/// With `ask`, a reading that a saved result may already hold is not stored ([`RESULT_MAY_BE_SAVED`]).
+/// With `ask`, a reading that a saved result may already hold is stored only with the answer to that question
+/// ([`RESULT_MAY_BE_SAVED`]).
 pub async fn accept_archive_pdf(
     conn: &mut PgConnection,
     item_id: Uuid,
     user_id: Uuid,
     edits: Option<&Value>,
-    ask: bool,
+    ask: Option<ArchiveAnswer<'_>>,
 ) -> Result<Vec<Uuid>> {
     accept_in(
         conn,
@@ -1290,7 +1318,7 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
-    opts: AcceptOpts,
+    opts: AcceptOpts<'_>,
 ) -> Result<Vec<Uuid>> {
     let AcceptOpts {
         archive_reexpression,

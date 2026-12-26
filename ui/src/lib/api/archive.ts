@@ -57,7 +57,8 @@ export interface AcceptedDocumentFact {
 }
 
 export const previewArchive = (id: string) => get<ArchivePreview>(`/documents/${encodeURIComponent(id)}/archive`);
-export const approveArchive = (id: string, version: string, key?: string, target?: string, edits?: Record<string, unknown>, separate?: boolean) =>
-	post<{ accepted: number }>(`/documents/${encodeURIComponent(id)}/archive`, { version, key, target, edits, separate });
+/** `separateFor`: the `question` of a 409 `result_may_be_saved` that the person answered. */
+export const approveArchive = (id: string, version: string, key?: string, target?: string, edits?: Record<string, unknown>, separateFor?: string) =>
+	post<{ accepted: number }>(`/documents/${encodeURIComponent(id)}/archive`, { version, key, target, edits, separate_for: separateFor });
 export const documentFacts = (id: string) =>
 	get<{ facts: AcceptedDocumentFact[] }>(`/documents/${encodeURIComponent(id)}/facts`);
