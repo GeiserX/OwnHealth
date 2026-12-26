@@ -69,7 +69,11 @@
           ]
         },
         "confidence": "string",
-        "confidence_basis": "string",
+        "confidence_basis": {
+          "origin": "=genome_facts",
+          "text": "string",
+          "trust": "=untrusted_text"
+        },
         "confirm_clinically": "bool",
         "diplotype": {
           "|": [

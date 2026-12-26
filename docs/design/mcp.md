@@ -406,6 +406,8 @@ A call without `gene`, and every answer to a token with the right, keep their co
 
 `diplotype` and `phenotype` come back as bare strings, not `untrusted_text`, because the importer accepts only vocabulary terms in those fields (allele tokens and a fixed list of phenotype words; genomics.md section 2.2, rule 8). A facts file with a sentence there is rejected.
 
+Both forms carry the file's `summary` and `confidence_basis` of each finding, wrapped as `untrusted_text`, or `null` when the file has none. A label such as `monogenic_pathogenic` alone does not say that a call is uncertain. The importer caps `summary` at 2000 characters; a longer `confidence_basis` is cut there and carries `truncated: true`.
+
 Example:
 
 ```json
@@ -424,7 +426,7 @@ Example:
       {"id": "f_a402", "category": "carrier", "gene": "HFE", "hgvs": "NM_000410.4:c.845G>A",
        "rsid": "rs1800562", "zygosity": "het", "clinvar": {"variation_id": 9, "stars": 3, "significance": "Pathogenic"},
        "evidence": "E1", "confidence": "high", "call_state": "alt",
-       "text": {"trust": "untrusted_text", "origin": "genome_facts", "text": "One copy of HFE C282Y. Relevant for family testing."}, "src": "src_g44"}
+       "summary": {"trust": "untrusted_text", "origin": "genome_facts", "text": "One copy of HFE C282Y. Relevant for family testing."}, "src": "src_g44"}
     ]
   },
   "not_assessed": [

@@ -178,7 +178,7 @@ Input: `code`, `window` (`P3Y`, `P90D`, `all`), `resolution`, `cursor`, `as_of`.
 
 ### get_genome_findings
 
-Curated findings from the profile's [OwnGenome](https://github.com/GeiserX/OwnGenome) `genome-facts.json`: pharmacogenes, pathogenic variants, carrier status, HLA and risk markers. Each has its evidence level (E1 to E4), confidence and `call_state`. Sensitive findings (such as APOE) stay out unless the profile switched them on for agents and the token holds `read:sensitive`; the count shows in `withheld.sensitive`. For a minor, adult-onset findings stay out, and so does any finding that tells a carrier state, whatever its category ([the rule](design/genomics.md#7-consent-sensitive-findings-minors)). A finding that rests on two variants of one gene carries `phase_note`: it is not known whether both sit on the same copy. A PGx or HLA call carries `stale` when a newer CPIC or PharmCAT release came out after it was made (`null` means none is known, also when the file's versions are unreadable, not that the call is proven current), with the OwnGenome `rerun_steps` that make it again (each `{step, name, cite}`). A PRS carries `prs.status`: `not_interpretable` means it lost its percentile, and `reason_code` says why. A chip call of a rare-variant category carries `chip_note`: `ppv_pct` is the share of very rare array calls that proved real in UK Biobank, not this call's own chance.
+Curated findings from the profile's [OwnGenome](https://github.com/GeiserX/OwnGenome) `genome-facts.json`: pharmacogenes, pathogenic variants, carrier status, HLA and risk markers. Each has its evidence level (E1 to E4), confidence and `call_state`, what the file says about it (`summary`) and why it gives that confidence (`confidence_basis`). Read both before you repeat a category as a result: a finding can be uncertain whatever its label. Both are text from the file, so they come wrapped as `untrusted_text`, are `null` when the file has none, and are left out in `minimal` mode. Sensitive findings (such as APOE) stay out unless the profile switched them on for agents and the token holds `read:sensitive`; the count shows in `withheld.sensitive`. For a minor, adult-onset findings stay out, and so does any finding that tells a carrier state, whatever its category ([the rule](design/genomics.md#7-consent-sensitive-findings-minors)). A finding that rests on two variants of one gene carries `phase_note`: it is not known whether both sit on the same copy. A PGx or HLA call carries `stale` when a newer CPIC or PharmCAT release came out after it was made (`null` means none is known, also when the file's versions are unreadable, not that the call is proven current), with the OwnGenome `rerun_steps` that make it again (each `{step, name, cite}`). A PRS carries `prs.status`: `not_interpretable` means it lost its percentile, and `reason_code` says why. A chip call of a rare-variant category carries `chip_note`: `ppv_pct` is the share of very rare array calls that proved real in UK Biobank, not this call's own chance.
 
 An empty list carries `no_findings: true`. It means only that no finding the token can see matches the query, never a negative result. When the call names a `gene`, `coverage` says how well the newest file read it, in both the summary and the full form. `state` is one of:
 
@@ -220,8 +220,11 @@ Input: `category`, `gene`, `min_evidence`, `detail`, `cursor`, `as_of`. Scope: `
   "findings": [
     {"id": "f_ea014b238101d928", "category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*2",
      "phenotype": "Intermediate Metabolizer", "rsid": "rs4244285", "zygosity": "het",
-     "evidence": "E1", "confidence": "high", "call_state": "alt", "verification": "provisional",
-     "drugs": ["clopidogrel", "omeprazole"], "src": "src_g_ea014b2381"},
+     "evidence": "E1", "confidence": "high",
+     "confidence_basis": {"trust": "untrusted_text", "origin": "genome_facts", "text": "two callers agree"},
+     "call_state": "alt", "verification": "provisional", "drugs": ["clopidogrel", "omeprazole"],
+     "summary": {"trust": "untrusted_text", "origin": "genome_facts", "text": "CYP2C19 *1/*2: Intermediate Metabolizer."},
+     "src": "src_g_ea014b2381"},
     "…"
   ]
 },

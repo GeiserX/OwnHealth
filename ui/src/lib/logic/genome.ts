@@ -187,11 +187,14 @@ export interface HlaLike {
 	stale?: unknown;
 	value?: Record<string, unknown> | null;
 	src?: string;
+	summary?: { text: string } | null;
+	confidence_basis?: string | null;
 }
 
 /**
  * One tested allele of a grouped HLA row: its own finding id, so it can still be linked and withdrawn, its own
- * source (each fact id may come from a different genome file), and the typing its finding reported.
+ * source (each fact id may come from a different genome file), the typing its finding reported, and what its
+ * file says about it.
  */
 export interface HlaMarker {
 	id: string;
@@ -199,6 +202,8 @@ export interface HlaMarker {
 	present: boolean | null;
 	src?: string;
 	alleles: string[];
+	summary?: { text: string } | null;
+	confidence_basis?: string | null;
 }
 
 const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium: 2, high: 3 };
@@ -226,7 +231,9 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 			marker: String(v.marker ?? f.gene),
 			present: typeof v.present === 'boolean' && !unread ? v.present : null,
 			src: f.src,
-			alleles: Array.isArray(v.alleles) && !unread ? v.alleles.map(String) : []
+			alleles: Array.isArray(v.alleles) && !unread ? v.alleles.map(String) : [],
+			summary: f.summary,
+			confidence_basis: f.confidence_basis
 		};
 		const key = `${f.gene}|${f.sensitive ? 1 : 0}`;
 		const row = rows.get(key);
@@ -272,6 +279,35 @@ export function hlaTyping(fallback: string[] | undefined, markers: HlaMarker[]):
 	for (const m of markers) if (m.alleles.length && !seen.has(JSON.stringify(m.alleles))) seen.set(JSON.stringify(m.alleles), m.alleles);
 	const typings = seen.size ? [...seen.values()] : fallback?.length ? [fallback] : [];
 	return typings.map((a) => a.join(' · ')).join(' / ');
+}
+
+/** What the genome file says about a finding (`summary`) and why it gives that confidence (`basis`). */
+export interface FindingText {
+	/** The tested alleles the text is about, in a grouped HLA row; empty for any other finding. */
+	label: string;
+	summary: string;
+	basis: string;
+}
+
+/**
+ * The file's own words on a table row, as plain text to show beside our label: a category alone does not say that
+ * a call is uncertain. A grouped HLA row keeps the words of every tested allele; alleles with the same words share
+ * one entry. A finding whose file has no words gives none.
+ */
+export function findingTexts(f: Pick<HlaLike, 'summary' | 'confidence_basis'> & { hla_markers?: HlaMarker[] }): FindingText[] {
+	const words = (x: Pick<HlaLike, 'summary' | 'confidence_basis'>) => ({ summary: (x.summary?.text ?? '').trim(), basis: (x.confidence_basis ?? '').trim() });
+	const markers = f.hla_markers ?? [];
+	if (markers.length < 2) return [{ label: '', ...words(f) }].filter((w) => w.summary || w.basis);
+	const out: (Omit<FindingText, 'label'> & { labels: string[] })[] = [];
+	for (const m of markers) {
+		const w = words(m);
+		if (!w.summary && !w.basis) continue;
+		const label = m.marker.replace(/^HLA-/, '');
+		const same = out.find((o) => o.summary === w.summary && o.basis === w.basis);
+		if (!same) out.push({ labels: [label], ...w });
+		else if (!same.labels.includes(label)) same.labels.push(label);
+	}
+	return out.map(({ labels, summary, basis }) => ({ label: labels.join(', '), summary, basis }));
 }
 
 /** One tested allele of a grouped HLA row and whether it is there. */

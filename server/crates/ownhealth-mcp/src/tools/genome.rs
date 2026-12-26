@@ -31,7 +31,7 @@ nothing was looked up. Never read this as a negative result. A call without gene
 /// What an agent reads of a coverage row: fixed words and a number. The row's note is the file's free text and
 /// can tell of a result, so it stays out.
 const COVERAGE_FIELDS: [&str; 5] = ["target", "panel", "state", "reason", "fraction_callable"];
-const SUMMARY_FIELDS: [&str; 22] = [
+const SUMMARY_FIELDS: [&str; 23] = [
     "id",
     "category",
     "gene",
@@ -45,10 +45,11 @@ const SUMMARY_FIELDS: [&str; 22] = [
     "clinvar_now",
     "evidence",
     "confidence",
+    "confidence_basis",
     "call_state",
     "verification",
     "drugs",
-    "text",
+    "summary",
     "stale",
     "prs",
     "chip_note",
@@ -69,6 +70,22 @@ fn fact_text(v: &Value) -> Value {
         Value::Null => Value::Null,
         other => json!({"trust": "untrusted_text", "origin": "genome_facts", "text": other}),
     }
+}
+
+/// The longest `confidence.basis` an answer carries. The importer caps the summary at the same length, not the basis.
+const BASIS_CHARS: usize = 2000;
+
+/// Why the file trusts a call, as text from the file; one over the cap is cut and says so.
+fn basis_text(v: &Value) -> Value {
+    let mut out = fact_text(v);
+    if let Value::String(s) = v
+        && s.chars().count() > BASIS_CHARS
+    {
+        let cut: String = s.chars().take(BASIS_CHARS).collect::<String>() + "…";
+        out["text"] = Value::String(cut);
+        out["truncated"] = Value::Bool(true);
+    }
+    out
 }
 
 fn wrap_strings(v: &Value) -> Value {
@@ -181,7 +198,9 @@ pub static FINDINGS_SPEC: ToolSpec = ToolSpec {
     title: "Genome findings",
     description: "Curated findings from the profile's OwnGenome genome-facts file: pharmacogenes, pathogenic variants, \
 carrier status, HLA, risk markers, each with evidence E1-E4, confidence and call_state (ref, alt, \
-no_call, not_on_array, not_covered). Filter by category or gene. E4 and traits are left out unless \
+no_call, not_on_array, not_covered). Filter by category or gene. summary is what \
+the file says about a finding and confidence_basis why it gives that confidence: read both before you \
+repeat a category as a result. E4 and traits are left out unless \
 asked for. not_assessed lists what the source could not test: not assessed is unknown, not negative. \
 no_findings means only that no visible finding matches the query, never a negative result. With gene, \
 coverage gives that gene's state (assessed, partial, not_assessed, unknown or withheld), with the reason and \
@@ -248,6 +267,11 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         findings.retain(|f| f.get("category").and_then(Value::as_str) != Some("trait"));
     }
     let detail_full = call.arg_str("detail") == Some("full");
+    for f in &mut findings {
+        if let Some(basis) = f.get_mut("confidence_basis") {
+            *basis = basis_text(basis);
+        }
+    }
     let findings: Vec<Value> = if detail_full {
         findings.iter().map(full).collect()
     } else {
