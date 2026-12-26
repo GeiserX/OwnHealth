@@ -12053,12 +12053,12 @@ async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
     Ok(())
 }
 
-/// #650: another version of the earlier result can be stored while an accept waits for that result. Who may not read
-/// that version gets the answer of an item that is not there. Everybody else is told that the result has changed.
+/// #650: a correction by hand can be stored while an accept waits for the earlier result. Who may not read the
+/// corrected version gets the answer of an item that is not there. Everybody else is told that the result has changed.
 #[tokio::test]
 async fn a_version_stored_during_an_accept_is_told_to_its_readers_only() -> R {
-    use ownhealth_core::observations::{get_observation, supersede_observation};
-    use ownhealth_core::provenance::SrcRef;
+    use ownhealth_core::observations::{correct_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
     for (label, expected) in [
         (None, StatusCode::CONFLICT),
         (Some("mental_health"), StatusCode::NOT_FOUND),
@@ -12075,9 +12075,14 @@ async fn a_version_stored_during_an_accept_is_told_to_its_readers_only() -> R {
             .await?;
         let old = get_observation(&mut storing, first).await?.expect("the earlier result");
         let mut new = old.correction_input(old.preserved_effective_at());
+        new.printed_value = "89".into();
+        new.value_num = Some(rust_decimal::Decimal::from(89));
+        new.value_canonical = new.value_num;
         new.sensitivity = label.into_iter().map(str::to_string).collect();
-        let src = SrcRef::Id(old.src_id.clone());
-        supersede_observation(&mut storing, first, &new, &src, "person", "synthetic", None).await?;
+        // it takes the locks of a correction: the documents, then the result
+        let person = a.family.user("alex");
+        let src = SrcRef::New(SrcIn::manual(Some(person)));
+        correct_observation(&mut storing, &old, new, &src, "typo", person, &old.timing()).await?;
 
         let path = format!("/review/{item}/accept");
         let store = async {
