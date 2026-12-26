@@ -408,13 +408,25 @@ A call without `gene`, and every answer to a token with the right, keep their co
 
 Both forms carry the file's `summary` and `confidence_basis` of each finding, wrapped as `untrusted_text`, or `null` when the file has none. A label such as `monogenic_pathogenic` alone does not say that a call is uncertain. The importer caps `summary` at 2000 characters; a longer `confidence_basis` is cut there and carries `truncated: true`. `evidence_native` (full form) and `clinvar.native` are wrapped and cut the same way; so is `annotations.clinvar.native` in `lookup_variant`.
 
+**A code of the file comes bare only in its exact form.** The file's schema allows any string in these fields, and the importer refuses no file for them. A value of the right form comes back as it is. Any other value comes back as `untrusted_text`, cut at 2,000 characters, and is `null` in `minimal` mode. It is never left out in silence. The forms live in one place, `ownhealth-genome/src/forms.rs`.
+
+| Field | Bare in this form only | Otherwise |
+|---|---|---|
+| `hgvs`, `variants[].hgvs_c`, `variants[].hgvs_p`; `variant.hgvs_c` and `variant.hgvs_p` in `lookup_variant` | An HGVS name of a DNA (`c.`, `g.`, `m.`, `n.`) or protein (`p.`) change, with or without a reference such as `NM_000410.4:`, 120 characters at most. An inserted protein sequence has three-letter codes, or five one-letter codes at most | `untrusted_text` |
+| `variants[].gt`; `calls[].gt` in `lookup_variant` | Allele numbers of up to three digits, or `.`, joined by `/` or `\|`, eight at most | `untrusted_text` |
+| `related_loinc[]`, each item by itself | One to seven digits, a hyphen and one digit | `untrusted_text` |
+| `drug_guidance[].rxnorm` | One to eight digits | `untrusted_text` |
+| `drug_guidance[].level` | One to four ASCII letters or digits | `untrusted_text`; `null` in `check_drug` |
+| `drug_guidance[].url` | `https://` and the characters RFC 3986 allows, 500 at most | `untrusted_text`; `null` in `check_drug` |
+| `assay.platform`, `assay.source_tool`, `source.tool` | Never: no list says which platforms and versions there are | `untrusted_text` |
+
 Example:
 
 ```json
 {
   "profile": "alex",
   "data": {
-    "assay": {"type": "wgs", "depth": "30x", "build": "GRCh38", "source_tool": "OwnGenome 1.4.2"},
+    "assay": {"type": "wgs", "depth": "30x", "build": "GRCh38", "source_tool": {"trust": "untrusted_text", "origin": "genome_facts", "text": "OwnGenome 1.4.2"}},
     "findings": [
       {"id": "f_3be1", "category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*2",
        "phenotype": "Intermediate metabolizer", "evidence": "E1", "evidence_native": {"trust": "untrusted_text", "origin": "genome_facts", "text": "CPIC A"},

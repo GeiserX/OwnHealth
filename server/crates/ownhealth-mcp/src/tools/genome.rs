@@ -7,6 +7,7 @@
 use std::sync::LazyLock;
 
 use ownhealth_genome::findings::gene_is_closed;
+use ownhealth_genome::forms::{is_genotype, is_guidance_level, is_hgvs, is_https_url, is_loinc, is_rxnorm};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -94,6 +95,40 @@ fn wrap_native(clinvar: Option<&mut Value>) {
     if let Some(native) = clinvar.and_then(|c| c.get_mut("native")) {
         *native = reason_text(native);
     }
+}
+
+/// A code of the file: bare in the exact form of its field, text from the file in any other.
+fn code(v: Option<&mut Value>, fits: fn(&str) -> bool) {
+    if let Some(v) = v
+        && !v.as_str().is_some_and(fits)
+    {
+        *v = reason_text(v);
+    }
+}
+
+/// The items of the list under `key`.
+fn items<'a>(m: &'a mut Map<String, Value>, key: &str) -> impl Iterator<Item = &'a mut Value> {
+    m.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten()
+}
+
+/// The codes of one finding, and the pipeline that made it.
+fn wrap_codes(f: &mut Map<String, Value>) {
+    code(f.get_mut("hgvs"), is_hgvs);
+    for v in items(f, "variants") {
+        code(v.get_mut("hgvs_c"), is_hgvs);
+        code(v.get_mut("hgvs_p"), is_hgvs);
+        code(v.get_mut("gt"), is_genotype);
+    }
+    for v in items(f, "related_loinc") {
+        code(Some(v), is_loinc);
+    }
+    for g in items(f, "drug_guidance") {
+        code(g.get_mut("rxnorm"), is_rxnorm);
+        code(g.get_mut("level"), is_guidance_level);
+        code(g.get_mut("url"), is_https_url);
+    }
+    // no list says which platforms and pipelines there are, so their names are always text
+    code(f.get_mut("source").and_then(|s| s.get_mut("tool")), |_| false);
 }
 
 fn wrap_strings(v: &Value) -> Value {
@@ -282,6 +317,7 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
             }
         }
         wrap_native(f.get_mut("clinvar"));
+        wrap_codes(f);
     }
     let findings: Vec<Value> = if detail_full {
         findings.iter().map(full).collect()
@@ -301,7 +337,11 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
     };
     let empty = findings.is_empty();
     let mut data = Map::new();
-    data.insert("assay".into(), found.get("assay").cloned().unwrap_or(Value::Null));
+    let mut assay = found.get("assay").cloned().unwrap_or(Value::Null);
+    for key in ["platform", "source_tool"] {
+        code(assay.get_mut(key), |_| false);
+    }
+    data.insert("assay".into(), assay);
     data.insert("findings".into(), Value::Array(findings));
     if empty {
         data.insert("no_findings".into(), Value::Bool(true));
@@ -396,6 +436,12 @@ pub async fn lookup_variant(call: &mut Call<'_>) -> ToolResult<Answer> {
         _ => Map::new(),
     };
     wrap_native(data.get_mut("annotations").and_then(|a| a.get_mut("clinvar")));
+    for key in ["hgvs_c", "hgvs_p"] {
+        code(data.get_mut("variant").and_then(|v| v.get_mut(key)), is_hgvs);
+    }
+    for c in items(&mut data, "calls") {
+        code(c.get_mut("gt"), is_genotype);
+    }
     let inner_next = data.shift_remove("next_cursor").filter(|v| !v.is_null());
     let mut bits = Map::new();
     for k in ["limitations", "db_versions", "withheld", "not_assessed"] {

@@ -14,6 +14,7 @@ use chrono::NaiveDate;
 use ownhealth_core::access::{Scopes, today_utc};
 use ownhealth_core::records::active_medications;
 use ownhealth_core::{Error, Result};
+use ownhealth_genome::forms::{is_guidance_level, is_https_url};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -75,12 +76,8 @@ fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
             return None;
         }
     }
-    let url = d["url"]
-        .as_str()
-        .filter(|u| u.starts_with("https://") && u.len() > 8 && u.len() <= 500 && !u.contains(char::is_whitespace));
-    let level = d["level"]
-        .as_str()
-        .filter(|l| (1..=4).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphanumeric()));
+    let url = d["url"].as_str().filter(|u| is_https_url(u));
+    let level = d["level"].as_str().filter(|l| is_guidance_level(l));
     Some(json!({
         "level": level,
         "url": url,

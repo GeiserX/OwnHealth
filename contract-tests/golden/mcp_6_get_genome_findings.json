@@ -11,13 +11,21 @@
       "generated_utc": "datetime_Z",
       "imported_at": "datetime_offset",
       "mean_depth": "float",
-      "platform": "string",
+      "platform": {
+        "origin": "=genome_facts",
+        "text": "string",
+        "trust": "=untrusted_text"
+      },
       "raw_files": {
         "chip_sites": "bool",
         "gvcf": "bool",
         "vcf": "bool"
       },
-      "source_tool": "string",
+      "source_tool": {
+        "origin": "=genome_facts",
+        "text": "string",
+        "trust": "=untrusted_text"
+      },
       "src": "src_id",
       "type": "=wgs"
     },
