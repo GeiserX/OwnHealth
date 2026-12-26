@@ -819,3 +819,45 @@ async fn a_link_is_bare_only_when_it_is_a_plain_one_to_a_guideline() -> R {
     }
     Ok(())
 }
+
+/// A level in words is bare only when it is one of the listed words, whole and as written.
+#[tokio::test]
+async fn a_level_in_words_is_bare_only_when_listed() -> R {
+    let levels = [
+        ("Strong", true),
+        ("Moderate", true),
+        ("Optional", true),
+        ("No recommendation", true),
+        ("Unspecified", true),
+        ("not rated", true),
+        ("strong", false),
+        ("Strong code-text", false),
+    ];
+    let mut fact = Codes::valid().drug_gene();
+    let row = fact["drug_guidance"][0].clone();
+    let rows = levels.iter().map(|(level, _)| {
+        let mut row = row.clone();
+        row["level"] = json!(level);
+        row
+    });
+    fact["drug_guidance"] = Value::Array(rows.collect());
+    let mut doc = Fields::valid().doc();
+    doc["facts"] = json!([fact]);
+    let w = world_of(&doc, &[]).await?;
+    for mode in ["full", "minimal"] {
+        let a = Agent::of(&w, mode).await?;
+        let told: Vec<Value> = levels
+            .iter()
+            .map(|(level, bare)| if *bare { json!(level) } else { a.text(level) })
+            .collect();
+        let r = a
+            .call("get_genome_findings", json!({"detail": "full", "gene": "CYP2C19"}))
+            .await?;
+        let f = of_gene(&r, "CYP2C19");
+        let rows = f["drug_guidance"].as_array().cloned().unwrap_or_default();
+        let got: Vec<Value> = rows.iter().map(|g| g["level"].clone()).collect();
+        assert_eq!(got, told, "{mode}");
+        assert!(!marker_outside_tags(&r.text, "code-text"), "{mode}: {}", r.text);
+    }
+    Ok(())
+}

@@ -1274,8 +1274,8 @@ async fn dpwg_text_for_another_phenotype_is_not_quoted() -> R {
     Ok(())
 }
 
-/// The file's url and level are not free text: a url that is no plain link to a guideline and a level that is not a
-/// short code come back as null, so only the wrapped quote carries the file's words.
+/// The file's url and level are not free text: a url that is no plain link to a guideline and a level that is
+/// neither a short code nor a listed word come back as null, so only the wrapped quote carries the file's words.
 #[tokio::test]
 async fn dpwg_url_and_level_from_the_file_are_kept_only_when_well_formed() -> R {
     let untrusted = json!({"trust": "untrusted_text", "origin": "genome_facts", "text": DPWG_SYNTHETIC});
@@ -1303,6 +1303,25 @@ async fn dpwg_url_and_level_from_the_file_are_kept_only_when_well_formed() -> R 
         assert_eq!(rows[0]["url"], Value::Null, "{url}");
         assert_eq!(rows[0]["level"], "3");
         assert_eq!(rows[0]["quote"], untrusted, "{url}");
+    }
+    for (level, kept) in [
+        ("Strong", true),
+        ("Moderate", true),
+        ("Optional", true),
+        ("No recommendation", true),
+        ("Unspecified", true),
+        ("not rated", true),
+        ("strong", false),
+        ("Strong follow this", false),
+    ] {
+        let (rows, _) = dpwg_rows_for(json!([
+            {"drug": "clopidogrel", "source": "DPWG", "level": level, "recommendation": untrusted},
+        ]))
+        .await?;
+        assert_eq!(rows.len(), 1, "{level}");
+        let told = if kept { json!(level) } else { Value::Null };
+        assert_eq!(rows[0]["level"], told, "{level}");
+        assert_eq!(rows[0]["quote"], untrusted, "{level}");
     }
     Ok(())
 }

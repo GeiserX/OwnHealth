@@ -417,7 +417,7 @@ Both forms carry the file's `summary` and `confidence_basis` of each finding, wr
 | `related_loinc[]`, each item by itself | One to seven digits, a hyphen and one digit | `untrusted_text` |
 | `drugs[]`, `drug_guidance[].drug` | A name in OwnHealth's own drug table (`data/rules/pack/drugs.yaml`, which has every name of the CPIC snapshot), or one word of 3 to 30 lower-case letters, with at most one hyphen and 15 letters or digits after it | `untrusted_text`, so also a combination or a salt we do not list |
 | `drug_guidance[].rxnorm` | One to eight digits | `untrusted_text` |
-| `drug_guidance[].level` | One to four ASCII letters or digits | `untrusted_text`; `null` in `check_drug` |
+| `drug_guidance[].level` | One to four ASCII letters or digits, or exactly one of `Strong`, `Moderate`, `Optional`, `No recommendation`, `Unspecified` and `not rated` | `untrusted_text`; `null` in `check_drug` |
 | `drug_guidance[].url` | `https://`, then `cpicpgx.org`, `www.clinpgx.org` or `www.pharmgkb.org`, then one or two path parts of letters, digits and hyphens; 120 characters at most. A path part can still hold a few words | `untrusted_text`; `null` in `check_drug` |
 | `variants[].ref`, `variants[].alt`; in `lookup_variant` `variant.ref`, `variant.alt`, `records[].ref` and each `records[].alts[]` | Up to 120 of the letters `ACGTUN`; `*`; `.`; or one of `<DEL>`, `<DUP>`, `<INS>`, `<INV>`, `<CNV>`, `<NON_REF>`, `<*>`, `<CN0>` to `<CN999>` | `untrusted_text`, also for `<DUP:TANDEM>`, a breakend and lower-case bases |
 | `calls[].genotype`, `records[].genotype` | Alleles of the row above, joined by `/` or `\|`, eight at most. `records[].gt` follows the row of `gt` | `untrusted_text` |

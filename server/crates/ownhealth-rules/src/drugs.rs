@@ -53,7 +53,7 @@ fn own_text(key: &str, lang: &str) -> Result<String> {
 
 /// A DPWG entry of a fact's drug_guidance, kept only when it quotes text for the finding's own
 /// (genotype) phenotype. The file is untrusted: its url is kept only as an https URL and its level
-/// only as a short code, so neither carries free text past the quote's untrusted wrapper.
+/// only as a short code or a listed word, so neither carries free text past the quote's untrusted wrapper.
 fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
     let text = d["recommendation"]["text"]
         .as_str()

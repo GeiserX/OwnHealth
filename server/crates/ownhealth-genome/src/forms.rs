@@ -110,9 +110,19 @@ pub fn is_rxnorm(v: &str) -> bool {
     (1..=8).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A guideline's level: a short code such as `A`, `1A` or `3`.
+/// The words a facts file gives for the strength of a recommendation, exactly as written there.
+const GUIDANCE_WORDS: [&str; 6] = [
+    "Strong",
+    "Moderate",
+    "Optional",
+    "No recommendation",
+    "Unspecified",
+    "not rated",
+];
+
+/// A guideline's level: a short code such as `A`, `1A` or `3`, or one of the listed words.
 pub fn is_guidance_level(v: &str) -> bool {
-    (1..=4).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric())
+    ((1..=4).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric())) || GUIDANCE_WORDS.contains(&v)
 }
 
 /// A link to a guideline on a host we know, with a short plain path and nothing else.
@@ -275,8 +285,32 @@ mod tests {
         check(
             "level",
             is_guidance_level,
-            &["A", "B", "1A", "3"],
-            &["A/B", "AAAAA", "é"],
+            &[
+                "A",
+                "B",
+                "1A",
+                "3",
+                "Strong",
+                "Moderate",
+                "Optional",
+                "No recommendation",
+                "Unspecified",
+                "not rated",
+            ],
+            &[
+                "A/B",
+                "AAAAA",
+                "é",
+                "",
+                "strong",
+                "STRONG",
+                "Strong ",
+                "Stronger",
+                "Strong follow this",
+                "No Recommendation",
+                "Not rated",
+                "Actionable",
+            ],
         );
     }
 
