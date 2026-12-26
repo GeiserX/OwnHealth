@@ -403,3 +403,35 @@ async fn a_read_is_audited_with_the_sources_it_showed_and_nothing_else() -> R {
     );
     Ok(())
 }
+
+/// The state comes from the withdrawn newer version, so the audit names it. When the answer tells of a
+/// correction instead, it names what it showed.
+#[tokio::test]
+async fn a_withdrawn_newer_version_that_decides_the_state_is_in_the_audit() -> R {
+    let a = app().await?;
+    let mut c = a.conn().await?;
+    let src = create_src(&mut c, &manual_src()).await?;
+    let mut ids = Vec::new();
+    for (value, day) in [("97", "2026-09-14"), ("50", "2026-10-14")] {
+        let row = obs(a.family.profile("alex"), value, json!({"day": day}));
+        let shared = SrcRef::Id(src.clone());
+        ids.push(
+            commit_observation(&mut c, &row, &shared, CommitOptions::new("person"))
+                .await?
+                .id,
+        );
+    }
+    drop(c);
+    let gone = correct(&a, ids[0], "98", json!({}), manual_src().into()).await?;
+    withdraw(&a, gone.id).await?;
+    assert_eq!(printed(&a, "alex", &src).await?["state"], "withdrawn");
+    let used = correct(&a, ids[1], "51", json!({}), manual_src().into()).await?;
+    assert_eq!(printed(&a, "alex", &src).await?["state"], "corrected");
+
+    let named: Vec<Vec<String>> = sqlx::query_scalar("select src_ids from audit_event where tool = $1 order by id")
+        .bind(TOOL)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(named, [vec![src.clone(), gone.src_id], vec![src, used.src_id]]);
+    Ok(())
+}

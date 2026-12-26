@@ -9,7 +9,7 @@
 //! whatever the reason: no such id, a badly formed id, another profile, a missing scope or a
 //! sensitive record. `GET /api/sources/{src_id}` names a missing scope; this route does not.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
@@ -130,18 +130,25 @@ async fn printed(
     // The state is that of the printed results alone. The source can also stand behind another record,
     // such as a diagnosis, and a change of that one is no change of the value.
     let mut newest = newest_versions(&mut tx, &cited.iter().map(|r| r.id).collect::<Vec<_>>()).await?;
-    let by: Vec<&str> = newest.iter().map(|n| n.row.src_id.as_str()).collect();
+    let by: BTreeSet<&str> = newest.iter().map(|n| n.row.src_id.as_str()).collect();
+    let by: Vec<&str> = by.into_iter().collect();
     let open = visible_sources_recorded(&mut tx, principal, &by).await?;
+    let after: HashMap<Uuid, &Observation> = newest.iter().map(|n| (n.root, &n.row)).collect();
     let (mut corrected, mut withdrawn) = (false, false);
+    // the withdrawn newer versions that the state tells of
+    let mut withdrawn_by = BTreeSet::new();
     for r in &cited {
         match r.status.as_str() {
             "retracted" => withdrawn = true,
-            "superseded" => match newest.iter().find(|n| n.root == r.id) {
+            "superseded" => match after.get(&r.id) {
                 // the version in use has this source too, so it is printed here
-                Some(n) if n.row.src_id == src_id => {}
+                Some(n) if n.src_id == src_id => {}
                 // A newer version can lie behind a gate that the cited one does not. The answer then
                 // stays that of a correction with nothing to open, also after that version is withdrawn.
-                Some(n) if n.row.status == "retracted" && open.contains(&n.row.src_id) => withdrawn = true,
+                Some(n) if n.status == "retracted" && open.contains(&n.src_id) => {
+                    withdrawn = true;
+                    withdrawn_by.insert(n.src_id.clone());
+                }
                 _ => corrected = true,
             },
             _ => {}
@@ -167,6 +174,9 @@ async fn printed(
     audit.resource_type = Some("src".into());
     let mut read = vec![src_id];
     read.extend(in_use.iter().map(|r| r.src_id.clone()));
+    if state == Some("withdrawn") {
+        read.extend(withdrawn_by);
+    }
     audit.src_ids = Some(read);
     tx.commit().await?;
     // The audit chain links entries in a read committed transaction.
