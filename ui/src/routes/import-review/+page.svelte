@@ -395,15 +395,21 @@
 	// an answer can come after the person left this page, also when they are back on the same address by then
 	let left = false;
 	onDestroy(() => (left = true));
+	// how often the address or the person changed: the way to another report and back ends on the same address
+	const place = $derived(`${page.url.href} ${prof?.slug}`);
+	let moves = 0;
+	$effect(() => {
+		void place;
+		moves++;
+	});
 
 	// `inRow`: the caller shows the error next to its own control, so the failure is thrown back to it.
 	// `decided`: the item, when it can belong to another document than the open one.
 	async function act(fn: () => Promise<unknown>, inRow = false, decided: ReviewItem | null = null) {
 		const plan = focusPlan();
 		const at = docId;
-		const where = () => `${page.url.href} ${prof?.slug}`;
-		const from = where();
-		const here = () => !left && where() === from;
+		const [from, since] = [place, moves];
+		const here = () => !left && moves === since && place === from;
 		busy = true;
 		actionError = null;
 		notice = null;
@@ -1147,7 +1153,7 @@
 								{#if it.document_id && amendedAsks(it.payload, here && orderKnown ? waiting.has(it.id) : null)}
 									{#if here}<button class="btn sm ok" onclick={toDateQuestion} disabled={busy || !orderKnown}>{t('i2_accept')}</button>{/if}
 								{:else}
-									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, undefined, it.kind, shownDay(it.payload)), false, it)} disabled={busy}>{t('i2_accept')}</button>
+									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, undefined, it.kind, shownDay(it.payload)), false, it)} disabled={busy || (!!it.document_id && here && !orderKnown)}>{t('i2_accept')}</button>
 								{/if}
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if it.kind === 'source_gap'}

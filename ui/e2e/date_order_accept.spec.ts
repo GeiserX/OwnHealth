@@ -129,6 +129,35 @@ test('a row takes no decision until the page knows whether its date waits', asyn
 	await expect(row.getByRole('textbox', { name: 'Value', exact: true })).toHaveCount(0);
 });
 
+test('a changed value takes no accept until its open report is loaded', async ({ page }) => {
+	// its own date check passed, so only the report can say that the date waits
+	const amended = {
+		...item, kind: 'amended_report', reasons: ['amended_value'],
+		payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '90', old_effective_date: '2025-03-11' }
+	};
+	let waiting: object = amended;
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
+	await page.route(`**/api/documents/${docId}`, async (route) => {
+		await held;
+		await route.fulfill({ json: { ...report, flags: {} } });
+	});
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [waiting], open: 1 } }));
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const accept = page.locator(`[data-row="${itemId}"]`).getByRole('button', { name: 'Accept', exact: true });
+	try {
+		await expect(accept).toBeDisabled();
+	} finally {
+		release();
+	}
+	await expect(accept).toBeEnabled();
+
+	// a value without a report waits for none, also when no report is open
+	waiting = { ...amended, document_id: null };
+	await page.goto('/import-review?profile=alex&lang=en');
+	await expect(accept).toBeEnabled();
+});
+
 test('a refusal that the page did not expect stays until the question is answered', async ({ page }) => {
 	let release!: () => void;
 	const held = new Promise<void>((resolve) => { release = resolve; });
@@ -427,7 +456,7 @@ test('a refused accept of a changed value opens the question of its own document
 	await expect(page.locator('#dorder')).toBeVisible();
 });
 
-for (const way of ['another page', 'another page and back', 'another report'] as const) {
+for (const way of ['another page', 'another page and back', 'another report', 'another report and back'] as const) {
 	test(`a refusal that comes late leaves the person where they went: ${way}`, async ({ page }) => {
 		const amended = {
 			...item, kind: 'amended_report', reasons: ['amended_value'],
@@ -453,8 +482,11 @@ for (const way of ['another page', 'another page and back', 'another report'] as
 		await page.goto(`/import-review?profile=alex&lang=en&doc=${from}`);
 		await page.locator(`[data-row="${itemId}"]`).getByRole('button', { name: 'Accept', exact: true }).click();
 		await expect.poll(() => asked).toBe(true);
-		if (way === 'another report') await page.getByRole('combobox', { name: 'Document', exact: true }).selectOption(third);
-		else {
+		if (way.startsWith('another report')) {
+			await page.getByRole('combobox', { name: 'Document', exact: true }).selectOption(third);
+			await expect(page).toHaveURL(new RegExp(`doc=${third}`));
+			if (way === 'another report and back') await page.goBack();
+		} else {
 			await page.locator('a.av[href="/settings"]').click();
 			await expect(page).toHaveURL(/\/settings$/);
 			if (way === 'another page and back') await page.goBack();

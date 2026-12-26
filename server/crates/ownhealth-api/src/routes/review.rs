@@ -231,7 +231,10 @@ async fn item_out(
             .profile_id
             .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
         ownhealth_normalize::show_held_judgement(conn, perm, &mut out).await?;
-        if let Some(perm) = perm {
+        // a changed value is recorded below, once its earlier result is read
+        if let Some(perm) = perm
+            && item.kind != "amended_report"
+        {
             record_replaced_read(conn, item, perm).await?;
         }
     }
@@ -1137,6 +1140,14 @@ async fn accept(
         }
         found => found,
     };
+    // a changed value replaces its earlier result, held here until it does. A version stored during this wait can be
+    // one that the caller may not read, so the check below reads their rights after it
+    if let Some(item) = &found
+        && item.kind == "amended_report"
+        && let Some(old) = replaced_result(item)
+    {
+        review_locks::hold_replaced_result(&mut tx, old).await?;
+    }
     // accepting a document_identity item moves its document: lock the profile (if assigned) before
     // the document row to match delete_profile's profile-before-document order, then lock the
     // document row as the assign route does so a move running at the same time commits before this

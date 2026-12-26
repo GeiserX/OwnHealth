@@ -12053,6 +12053,53 @@ async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
     Ok(())
 }
 
+/// #650: another version of the earlier result can be stored while an accept waits for that result. Who may not read
+/// that version gets the answer of an item that is not there. Everybody else is told that the result has changed.
+#[tokio::test]
+async fn a_version_stored_during_an_accept_is_told_to_its_readers_only() -> R {
+    use ownhealth_core::observations::{get_observation, supersede_observation};
+    use ownhealth_core::provenance::SrcRef;
+    for (label, expected) in [
+        (None, StatusCode::CONFLICT),
+        (Some("mental_health"), StatusCode::NOT_FOUND),
+    ] {
+        let (a, _, item, _) = glucose_amendment(None).await?;
+        alex_on_carmen(&a, &LAB_READER).await?;
+        let first: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+            .bind(item)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let mut storing = a.rt.pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *storing)
+            .await?;
+        let old = get_observation(&mut storing, first).await?.expect("the earlier result");
+        let mut new = old.correction_input(old.preserved_effective_at());
+        new.sensitivity = label.into_iter().map(str::to_string).collect();
+        let src = SrcRef::Id(old.src_id.clone());
+        supersede_observation(&mut storing, first, &new, &src, "person", "synthetic", None).await?;
+
+        let path = format!("/review/{item}/accept");
+        let store = async {
+            let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+            storing.commit().await?;
+            waits
+        };
+        let (accepted, stored) = tokio::join!(a.post("alex", &path, Some(json!({}))), store);
+        stored?;
+        let (s, v) = accepted?;
+        assert_eq!(s, expected, "{label:?}: {v}");
+        if label.is_none() {
+            assert_eq!(v["detail"]["code"], ownhealth_ingest_pdf::EARLIER_RESULT_CHANGED, "{v}");
+        } else {
+            let unknown = format!("/review/{}/accept", Uuid::from_u128(1));
+            assert_eq!((s, v), a.post("alex", &unknown, Some(json!({}))).await?);
+        }
+        assert_eq!(status_of(&a, item).await?, "open", "{label:?}");
+    }
+    Ok(())
+}
+
 /// #650: a later derivation can give the printed unit another code. Nobody corrected the result then.
 #[tokio::test]
 async fn a_code_derived_again_is_no_correction() -> R {
