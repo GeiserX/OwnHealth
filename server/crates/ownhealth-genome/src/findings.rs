@@ -1029,6 +1029,10 @@ pub struct Findings {
     pub assay: Option<Value>,
     pub coverage: Vec<Value>,
     pub limitations: Vec<String>,
+    /// True when the gene asked for has a withheld finding, whatever the category asked for: a reader that
+    /// shows the gene's coverage says "withheld" then. Never set without a gene.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gene_withheld: bool,
     /// `{code, assay}` per limitation, in the same order (the UI's words for them).
     #[serde(skip)]
     pub limitation_codes: Vec<Value>,
@@ -1110,6 +1114,7 @@ pub async fn collect_findings(
             continue;
         }
         let why = withheld_reason(&r, gate);
+        result.gene_withheld |= want_gene.is_some() && why.is_some();
         // read before every filter: a call the filters or the gate hide is still a call. A row that was not
         // read is none, but a hidden one is not told apart: that would say something of a hidden result
         has_call |=

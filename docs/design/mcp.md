@@ -394,7 +394,7 @@ Input:
  "additionalProperties":false}
 ```
 
-Defaults: E4 and `trait` are excluded unless asked for. A gene in a fixed panel (ACMG SF, CPIC genes, carrier list) with no finding returns its coverage state, never silence.
+Defaults: E4 and `trait` are excluded unless asked for. A gene in a fixed panel (ACMG SF, CPIC genes, carrier list) with no finding returns its coverage state, never silence. A call that names a gene always returns `data.coverage`: `target`, `panel`, `state` (`assessed`, `partial`, `not_assessed`), `reason` and `fraction_callable` from the newest file. The state is `unknown` when that file does not list the gene, and `withheld`, with nothing else, when the gene has a finding the token may not see in any category. The row's `note` is free text and stays out. `no_findings` means only that no visible finding matches the query.
 
 `diplotype` and `phenotype` come back as bare strings, not `untrusted_text`, because the importer accepts only vocabulary terms in those fields (allele tokens and a fixed list of phenotype words; genomics.md section 2.2, rule 8). A facts file with a sentence there is rejected.
 

@@ -16,6 +16,13 @@ use crate::services::{FindingsArgs, LookupError, VariantArgs};
 
 const GENOME_LIMITATION: &str =
     "Research-grade analysis, not a clinical laboratory report. Confirm actionable findings with a clinical test.";
+/// Said beside every answer on one gene.
+const GENE_LIMITATION: &str = "no_findings means only that no finding this token can see matches the query, \
+never a negative result. data.coverage says how well the newest file read the gene: partial, not_assessed, \
+unknown and withheld all leave open what is there.";
+/// What an agent reads of a coverage row: fixed words and a number. The row's note is the file's free text and
+/// can tell of a result, so it stays out.
+const COVERAGE_FIELDS: [&str; 5] = ["target", "panel", "state", "reason", "fraction_callable"];
 const SUMMARY_FIELDS: [&str; 22] = [
     "id",
     "category",
@@ -90,6 +97,33 @@ fn full(f: &Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
+/// How well the newest file read `gene`. A gene with a withheld finding says "withheld" and nothing else, and a
+/// gene the file does not list says "unknown", so an empty list never stands alone.
+fn gene_coverage(found: &Value, gene: &str) -> Value {
+    if found.get("gene_withheld") == Some(&Value::Bool(true)) {
+        return json!([{"target": gene, "state": "withheld"}]);
+    }
+    let rows: Vec<Value> = found
+        .get("coverage")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let told = COVERAGE_FIELDS.iter().filter_map(|k| {
+                let v = row.get(*k).filter(|v| !v.is_null())?;
+                Some(((*k).to_string(), v.clone()))
+            });
+            Value::Object(told.collect())
+        })
+        .collect();
+    if rows.is_empty() {
+        let has_file = found.get("assay").is_some_and(|a| !a.is_null());
+        let reason = if has_file { "not_in_coverage_map" } else { "no_genome" };
+        return json!([{"target": gene, "state": "unknown", "reason": reason}]);
+    }
+    Value::Array(rows)
+}
+
 fn findings_schema() -> Value {
     json!({
         "type": "object",
@@ -128,6 +162,9 @@ pub static FINDINGS_SPEC: ToolSpec = ToolSpec {
 carrier status, HLA, risk markers, each with evidence E1-E4, confidence and call_state (ref, alt, \
 no_call, not_on_array, not_covered). Filter by category or gene. E4 and traits are left out unless \
 asked for. not_assessed lists what the source could not test: not assessed is unknown, not negative. \
+no_findings means only that no visible finding matches the query, never a negative result. With gene, \
+coverage gives that gene's state (assessed, partial, not_assessed, unknown or withheld), with the reason and \
+fraction_callable when the file has them. \
 withheld.sensitive counts findings behind the profile's opt-in; their content is never shown. \
 A PGx or HLA call carries stale: null when no newer release is known (also when its versions are unreadable), else since when, the newer releases (by) and the \
 OwnGenome rerun_steps that make the call again. A PRS carries prs.status; not_interpretable means \
@@ -206,6 +243,11 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
     if empty {
         data.insert("no_findings".into(), Value::Bool(true));
     }
+    let mut limitations = vec![json!(GENOME_LIMITATION)];
+    if let Some(gene) = call.arg_str("gene") {
+        data.insert("coverage".into(), gene_coverage(&found, gene));
+        limitations.push(json!(GENE_LIMITATION));
+    }
     let mut a = Answer::new(data);
     a.pageable = Some("findings");
     a.budget = if detail_full { 15000 } else { 4000 };
@@ -224,7 +266,7 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    a.limitations = vec![json!(GENOME_LIMITATION)];
+    a.limitations = limitations;
     Ok(a)
 }
 
