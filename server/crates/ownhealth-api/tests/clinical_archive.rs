@@ -1113,7 +1113,7 @@ async fn an_answer_does_not_count_for_another_row() -> R {
     saved_lab(&app, "103").await?;
     let mut total = lab_observation(&app, "150")?;
     total.printed_name = "Colesterol total".into();
-    total.alias_group = "cholesterol_total".into();
+    total.alias_group = "total_cholesterol".into();
     store_lab(&app, &total, EffectivePrecision::Date).await?;
     let result = saved_ldl(&app, "92").await?;
     let (pdf, _) = lab_report_pdf(&LabReport {
