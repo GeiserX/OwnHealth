@@ -364,7 +364,8 @@ for (const [lang, value, note] of [
 		const card = (id: string, corrected: boolean) => ({
 			...item, id, kind: 'amended_report', reasons: ['amended_value'],
 			payload: {
-				...item.payload, checks: [{ name: 'dates', ok: true }], old_printed_value: '92', old_printed_unit: 'mg/dL',
+				...item.payload, observation: { ...item.payload.observation, printed_value: '99', value_num: '99' },
+				checks: [{ name: 'dates', ok: true }], old_printed_value: '92', old_printed_unit: 'mg/dL',
 				old_effective_date: '2025-03-11', old_corrected: corrected,
 				old_value: { printed_value: '92', printed_unit: 'mg/dL', value_num: corrected ? 89.5 : 92, value_cmp: null, value_text: null, unit_ucum: 'mg/dL' }
 			}
@@ -374,8 +375,10 @@ for (const [lang, value, note] of [
 		await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [card(itemId, true), card(plain, false)], open: 2 } }));
 		await page.goto(`/import-review?profile=alex&lang=${lang}&doc=${docId}`);
 		const row = page.locator(`[data-row="${itemId}"]`);
+		await expect(row.getByText('Synthetic glucose', { exact: true })).toBeVisible();
 		await expect(row.getByText(value)).toBeVisible();
 		await expect(row.getByText(note)).toBeVisible();
+		await expect(row.getByText(/^99 mg\/dL/)).toBeVisible();
 		await expect(row.getByText(/92 mg/)).toHaveCount(0);
 		const other = page.locator(`[data-row="${plain}"]`);
 		await expect(other.getByText(/92 mg\/dL/)).toBeVisible();
