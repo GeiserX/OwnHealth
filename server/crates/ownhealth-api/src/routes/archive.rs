@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::Caller;
 use crate::error::ApiError;
-use crate::routes::auth::R;
+use crate::routes::auth::{Fail, R};
 
 use super::documents::{Doc, visible_document};
 
@@ -673,12 +673,12 @@ async fn approve(
                     save_pdf_reading(&mut saving, item.id, user, Some(&edits), Some(answer), &mut src_ids).await;
                 match saved {
                     Ok(()) => saving.commit().await?,
-                    Err(asked) if asked.code == review::RESULT_MAY_BE_SAVED => {
+                    Err(Fail::Api(asked)) if asked.code == review::RESULT_MAY_BE_SAVED => {
                         // nothing of the accept stays, only the record of what the answer shows
                         saving.rollback().await?;
                         audit_question(&mut tx, &principal, id, perm.profile.id, &asked).await?;
                         tx.commit().await?;
-                        return Err(asked);
+                        return Err(Fail::Api(asked));
                     }
                     Err(other) => return Err(other),
                 }
