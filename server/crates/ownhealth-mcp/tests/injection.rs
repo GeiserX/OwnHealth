@@ -403,7 +403,11 @@ async fn genome_facts_prose_reaches_agents_only_wrapped() -> R {
     let mut c = w.conn().await?;
     let ds = add_dataset(&mut c, alex).await?;
     let f = Finding {
-        fact: Some(json!({"condition": {"name": format!("Cystic fibrosis {MARKER}")}, "summary": "x"})),
+        fact: Some(json!({
+            "condition": {"name": format!("Cystic fibrosis {MARKER}")},
+            "summary": format!("One copy {MARKER}"),
+            "confidence": {"level": "low", "basis": format!("one caller {MARKER}")},
+        })),
         ..Finding::default()
     };
     add_finding(&mut c, alex, ds, &fact_hex(), "carrier", Some("CFTR"), f).await?;
@@ -426,8 +430,11 @@ async fn genome_facts_prose_reaches_agents_only_wrapped() -> R {
             json!({"profile": "alex", "detail": "full", "category": "prs"}),
         )
         .await?;
+    let default = cl
+        .call_tool("get_genome_findings", json!({"profile": "alex", "category": "carrier"}))
+        .await?;
     let m = &MARKER[..11];
-    for res in [r, r2] {
+    for res in [r, r2, default] {
         assert!(dumps(&res.sc).contains(m), "{}", res.sc);
         assert_eq!(marker_outside_wrappers(&res.sc, m), Vec::<String>::new());
         assert!(!marker_outside_tags(&res.text, m));

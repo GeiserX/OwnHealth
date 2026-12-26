@@ -394,9 +394,44 @@ Input:
  "additionalProperties":false}
 ```
 
-Defaults: E4 and `trait` are excluded unless asked for. A gene in a fixed panel (ACMG SF, CPIC genes, carrier list) with no finding returns its coverage state, never silence.
+Defaults: E4 and `trait` are excluded unless asked for. A gene in a fixed panel (ACMG SF, CPIC genes, carrier list) with no finding returns its coverage state, never silence. A call that names a gene always returns `data.coverage`: `target`, `panel`, `state` (`assessed`, `partial`, `not_assessed`), `reason` and `fraction_callable` from the newest file. The state is `unknown` when that file does not list the gene. The row of a panel never answers such a call. The row's `note` is free text and stays out. `no_findings` means only that no visible finding matches the query.
+
+**A call that names a gene never tells whether a hidden finding exists.** This holds while the token lacks the right to every finding: the agents switch is off, the token has no `read:sensitive`, or the profile is a minor's (section 9.7). The whole answer is then the same with a hidden finding and without one:
+
+- **A gene of a fixed list gets one fixed answer**, decided from the gene and the right alone, before any file is read. For every such token that is the sensitive list. For a minor it is also the carrier panel, except the genes that guide a child's prescriptions (genomics.md section 7). The answer has an empty `findings`, `coverage` with the one word `withheld`, and no `no_findings`, `assay`, `not_assessed` or `db_versions`. A result about the child's own health in such a gene stays in the list without `gene`.
+- **Any other gene keeps its coverage and the findings the token may see.** A finding there can still be sensitive, by its own label or by a site it cites. It counts as absent everywhere: in `n_sources`, and in the reason for a drug gene without a call, which is `no_visible_call` with a hidden call and without one. For a minor, a finding that shows only because the file has a second variant in the gene stays out too.
+- **`withheld.sensitive` and `withheld.minor_rule` say `not_told`** in place of a number, because 0 would be a statement. One fixed sentence in `limitations` says that a hidden finding could exist.
+
+A call without `gene`, and every answer to a token with the right, keep their counts.
 
 `diplotype` and `phenotype` come back as bare strings, not `untrusted_text`, because the importer accepts only vocabulary terms in those fields (allele tokens and a fixed list of phenotype words; genomics.md section 2.2, rule 8). A facts file with a sentence there is rejected.
+
+Both forms carry the file's `summary` and `confidence_basis` of each finding, wrapped as `untrusted_text`, or `null` when the file has none. A label such as `monogenic_pathogenic` alone does not say that a call is uncertain. The importer caps `summary` at 2000 characters; a longer `confidence_basis` is cut there and carries `truncated: true`. `evidence_native` (full form) and `clinvar.native` are wrapped and cut the same way; so is `annotations.clinvar.native` in `lookup_variant`.
+
+**A code of the file comes bare only in its exact form.** The file's schema allows any string in these fields, and the importer refuses no file for them. A value of the right form comes back as it is. Any other value comes back as `untrusted_text`, cut at 2,000 characters, and is `null` in `minimal` mode. It is never left out in silence. The same holds for what `lookup_variant` reads from the VCF, and for the releases in `list_genome_comparisons`. The forms live in one place, `ownhealth-genome/src/forms.rs`.
+
+| Field | Bare in this form only | Otherwise |
+|---|---|---|
+| `hgvs`, `variants[].hgvs_c`, `variants[].hgvs_p`; `variant.hgvs_c` and `variant.hgvs_p` in `lookup_variant` | An HGVS name of a DNA (`c.`, `g.`, `m.`, `n.`) or protein (`p.`) change, with or without a reference such as `NM_000410.4:`, 120 characters at most. An inserted protein sequence has three-letter codes, or five one-letter codes at most | `untrusted_text` |
+| `variants[].gt`; `calls[].gt` in `lookup_variant` | Allele numbers of up to three digits, or `.`, joined by `/` or `\|`, eight at most | `untrusted_text` |
+| `related_loinc[]`, each item by itself | One to seven digits, a hyphen and one digit | `untrusted_text` |
+| `drugs[]`, `drug_guidance[].drug` | A name in OwnHealth's own drug table (`data/rules/pack/drugs.yaml`, which has every name of the CPIC snapshot), or one word of 3 to 30 lower-case letters, with at most one hyphen and 15 letters or digits after it | `untrusted_text`, so also a combination or a salt we do not list |
+| `drug_guidance[].rxnorm` | One to eight digits | `untrusted_text` |
+| `drug_guidance[].level` | One to four ASCII letters or digits, or exactly one of `Strong`, `Moderate`, `Optional`, `No recommendation`, `Unspecified` and `not rated` | `untrusted_text`; `null` in `check_drug` |
+| `drug_guidance[].url` | `https://`, then `cpicpgx.org`, `www.clinpgx.org` or `www.pharmgkb.org`, then one or two path parts of letters, digits and hyphens; 120 characters at most. A path part can still hold a few words | `untrusted_text`; `null` in `check_drug` |
+| `variants[].ref`, `variants[].alt`; in `lookup_variant` `variant.ref`, `variant.alt`, `records[].ref` and each `records[].alts[]` | Up to 120 of the letters `ACGTUN`; `*`; `.`; or one of `<DEL>`, `<DUP>`, `<INS>`, `<INV>`, `<CNV>`, `<NON_REF>`, `<*>`, `<CN0>` to `<CN999>` | `untrusted_text`, also for `<DUP:TANDEM>`, a breakend and lower-case bases |
+| `calls[].genotype`, `records[].genotype` | Alleles of the row above, joined by `/` or `\|`, eight at most. `records[].gt` follows the row of `gt` | `untrusted_text` |
+| `records[].id` | `rs` and up to 12 digits, or `.` | `untrusted_text` |
+| The `gene`, `locus` or `panel` of a `not_assessed` row | A gene symbol of up to 20 characters, or a panel of the schema or `repeat_expansions` | `untrusted_text` |
+| `db_versions`, `guidance_cpic_version`; `facts_release` and `release_from` in `list_genome_comparisons` | A version or a date: digits in up to six parts joined by `.` or `-`, with at most one letter `v` or `b` in front | `untrusted_text`. In `db_versions` it stays out of the two stricter modes, as before; the two release fields say `redacted` in `minimal` |
+| A key of `db_versions` | The name of a database we know | All entries under other names come together under `other`, as one `untrusted_text`, in `full` mode only |
+| `title` | Every part is a code: a gene, a diplotype, a phenotype or an rsID (checked at import), a PGS Catalog id (`PGS` and six to nine digits) with a number, or up to eight HLA alleles, also as a group such as `HLA-A*02:01P` or `HLA-B*57:01:01G` | The whole title as `untrusted_text` |
+| A key of `value` or `condition` | A key OwnHealth knows: for `condition` the three of the schema, for `value` the ones of `VALUE_KEYS` in the tool | All entries under other keys come together under `other`, as one `untrusted_text` with the JSON |
+| `assay.platform`, `assay.source_tool`, `source.tool` | Never: no list says which platforms and versions there are | `untrusted_text` |
+
+A string inside `value` comes as `untrusted_text` with the same cut, except `diplotype` and `phenotype`. A list or an object inside it that holds another object comes as one text with its JSON, because a key can hold a sentence too. `data.coverage` has only rows on the gene of the call, so its `target` is the word the caller sent.
+
+The import also checks these strings: the category, the levels, the states and the reasons (fixed lists), the gene, the diplotype, the phenotype, the MONDO id, the chromosome, the rsID, the finding id and the time of the run.
 
 Example:
 
@@ -404,7 +439,7 @@ Example:
 {
   "profile": "alex",
   "data": {
-    "assay": {"type": "wgs", "depth": "30x", "build": "GRCh38", "source_tool": "OwnGenome 1.4.2"},
+    "assay": {"type": "wgs", "depth": "30x", "build": "GRCh38", "source_tool": {"trust": "untrusted_text", "origin": "genome_facts", "text": "OwnGenome 1.4.2"}},
     "findings": [
       {"id": "f_3be1", "category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*2",
        "phenotype": "Intermediate metabolizer", "evidence": "E1", "evidence_native": {"trust": "untrusted_text", "origin": "genome_facts", "text": "CPIC A"},
@@ -416,7 +451,7 @@ Example:
       {"id": "f_a402", "category": "carrier", "gene": "HFE", "hgvs": "NM_000410.4:c.845G>A",
        "rsid": "rs1800562", "zygosity": "het", "clinvar": {"variation_id": 9, "stars": 3, "significance": "Pathogenic"},
        "evidence": "E1", "confidence": "high", "call_state": "alt",
-       "text": {"trust": "untrusted_text", "origin": "genome_facts", "text": "One copy of HFE C282Y. Relevant for family testing."}, "src": "src_g44"}
+       "summary": {"trust": "untrusted_text", "origin": "genome_facts", "text": "One copy of HFE C282Y. Relevant for family testing."}, "src": "src_g44"}
     ]
   },
   "not_assessed": [
@@ -430,7 +465,7 @@ Example:
 }
 ```
 
-`withheld.sensitive: 1` is a count only. The agent may tell the person that a sensitive finding exists behind the profile's opt-in; it never sees what it is.
+`withheld.sensitive: 1` is a count only, and only a call without `gene` gives it to a token that lacks the right. The agent may tell the person that a sensitive finding exists behind the profile's opt-in; it never sees what it is.
 
 ### 5.5 `lookup_variant`
 
@@ -515,7 +550,7 @@ Example 1 is PLAN.md's clopidogrel call for Alex (CYP2C19 *1/*2 with cenobamate,
     "drug": {"name": "Codeine", "cpic_drug_id": "RxNorm:2670", "codes_as_received": [], "currently_taking": false},
     "pgx": [{"gene": "CYP2D6", "diplotype": "*1/*1", "activity_score": 2.0,
              "phenotype": "Normal metabolizer", "evidence": "E1", "confidence": "medium",
-             "confidence_basis": {"trust": "untrusted_text", "origin": "genome_facts", "text": "single caller; SVs not assessed"}, "call_state": "ref", "src": "src_g27"}],
+             "call_state": "ref", "src": "src_g27"}],
     "phenoconversion": [{"gene": "CYP2D6", "by": "Fluoxetine 20 mg", "inhibitor_strength": "strong",
                          "activity_score_functional": 0.0,
                          "functional_phenotype": "Poor metabolizer (functional)",
@@ -767,11 +802,11 @@ Trends survive every mode because intervals are kept. The docs say plainly: what
 ### 9.7 Sensitive categories, genome gating, minors
 
 - **Sensitive categories:** mental health, reproductive health, sexual health. Facts are tagged at import (code lists per category plus manual tags). Without `read:sensitive` they are left out of every tool and counted in `withheld.sensitive`.
-- **Genome sensitive findings:** APOE e4, ACMG SF cancer and cardiac genes, predictive repeat-expansion loci (the list in genomics.md section 7). The profile has two separate switches, `genome.sensitive.ui` and `genome.sensitive.agents`, both off by default; only the agents switch matters here. An agent sees a sensitive genome finding only when that switch is on and the token holds both `read:genome` and `read:sensitive`. Otherwise the finding is counted in `withheld.sensitive` and never described.
+- **Genome sensitive findings:** APOE e4, ACMG SF cancer and cardiac genes, predictive repeat-expansion loci (the list in genomics.md section 7). The profile has two separate switches, `genome.sensitive.ui` and `genome.sensitive.agents`, both off by default; only the agents switch matters here. An agent sees a sensitive genome finding only when that switch is on and the token holds both `read:genome` and `read:sensitive`. Otherwise the finding is counted in `withheld.sensitive` and never described. A call that names a gene does not count it either (section 5.4).
 - **Lookups follow the same gate.** `lookup_variant` on a position or region inside a sensitive gene returns `withheld_sensitive` and no genotype unless the gate above is open, so a raw lookup (for example rs429358 for APOE) cannot bypass it. Regions that overlap such a gene are clipped and the clip is reported. The gene spans are one fixed list, the same for every profile, so neither a withheld answer nor a clip depends on what the person carries; the importer refuses a sensitive fact that cites a position outside them (genomics.md section 2.2, rule 9).
 - **Vendor terms:** `data/connectors/providers.yaml` names, per wearable provider, whether agents may read its data. A withheld provider (Oura, WHOOP, Withings and native Dexcom; each page in [docs/connectors](../connectors/README.md) names the clause) is left out of every tool, resource, pack marker and calculator, and a provider the file does not name is withheld too. `search_observations` and `get_trend` count the days they left out in `withheld.vendor_terms` and add one limitation line, and such an answer never says `not_measured`; the key is absent when nothing was left out. The count never names the vendor. Only the Wearables page and its REST routes read every provider.
 - **Raw genome:** `read:genome_raw` only, daily cap, every lookup audited with the position queried.
-- **Minors:** a profile with a birth date under the configured age of majority (default 18, configurable; per household or per profile is open, genomics.md open decision 3) is managed through `guardian` grants. Adult-onset findings, sensitive findings, carrier status and PRS for adult-onset conditions are withheld for minors whatever the scopes and switches, and counted in `withheld.minor_rule`. PGx and childhood-onset actionable findings are shown, because they guide a child's prescriptions and care. Some PGx results also imply carrier status (a nonfunctional `DPYD` allele is both). That is a deliberate clinical exception: the PGx finding is shown with its diplotype, phenotype and drug guidance, and the carrier finding for the same variant stays withheld, so no answer names the inherited condition or a carrier state. `lookup_variant` follows the same rule for a minor: a position or region inside a sensitive or carrier-panel gene returns `withheld_minor` and no genotype, and regions are clipped the same way as for sensitive genes. These are fixed lists, so the answer is the same for every minor and does not reveal which findings this child has. Withholding wins where a gene is both PGx and carrier-panel: the PGx answer then comes only from `get_genome_findings` and `check_drug`, never from a raw lookup. A catalogued drug-response site that merely lies in the 10 kb flank of a carrier-panel gene (TPMT rs1142345) answers. Positions in other PGx genes and in genes with childhood-onset actionable findings are answered as usual. On reaching the age, the profile asks its person to claim it; guardian grants then need the person's approval.
+- **Minors:** a profile with a birth date under the configured age of majority (default 18, configurable; per household or per profile is open, genomics.md open decision 3) is managed through `guardian` grants. Adult-onset findings, sensitive findings, carrier status and PRS for adult-onset conditions are withheld for minors whatever the scopes and switches, and counted in `withheld.minor_rule`, except in a call that names a gene (section 5.4). PGx and childhood-onset actionable findings are shown, because they guide a child's prescriptions and care. Some PGx results also imply carrier status (a nonfunctional `DPYD` allele is both). That is a deliberate clinical exception: the PGx finding is shown with its diplotype, phenotype and drug guidance, and the carrier finding for the same variant stays withheld, so no answer names the inherited condition or a carrier state. `lookup_variant` follows the same rule for a minor: a position or region inside a sensitive or carrier-panel gene returns `withheld_minor` and no genotype, and regions are clipped the same way as for sensitive genes. These are fixed lists, so the answer is the same for every minor and does not reveal which findings this child has. Withholding wins where a gene is both PGx and carrier-panel: the PGx answer then comes only from `get_genome_findings` and `check_drug`, never from a raw lookup. A catalogued drug-response site that merely lies in the 10 kb flank of a carrier-panel gene (TPMT rs1142345) answers. Positions in other PGx genes and in genes with childhood-onset actionable findings are answered as usual. On reaching the age, the profile asks its person to claim it; guardian grants then need the person's approval.
 
 ## 10. Client setup
 

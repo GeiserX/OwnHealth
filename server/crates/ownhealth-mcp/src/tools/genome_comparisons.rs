@@ -6,10 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::SecondsFormat;
 use ownhealth_genome::clinvar::{DatasetComparison, list_dataset_comparisons};
+use ownhealth_genome::forms::is_release;
 use serde_json::{Map, Value, json};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
+use super::genome::code;
 use super::{Answer, Call, Keyset, ToolResult, ToolSpec, visible_v2_rows};
 use crate::envelope::ToolError;
 use crate::v2_contract as v2;
@@ -53,7 +55,7 @@ pub fn data_schema() -> Value {
             "assay": {"type": "string"},
             "imported_at": {"type": "string"},
             "lifecycle": {"enum": ["current", "superseded"]},
-            "facts_release": {"type": "string"},
+            "facts_release": {"type": ["string", "object"]},
             "last_compared_release": {"type": "string"},
             "state": {"enum": ["awaiting_comparison", "compared", "failed", "unsupported"]},
             "basis": {"enum": ["vcf", "facts_only"]},
@@ -67,7 +69,7 @@ pub fn data_schema() -> Value {
         "properties": {
             "id": v2::id_schema(),
             "dataset_id": v2::id_schema(),
-            "release_from": {"type": "string"},
+            "release_from": {"type": ["string", "object"]},
             "release_to": {"type": "string"},
             "kind": {
                 "enum": [
@@ -137,6 +139,7 @@ fn dataset_view(dataset: &DatasetComparison, handle: &str) -> Value {
     ]);
     if let Some(release) = &dataset.facts_release {
         row.insert("facts_release".into(), json!(release));
+        code(row.get_mut("facts_release"), is_release);
     }
     if let Some(release) = dataset.last_compared_release {
         row.insert("last_compared_release".into(), json!(release.to_string()));
@@ -175,6 +178,7 @@ fn event_view(event: &EventRow, handle: &str, dataset_handle: &str) -> Value {
     ]);
     if let Some(release_from) = event.release_from.as_deref().filter(|value| !value.is_empty()) {
         row.insert("release_from".into(), json!(release_from));
+        code(row.get_mut("release_from"), is_release);
     }
     if let Some(gene) = event.gene.as_deref().filter(|value| !value.is_empty()) {
         row.insert("gene".into(), json!(gene));
