@@ -38,7 +38,7 @@ fn uncertain() -> Value {
 
 async fn seed(w: &World, slug: &str, fact: Value) -> R {
     let mut doc = synthetic::sam_facts();
-    doc["subject"]["sample_id"] = json!("SF-01");
+    doc["subject"]["sample_id"] = json!(format!("SF-{slug}"));
     doc["subject"]["fingerprint"]["genotypes"] = json!("1".repeat(37));
     doc["facts"] = json!([fact]);
     let mut c = w.conn().await?;
@@ -147,8 +147,20 @@ async fn minimal_mode_drops_both_texts() -> R {
 #[tokio::test]
 async fn a_withheld_finding_brings_no_text() -> R {
     let w = world().await?;
+    // sensitive by a site it cites: the importer refuses that label on a gene outside the sensitive list
     let mut sensitive = uncertain();
-    sensitive["sensitivity"]["level"] = json!("sensitive");
+    let mut site = sensitive["variants"][0].clone();
+    for (k, v) in [
+        ("chrom", json!("chr19")),
+        ("pos", json!(44_908_684)),
+        ("rsid", json!("rs999000702")),
+    ] {
+        site[k] = v;
+    }
+    site["vrs_id"] = json!(synthetic::vrs_id("chr19", 44_908_684, "G", "A"));
+    if let Some(sites) = sensitive["variants"].as_array_mut() {
+        sites.push(site);
+    }
     seed(&w, "alex", sensitive).await?;
     seed(&w, "lucia", uncertain()).await?;
     let told = |r: &ToolRes| dumps(&r.sc).contains("-TEXT") || r.text.contains("-TEXT");
@@ -170,12 +182,13 @@ async fn a_withheld_finding_brings_no_text() -> R {
         .await?;
     let c = w.connect_real(&token).await?;
     let r = c
-        .call_tool(
-            "get_genome_findings",
-            json!({"profile": "lucia", "gene": "HFE", "min_evidence": "E4"}),
-        )
+        .call_tool("get_genome_findings", json!({"profile": "lucia", "min_evidence": "E4"}))
         .await?;
-    assert_eq!(r.ok()["data"]["findings"], json!([]), "{}", r.sc);
+    assert!(
+        r.ok()["withheld"]["minor_rule"].as_i64().is_some_and(|n| n > 0),
+        "{}",
+        r.sc
+    );
     assert!(!told(&r), "{}", r.sc);
     Ok(())
 }
