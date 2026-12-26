@@ -2159,6 +2159,135 @@ async fn an_accept_during_the_answer_stores_the_chosen_day() -> R {
     Ok(())
 }
 
+/// The same accept, from a caller who says which day the row had on their page. An answer that gives the row another
+/// day leaves its kind, so only the day tells the two apart, before the answer is saved and after it.
+#[tokio::test]
+async fn an_accept_stores_no_other_day_than_the_one_its_caller_saw() -> R {
+    use ownhealth_core::acceptance::Check;
+    use ownhealth_ingest_pdf::{classify::DateOrder, date_order::set_date_order};
+    let a = app().await?;
+    let held = vec![Check::fail("range", "range_parse")];
+    let (doc, rows) = two_way_document(&a, "alex", None, vec![("97", json!({}), held)]).await?;
+    keep_both_readings(&a, doc, "2025-11-03").await?;
+    let path = format!("/review/{}", rows[0]);
+    let seen = async || -> anyhow::Result<(Value, String)> {
+        let (s, card) = a.get("alex", &path).await?;
+        assert_eq!(s, StatusCode::OK, "{card}");
+        let at = card["payload"]["observation"]["effective_at"]
+            .as_str()
+            .unwrap_or_default();
+        Ok((card["kind"].clone(), at.get(..10).unwrap_or_default().to_string()))
+    };
+    let accept = async |body: Value| a.post("alex", &format!("{path}/accept"), Some(body)).await;
+    let (kind, day) = seen().await?;
+    assert_eq!((&kind, day.as_str()), (&json!("candidate_row"), "2025-03-11"));
+
+    let mut answer = a.rt.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *answer)
+        .await?;
+    ownhealth_core::review_locks::lock_document_for_change(&mut answer, doc, None).await?;
+    let user = a.family.user("alex");
+    set_date_order(&mut answer, doc, DateOrder::MonthFirst, user, 0.95, &|_| true).await?;
+    let save = async {
+        let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+        answer.commit().await?;
+        waits
+    };
+    let (waited, saved) = tokio::join!(accept(json!({"kind": kind, "day": day})), save);
+    saved?;
+    for refused in [waited?, accept(json!({"kind": kind, "day": day})).await?] {
+        let (s, v) = refused;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["detail"]["code"], "review_item_changed", "{v}");
+        assert_eq!(status_of(&a, rows[0]).await?, "open");
+        assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+    }
+    for wrong in [json!("11/03/2025"), json!(20250311)] {
+        let (s, v) = accept(json!({"kind": kind, "day": wrong})).await?;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    }
+
+    let (now, day) = seen().await?;
+    assert_eq!((&now, day.as_str()), (&kind, "2025-11-03"));
+    let (s, v) = accept(json!({"kind": now, "day": day})).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
+
+    // the day of an item that no answer can date is not compared
+    let proposal = json!({"kind": "observations", "rows": []});
+    let proposal = item(&a, "alex", "agent_proposal", Some(proposal), json!({})).await?;
+    let path = format!("/review/{proposal}/accept");
+    let (s, v) = a.post("alex", &path, Some(json!({"day": "2025-03-11"}))).await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::CONFLICT, &json!("conflict")),
+        "{v}"
+    );
+    Ok(())
+}
+
+/// A report and its one row, dated 2025-03-11 until the answer gave it 2025-11-03. Its range still holds it.
+async fn redated_row(a: &App) -> anyhow::Result<(Uuid, String)> {
+    use ownhealth_core::acceptance::Check;
+    let held = vec![Check::fail("range", "range_parse")];
+    let (doc, rows) = two_way_document(a, "alex", None, vec![("97", json!({}), held)]).await?;
+    keep_both_readings(a, doc, "2025-11-03").await?;
+    let order = json!({"document_id": doc, "order": "month_first"});
+    let (s, v) = a.post("alex", "/review/date-order", Some(order)).await?;
+    assert_eq!((s, &v["held"]), (StatusCode::OK, &json!([rows[0]])), "{v}");
+    Ok((doc, format!("/review/{}/accept", rows[0])))
+}
+
+/// A card that showed no day sends null, and the row has one now.
+#[tokio::test]
+async fn an_accept_from_a_card_without_a_day_stores_no_dated_row() -> R {
+    let a = app().await?;
+    let (doc, accept) = redated_row(&a).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({"day": null}))).await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::CONFLICT, &json!("review_item_changed")),
+        "{v}"
+    );
+    assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A caller that says no day accepts the row as it is.
+#[tokio::test]
+async fn an_accept_that_says_no_day_stores_the_day_of_the_row() -> R {
+    let a = app().await?;
+    let (doc, accept) = redated_row(&a).await?;
+    let (s, v) = a.post("alex", &accept, Some(json!({"kind": "candidate_row"}))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
+    Ok(())
+}
+
+/// The date that an accept names is stored, and `day` still means what the card showed.
+#[tokio::test]
+async fn an_accept_that_names_a_date_is_refused_for_the_day_its_card_showed() -> R {
+    let a = app().await?;
+    let (doc, accept) = redated_row(&a).await?;
+    let edits = json!({"effective_at": "2025-03-12T08:15:00+00:00"});
+    let body = |day: &str| Some(json!({"edits": edits, "day": day}));
+    // neither the day before the answer nor the named date is the day of the row
+    for stale in ["2025-03-11", "2025-03-12"] {
+        let (s, v) = a.post("alex", &accept, body(stale)).await?;
+        assert_eq!(
+            (s, &v["detail"]["code"]),
+            (StatusCode::CONFLICT, &json!("review_item_changed")),
+            "{v}"
+        );
+        assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+    }
+    let (s, v) = a.post("alex", &accept, body("2025-11-03")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_days(&a, doc).await?, ["2025-03-12"]);
+    Ok(())
+}
+
 /// #647: an answer that arrives while an accept with its own day is being saved waits for it, and leaves
 /// the accepted row as the person decided it.
 #[tokio::test]
@@ -11822,6 +11951,283 @@ async fn a_changed_value_does_not_replace_a_result_of_another_day() -> R {
     Ok(())
 }
 
+/// #650: the card of a changed value shows the earlier result as it is stored now, and says when a person gave it
+/// another value than its report prints: in its review, or in a later correction. It shows to a reader of that
+/// version only.
+#[tokio::test]
+async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
+    use ownhealth_api::routes::review::render_review_item_for_test;
+    use ownhealth_core::access::{Principal, effective_permission};
+    let earlier = async |a: &App, item: Uuid| -> anyhow::Result<Uuid> {
+        Ok(
+            sqlx::query_scalar("select observation_id from review_item where id = $1")
+                .bind(item)
+                .fetch_one(&a.rt.pool)
+                .await?,
+        )
+    };
+    let shown = async |a: &App, item: Uuid| -> anyhow::Result<Value> {
+        let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(s, StatusCode::OK, "{card}");
+        let value = &card["payload"]["old_value"];
+        Ok(json!([
+            value["printed_value"],
+            value["value_num"],
+            card["payload"]["old_corrected"]
+        ]))
+    };
+
+    // the first report needed no review
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    let old = earlier(&a, item).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    assert_eq!(shown(&a, item).await?, json!(["92", 92, false]));
+
+    // it was reviewed: the accepted item keeps what was read
+    let mut tx = editing_stored(&a).await?;
+    let filed = sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, candidate_row_id, payload, status, \
+           decided_at) \
+         select r.household_id, r.profile_id, 'candidate_row', o.document_id, o.candidate_row_id, \
+           jsonb_set(jsonb_set(r.payload, '{observation,printed_value}', '\"92\"'), '{observation,value_num}', '\"92\"'), \
+           'accepted', now() \
+         from review_item r, observation o where r.id = $1 and o.id = $2 and o.candidate_row_id is not null",
+    )
+    .bind(item)
+    .bind(old)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(filed.rows_affected(), 1);
+    tx.commit().await?;
+    assert_eq!(shown(&a, item).await?, json!(["92", 92, false]));
+    // and the reviewer stored another number than the one printed
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set value_num = 89 where id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(shown(&a, item).await?, json!(["92", 89, true]));
+    // once accepted, the card still names the result that was replaced, not the one that replaced it
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+    assert_eq!(shown(&a, item).await?, json!(["92", 89, true]));
+
+    // a later correction is a new version of the result
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    let old = earlier(&a, item).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let body = json!({"name": "Glucosa", "value": "89", "unit": "mg/dL", "date": "2026-05-05", "corrects": old,
+                      "reason": "typo"});
+    let (s, v) = a
+        .post("alex", "/profiles/carmen/manual-observations", Some(body))
+        .await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+    assert_eq!(shown(&a, item).await?, json!(["89", 89, true]));
+
+    // an accept would drop the correction, so it is refused and says what to do
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], ownhealth_ingest_pdf::EARLIER_RESULT_CHANGED, "{v}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert_eq!(shown(&a, item).await?, json!(["89", 89, true]));
+
+    // who may not read that version is not shown the card
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set sensitivity = '{mental_health}' where supersedes = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (s, v) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert!(!v.to_string().contains("89"), "{v}");
+    // nor when that version was stored after the check that let the card show
+    let mut c = a.conn().await?;
+    let principal = Principal::session(a.family.user("alex"), a.family.household_id);
+    let perm = effective_permission(&mut c, &principal, a.family.profile("carmen")).await?;
+    let card = ownhealth_core::review::get_item(&mut c, item).await?.expect("the item");
+    let late = render_review_item_for_test(&mut c, std::slice::from_ref(&perm), &card).await?;
+    assert!(late.is_none(), "{late:?}");
+    Ok(())
+}
+
+/// #650: a correction by hand can be stored while an accept waits for the earlier result. Who may not read the
+/// corrected version gets the answer of an item that is not there. Everybody else is told that the result has changed.
+#[tokio::test]
+async fn a_version_stored_during_an_accept_is_told_to_its_readers_only() -> R {
+    use ownhealth_core::observations::{correct_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    for (label, expected) in [
+        (None, StatusCode::CONFLICT),
+        (Some("mental_health"), StatusCode::NOT_FOUND),
+    ] {
+        let (a, _, item, _) = glucose_amendment(None).await?;
+        alex_on_carmen(&a, &LAB_READER).await?;
+        let first: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+            .bind(item)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let mut storing = a.rt.pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *storing)
+            .await?;
+        let old = get_observation(&mut storing, first).await?.expect("the earlier result");
+        let mut new = old.correction_input(old.preserved_effective_at());
+        new.printed_value = "89".into();
+        new.value_num = Some(rust_decimal::Decimal::from(89));
+        new.value_canonical = new.value_num;
+        new.sensitivity = label.into_iter().map(str::to_string).collect();
+        // it takes the locks of a correction: the documents, then the result
+        let person = a.family.user("alex");
+        let src = SrcRef::New(SrcIn::manual(Some(person)));
+        correct_observation(&mut storing, &old, new, &src, "typo", person, &old.timing()).await?;
+
+        let path = format!("/review/{item}/accept");
+        let store = async {
+            let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+            storing.commit().await?;
+            waits
+        };
+        let (accepted, stored) = tokio::join!(a.post("alex", &path, Some(json!({}))), store);
+        stored?;
+        let (s, v) = accepted?;
+        assert_eq!(s, expected, "{label:?}: {v}");
+        if label.is_none() {
+            assert_eq!(v["detail"]["code"], ownhealth_ingest_pdf::EARLIER_RESULT_CHANGED, "{v}");
+        } else {
+            let unknown = format!("/review/{}/accept", Uuid::from_u128(1));
+            assert_eq!((s, v), a.post("alex", &unknown, Some(json!({}))).await?);
+        }
+        assert_eq!(status_of(&a, item).await?, "open", "{label:?}");
+    }
+    Ok(())
+}
+
+/// #650: a later derivation can give the printed unit another code. Nobody corrected the result then.
+#[tokio::test]
+async fn a_code_derived_again_is_no_correction() -> R {
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let old: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // an earlier version of the server derived another code
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set unit_ucum = 'g/L' where id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(a.family.profile("carmen")), None).await?;
+    tx.commit().await?;
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+
+    let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::OK, "{card}");
+    let payload = &card["payload"];
+    assert_eq!(payload["old_value"]["unit_ucum"], "mg/dL", "{payload}");
+    assert_eq!(payload["old_corrected"], false, "{payload}");
+    Ok(())
+}
+
+/// #650: an archive approval can give a value another code and keep its number and its printed unit. That is a
+/// correction, unless the value already had that code when it was read.
+#[tokio::test]
+async fn a_code_that_a_person_gave_is_a_correction() -> R {
+    use ownhealth_core::observations::{ObservationEdit, get_observation, judged, supersede_observation};
+    use ownhealth_core::provenance::SrcRef;
+    ownhealth_ingest_structured::register_judge();
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let first: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut c = a.conn().await?;
+    let old = get_observation(&mut c, first).await?.expect("the earlier result");
+    let edit: ObservationEdit = serde_json::from_value(json!({"unit_ucum": "cg/L"}))?;
+    let input = old.correction_input(old.preserved_effective_at());
+    let (input, _, edited) = edit.apply_with_archive(input, old.precision(), true)?;
+    let new = judged(&mut c, input, old.timing(), None, &edited).await?;
+    let src = SrcRef::Id(old.src_id.clone());
+    let new = supersede_observation(&mut c, first, &new, &src, "person", "synthetic", None).await?;
+    drop(c);
+
+    let shown = async || -> anyhow::Result<Value> {
+        let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(s, StatusCode::OK, "{card}");
+        let (value, corrected) = (&card["payload"]["old_value"], &card["payload"]["old_corrected"]);
+        Ok(json!([
+            value["printed_value"],
+            value["value_num"],
+            value["printed_unit"],
+            value["unit_ucum"],
+            corrected
+        ]))
+    };
+    assert_eq!(shown().await?, json!(["92", 92, "mg/dL", "cg/L", true]));
+
+    // the review that accepted the result had read that code
+    let mut tx = editing_stored(&a).await?;
+    let filed = sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, candidate_row_id, payload, status, \
+           decided_at) \
+         select r.household_id, r.profile_id, 'candidate_row', o.document_id, o.candidate_row_id, \
+           jsonb_build_object('observation', to_jsonb(o)), 'accepted', now() \
+         from review_item r, observation o where r.id = $1 and o.id = $2 and o.candidate_row_id is not null",
+    )
+    .bind(item)
+    .bind(new.id)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(filed.rows_affected(), 1);
+    tx.commit().await?;
+    assert_eq!(shown().await?, json!(["92", 92, "mg/dL", "cg/L", false]));
+    Ok(())
+}
+
+/// #650: the review that accepted the earlier result can hold a reading of another shape. It counts as not there, and
+/// the list still answers.
+#[tokio::test]
+async fn an_accepted_review_of_another_shape_does_not_break_the_list() -> R {
+    let (a, second, item, _) = glucose_amendment(None).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let mut tx = editing_stored(&a).await?;
+    let filed = sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, candidate_row_id, payload, status, \
+           decided_at) \
+         select r.household_id, r.profile_id, 'candidate_row', o.document_id, o.candidate_row_id, \
+           '{\"observation\": {\"printed_value\": 92, \"value_num\": {}}}', 'accepted', now() \
+         from review_item r join observation o on o.id = r.observation_id \
+         where r.id = $1 and o.candidate_row_id is not null",
+    )
+    .bind(item)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(filed.rows_affected(), 1);
+    tx.commit().await?;
+    let (s, v) = a.get("alex", &format!("/review?document_id={second}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let card = v["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|card| card["id"] == json!(item));
+    let payload = &card.expect("the changed value is listed")["payload"];
+    assert_eq!(payload["old_value"]["printed_value"], "92", "{payload}");
+    assert_eq!(payload["old_corrected"], false, "{payload}");
+    Ok(())
+}
+
 /// #647: the answer that reads another day takes the row off the earlier result. Both stay, each on its own day.
 #[tokio::test]
 async fn a_changed_value_on_another_day_leaves_the_earlier_result() -> R {
@@ -11872,6 +12278,37 @@ async fn a_changed_answer_brings_the_earlier_result_back() -> R {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(c.stored().await?, [dated("2025-03-11", "99")]);
     assert!(!c.kept().await?);
+    Ok(())
+}
+
+/// #647: a report with a row that passes every check, rows that wait for the date order and a changed value. A bulk
+/// accept stores the first one. It never takes the changed value, before or after the answer or on a picked day.
+#[tokio::test]
+async fn a_bulk_accept_of_a_mixed_report_leaves_the_changed_value() -> R {
+    let c = ChangedValue::waiting("99").await?;
+    let clear: Uuid = sqlx::query_scalar(
+        "update review_item set reasons = '{}', row_conf = 1, payload = payload || \
+         '{\"checks\": [{\"name\": \"dates\", \"ok\": true}], \"date_read_in\": \"clear\"}' \
+         where document_id = $1 and status = 'open' and payload #>> '{observation,printed_name}' = 'Ferritina' returning id",
+    )
+    .bind(c.doc)
+    .fetch_one(&c.app.rt.pool)
+    .await?;
+    let bulk = async |body: Value| -> anyhow::Result<Value> {
+        let (s, v) = c.app.post("alex", "/review/bulk-accept", Some(body)).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(!v.to_string().contains(&c.item.to_string()), "{v}");
+        assert_eq!(status_of(&c.app, c.item).await?, "open");
+        assert_eq!(c.stored().await?, [dated("2025-03-11", "92")]);
+        Ok(v)
+    };
+    let every_row = json!({"document_id": c.doc});
+    assert_eq!(bulk(every_row.clone()).await?, json!({"accepted": [clear]}));
+    let v = c.answer("day_first").await?;
+    assert!(still_waits(&v, c.item), "{v}");
+    bulk(every_row).await?;
+    bulk(json!({"document_id": c.doc, "collected_on": "2025-03-11"})).await?;
+    assert_eq!(c.row().await?.1, Some(c.old));
     Ok(())
 }
 

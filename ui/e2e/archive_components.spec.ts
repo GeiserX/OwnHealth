@@ -104,7 +104,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 			items: accepted ? [] : [candidate], open: Number(!accepted)
 		} }));
 		await page.route(`**/api/review/${itemId}/accept`, route => {
-			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', edits: { value_num: '94.5' } });
+			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' } });
 			accepted = true;
 			return route.fulfill({ json: { id: itemId, status: 'accepted', result_ids: [] } });
 		});

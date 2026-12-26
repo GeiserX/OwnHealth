@@ -1080,7 +1080,7 @@ impl LockPlan for ReviewDecision<'_> {
 /// Lock a review item and the dependencies a decision might touch, before any other row of the request:
 /// for an accept that replaces a result, its documents too. The initial item may have been read to check
 /// authorization. Callers must recheck permission against the returned row. For an accept that row can have the
-/// other one of [`DATE_ORDER_KINDS`], so callers must also refuse a kind that the person did not see.
+/// other one of `DATE_ORDER_KINDS`, so callers must also refuse a kind that the person did not see.
 pub async fn lock_review_item(
     conn: &mut PgConnection,
     hint: ReviewItem,

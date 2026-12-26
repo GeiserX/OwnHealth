@@ -229,6 +229,28 @@ pub async fn refuse_another_kind(conn: &mut PgConnection, item: &ReviewItem, saw
     ))
 }
 
+const REVIEW_ITEM_REDATED_MESSAGE: &str = "An answer about the date order gave this row another day than the one you \
+     saw. Read the row again before you accept it.";
+
+/// Refuses the accept of a row that is dated on another day than its caller `saw`. An answer can give a row another
+/// day and leave its kind. The day of the waiting row is compared, before any edit of it, and only for the rows that
+/// an answer can date. `Some(None)` is a caller who saw no day, and `None` one who does not say: that one accepts the
+/// row as it is.
+///
+/// The caller holds the locks of the decision on `item`, as for [`refuse_another_kind`].
+pub fn refuse_another_day(item: &ReviewItem, saw: Option<Option<NaiveDate>>) -> Result<()> {
+    let dated = matches!(item.kind.as_str(), "candidate_row" | AMENDED_KIND);
+    if !dated || saw.is_none_or(|day| day == row_day(item)) {
+        return Ok(());
+    }
+    Err(Error::coded(
+        REVIEW_ITEM_CHANGED,
+        REVIEW_ITEM_REDATED_MESSAGE,
+        json!({}),
+        true,
+    ))
+}
+
 /// The rows of the document's open items as the import wrote them, for the items an answer moved.
 async fn originals(conn: &mut PgConnection, document_id: Uuid) -> Result<HashMap<Uuid, Value>> {
     let rows: Vec<(Uuid, Value)> = sqlx::query_as(
