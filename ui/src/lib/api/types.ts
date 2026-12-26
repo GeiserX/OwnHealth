@@ -97,6 +97,18 @@ export interface SourceDetail {
 	created_at: IsoDateTime;
 	text: UntrustedText | null;
 	content_withheld?: SourceContentWithheld;
+	/** The page a corrected value was first read from; absent when the reader cannot open one. */
+	printed?: {
+		document: { id: Uuid; doc_type: string | null; mime: string; pages: number | null };
+		location: { page: number; bbox: [number, number, number, number] | null; units: 'pt' };
+	};
+	/** Each edit of the value up to this version, oldest first. */
+	corrections?: {
+		recorded_at: IsoDateTime;
+		reason: string | null;
+		from: { value: string | null; unit: string | null };
+		to: { value: string | null; unit: string | null };
+	}[];
 }
 
 export interface Check {

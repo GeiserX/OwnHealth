@@ -7,10 +7,11 @@ use axum::body::Body;
 use http::{Request, StatusCode};
 use lane_i::{R, app, lab_document, obs};
 use ownhealth_core::acceptance::Check;
-use ownhealth_core::observations::{CommitOptions, commit_observation};
+use ownhealth_core::observations::{CommitOptions, commit_observation, supersede_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::review::{self, CandidateIn};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 fn slugs(v: &Value) -> Vec<String> {
     v.as_array()
@@ -334,5 +335,265 @@ async fn test_source_page_text_needs_documents_text_and_a_valid_flag() -> R {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(bad["detail"][0]["type"], "bool_parsing");
     assert_eq!(bad["detail"][0]["loc"], json!(["query", "include_text"]));
+    Ok(())
+}
+
+/// Alex's LDL result of 97, read from page 1 of a stored report: (document, observation, source).
+async fn printed_row(a: &lane_i::App) -> anyhow::Result<(Uuid, Uuid, String)> {
+    let pid = a.family.profile("alex");
+    let mut tx = a.rt.pool.begin().await?;
+    let (doc, boxes) = lab_document(&mut tx, a, "alex").await?;
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await?;
+    let src = SrcIn {
+        profile_id: Some(pid),
+        document_id: Some(doc),
+        page_no: Some(1),
+        bbox: Some(boxes[0]),
+        label: Some("LabNorte · 2026-09-14 · p1".into()),
+        ..SrcIn::new("document_region")
+    };
+    let row = commit_observation(
+        &mut tx,
+        &obs(pid, "97", json!({"document_id": doc})),
+        &SrcRef::New(src),
+        CommitOptions::new("import"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((doc, row.id, row.src_id))
+}
+
+/// Alex corrects a value on the biomarker screen: (new observation, its source).
+async fn edit(a: &lane_i::App, id: Uuid, value: &str, reason: &str) -> anyhow::Result<(Uuid, String)> {
+    let body = json!({"name": "Colesterol LDL", "value": value, "unit": "mg/dL", "date": "2026-09-14",
+                      "corrects": id, "reason": reason});
+    let (s, saved) = a.post("alex", "/profiles/alex/manual-observations", Some(body)).await?;
+    anyhow::ensure!(s == StatusCode::CREATED, "{saved}");
+    Ok((
+        saved["id"].as_str().unwrap_or_default().parse()?,
+        saved["src"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+async fn opened(a: &lane_i::App, who: &str, src: &str) -> anyhow::Result<Value> {
+    let (s, v) = a.get(who, &format!("/sources/{src}")).await?;
+    anyhow::ensure!(s == StatusCode::OK, "{s} {v}");
+    Ok(v)
+}
+
+/// Sam helps with Alex's profile and holds only these scopes there.
+async fn sam_reads(a: &lane_i::App, scopes: &[&str]) -> R {
+    let done = sqlx::query(
+        "update profile_grant set role = 'caregiver', categories = $3 where profile_id = $1 and user_id = $2",
+    )
+    .bind(a.family.profile("alex"))
+    .bind(a.family.user("sam"))
+    .bind(scopes)
+    .execute(&a.rt.pool)
+    .await?;
+    assert_eq!(done.rows_affected(), 1);
+    Ok(())
+}
+
+/// Each edit as (value before, value after, reason), oldest first.
+fn edits(v: &Value) -> Vec<(String, String, String)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    v["corrections"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| (text(&c["from"]["value"]), text(&c["to"]["value"]), text(&c["reason"])))
+        .collect()
+}
+
+fn edited(from: &str, to: &str, reason: &str) -> (String, String, String) {
+    (from.into(), to.into(), reason.into())
+}
+
+#[tokio::test]
+async fn a_corrected_value_keeps_the_way_to_its_printed_row() -> R {
+    let a = app().await?;
+    let (doc, first, printed_src) = printed_row(&a).await?;
+    let (_, src) = edit(&a, first, "98", "misread").await?;
+    let v = opened(&a, "alex", &src).await?;
+    // the correction itself was typed by hand: its own location stays empty
+    assert_eq!(v["kind"], "manual", "{v}");
+    assert_eq!((&v["document"], &v["location"]), (&Value::Null, &Value::Null), "{v}");
+    let original = opened(&a, "alex", &printed_src).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "{v}");
+    assert_eq!(v["printed"]["document"]["pages"], json!(1), "{v}");
+    assert_eq!(v["printed"]["location"], original["location"], "{v}");
+    assert_eq!(edits(&v), [edited("97", "98", "misread")], "{v}");
+    assert_eq!(v["corrections"][0]["from"]["unit"], "mg/dL", "{v}");
+    assert!(
+        v["corrections"][0]["recorded_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z')),
+        "{v}"
+    );
+    // the printed row's own source has its page already, and nothing before it
+    assert!(original.get("printed").is_none(), "{original}");
+    assert!(original.get("corrections").is_none(), "{original}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_value_corrected_twice_shows_its_printed_row_and_both_edits() -> R {
+    let a = app().await?;
+    let (doc, first, printed_src) = printed_row(&a).await?;
+    let (second, middle_src) = edit(&a, first, "98", "misread").await?;
+    let (_, src) = edit(&a, second, "99", "misread again").await?;
+    let v = opened(&a, "alex", &src).await?;
+    let original = opened(&a, "alex", &printed_src).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "{v}");
+    assert_eq!(v["printed"]["location"], original["location"], "{v}");
+    assert_eq!(
+        edits(&v),
+        [edited("97", "98", "misread"), edited("98", "99", "misread again"),],
+        "{v}"
+    );
+    // an earlier version's source tells only what came before it
+    let middle = opened(&a, "alex", &middle_src).await?;
+    assert_eq!(edits(&middle), [edited("97", "98", "misread")], "{middle}");
+    // the read names every version it showed
+    let audited: Vec<Vec<String>> =
+        sqlx::query_scalar("select src_ids from audit_event where tool = 'GET /api/sources' and src_ids[1] = $1")
+            .bind(&src)
+            .fetch_all(&a.rt.pool)
+            .await?;
+    assert_eq!(audited, [vec![src, middle_src, printed_src]]);
+    Ok(())
+}
+
+/// A re-derivation makes a new version with the source of the one it replaces. It is not an edit.
+#[tokio::test]
+async fn a_rederived_version_is_not_listed_as_an_edit() -> R {
+    let a = app().await?;
+    let (doc, first, _) = printed_row(&a).await?;
+    let (second, second_src) = edit(&a, first, "98", "misread").await?;
+    let again = supersede_observation(
+        &mut *a.conn().await?,
+        second,
+        &obs(a.family.profile("alex"), "98", json!({})),
+        &SrcRef::Id(second_src.clone()),
+        "person",
+        "rederive test",
+        None,
+    )
+    .await?;
+    let v = opened(&a, "alex", &second_src).await?;
+    assert_eq!(edits(&v), [edited("97", "98", "misread")], "{v}");
+    let (_, src) = edit(&a, again.id, "99", "misread again").await?;
+    let v = opened(&a, "alex", &src).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "{v}");
+    assert_eq!(
+        edits(&v),
+        [edited("97", "98", "misread"), edited("98", "99", "misread again")],
+        "{v}"
+    );
+    Ok(())
+}
+
+/// A value typed by hand and corrected has edits and no printed row.
+#[tokio::test]
+async fn a_hand_entered_value_shows_its_edits_and_no_printed_row() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let typed = commit_observation(
+        &mut *a.conn().await?,
+        &obs(pid, "97", json!({})),
+        &SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            ..lane_i::manual_src()
+        }),
+        CommitOptions::new("person"),
+    )
+    .await?;
+    let (_, src) = edit(&a, typed.id, "98", "typo").await?;
+    let v = opened(&a, "alex", &src).await?;
+    assert!(v.get("printed").is_none(), "{v}");
+    assert_eq!(edits(&v), [edited("97", "98", "typo")], "{v}");
+    Ok(())
+}
+
+/// The way to the printed row is worked out at each read, by the rule that opens the file.
+#[tokio::test]
+async fn the_printed_row_follows_the_readers_access_to_the_file() -> R {
+    let a = app().await?;
+    let (doc, first, _) = printed_row(&a).await?;
+    let (_, src) = edit(&a, first, "98", "misread").await?;
+    let set = async |sql: &'static str| -> R {
+        sqlx::query(sql).bind(doc).execute(&a.rt.pool).await?;
+        Ok(())
+    };
+    let shut = async |why: &str| -> R {
+        let v = opened(&a, "sam", &src).await?;
+        assert!(v.get("printed").is_none(), "{why}: {v}");
+        assert!(!v.to_string().contains(&doc.to_string()), "{why}: {v}");
+        Ok(())
+    };
+    sam_reads(&a, &["read:labs"]).await?;
+    let v = opened(&a, "sam", &src).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "{v}");
+
+    // the file now needs a scope Sam does not hold
+    set("update document set doc_type = 'discharge' where id = $1").await?;
+    shut("scope").await?;
+    sam_reads(&a, &["read:labs", "read:records"]).await?;
+    let v = opened(&a, "sam", &src).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "granted: {v}");
+    sam_reads(&a, &["read:labs"]).await?;
+    shut("scope withdrawn").await?;
+
+    // the file holds sensitive results
+    set("update document set doc_type = 'lab_report', flags = flags || '{\"sensitive\": true}' where id = $1").await?;
+    shut("sensitive").await?;
+    // a private archive file: its pages do not open, whatever else the flags say
+    set("update document set flags = (flags - 'sensitive') || '{\"archive_private\": true}' where id = $1").await?;
+    shut("private archive").await?;
+    let v = opened(&a, "alex", &src).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "{v}");
+    Ok(())
+}
+
+/// The way back stops at the first version the reader may not see: nothing older is told.
+#[tokio::test]
+async fn a_version_the_reader_may_not_see_ends_the_way_back() -> R {
+    let a = app().await?;
+    let pid = a.family.profile("alex");
+    let (doc, first, printed_src) = printed_row(&a).await?;
+    let typed = || {
+        SrcRef::New(SrcIn {
+            profile_id: Some(pid),
+            ..lane_i::manual_src()
+        })
+    };
+    let mut c = a.conn().await?;
+    let private = obs(pid, "98", json!({"sensitivity": ["reproductive"]}));
+    let second = supersede_observation(&mut c, first, &private, &typed(), "person", "private edit", None).await?;
+    let plain = obs(pid, "99", json!({}));
+    let third = supersede_observation(&mut c, second.id, &plain, &typed(), "person", "plain edit", None).await?;
+    drop(c);
+
+    sam_reads(&a, &["read:labs"]).await?;
+    let v = opened(&a, "sam", &third.src_id).await?;
+    for key in ["printed", "corrections"] {
+        assert!(v.get(key).is_none(), "{key}: {v}");
+    }
+    let shown = v.to_string();
+    for hidden in [doc.to_string(), printed_src, "private edit".into(), "plain edit".into()] {
+        assert!(!shown.contains(&hidden), "{hidden}: {v}");
+    }
+    let v = opened(&a, "alex", &third.src_id).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "{v}");
+    assert_eq!(
+        edits(&v),
+        [edited("97", "98", "private edit"), edited("98", "99", "plain edit")],
+        "{v}"
+    );
     Ok(())
 }
