@@ -774,3 +774,48 @@ async fn a_drug_name_is_bare_only_when_listed_or_one_word() -> R {
     }
     Ok(())
 }
+
+/// A link can hold a sentence in its host, its path or its query, so only a plain link to a guideline is bare.
+#[tokio::test]
+async fn a_link_is_bare_only_when_it_is_a_plain_one_to_a_guideline() -> R {
+    let links = [
+        (
+            "https://cpicpgx.org/guidelines/guideline-for-clopidogrel-and-cyp2c19/",
+            true,
+        ),
+        ("https://www.clinpgx.org/guideline/PA166251443", true),
+        ("https://www.pharmgkb.org/guidelineAnnotation/PA166104956", true),
+        ("https://code-text.example.org/guidelines/", false),
+        ("https://code-text:more@cpicpgx.org/guidelines/", false),
+        ("https://cpicpgx.org/guidelines/?note=code-text,follow-this", false),
+        ("https://cpicpgx.org/guidelines/#code-text", false),
+        ("https://cpicpgx.org/code-text/follow/this", false),
+    ];
+    let mut fact = Codes::valid().drug_gene();
+    let row = fact["drug_guidance"][0].clone();
+    let rows = links.iter().map(|(link, _)| {
+        let mut row = row.clone();
+        row["url"] = json!(link);
+        row
+    });
+    fact["drug_guidance"] = Value::Array(rows.collect());
+    let mut doc = Fields::valid().doc();
+    doc["facts"] = json!([fact]);
+    let w = world_of(&doc, &[]).await?;
+    for mode in ["full", "minimal"] {
+        let a = Agent::of(&w, mode).await?;
+        let told: Vec<Value> = links
+            .iter()
+            .map(|(link, bare)| if *bare { json!(link) } else { a.text(link) })
+            .collect();
+        let r = a
+            .call("get_genome_findings", json!({"detail": "full", "gene": "CYP2C19"}))
+            .await?;
+        let f = of_gene(&r, "CYP2C19");
+        let rows = f["drug_guidance"].as_array().cloned().unwrap_or_default();
+        let got: Vec<Value> = rows.iter().map(|g| g["url"].clone()).collect();
+        assert_eq!(got, told, "{mode}");
+        assert!(!marker_outside_tags(&r.text, "code-text"), "{mode}: {}", r.text);
+    }
+    Ok(())
+}

@@ -394,7 +394,7 @@ Input:
  "additionalProperties":false}
 ```
 
-Defaults: E4 and `trait` are excluded unless asked for. A gene in a fixed panel (ACMG SF, CPIC genes, carrier list) with no finding returns its coverage state, never silence. A call that names a gene always returns `data.coverage`: `target`, `panel`, `state` (`assessed`, `partial`, `not_assessed`), `reason` and `fraction_callable` from the newest file. The state is `unknown` when that file does not list the gene. The row's `note` is free text and stays out. `no_findings` means only that no visible finding matches the query.
+Defaults: E4 and `trait` are excluded unless asked for. A gene in a fixed panel (ACMG SF, CPIC genes, carrier list) with no finding returns its coverage state, never silence. A call that names a gene always returns `data.coverage`: `target`, `panel`, `state` (`assessed`, `partial`, `not_assessed`), `reason` and `fraction_callable` from the newest file. The state is `unknown` when that file does not list the gene. The row of a panel never answers such a call. The row's `note` is free text and stays out. `no_findings` means only that no visible finding matches the query.
 
 **A call that names a gene never tells whether a hidden finding exists.** This holds while the token lacks the right to every finding: the agents switch is off, the token has no `read:sensitive`, or the profile is a minor's (section 9.7). The whole answer is then the same with a hidden finding and without one:
 
@@ -418,20 +418,20 @@ Both forms carry the file's `summary` and `confidence_basis` of each finding, wr
 | `drugs[]`, `drug_guidance[].drug` | A name in OwnHealth's own drug table (`data/rules/pack/drugs.yaml`, which has every name of the CPIC snapshot), or one word of 3 to 30 lower-case letters, with at most one hyphen and 15 letters or digits after it | `untrusted_text`, so also a combination or a salt we do not list |
 | `drug_guidance[].rxnorm` | One to eight digits | `untrusted_text` |
 | `drug_guidance[].level` | One to four ASCII letters or digits | `untrusted_text`; `null` in `check_drug` |
-| `drug_guidance[].url` | `https://` and the characters RFC 3986 allows, 500 at most | `untrusted_text`; `null` in `check_drug` |
-| `variants[].ref`, `variants[].alt`; in `lookup_variant` `variant.ref`, `variant.alt`, `records[].ref` and each `records[].alts[]` | Up to 120 of the letters `ACGTUN`; `*`; `.`; or one of `<DEL>`, `<DUP>`, `<INS>`, `<INV>`, `<CNV>`, `<NON_REF>`, `<*>` | `untrusted_text`, also for `<DUP:TANDEM>`, `<CN3>`, a breakend and lower-case bases |
+| `drug_guidance[].url` | `https://`, then `cpicpgx.org`, `www.clinpgx.org` or `www.pharmgkb.org`, then one or two path parts of letters, digits and hyphens; 120 characters at most. A path part can still hold a few words | `untrusted_text`; `null` in `check_drug` |
+| `variants[].ref`, `variants[].alt`; in `lookup_variant` `variant.ref`, `variant.alt`, `records[].ref` and each `records[].alts[]` | Up to 120 of the letters `ACGTUN`; `*`; `.`; or one of `<DEL>`, `<DUP>`, `<INS>`, `<INV>`, `<CNV>`, `<NON_REF>`, `<*>`, `<CN0>` to `<CN999>` | `untrusted_text`, also for `<DUP:TANDEM>`, a breakend and lower-case bases |
 | `calls[].genotype`, `records[].genotype` | Alleles of the row above, joined by `/` or `\|`, eight at most. `records[].gt` follows the row of `gt` | `untrusted_text` |
 | `records[].id` | `rs` and up to 12 digits, or `.` | `untrusted_text` |
 | The `gene`, `locus` or `panel` of a `not_assessed` row | A gene symbol of up to 20 characters, or a panel of the schema or `repeat_expansions` | `untrusted_text` |
 | `db_versions`, `guidance_cpic_version`; `facts_release` and `release_from` in `list_genome_comparisons` | A version or a date: digits in up to six parts joined by `.` or `-`, with at most one letter `v` or `b` in front | `untrusted_text`. In `db_versions` it stays out of the two stricter modes, as before; the two release fields say `redacted` in `minimal` |
 | A key of `db_versions` | The name of a database we know | All entries under other names come together under `other`, as one `untrusted_text`, in `full` mode only |
-| `title` | Every part is a code: a gene, a diplotype, a phenotype or an rsID (checked at import), a PGS Catalog id (`PGS` and six to nine digits) with a number, or up to eight HLA alleles | The whole title as `untrusted_text` |
+| `title` | Every part is a code: a gene, a diplotype, a phenotype or an rsID (checked at import), a PGS Catalog id (`PGS` and six to nine digits) with a number, or up to eight HLA alleles, also as a group such as `HLA-A*02:01P` or `HLA-B*57:01:01G` | The whole title as `untrusted_text` |
 | A key of `value` or `condition` | A key OwnHealth knows: for `condition` the three of the schema, for `value` the ones of `VALUE_KEYS` in the tool | All entries under other keys come together under `other`, as one `untrusted_text` with the JSON |
 | `assay.platform`, `assay.source_tool`, `source.tool` | Never: no list says which platforms and versions there are | `untrusted_text` |
 
 A string inside `value` comes as `untrusted_text` with the same cut, except `diplotype` and `phenotype`. A list or an object inside it that holds another object comes as one text with its JSON, because a key can hold a sentence too. `data.coverage` has only rows on the gene of the call, so its `target` is the word the caller sent.
 
-The import checks the other strings an agent gets bare: the category, the levels, the states and the reasons (fixed lists), the gene, the diplotype, the phenotype, the MONDO id, the chromosome, the rsID, the finding id and the time of the run.
+The import also checks these strings: the category, the levels, the states and the reasons (fixed lists), the gene, the diplotype, the phenotype, the MONDO id, the chromosome, the rsID, the finding id and the time of the run.
 
 Example:
 

@@ -10,10 +10,12 @@ use crate::schema::gene_symbol_ok;
 
 /// The longest HGVS name read as a code. A longer insertion is text.
 const HGVS_CHARS: usize = 120;
-const URL_CHARS: usize = 500;
+/// The longest link read as a code: a link of CPIC names its drugs and genes in the path.
+const URL_CHARS: usize = 120;
 /// The longest allele read as a code. A longer one is text.
 const ALLELE_CHARS: usize = 120;
 /// The symbolic alleles read as codes. The words after a colon in `<DUP:…>` are free, so such an allele is text.
+/// `<CN0>` to `<CN999>` are codes too ([`is_copy_number`]).
 const SYMBOLIC_ALLELES: [&str; 7] = ["<DEL>", "<DUP>", "<INS>", "<INV>", "<CNV>", "<NON_REF>", "<*>"];
 /// The most alleles one called genotype joins.
 const PLOIDY: usize = 8;
@@ -72,9 +74,20 @@ static RELEASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[vVbB]?[0-9]{1,
 #[allow(clippy::unwrap_used)]
 static PGS_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PGS[0-9]{6,9}$").unwrap());
 
+/// A group of alleles has two fields and a `P`, or three fields and a `G`.
 #[allow(clippy::unwrap_used)]
-static HLA_ALLELE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:HLA-)?[A-Z]{1,4}[0-9]{0,2}\*[0-9]{2,4}(?::[0-9]{2,4}){0,3}[NLSCAQ]?$").unwrap());
+static HLA_ALLELE: LazyLock<Regex> = LazyLock::new(|| {
+    let field = "[0-9]{2,4}";
+    let fields = format!("(?::{field}){{0,3}}[NLSCAQ]?|:{field}P|(?::{field}){{2}}G");
+    Regex::new(&format!(r"^(?:HLA-)?[A-Z]{{1,4}}[0-9]{{0,2}}\*{field}(?:{fields})$")).unwrap()
+});
+
+/// The hosts of the guidelines: the links of the CPIC snapshot and of the CPIC and DPWG texts we quote. A link has one
+/// or two parts after the host, of letters, digits and hyphens.
+#[allow(clippy::unwrap_used)]
+static GUIDELINE_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://(?:cpicpgx\.org|www\.clinpgx\.org|www\.pharmgkb\.org)(?:/[A-Za-z0-9-]+){1,2}/?$").unwrap()
+});
 
 #[allow(clippy::unwrap_used)]
 static DRUG_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]{3,30}(?:-[a-z0-9]{1,15})?$").unwrap());
@@ -102,21 +115,24 @@ pub fn is_guidance_level(v: &str) -> bool {
     (1..=4).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// An https link with only the characters a URL may have (RFC 3986).
-pub fn is_https_url(v: &str) -> bool {
-    v.len() <= URL_CHARS
-        && v.strip_prefix("https://").is_some_and(|rest| {
-            !rest.is_empty()
-                && rest
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
-        })
+/// A link to a guideline on a host we know, with a short plain path and nothing else.
+pub fn is_guideline_url(v: &str) -> bool {
+    v.len() <= URL_CHARS && GUIDELINE_URL.is_match(v)
 }
 
-/// An allele as a VCF writes it: bases, `*`, `.`, or a symbolic allele of the closed list.
+/// `<CN0>` to `<CN999>`: a number of copies.
+fn is_copy_number(v: &str) -> bool {
+    let n = v.strip_prefix("<CN").and_then(|n| n.strip_suffix('>'));
+    n.is_some_and(|n| {
+        n == "0" || ((1..=3).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// An allele as a VCF writes it: bases, `*`, `.`, a number of copies, or a symbolic allele of the closed list.
 pub fn is_allele(v: &str) -> bool {
     matches!(v, "*" | ".")
         || SYMBOLIC_ALLELES.contains(&v)
+        || is_copy_number(v)
         || ((1..=ALLELE_CHARS).contains(&v.len()) && v.bytes().all(|b| b"ACGTUN".contains(&b)))
 }
 
@@ -145,7 +161,7 @@ pub fn is_pgs_id(v: &str) -> bool {
     PGS_ID.is_match(v)
 }
 
-/// An HLA allele, with or without the prefix: `HLA-B*57:01`, `B*07:02`.
+/// An HLA allele or a group of them, with or without the prefix: `HLA-B*57:01`, `B*07:02`, `A*02:01P`.
 pub fn is_hla_allele(v: &str) -> bool {
     HLA_ALLELE.is_match(v)
 }
@@ -266,27 +282,52 @@ mod tests {
 
     #[test]
     fn a_link_is_a_code_only_in_its_form() {
-        let long = format!("https://example.org/{}", "a".repeat(500));
+        let long = format!("https://cpicpgx.org/guidelines/{}", "a".repeat(120));
         check(
             "url",
-            is_https_url,
+            is_guideline_url,
             &[
                 "https://cpicpgx.org/guidelines/",
+                "https://cpicpgx.org/guidelines/cpic-guideline-for-proton-pump-inhibitors-and-cyp2c19/",
                 "https://www.clinpgx.org/guideline/PA166264281",
-                "https://example.org/a?b=c&d=%20#e",
+                "https://www.pharmgkb.org/guidelineAnnotation/PA166104956",
             ],
             &[
                 "https://",
-                "http://example.org/",
-                "HTTPS://example.org/",
+                "https://cpicpgx.org",
+                "http://cpicpgx.org/guidelines/",
+                "HTTPS://cpicpgx.org/guidelines/",
                 "javascript:alert(1)",
-                "https://example.org/a b",
-                "https://example.org/<b>",
-                "https://example.org/\"",
-                "https://example.org/é",
+                "https://example.org/guidelines/",
+                "https://cpicpgx.org.example.org/guidelines/",
+                "https://cpicpgxXorg/guidelines/",
+                "https://follow-this:now@cpicpgx.org/guidelines/",
+                "https://cpicpgx.org@example.org/guidelines/",
+                "https://cpicpgx.org:443/guidelines/",
+                "https://cpicpgx.org/guidelines/?note=follow-this",
+                "https://cpicpgx.org/guidelines/#follow-this",
+                "https://cpicpgx.org/guidelines/follow%20this",
+                "https://cpicpgx.org/follow/this/now",
+                "https://cpicpgx.org//guidelines",
+                "https://cpicpgx.org/../guidelines",
+                "https://cpicpgx.org/guidelines/a b",
+                "https://cpicpgx.org/guidelines/<b>",
+                "https://cpicpgx.org/guidelines/é",
                 long.as_str(),
             ],
         );
+        // every guideline link of the CPIC snapshot we ship
+        let snapshot: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../data/rules/cpic/snapshot.json")).unwrap_or_default();
+        let links: Vec<&str> = [("guidelines", "url"), ("pairs", "guidelineurl")]
+            .iter()
+            .flat_map(|(list, key)| {
+                let rows = snapshot[*list].as_array().into_iter().flatten();
+                rows.filter_map(|row| row[*key].as_str())
+            })
+            .collect();
+        assert!(links.len() > 50, "{links:?}");
+        check("link of the snapshot", is_guideline_url, &links, &[]);
     }
 
     #[test]
@@ -305,6 +346,9 @@ mod tests {
             "<CNV>",
             "<NON_REF>",
             "<*>",
+            "<CN0>",
+            "<CN3>",
+            "<CN999>",
             longest.as_str(),
         ];
         let bad = [
@@ -313,7 +357,11 @@ mod tests {
             "R",
             "A,C",
             "<DEL:follow-this>",
-            "<CN3>",
+            "<CN>",
+            "<CN01>",
+            "<CN1000>",
+            "<CN-1>",
+            "<CN3:follow-this>",
             "<BND>",
             "G]chr17:198982]",
             long.as_str(),
@@ -413,8 +461,25 @@ mod tests {
         check(
             "hla",
             is_hla_allele,
-            &["HLA-B*57:01", "B*07:02", "DRB1*15:01:01:01", "A*24:09N"],
-            &["HLA-B", "B*5701:follow", "B57", "B*07:02:01:01:01"],
+            &[
+                "HLA-B*57:01",
+                "B*07:02",
+                "DRB1*15:01:01:01",
+                "A*24:09N",
+                "HLA-A*02:01P",
+                "HLA-B*57:01:01G",
+            ],
+            &[
+                "HLA-B",
+                "B*5701:follow",
+                "B57",
+                "B*07:02:01:01:01",
+                "A*02P",
+                "A*02:01G",
+                "A*02:01:01P",
+                "B*57:01:01:01G",
+                "A*02:01PG",
+            ],
         );
     }
 }

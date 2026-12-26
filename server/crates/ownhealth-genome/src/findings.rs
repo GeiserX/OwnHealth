@@ -1196,9 +1196,10 @@ pub async fn collect_findings(
         .map(|c| not_assessed(c))
         .collect();
     if let Some(g) = &want_gene {
+        // the row of a panel is no answer on a gene, although "cpic" and "carrier" read as gene symbols
         result.coverage = newest_cov
             .iter()
-            .filter(|c| c.target.to_uppercase() == *g)
+            .filter(|c| c.scope != "panel" && c.target.to_uppercase() == *g)
             .map(|c| coverage_out(c))
             .collect();
         result.not_assessed.retain(|n| {

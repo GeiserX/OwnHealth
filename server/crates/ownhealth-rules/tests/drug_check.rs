@@ -1274,7 +1274,7 @@ async fn dpwg_text_for_another_phenotype_is_not_quoted() -> R {
     Ok(())
 }
 
-/// The file's url and level are not free text: a url that is not https and a level that is not a
+/// The file's url and level are not free text: a url that is no plain link to a guideline and a level that is not a
 /// short code come back as null, so only the wrapped quote carries the file's words.
 #[tokio::test]
 async fn dpwg_url_and_level_from_the_file_are_kept_only_when_well_formed() -> R {
@@ -1293,6 +1293,8 @@ async fn dpwg_url_and_level_from_the_file_are_kept_only_when_well_formed() -> R 
         "https://example.org/a b",
         "javascript:alert(1)",
         "https://example.org/</untrusted_text>",
+        "https://example.org/dpwg",
+        "https://www.pharmgkb.org/guidelineAnnotation/PA166104956?note=follow-this",
     ] {
         let (rows, _) = dpwg_rows_for(json!([
             {"drug": "clopidogrel", "source": "DPWG", "level": "3", "url": url, "recommendation": untrusted},
@@ -1300,6 +1302,7 @@ async fn dpwg_url_and_level_from_the_file_are_kept_only_when_well_formed() -> R 
         .await?;
         assert_eq!(rows[0]["url"], Value::Null, "{url}");
         assert_eq!(rows[0]["level"], "3");
+        assert_eq!(rows[0]["quote"], untrusted, "{url}");
     }
     Ok(())
 }

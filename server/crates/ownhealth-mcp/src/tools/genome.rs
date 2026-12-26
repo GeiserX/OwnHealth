@@ -168,7 +168,7 @@ fn wrap_codes(f: &mut Map<String, Value>) {
         code(g.get_mut("drug"), is_drug);
         code(g.get_mut("rxnorm"), is_rxnorm);
         code(g.get_mut("level"), is_guidance_level);
-        code(g.get_mut("url"), is_https_url);
+        code(g.get_mut("url"), is_guideline_url);
     }
     // no list says which platforms and pipelines there are, so their names are always text
     code(f.get_mut("source").and_then(|s| s.get_mut("tool")), |_| false);
