@@ -131,7 +131,8 @@ jobs:
             exit 1
           fi
           docker build --target app --tag "$image" .
-      - run: cargo test --workspace --locked
+      # one run names every failing test, not only those of the first test binary that fails
+      - run: cargo test --workspace --locked --no-fail-fast
       # A latency budget measures wall time, so it runs alone, after the parallel suite above
       # (ignored by default: under load it fails with no code change)
       - name: MCP latency budget (alone)
