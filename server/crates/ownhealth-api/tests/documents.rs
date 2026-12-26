@@ -757,6 +757,57 @@ async fn caregiver_cannot_fetch_a_sensitive_document() -> R {
     Ok(())
 }
 
+/// Issue 620: the pending tests of a report show only to a reader who may open its file.
+#[tokio::test]
+async fn the_details_name_the_pending_tests_only_of_a_report_the_reader_may_open() -> R {
+    let a = app().await?;
+    // Alex is caregiver on Carmen: read:labs, no read:sensitive
+    let sensitive = doc_with(&a, "carmen", &["sexual_health"]).await?;
+    let plain = doc_with(&a, "carmen", &[]).await?;
+    for doc in [sensitive, plain] {
+        sqlx::query(
+            "insert into expected_test (report_document_id, printed_name, alias_group, reason) \
+             values ($1, 'Made-up assay', 'made_up_group', 'Pendiente')",
+        )
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    }
+    let pending = json!([{
+        "printed_name": {"trust": "untrusted_text", "origin": "pdf_text_layer", "text": "Made-up assay"},
+        "alias_group": "made_up_group",
+        "reason": {"trust": "untrusted_text", "origin": "pdf_text_layer", "text": "Pendiente"},
+    }]);
+    for opens in [false, true] {
+        if opens {
+            sqlx::query(
+                "update profile_grant set categories = array_append(categories, 'read:sensitive') \
+                 where user_id = $1 and profile_id = $2",
+            )
+            .bind(a.fam.user("alex"))
+            .bind(a.fam.profile("carmen"))
+            .execute(&a.rt.pool)
+            .await?;
+        }
+        let file = get(&a, "alex", &format!("/documents/{sensitive}/file")).await?;
+        assert_eq!(file.status == StatusCode::OK, opens, "the file route");
+        let details = get(&a, "alex", &format!("/documents/{sensitive}")).await?;
+        assert_eq!(details.status, StatusCode::OK);
+        let shown = if opens { pending.clone() } else { json!([]) };
+        assert_eq!(
+            details.json()["expected_tests"],
+            shown,
+            "sensitive report, opens {opens}"
+        );
+        let details = get(&a, "alex", &format!("/documents/{plain}")).await?.json();
+        assert_eq!(details["expected_tests"], pending, "plain report, opens {opens}");
+        let list = get(&a, "alex", "/profiles/carmen/documents").await?.json();
+        assert_eq!(list["items"].as_array().map(Vec::len), Some(2), "{list}");
+        assert!(!list.to_string().contains("Made-up assay"), "{list}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn search_without_read_sensitive_neither_matches_nor_quotes_a_sensitive_page() -> R {
     let a = app().await?;

@@ -678,7 +678,7 @@ All resources are `cacheScope: "private"`. Each read is audited the same as a to
 | `ownhealth://profile/{id}/status.md` | Markdown render of the status (es/en) | `read:summary` | 60 000 |
 | `ownhealth://source/{src_id}` | Same as `get_source` without text | per fact | 86 400 000 |
 | `ownhealth://rules/{version}` | The rule pack in force, so an agent can explain a flag by rule id | none beyond a valid token | 86 400 000 |
-| `ownhealth://profile/{id}/access-log` | This profile's audit entries for the last 30 days | owner or guardian only | 60 000 |
+| `ownhealth://profile/{id}/access-log` | This profile's audit entries for the last 30 days; row counts only for the agent's own calls | owner or guardian only | 60 000 |
 
 The status resource exists for clients that let the person attach context once per conversation. Clients that only call tools lose nothing.
 

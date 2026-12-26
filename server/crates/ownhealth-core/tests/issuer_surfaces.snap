@@ -158,6 +158,8 @@ pub provider_name: Option<String>,
 "provider_name",
 
 == ownhealth-core/src/review.rs
+-- reads the document's provider only to match a corrected archive row to an already stored result, as the import does; never shown
+let lab: Option<String> = sqlx::query_scalar("select provider_name from document where id = $1")
 -- writes the extraction run
 extractor: &str,
 "insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \

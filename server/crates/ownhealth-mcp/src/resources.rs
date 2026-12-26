@@ -28,6 +28,7 @@ use ownhealth_core::{Error, Runtime};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
 
 use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{ToolError, collect_src_ids, count_facts, dumps, py_float, query_hash, z_time};
@@ -289,8 +290,11 @@ async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) 
     Ok(json!({"profiles": items}))
 }
 
-async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value, Error> {
+/// The access log as the agent behind `token` reads it. How many rows a call gave or kept back shows only for its own
+/// calls: the numbers of the person and of other agents count rows this agent may not see (#625).
+async fn access_log(conn: &mut PgConnection, perm: &Permission, token: Option<Uuid>) -> Result<Value, Error> {
     type Row = (
+        bool,
         DateTime<Utc>,
         String,
         Option<String>,
@@ -303,17 +307,19 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
     );
     // a trace of the cycle history shows only to a token that reads it on this profile
     let sql = format!(
-        "select ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld from {} \
+        "select coalesce(actor_kind = 'token' and token_id = $3, false), ts, actor_kind, client, via, action, tool, \
+         result_kind, rows_out, withheld from {} \
          where profile_id = $1 and ts > now() - interval '30 days' order by id desc limit 200",
         ownhealth_core::cycle_reach::audit_rows_sql("e", "$2")
     );
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(perm.profile.id)
         .bind(ownhealth_core::cycle_reach::readers(std::slice::from_ref(perm)))
+        .bind(token)
         .fetch_all(&mut *conn)
         .await?;
     let mut entries = Vec::new();
-    for (ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld) in rows {
+    for (own, ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld) in rows {
         let client = match client.as_deref().filter(|c| !c.is_empty()) {
             Some(c) => untrusted(Some(c), "person_note")?,
             None => Value::Null,
@@ -326,8 +332,8 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission) -> Result<Value,
             "action": action,
             "tool": tool,
             "result_kind": result_kind,
-            "rows_out": rows_out,
-            "withheld": withheld,
+            "rows_out": rows_out.filter(|_| own),
+            "withheld": withheld.filter(|_| own),
         }));
     }
     Ok(json!({"entries": entries, "days": 30}))
@@ -494,7 +500,7 @@ async fn read_in(
             if perm.role != "owner" && perm.role != "guardian" {
                 return Err(tool_err("scope_missing", "owner or guardian only"));
             }
-            content = egress.personal(access_log(&mut *conn, &perm).await?);
+            content = egress.personal(access_log(&mut *conn, &perm, principal.token_id).await?);
         } else if what == "calculators" {
             if !perm.has("read:labs") {
                 return Err(tool_err("scope_missing", "needs read:labs"));

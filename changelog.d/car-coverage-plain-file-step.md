@@ -1,0 +1,1 @@
+- **A stored file from an older install that changed less than two seconds ago is checked again at each read.** Such a file is not encrypted. OwnHealth checks that its content is unchanged when it reads the file, and remembers the result only when the last change was at least two seconds before that check.

@@ -99,9 +99,10 @@ export const recheckReview = (id: Uuid) => post<ReviewRecheck>(`/review/${id}/re
 /** A shared-relative item (#305): the fields it would change, or the values a conflict asks to choose between. */
 export const getFamilyPreview = (id: Uuid, ancestorId?: Uuid) =>
 	get<FamilyPreview>(`/review/${id}/family-preview${ancestorId ? `?ancestor_id=${encodeURIComponent(ancestorId)}` : ''}`);
-export const acceptReview = (id: Uuid, edits?: Record<string, unknown>) =>
+/** `saw`: the kind of the row as the page shows it. The server refuses the accept when the row is another one by now (#647). */
+export const acceptReview = (id: Uuid, edits?: Record<string, unknown>, saw?: string) =>
 	// `dropped_edges`: an adoption's answer only, the parent links it dropped
-	post<{ id: Uuid; status: 'accepted'; result_ids: Uuid[]; dropped_edges?: Uuid[] }>(`/review/${id}/accept`, { edits: edits ?? null });
+	post<{ id: Uuid; status: 'accepted'; result_ids: Uuid[]; dropped_edges?: Uuid[] }>(`/review/${id}/accept`, { edits: edits ?? null, kind: saw });
 export const rejectReview = (id: Uuid, reason: string) => post<{ id: Uuid; status: 'rejected' }>(`/review/${id}/reject`, { reason });
 export const reopenReview = (id: Uuid) => post<{ id: Uuid; status: 'open' }>(`/review/${id}/reopen`);
 export const dismissReview = (id: Uuid, reason?: string) =>

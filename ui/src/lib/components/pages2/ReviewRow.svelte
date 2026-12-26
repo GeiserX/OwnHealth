@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { asksDateOrder } from '#lib/logic/date_order';
 	import { appForm } from '#lib/actions/appForm';
 	// One extracted row waiting in the review queue: the mockup's `.xr` grid, with accept, edit,
 	// reject (with a reason), "add alias" for unknown names, and quarantine for untrusted text.
@@ -10,6 +11,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { heldReasons, repeatsLabel, reviewChecks, rowGrounding } from '#lib/logic/inbox';
 	import { sameNumber, unitLabel } from '#lib/logic/format';
+	import { untrack } from 'svelte';
 	import { dict } from '#lib/i18n/dict';
 	import { day } from './fmt';
 	import ReviewRowEditor from './ReviewRowEditor.svelte';
@@ -28,7 +30,9 @@
 		ondiscard,
 		onalias,
 		docName = () => '',
-		docReasons = []
+		docReasons = [],
+		ready = true,
+		onask
 	}: {
 		item: ReviewItem;
 		selected?: boolean;
@@ -45,6 +49,10 @@
 		docName?: (id: string) => string;
 		/** Reasons the page says once above the rows (every row of the document carries them). */
 		docReasons?: readonly string[];
+		/** False until the page knows whether the date of the row waits: it is not accepted or edited before. */
+		ready?: boolean;
+		/** Set while the date of the row waits for the date order of its document: leads to the question. */
+		onask?: () => void;
 	} = $props();
 
 	const pl = $derived(item.payload as { observation?: Obs; checks?: Check[]; cells?: Record<string, { text?: string }> });
@@ -94,7 +102,16 @@
 	}
 	let reason = $state('');
 	let alias = $state({ alias_group: '', loinc: '' });
-	let err = $state<{ text: string; raw: string } | null>(null);
+	let err = $state<{ text: string; raw: string; date?: boolean } | null>(null);
+
+	// The answer dated the row: the refusal of its date says nothing any more. A refusal can come before the page
+	// knows of the question, so it goes only when a question that was there is gone.
+	let asked = false;
+	$effect(() => {
+		const asks = !!onask;
+		if (asked && !asks && untrack(() => err?.date)) err = null;
+		asked = asks;
+	});
 
 	// Run one decision; the form closes only when it went through, else the error shows in this row.
 	async function run(p: () => Promise<unknown>, close = true) {
@@ -103,7 +120,7 @@
 			await p();
 			if (close) mode = '';
 		} catch (e) {
-			err = { text: e instanceof ApiError && e.code === 'recheck_unavailable' ? t('i2_recheck_unavailable') : errText(e), raw: errRaw(e) };
+			err = { text: e instanceof ApiError && e.code === 'recheck_unavailable' ? t('i2_recheck_unavailable') : errText(e), raw: errRaw(e), date: asksDateOrder(e) };
 		}
 	}
 	function open(m: typeof mode) {
@@ -157,8 +174,8 @@
 			<button class="btn sm no" onclick={() => run(ondiscard, false)} disabled={busy}>{t('i2_discard')}</button>
 		{:else}
 			{#if fhir}<button class="btn sm" onclick={recheck} disabled={busy || rechecking}>{t('i2_recheck_button')}</button>{/if}
-			<button class="btn sm ok" onclick={() => run(() => onaccept(), false)} disabled={busy} aria-label="{t('i2_accept')} {obs.printed_name}" title={t('i2_accept')}>✓</button>
-			<button class="btn sm" onclick={() => open('edit')} aria-expanded={mode === 'edit'}>{t('i2_edit')}</button>
+			<button class="btn sm ok" onclick={() => (onask ? onask() : run(() => onaccept(), false))} disabled={busy || !ready} aria-label="{t('i2_accept')} {obs.printed_name}" title={t('i2_accept')}>✓</button>
+			<button class="btn sm" onclick={() => (onask && mode !== 'edit' ? onask() : open('edit'))} disabled={!ready && mode !== 'edit'} aria-expanded={mode === 'edit'}>{t('i2_edit')}</button>
 			<button class="btn sm no" onclick={() => open('reject')} aria-expanded={mode === 'reject'} aria-label="{t('i2_reject')} {obs.printed_name}" title={t('i2_reject')}>✕</button>
 		{/if}
 	</div>
