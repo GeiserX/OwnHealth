@@ -1508,7 +1508,8 @@ fn rows_in_region<'a>(
         let value_text = text_of(value);
         let has_name = !part(&parts, "name").is_empty();
         let others: Vec<&str> = parts.iter().map(|(k, _)| k.as_str()).filter(|k| *k != "name").collect();
-        let kind = if is_limit_line(&parts) {
+        let limit_line = is_limit_line(&parts);
+        let kind = if limit_line && others.is_empty() {
             "limit"
         } else if has_name && !value_text.is_empty() && is_pending(&value_text) {
             "pending"
@@ -1535,7 +1536,7 @@ fn rows_in_region<'a>(
                 matches!(*previous, "result" | "value_only" | "range_only" | "limit")
                     && top - max_bottom(words) < TIGHT * h
             });
-        if after_gap && !clean && !tight_range && kind != "limit" {
+        if after_gap && !clean && !tight_range && !limit_line {
             continue;
         }
         if let Some(lb) = last_bottom
@@ -1549,11 +1550,12 @@ fn rows_in_region<'a>(
     }
 
     // The nearest result above and below a line with only a limit: either can be the limited one.
+    let limits: Vec<bool> = items.iter().map(|(_, _, parts, _)| is_limit_line(parts)).collect();
     let beside_limit_line = |i: usize| {
-        let row_or_limit = |j: &usize| !matches!(items[*j].0, "note" | "range_only" | "name_only");
+        let row_or_limit = |j: &usize| limits[*j] || !matches!(items[*j].0, "note" | "range_only" | "name_only");
         let above = (0..i).rev().find(row_or_limit);
         let below = (i + 1..items.len()).find(row_or_limit);
-        above.into_iter().chain(below).any(|j| items[j].0 == "limit")
+        above.into_iter().chain(below).any(|j| limits[j])
     };
 
     let mut rows: Vec<Row> = Vec::new();
@@ -1565,7 +1567,7 @@ fn rows_in_region<'a>(
         let mut kind = kind;
         let (top, bottom) = (min_top(seg), max_bottom(seg));
         let h = if bottom - top == 0.0 { 1.0 } else { bottom - top };
-        // a line with only a limit is no neighbour: the lines around it join as if it were not there
+        // a limit alone in the name column is no neighbour: the lines around it join as if it were not there
         let prev = (0..i).rev().find(|&j| items[j].0 != "limit");
         let nxt = (i + 1..items.len()).find(|&j| items[j].0 != "limit");
         let tight =
@@ -1579,7 +1581,7 @@ fn rows_in_region<'a>(
             }
             continue;
         }
-        // its words are no section, name or range; the results beside it wait
+        // its words are no section and no name; in another column they keep their own row
         if kind == "limit" {
             continue;
         }

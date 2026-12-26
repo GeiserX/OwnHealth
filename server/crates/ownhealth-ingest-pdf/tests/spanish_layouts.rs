@@ -3811,7 +3811,7 @@ fn a_limit_in_the_unit_waits() -> anyhow::Result<()> {
 }
 
 /// A limit on a line of its own can belong to the result above or below it, so both wait. The number is
-/// left as printed.
+/// left as printed. The words get their own row, so a person sees them, unless they stand alone in the name column.
 #[test]
 fn a_limit_on_its_own_line_holds_the_results_beside_it() -> anyhow::Result<()> {
     fn result<'a>(name: &'a str, value: &'a str) -> [(f64, &'a str); 4] {
@@ -3825,12 +3825,13 @@ fn a_limit_on_its_own_line_holds_the_results_beside_it() -> anyhow::Result<()> {
     ];
     // the second set of heights puts the limit after a wide gap, where only clean results are read
     for heights in [[629.0, 611.0, 593.0, 575.0, 557.0], [629.0, 611.0, 499.0, 481.0, 463.0]] {
-        for (x, words) in [
-            (245.0, "Inferior a"),
-            (245.0, "No superior a"),
-            (245.0, "(o menos)"),
-            (195.0, "Less than"),
-            (56.0, "Inferior a:"),
+        // the flag and the value of the row with the words
+        for (x, words, own_row) in [
+            (245.0, "Inferior a", Some(("", "Inferior a"))),
+            (245.0, "No superior a", Some(("", "No superior a"))),
+            (245.0, "(o menos)", Some(("", "(o menos)"))),
+            (195.0, "Less than", Some(("Less than", ""))),
+            (56.0, "Inferior a:", None),
         ] {
             let limit = [(x, words)];
             let lines: [Line<'_>; 5] = [&glucose, &urea, &limit, &creatinine, &calcium];
@@ -3838,19 +3839,50 @@ fn a_limit_on_its_own_line_holds_the_results_beside_it() -> anyhow::Result<()> {
             let rows = limit_rows(LIMIT_FLAG_COLUMNS, &lines)?;
             let read: Vec<_> = rows
                 .iter()
-                .map(|(cells, stored)| (cells[0].as_str(), cells[2].as_str(), *stored))
+                .map(|(cells, stored)| (cells[0].as_str(), cells[1].as_str(), cells[2].as_str(), *stored))
                 .collect();
-            assert_eq!(
-                read,
-                [
-                    ("Glucosa", "86", true),
-                    ("Urea", "30", false),
-                    ("Creatinina", "5", false),
-                    ("Calcio", "9", true)
-                ],
-                "{words} at {x}, {heights:?}"
-            );
+            let mut expected = vec![("Glucosa", "", "86", true), ("Urea", "", "30", false)];
+            expected.extend(own_row.map(|(flag, value)| ("", flag, value, false)));
+            expected.extend([("Creatinina", "", "5", false), ("Calcio", "", "9", true)]);
+            assert_eq!(read, expected, "{words} at {x}, {heights:?}");
         }
+    }
+    // a unit or a range printed on the line stays in the row with the words
+    let cases: [(Line<'_>, [&str; 5]); 4] = [
+        (
+            &[(245.0, "Inferior a"), (400.0, "mg/dL"), (460.0, "< 5")],
+            ["", "", "Inferior a", "mg/dL", "< 5"],
+        ),
+        (
+            &[(195.0, "Less than"), (400.0, "mg/dL"), (460.0, "< 5")],
+            ["", "Less than", "", "mg/dL", "< 5"],
+        ),
+        (&[(400.0, "o menos"), (460.0, "< 5")], ["", "", "", "o menos", "< 5"]),
+        (
+            &[(56.0, "Inferior a"), (460.0, "< 5")],
+            ["Inferior a", "", "", "", "< 5"],
+        ),
+    ];
+    for (limit, printed) in cases {
+        let rows = placed_rows(&[
+            (100.0, LIMIT_FLAG_COLUMNS),
+            (120.0, &urea),
+            (140.0, limit),
+            (160.0, &creatinine),
+        ]);
+        let read: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let cells = ["name", "flag", "value", "unit", "ref_range"].map(|kind| row.text(kind));
+                (cells, row.conf(GENERIC.prior) >= MIN_THRESHOLD)
+            })
+            .collect();
+        let expected = [
+            (["Urea", "", "30", "mg/dL", "< 500"], false),
+            (printed, false),
+            (["Creatinina", "", "5", "mg/dL", "< 500"], false),
+        ];
+        assert_eq!(read, expected, "{limit:?}");
     }
     Ok(())
 }
