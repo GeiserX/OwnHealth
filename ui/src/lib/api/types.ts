@@ -1,6 +1,7 @@
 // REST API types. This file mirrors CONTRACTS.md "REST API": change both together.
 // Ids are UUID strings, dates ISO 8601 strings, decimals arrive as JSON numbers or strings.
 
+import type { PrintedValue } from '#lib/logic/cited';
 import type { Features } from '#lib/logic/features';
 import type { Lang, Localized, McpLang } from '../i18n/langs';
 
@@ -109,6 +110,15 @@ export interface SourceDetail {
 		from: { value: string | null; unit: string | null };
 		to: { value: string | null; unit: string | null };
 	}[];
+}
+
+/** What is printed on file behind a citation, and what became of it. */
+export interface SourcePrinted {
+	/** Null for a source with no printed value. */
+	state: 'unchanged' | 'corrected' | 'withdrawn' | null;
+	printed: PrintedValue[];
+	/** The versions in use now that this reader can open. */
+	in_use: (PrintedValue & { src_id: string })[];
 }
 
 export interface Check {

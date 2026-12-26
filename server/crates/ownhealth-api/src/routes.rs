@@ -42,6 +42,7 @@ pub mod review;
 pub mod session_report;
 pub mod shc;
 pub mod shl;
+pub mod source_printed;
 pub mod status;
 pub mod summary;
 pub mod timeline;
@@ -91,6 +92,7 @@ pub fn all() -> Router<Runtime> {
         .merge(session_report::router())
         .merge(shc::router())
         .merge(shl::router())
+        .merge(source_printed::router())
         .merge(status::router())
         .merge(summary::router())
         .merge(timeline::router())

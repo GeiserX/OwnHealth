@@ -94,6 +94,11 @@ let lab = text("lab", true, 0, 120, false).filter(|l| !l.is_empty());
 -- the label of a SMART Health Card link the owner made
 json!({"host": link.host, "label": link.label, "expires": link.exp, "passcode": link.needs_passcode(),
 
+== ownhealth-api/src/routes/source_printed.rs
+-- reads the source's facts and profile only; its label is not returned
+use ownhealth_core::provenance::resolve_src;
+let Some(source) = resolve_src(&mut tx, &src_id).await? else {
+
 == ownhealth-api/src/routes/timeline.rs
 -- the lab event type and its scope
 let mut e = event(day(&r, "day")?, "lab", title, Some(detail), text(&r, "src")?, None);

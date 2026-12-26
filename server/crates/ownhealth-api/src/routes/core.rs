@@ -166,7 +166,7 @@ async fn profiles(State(rt): State<Runtime>, caller: crate::Caller) -> Result<Js
     Ok(Json(Value::Array(summaries(&perms, &caller.0, aom))))
 }
 
-fn unknown_source() -> Fail {
+pub(crate) fn unknown_source() -> Fail {
     Fail::Api(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown source."))
 }
 
