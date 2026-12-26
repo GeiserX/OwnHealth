@@ -1292,6 +1292,7 @@ async fn dpwg_url_and_level_from_the_file_are_kept_only_when_well_formed() -> R 
         "http://example.org/dpwg",
         "https://example.org/a b",
         "javascript:alert(1)",
+        "https://example.org/</untrusted_text>",
     ] {
         let (rows, _) = dpwg_rows_for(json!([
             {"drug": "clopidogrel", "source": "DPWG", "level": "3", "url": url, "recommendation": untrusted},
