@@ -4,6 +4,8 @@
 //! truth layer and never change; the derived fields (loinc, unit_ucum, value_canonical,
 //! interpretation) come from the normalizer (lane A) and carry `derivation_version`.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -1386,7 +1388,19 @@ pub async fn supersede_observation_with_precision(
     .await
 }
 
-/// Replace an observation while preserving the new reading's review status and provenance.
+/// The labels of a result and those of the version it replaces, the old ones first. Nothing that replaces a
+/// result takes a label away: an amended report or an update from its source mostly comes without one.
+pub(crate) fn keep_labels(new: &mut ObservationIn, old: Vec<String>) {
+    let added = std::mem::replace(&mut new.sensitivity, old);
+    for label in added {
+        if !new.sensitivity.contains(&label) {
+            new.sensitivity.push(label);
+        }
+    }
+}
+
+/// Replace an observation while preserving the new reading's review status and provenance. The new version keeps
+/// the sensitive labels of the old one ([`keep_labels`]).
 pub async fn supersede_observation_with_options(
     conn: &mut PgConnection,
     old_id: Uuid,
@@ -1404,10 +1418,14 @@ pub async fn supersede_observation_with_options(
             "a correction cannot move a fact to another profile".into(),
         ));
     }
+    let labels = old.get("sensitivity").cloned().unwrap_or_default();
+    let labels = serde_json::from_value::<Option<Vec<String>>>(labels).map_err(|e| Error::Invalid(e.to_string()))?;
+    let mut new = new.clone();
+    keep_labels(&mut new, labels.unwrap_or_default());
     lifecycle::mark_superseded(&mut tx, "observation", old_id, Some(reason)).await?;
     let committed = commit_observation(
         &mut tx,
-        new,
+        &new,
         src,
         CommitOptions {
             supersedes: Some(old_id),
@@ -1440,14 +1458,6 @@ pub async fn correct_observation(
     replacement.candidate_row_id = previous.candidate_row_id;
     replacement.report_key.clone_from(&previous.report_key);
     replacement.source_kind.clone_from(&previous.source_kind);
-    // the previous labels stay; a label the judgment added (a recorded pregnancy, issue 432) joins them
-    let mut labels = previous.sensitivity.clone();
-    for label in std::mem::take(&mut replacement.sensitivity) {
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
-    }
-    replacement.sensitivity = labels;
 
     let mut tx = sqlx::Connection::begin(conn).await?;
     crate::review_locks::lock_correction_documents(&mut tx, previous.id).await?;
@@ -1510,6 +1520,31 @@ pub async fn get_observation_for_profile(
     )
 }
 
+/// Those of these results that carry a sensitive label the caller may not read, or that a later version puts one
+/// on ([`lifecycle::closed_versions`]). `reads_sensitive` takes the read scope of a category.
+pub async fn closed_observations(
+    conn: &mut PgConnection,
+    rows: &[Observation],
+    reads_sensitive: impl Fn(&str) -> bool,
+) -> Result<HashSet<Uuid>> {
+    let mut closed: HashSet<Uuid> = rows
+        .iter()
+        .filter(|r| !r.sensitivity.is_empty() && !reads_sensitive(category_scope(&r.category)))
+        .map(|r| r.id)
+        .collect();
+    // a current row has no later version
+    let replaced: Vec<Uuid> = rows
+        .iter()
+        .filter(|r| r.status != "current" && !closed.contains(&r.id))
+        .map(|r| r.id)
+        .collect();
+    let later = lifecycle::closed_versions(conn, "observation", &replaced, |category| {
+        category.is_some_and(|c| reads_sensitive(category_scope(c)))
+    });
+    closed.extend(later.await?);
+    Ok(closed)
+}
+
 /// Approved observation versions in recorded order. Callers apply any additional provider and
 /// source visibility before filtering by date or paging.
 pub async fn list_observation_versions(
@@ -1534,8 +1569,10 @@ pub async fn list_observation_versions(
     .bind(as_of)
     .bind(categories)
     .bind(sensitive)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let closed = closed_observations(conn, &rows, |scope| perm.may_read_sensitive(scope)).await?;
+    rows.retain(|row| !closed.contains(&row.id));
     for row in &mut rows {
         if lifecycle::left_after(row.superseded_at, as_of) {
             row.status = "current".into();
@@ -1581,7 +1618,8 @@ pub async fn list_observations(
         lifecycle::visible_sql("", "$2")
     );
     let loinc = (!q.loinc.is_empty()).then_some(&q.loinc);
-    Ok(sqlx::query_as(AssertSqlSafe(sql.as_str()))
+    let limit = q.limit.filter(|l| *l != 0);
+    let mut rows: Vec<Observation> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(profile_id)
         .bind(q.as_of)
         .bind(q.alias_group.as_deref().filter(|s| !s.is_empty()))
@@ -1590,9 +1628,17 @@ pub async fn list_observations(
         .bind(q.since)
         .bind(q.until)
         .bind(q.exclude_sensitive)
-        .bind(q.limit.filter(|l| *l != 0))
-        .fetch_all(conn)
-        .await?)
+        // rows are left out below only for a past day (a current row has no later version): the limit then counts
+        // what remains
+        .bind(limit.filter(|_| !q.exclude_sensitive || q.as_of.is_none()))
+        .fetch_all(&mut *conn)
+        .await?;
+    if q.exclude_sensitive {
+        let closed = closed_observations(conn, &rows, |_| false).await?;
+        rows.retain(|row| !closed.contains(&row.id));
+        rows.truncate(limit.and_then(|l| usize::try_from(l).ok()).unwrap_or(usize::MAX));
+    }
+    Ok(rows)
 }
 
 /// The newest visible observation per alias_group.
