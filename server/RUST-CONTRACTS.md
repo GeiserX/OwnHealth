@@ -198,7 +198,7 @@ Check::pass(name) / Check::fail(name, reason); REASON_CODES, SOURCE_ALLOWANCES
 // review
 route_fact(conn, RouteFact::new(&obs, effective_precision, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
 create_extraction_run(conn, document_id, extractor, version, config_hash, engine, engine_version) -> Uuid
-record_run_job(conn, ImportSummary::run, job_id)   // the job handler, before it commits
+record_run_job(conn, ImportSummary::run, job_id, worker_id)   // the job handler, last before it commits; an error once the worker lost the job
 submit_candidate(conn, run_id, &CandidateIn, allowance, identity, threshold, provisional) -> RouteResult
 create_item(conn, &ReviewItemIn) -> Uuid; get_item; list_items(conn, &ItemQuery); count_open
 accept(conn, item, user, edits) -> Vec<Uuid>; reject(reason); reopen; dismiss; bulk_accept

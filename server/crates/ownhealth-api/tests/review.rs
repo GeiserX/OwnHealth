@@ -14345,6 +14345,104 @@ async fn an_import_repeated_by_an_older_worker_shows_no_counts() -> R {
     Ok(())
 }
 
+/// The one import of `overlapping_imports` that these tests need, claimed by the worker `late`, whose lease has ended.
+async fn an_import_past_its_lease(a: &App) -> anyhow::Result<(Overlapping, ownhealth_core::jobs::Job)> {
+    let two = overlapping_imports(a, true).await?;
+    sqlx::query("delete from job where id = $1")
+        .bind(two.first)
+        .execute(&a.rt.pool)
+        .await?;
+    let job = ownhealth_core::jobs::claim(&a.rt.pool, "core", "late", Some(&["import.pdf".to_string()]))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no import was waiting"))?;
+    assert_eq!(job.id, two.second);
+    sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+        .bind(job.id)
+        .execute(&a.rt.pool)
+        .await?;
+    Ok((two, job))
+}
+
+/// The import of the worker `late`, from its first step to its commit.
+async fn late_import(a: &App, job: &ownhealth_core::jobs::Job) -> anyhow::Result<ownhealth_core::jobs::HandlerResult> {
+    let handler =
+        ownhealth_core::jobs::handler_for("import.pdf").ok_or_else(|| anyhow::anyhow!("no handler for an import"))?;
+    let late = ownhealth_core::jobs::JobContext {
+        worker_id: "late".into(),
+        ..a.rt.job_context()
+    };
+    Ok(handler(late, job.clone()).await)
+}
+
+/// A worker stops before it stores its import, and another one gets the job and finishes it. The first one then stores
+/// nothing: the report keeps the run and the cards of the import whose counts the job shows, so those counts still leave
+/// out the changed values that show to nobody.
+#[tokio::test]
+async fn an_import_whose_job_went_to_another_worker_stores_nothing() -> R {
+    let a = app().await?;
+    let (two, job) = an_import_past_its_lease(&a).await?;
+    assert_eq!(ownhealth_core::jobs::reap_expired(&a.rt.pool).await?, 1);
+    sqlx::query("update job set run_after = now() where id = $1")
+        .bind(job.id)
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(next_import(&a).await?, job.id, "another worker runs it");
+    let earlier = two.earlier.ok_or_else(|| anyhow::anyhow!("no earlier report"))?;
+    move_to_lucia(&a, earlier).await?;
+    alex_leaves_lucia(&a).await?;
+    let stored = async || -> anyhow::Result<(Value, i64, i64)> {
+        Ok(sqlx::query_as(
+            "select (select result from job where id = $2), \
+                    (select count(*) from review_item where document_id = $1), \
+                    (select count(*) from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
+                     where r.document_id = $1)",
+        )
+        .bind(two.doc)
+        .bind(job.id)
+        .fetch_one(&a.rt.pool)
+        .await?)
+    };
+    let before = stored().await?;
+    let shown = job_result(&a, &SENSITIVE_READER, job.id).await?;
+    assert_eq!(
+        (&shown["accepted"], &shown["queued"]),
+        (&json!(2), &json!(0)),
+        "a report of two rows: {shown}"
+    );
+
+    let late = late_import(&a, &job).await?;
+    assert_eq!(jobs_of_runs(&a, two.doc).await?, [Some(job.id)], "one run");
+    assert_eq!(stored().await?, before);
+    assert_eq!(job_result(&a, &SENSITIVE_READER, job.id).await?, shown);
+    let error = late.expect_err("the late import was stored");
+    assert!(!error.permanent && !error.waits, "{error}");
+    assert_eq!(
+        ownhealth_core::jobs::fail(&a.rt.pool, &job, &error, "late").await?,
+        "lost"
+    );
+    let ended: (String, i64) = sqlx::query_as(
+        "select state, (select count(*) from review_item where kind = 'job_failed') from job where id = $1",
+    )
+    .bind(job.id)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!(ended, ("done".to_string(), 0));
+    Ok(())
+}
+
+/// A lease that ended costs an import nothing while nobody else has its job.
+#[tokio::test]
+async fn an_import_whose_worker_still_holds_the_job_is_stored() -> R {
+    let a = app().await?;
+    let (two, job) = an_import_past_its_lease(&a).await?;
+    let result = late_import(&a, &job).await??;
+    assert!(ownhealth_core::jobs::complete(&a.rt.pool, &job, "late", result.as_ref()).await?);
+    assert_eq!(jobs_of_runs(&a, two.doc).await?, [Some(job.id)]);
+    let shown = job_result(&a, &SENSITIVE_READER, job.id).await?;
+    assert_eq!(shown["reasons"]["amended_value"], json!(2), "{shown}");
+    Ok(())
+}
+
 /// The job on a run is for the counts alone: no review place, no file of a full archive and no source an assistant asks
 /// for shows it.
 #[tokio::test]

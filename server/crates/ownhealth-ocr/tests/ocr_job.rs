@@ -241,6 +241,92 @@ async fn the_run_of_a_scan_names_the_job_that_read_it() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// While one worker reads a scan, its lease ends and another worker gets the job, reads the scan and finishes. The first
+/// one then stores nothing, whether it could read the pages or not: no second run, no page that waits, and the scan
+/// stays read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_lost_the_job_leaves_the_scan_as_it_was_read() -> anyhow::Result<()> {
+    use ownhealth_core::jobs::{JobContext, reap_expired, run_one};
+    let _turn = TURN.lock().await;
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    let kinds = [ownhealth_core::arrive::OCR_JOB.to_string()];
+    for readable in [true, false] {
+        let e = setup().await?;
+        let mut c = e.conn().await?;
+        let doc = e
+            .store(&mut c, &scan(&pdf), "alex", "application/pdf", "scan.pdf")
+            .await?;
+        let options = ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        };
+        import_pdf_opts(&mut c, &e.blobs, doc, false, options).await?;
+
+        let read = text_reader(&pdf, 0.99, Arc::new(AtomicUsize::new(0)));
+        let (pool, next, next_kinds) = (e.db.pool.clone(), e.job_context(), kinds.clone());
+        let handle = tokio::runtime::Handle::current();
+        let (started, lost) = (AtomicBool::new(false), AtomicBool::new(false));
+        let late: Reader = Arc::new(move |rgb, w, h, dpi, page_no| {
+            if !started.swap(true, Ordering::SeqCst) {
+                handle
+                    .block_on(async {
+                        sqlx::query(
+                            "update job set locked_until = now() - interval '1 second' where state = 'running'",
+                        )
+                        .execute(&pool)
+                        .await?;
+                        let ended = reap_expired(&pool).await?;
+                        anyhow::ensure!(ended == 1, "the lease did not end");
+                        sqlx::query("update job set run_after = now() where state = 'queued'")
+                            .execute(&pool)
+                            .await?;
+                        let ran = run_one(&next, "ocr", Some(&next_kinds)).await?;
+                        anyhow::ensure!(ran.is_some(), "no other worker got the job");
+                        anyhow::Ok(())
+                    })
+                    .expect("the other worker");
+                lost.store(true, Ordering::SeqCst);
+            }
+            if lost.load(Ordering::SeqCst) && !readable {
+                return Err(OcrError::Engine("unreadable".into()));
+            }
+            read(rgb, w, h, dpi, page_no)
+        });
+        use_reader(Some((late, "test-models".into())));
+        let ctx = JobContext {
+            worker_id: "late".into(),
+            ..e.job_context()
+        };
+        let ran = run_one(&ctx, "ocr", Some(&kinds)).await;
+        use_reader(None);
+        let job = ran?.ok_or_else(|| anyhow::anyhow!("no OCR job ran"))?.id;
+
+        let runs: Vec<Option<i64>> = sqlx::query_scalar("select job_id from extraction_run where document_id = $1")
+            .bind(doc)
+            .fetch_all(&mut *c)
+            .await?;
+        assert_eq!(runs, [Some(job)], "readable: {readable}: one run");
+        let stored = (state(&mut c, doc).await?, open_pending(&mut c, doc).await?);
+        assert_eq!(stored, ("done".to_string(), 0), "readable: {readable}");
+        let pages: Vec<(i32, String)> =
+            sqlx::query_as("select page_no, status from ocr_run where document_id = $1 order by page_no, id")
+                .bind(doc)
+                .fetch_all(&mut *c)
+                .await?;
+        assert_eq!(
+            pages,
+            [1, 2, 3].map(|n| (n, "done".to_string())),
+            "readable: {readable}"
+        );
+        let ended: (String, Option<String>) = sqlx::query_as("select state, last_error from job where id = $1")
+            .bind(job)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(ended, ("done".to_string(), None), "readable: {readable}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn reviewed_ocr_keeps_high_confidence_rows_in_review() -> anyhow::Result<()> {
     let _turn = TURN.lock().await;

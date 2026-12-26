@@ -261,7 +261,28 @@ pub async fn finish_extraction_run(
 
 /// Notes on the run an import made which job ran it: the counts of that job leave out the changed values of its own
 /// runs only. An import that made no run has nothing to note.
-pub async fn record_run_job(conn: &mut PgConnection, run_id: Option<Uuid>, job: i64) -> Result<()> {
+///
+/// A job handler calls this last in the transaction that stores its import, with or without a run. It fails unless
+/// `worker` still holds the job, as `jobs::complete` asks, so an import whose job went to another worker is rolled back
+/// and not stored beside that worker's. The job row stays locked until the commit: nobody else can take the job before
+/// this run is stored, so the newest run of a job is that of the worker that held it last.
+///
+/// The lock never waits. The import holds its document here, and the reaper waits for that document with the job row
+/// locked `for update`. A job row locked that way has an expired lease and is lost. The worker's own heartbeat takes a
+/// weaker lock, which `for key share` lets through.
+pub async fn record_run_job(conn: &mut PgConnection, run_id: Option<Uuid>, job: i64, worker: &str) -> Result<()> {
+    let held: Option<i64> = sqlx::query_scalar(
+        "select id from job where id = $1 and locked_by = $2 and state = 'running' for key share skip locked",
+    )
+    .bind(job)
+    .bind(worker)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if held.is_none() {
+        return Err(Error::Lifecycle(
+            "this worker no longer holds the job, so its import is not stored".into(),
+        ));
+    }
     if let Some(run_id) = run_id {
         sqlx::query("update extraction_run set job_id = $2 where id = $1")
             .bind(run_id)

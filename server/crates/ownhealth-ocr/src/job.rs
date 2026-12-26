@@ -391,7 +391,7 @@ pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) ->
     read_document(ctx, document_id, pages, None).await
 }
 
-/// The job body. `job` goes on the run it makes.
+/// The job body. `job` goes on the run it makes, and nothing is stored once another worker has that job.
 async fn read_document(
     ctx: &JobContext,
     document_id: Uuid,
@@ -485,7 +485,7 @@ async fn read_document(
     }
     let ok: Vec<OcrPage> = read.iter().filter_map(|(_, p)| p.as_ref().ok().cloned()).collect();
     let failed: Vec<i32> = read.iter().filter(|(_, p)| p.is_err()).map(|(n, _)| *n).collect();
-    let mut summary = Value::Null;
+    let (mut summary, mut run) = (Value::Null, None);
     if !ok.is_empty() {
         let ocr = OcrPages {
             pages: ok.iter().map(page_model).collect(),
@@ -501,9 +501,7 @@ async fn read_document(
             ctx.settings.auto_accept_threshold,
         )
         .await?;
-        if let Some(job) = job {
-            ownhealth_core::review::record_run_job(&mut tx, imported.run, job).await?;
-        }
+        run = imported.run;
         summary = imported.to_value();
         sqlx::query(
             "update candidate_row c set word_layer = 'ocr', grounding = case when 'not_grounded' = any(c.reasons) \
@@ -519,6 +517,9 @@ async fn read_document(
         pending(&mut tx, document_id, &doc, &failed).await?;
     }
     set_ocr_state(&mut tx, document_id, if ok.is_empty() { "failed" } else { "done" }).await?;
+    if let Some(job) = job {
+        ownhealth_core::review::record_run_job(&mut tx, run, job, &ctx.worker_id).await?;
+    }
     tx.commit().await?;
     Ok(json!({
         "document_id": document_id.to_string(),
