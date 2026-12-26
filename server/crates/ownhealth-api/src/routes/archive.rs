@@ -23,6 +23,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::Caller;
+use crate::error::ApiError;
 use crate::routes::auth::R;
 
 use super::documents::{Doc, visible_document};
@@ -586,12 +587,36 @@ async fn save_pdf_reading(
     src_ids: &mut Vec<String>,
 ) -> R<()> {
     let created = review::accept_archive_pdf(conn, item, user, edits, ask).await?;
-    let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
-        .bind(&created)
-        .fetch_all(conn)
-        .await?;
-    src_ids.extend(sources);
+    src_ids.extend(sources_of(conn, &created).await?);
     Ok(())
+}
+
+async fn sources_of(conn: &mut PgConnection, results: &[Uuid]) -> R<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
+            .bind(results)
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// The question whether a corrected row is a saved result names those results, so it is a read of them. The audit
+/// keeps their sources, not the `question`.
+async fn audit_question(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    id: Uuid,
+    profile: Uuid,
+    asked: &ApiError,
+) -> R<()> {
+    let named = asked.extra.get("result_ids").and_then(Value::as_array);
+    let results: Vec<Uuid> = named
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str()?.parse().ok())
+        .collect();
+    let sources = sources_of(&mut *conn, &results).await?;
+    audit(conn, principal, id, profile, "archive_match", results.len(), sources).await
 }
 
 async fn approve(
@@ -643,7 +668,20 @@ async fn approve(
                     version: &decision.version,
                     separate_for: decision.separate_for.as_deref(),
                 };
-                save_pdf_reading(&mut tx, item.id, user, Some(&edits), Some(answer), &mut src_ids).await?;
+                let mut saving = sqlx::Connection::begin(&mut *tx).await?;
+                let saved =
+                    save_pdf_reading(&mut saving, item.id, user, Some(&edits), Some(answer), &mut src_ids).await;
+                match saved {
+                    Ok(()) => saving.commit().await?,
+                    Err(asked) if asked.code == review::RESULT_MAY_BE_SAVED => {
+                        // nothing of the accept stays, only the record of what the answer shows
+                        saving.rollback().await?;
+                        audit_question(&mut tx, &principal, id, perm.profile.id, &asked).await?;
+                        tx.commit().await?;
+                        return Err(asked);
+                    }
+                    Err(other) => return Err(other),
+                }
                 n += 1;
             }
             continue;

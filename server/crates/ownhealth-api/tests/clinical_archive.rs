@@ -1200,6 +1200,48 @@ async fn a_made_up_answer_is_asked_again() -> R {
     Ok(())
 }
 
+/// The question names saved results, so the audit records who was shown them, with their sources. Nothing else of the
+/// refused accept stays, and an accept that is refused for another reason leaves no such record.
+#[tokio::test]
+async fn the_audit_records_the_saved_results_that_a_question_names() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let results = BTreeSet::from([saved_ldl(&app, "92").await?, saved_ldl(&app, "92.0").await?]);
+    let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
+        .bind(Vec::from_iter(results.clone()))
+        .fetch_all(&app.rt.pool)
+        .await?;
+    let recorded = async || -> anyhow::Result<Vec<(Vec<String>, i32, Vec<String>)>> {
+        Ok(sqlx::query_as(
+            "select resource_ids, rows_out, src_ids from audit_event \
+             where action = 'archive_match' and actor_id = $1 and profile_id = $2 order by id",
+        )
+        .bind(app.family.user("alex"))
+        .bind(app.family.profile("alex"))
+        .fetch_all(&app.rt.pool)
+        .await?)
+    };
+    let row = json!({"version":preview_version(&app, id).await?, "key":"no such row", "edits":to_ldl()});
+    let (status, answer) = app.post("alex", &format!("/documents/{id}/archive"), Some(row)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "conflict", "{answer}");
+    assert!(recorded().await?.is_empty());
+
+    let (named, question) = asked(&app, id, to_ldl(), None).await?;
+    assert_eq!(named, results);
+    let event = (vec![id.to_string()], 2, sources);
+    assert_eq!(recorded().await?, [event.clone()]);
+    let accepted = "select count(*) from audit_event where action = 'archive_approve'";
+    assert_eq!(app.count(accepted).await?, 0);
+
+    // the answer stores the row, and that is the accept's own record
+    let stored = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    assert_eq!(recorded().await?, [event]);
+    assert_eq!(app.count(accepted).await?, 1);
+    Ok(())
+}
+
 /// The value comes from health data: no table keeps it, so neither the audit nor an export holds it.
 #[tokio::test]
 async fn the_answer_is_kept_nowhere() -> R {
