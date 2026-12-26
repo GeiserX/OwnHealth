@@ -133,7 +133,7 @@ test('a refusal that the page did not expect stays until the question is answere
 	const held = new Promise<void>((resolve) => { release = resolve; });
 	let refused = false;
 	let answered = false;
-	const sent: { kind?: string }[] = [];
+	const sent: { kind?: string; day?: string }[] = [];
 	// the page read the document before its dates were found to read two ways
 	await page.route(`**/api/documents/${docId}`, async (route) => {
 		if (!refused) return route.fulfill({ json: { ...report, flags: {} } });
@@ -170,7 +170,7 @@ test('a refusal that the page did not expect stays until the question is answere
 	await expect(question).toBeVisible();
 	await expect(refusal).toBeVisible();
 	// the accept says what the page showed
-	expect(sent.map((body) => body.kind)).toEqual(['candidate_row']);
+	expect(sent.map((body) => [body.kind, body.day])).toEqual([['candidate_row', '2025-03-11']]);
 	await question.getByRole('button', { name: 'Month first' }).click();
 	await expect(refusal).toHaveCount(0);
 });
@@ -277,4 +277,26 @@ test('an open archive correction stays on screen when the answer changes what th
 	await expect(section.getByText(/this correction cannot be saved/)).toBeVisible();
 	await section.getByRole('button', { name: 'Cancel', exact: true }).click();
 	await expect(section.getByRole('button', { name: 'Save as a new reading' })).toBeEnabled();
+});
+
+test('each selected row is accepted with the day it shows', async ({ page }) => {
+	const dated = (id: string, effective_at: string | undefined) => ({
+		...item, id, reasons: [], payload: { observation: { ...item.payload.observation, printed_name: id, effective_at }, checks: [] }
+	});
+	// late in the evening, and written with an offset: the day is the written one, in every time zone
+	const rows = [dated('19c7430c-bb62-429e-b311-92286a9ca5b1', '2025-03-11T23:30:00-05:00'), dated('19c7430c-bb62-429e-b311-92286a9ca5b2', undefined)];
+	const sent: unknown[] = [];
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: rows.slice(sent.length), open: rows.length - sent.length } }));
+	await page.route('**/api/review/*/accept', (route) => {
+		sent.push(route.request().postDataJSON());
+		return route.fulfill({ json: {} });
+	});
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	await page.getByRole('checkbox', { name: 'Select every row' }).check();
+	await page.getByRole('button', { name: 'Accept selected (2)' }).click();
+	await expect.poll(() => sent).toEqual([
+		{ edits: null, kind: 'candidate_row', day: '2025-03-11' },
+		{ edits: null, kind: 'candidate_row', day: null }
+	]);
 });

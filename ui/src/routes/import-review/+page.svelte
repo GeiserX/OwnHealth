@@ -35,7 +35,7 @@
 	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
-	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate } from '#lib/logic/date_order';
+	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate, shownDay } from '#lib/logic/date_order';
 	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -475,7 +475,7 @@
 			.catch(() => undefined);
 	}
 	const acceptPicked = () =>
-		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const { id, kind } of picked) await acceptReview(id, undefined, kind); });
+		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const { id, kind, payload } of picked) await acceptReview(id, undefined, kind, shownDay(payload)); });
 	const acceptReady = () => (anyWaits(bulkRows) ? toDateQuestion() : docId && act(() => bulkAccept(docId, THRESHOLD)));
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
@@ -952,7 +952,7 @@
 					onselect={() => pick(it.id)}
 					onaccept={(edits) =>
 						rowAct(async () => {
-							await acceptReview(it.id, edits, it.kind);
+							await acceptReview(it.id, edits, it.kind, shownDay(it.payload));
 							// the row leaves the list: say where its value went
 							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
 						})}

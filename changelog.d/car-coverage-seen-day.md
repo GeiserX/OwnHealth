@@ -1,0 +1,4 @@
+### Changed
+
+- **An accept no longer stores a result on a day that changed after the page loaded it.** An answer about the date order can give a waiting result another day while Import and review is still open on another screen. Accept, Save and accept, and Accept selected now send the day that the page loaded. If the result has another day by then, OwnHealth stores nothing, says so and shows the result again. Accepting all results that pass every check works as before.
+- **API:** `POST /api/review/{id}/accept` takes an optional `day` (`YYYY-MM-DD`): the first ten characters of the `effective_at` that the caller read, or null when the result had none. If the result has another day now, the answer is 409 `review_item_changed`. A date in `edits` is still the one that is stored. Without `day`, the accept works as before. `POST /api/review/bulk-accept` takes no `day`.

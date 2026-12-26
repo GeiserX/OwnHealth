@@ -64,6 +64,12 @@ export function dateOrderChoice(flags: Record<string, unknown> | null | undefine
 	return { lines, current: chosen ?? (isOrder(f.read_as) ? f.read_as : 'day_first'), chosen };
 }
 
+/** The day that a review row shows (`YYYY-MM-DD`), as it is written, or null when it shows none. An accept sends it. */
+export function shownDay(payload: Record<string, unknown>): string | null {
+	const at = (payload.observation as { effective_at?: unknown } | null | undefined)?.effective_at;
+	return typeof at === 'string' && /^\d{4}-\d{2}-\d{2}/.test(at) ? at.slice(0, 10) : null;
+}
+
 /** The date of a review row, or null when its import did not date it from the printed dates (it has no `dates` check). */
 export function rowDate(payload: Record<string, unknown>): RowDate | null {
 	const { checks, observation, date_read_in: read } = payload as { checks?: { name?: string; ok?: boolean }[]; observation?: { effective_at?: unknown }; date_read_in?: unknown };

@@ -4,7 +4,8 @@
 //! GET  /api/review                     ?status=open&profile=&kind=&document_id=&limit=100&offset=0
 //! GET  /api/review/{id}
 //! GET  /api/review/{id}/family-preview ?ancestor_id=
-//! POST /api/review/{id}/accept         {"edits": {...} | null, "kind": "candidate_row" | null}
+//! POST /api/review/{id}/accept         {"edits": {...} | null, "kind": "candidate_row" | null,
+//!                                       "day": "YYYY-MM-DD" | null}
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
 //!      409 without it then, and when the range has changed since the card. An edit on a card that hides
@@ -15,6 +16,9 @@
 //!      "kind" is the item's kind as the caller saw it. 409 `review_item_changed` when the item has another one
 //!      now, and without it on a row that an answer about the date order moved (`amended_report` to
 //!      `candidate_row` or back)
+//!      "day" is the day of a `candidate_row` or `amended_report` as the caller saw it, the first ten characters of its
+//!      `payload.observation.effective_at`. 409 `review_item_changed` when the row has another one now
+//!      or, for null (the caller saw no day), when it has one. It is compared before the edits
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -1041,6 +1045,10 @@ async fn accept(
             kind
         }
     };
+    let mut e = Errors::new();
+    // a card that shows no day sends null, which is not the same as a caller that sends no day
+    let saw_day = body.contains_key("day").then(|| body_day(&mut e, &body, "day"));
+    e.done()?;
     use ownhealth_core::documents::import_transfer;
     let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;
     if let Some(item) = found.as_ref().filter(|item| {
@@ -1252,6 +1260,7 @@ async fn accept(
         return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
     }
     ownhealth_ingest_pdf::date_order::refuse_another_kind(&mut tx, &item, saw.as_deref()).await?;
+    ownhealth_ingest_pdf::date_order::refuse_another_day(&item, saw_day)?;
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
     // the range the caller's card shows in place of one it hides, which their edits of the range are made on. The
@@ -1456,6 +1465,24 @@ fn closed(item_id: Uuid, status: &str, upload_removed: bool) -> Value {
     out
 }
 
+/// An optional `YYYY-MM-DD` of a body.
+fn body_day(e: &mut Errors, body: &Map<String, Value>, key: &str) -> Option<chrono::NaiveDate> {
+    let (kind, message, input) = match body.get(key)? {
+        Value::Null => return None,
+        Value::String(s) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            Ok(day) => return Some(day),
+            Err(_) => (
+                "date_from_datetime_parsing",
+                "Input should be a valid date in the format YYYY-MM-DD",
+                json!(s),
+            ),
+        },
+        other => ("date_type", "Input should be a valid date", other.clone()),
+    };
+    e.push(kind, vec![json!("body"), json!(key)], message, input, None);
+    None
+}
+
 /// pydantic's lax float: a JSON number, or a string that parses as one.
 fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64) -> f64 {
     let loc = vec![json!("body"), json!(key)];
@@ -1629,42 +1656,19 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let min_row_conf = body_float(&mut e, &body, "min_row_conf", 0.0);
     // the collection date the person picked for a document held for its dates (#453): every row
     // accepted here takes that day, at the clock and offset it was read with
-    let collected_on = match body.get("collected_on") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            Ok(day) if day > Utc::now().date_naive() => {
-                e.push(
-                    "date_future",
-                    vec![json!("body"), json!("collected_on")],
-                    "Date should be in the past",
-                    json!(s),
-                    None,
-                );
-                None
-            }
-            Ok(day) => Some(day),
-            Err(_) => {
-                e.push(
-                    "date_from_datetime_parsing",
-                    vec![json!("body"), json!("collected_on")],
-                    "Input should be a valid date in the format YYYY-MM-DD",
-                    json!(s),
-                    None,
-                );
-                None
-            }
-        },
-        Some(other) => {
+    let collected_on = body_day(&mut e, &body, "collected_on").filter(|day| {
+        let future = *day > Utc::now().date_naive();
+        if future {
             e.push(
-                "date_type",
+                "date_future",
                 vec![json!("body"), json!("collected_on")],
-                "Input should be a valid date",
-                other.clone(),
+                "Date should be in the past",
+                json!(body["collected_on"]),
                 None,
             );
-            None
         }
-    };
+        !future
+    });
     e.done()?;
     let document_id = document_id.unwrap_or_default();
 
