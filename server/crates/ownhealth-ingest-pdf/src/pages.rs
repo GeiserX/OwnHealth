@@ -149,7 +149,7 @@ impl OpenPdf {
 
     /// Render one page at the size `render_size` gives and hand its bitmap to `take`.
     fn draw<T>(&self, page_no: i32, scale: f64, take: impl FnOnce(PdfBitmap<'_>) -> T) -> Result<T> {
-        let n = self.0.pages().len() as i32;
+        let n = self.0.pages().len();
         if !(1..=n).contains(&page_no) {
             return Err(Error::NotFound(format!("page {page_no} out of range")));
         }
