@@ -478,6 +478,7 @@ async fn import_locked(
         Some(ocr_in.map_or(ENGINE_VERSION, |o| o.engine_version.as_str())),
     )
     .await?;
+    summary.run = Some(run_id);
     let (effective_at, date_check, date_flags) = effective_at(&ext, &profile);
     // what the dates check found, for the person who picks the date (#453); gone once it passes. The
     // day a person picked for the report (`chosen`, with the rows they accepted on it) stays, as the

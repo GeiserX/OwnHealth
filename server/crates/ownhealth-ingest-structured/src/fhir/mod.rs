@@ -341,6 +341,7 @@ pub(crate) fn summary_from(v: &Value) -> ImportSummary {
             .and_then(Value::as_object)
             .map(|m| m.iter().map(|(k, c)| (k.clone(), c.as_i64().unwrap_or(0))).collect())
             .unwrap_or_default(),
+        run: None,
     }
 }
 

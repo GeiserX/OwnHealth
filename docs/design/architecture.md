@@ -355,7 +355,8 @@ create table extraction_run (
   extractor text not null, extractor_version text not null,  -- 'template:es/labx@3', 'rules', 'ocr', 'agent'
   config_hash bytea not null,
   status text not null check (status in ('running','done','failed')),
-  started_at timestamptz not null default now(), finished_at timestamptz);
+  started_at timestamptz not null default now(), finished_at timestamptz,
+  job_id bigint);                    -- the import or OCR job that made it; only the import counts read it
 
 create table candidate_row (
   id uuid primary key default gen_random_uuid(),

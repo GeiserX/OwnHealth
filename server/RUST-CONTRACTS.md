@@ -102,7 +102,10 @@ The Python rules (CONTRACTS.md section 3) hold, with these Rust names:
     `result`) is not a read of health data, so it is named in no row, except a DICOM import, which is
     named for every caller with read:records on its profile, whatever it shows; a response that names no
     job writes no row (an empty response still writes one row with no profile). A response that shows a
-    job's filename, error or result writes one row per profile it read, naming those jobs.
+    job's filename, error or result writes one row per profile it read, naming those jobs. A PDF import's
+    counts leave out the changed values its own run wrote when those do not show (`extraction_run.job_id`). An
+    import from before that column which overlapped another one of the same document has a null `result` for
+    every caller.
   - `GET /api/inboxes/health` and `GET /api/inboxes/{id}/health`, for a person or an agent, in either
     format: a response that shows at least one source writes one row per profile it shows (no profile
     for the household's own sources), naming those sources, since a source's kind names a device. A
@@ -194,6 +197,7 @@ Check::pass(name) / Check::fail(name, reason); REASON_CODES, SOURCE_ALLOWANCES
 // review
 route_fact(conn, RouteFact::new(&obs, effective_precision, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
 create_extraction_run(conn, document_id, extractor, version, config_hash, engine, engine_version) -> Uuid
+record_run_job(conn, ImportSummary::run, job_id)   // the job handler, before it commits
 submit_candidate(conn, run_id, &CandidateIn, allowance, identity, threshold, provisional) -> RouteResult
 create_item(conn, &ReviewItemIn) -> Uuid; get_item; list_items(conn, &ItemQuery); count_open
 accept(conn, item, user, edits) -> Vec<Uuid>; reject(reason); reopen; dismiss; bulk_accept

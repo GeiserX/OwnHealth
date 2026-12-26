@@ -258,6 +258,19 @@ pub async fn finish_extraction_run(
     Ok(())
 }
 
+/// Notes on the run an import made which job ran it: the counts of that job leave out the changed values of its own
+/// runs only. An import that made no run has nothing to note.
+pub async fn record_run_job(conn: &mut PgConnection, run_id: Option<Uuid>, job: i64) -> Result<()> {
+    if let Some(run_id) = run_id {
+        sqlx::query("update extraction_run set job_id = $2 where id = $1")
+            .bind(run_id)
+            .bind(job)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
 // -------------------------------------------------------------------- routing ----
 
 pub async fn create_item(conn: &mut PgConnection, item: &ReviewItemIn) -> Result<Uuid> {
