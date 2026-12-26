@@ -7,8 +7,8 @@
 //! for the genotype phenotype only. Our own words never advise: they say what the record holds and
 //! what is not assessed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{LazyLock, OnceLock};
 
 use chrono::NaiveDate;
 use ownhealth_core::access::{Scopes, today_utc};
@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::engine::{Finding, casefold, drug_key, evaluate, iso, med_drug, str_of};
 use crate::genome;
 use crate::num::{self, dec, num};
-use crate::pack::{P, Pack, cpic_snapshot, load_pack, text};
+use crate::pack::{P, Pack, cpic_snapshot, load_pack, shipped_files, text};
 use crate::phenotype::words;
 use crate::rendering::capitalize;
 
@@ -83,6 +83,24 @@ fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
         "url": url,
         "quote": {"trust": "untrusted_text", "origin": "genome_facts", "text": text},
     }))
+}
+
+/// Every generic and brand name of the shipped `drugs.yaml`, as written there. It holds each name of the CPIC snapshot.
+static SHIPPED_NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let files = shipped_files().unwrap_or_default();
+    let drugs = files.get("drugs.yaml").and_then(|f| f["drugs"].as_object());
+    drugs
+        .into_iter()
+        .flatten()
+        .flat_map(|(key, aliases)| {
+            std::iter::once(key.clone()).chain(aliases.as_array().into_iter().flatten().map(text))
+        })
+        .collect()
+});
+
+/// Whether OwnHealth ships this drug name, letter for letter.
+pub fn is_shipped_name(name: &str) -> bool {
+    SHIPPED_NAMES.contains(name)
 }
 
 fn arr<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Map<String, Value>> + 'a {
@@ -1099,6 +1117,22 @@ mod tests {
         pack.drugs.insert("x".into(), serde_json::json!([]));
         assert_eq!(unknown_drug_help(&pack, "   "), (pack.drugs.len(), Vec::new()));
         assert_eq!(unknown_drug_help(&pack, "y").1, ["x"]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_shipped_names_hold_the_table_and_the_snapshot() -> Result<()> {
+        for name in ["warfarin", "coumadin", "black pepper extract"] {
+            assert!(is_shipped_name(name), "{name}");
+        }
+        for name in ["", "Warfarin", "warfarin ", "black pepper", "syntheticol"] {
+            assert!(!is_shipped_name(name), "{name}");
+        }
+        let ids = drug_ids(cpic_snapshot()?);
+        assert!(!ids.is_empty());
+        for name in ids.keys() {
+            assert!(is_shipped_name(name), "{name}");
+        }
         Ok(())
     }
 

@@ -134,6 +134,11 @@ pub(super) fn code(v: Option<&mut Value>, fits: fn(&str) -> bool) {
     }
 }
 
+/// A drug name OwnHealth ships, or one word: a name of more words that no list has could be a sentence.
+fn is_drug(v: &str) -> bool {
+    ownhealth_rules::drugs::is_shipped_name(v) || is_drug_word(v)
+}
+
 /// The items of the list under `key`.
 fn items<'a>(m: &'a mut Map<String, Value>, key: &str) -> impl Iterator<Item = &'a mut Value> {
     m.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten()
@@ -156,7 +161,11 @@ fn wrap_codes(f: &mut Map<String, Value>) {
     for v in items(f, "related_loinc") {
         code(Some(v), is_loinc);
     }
+    for drug in items(f, "drugs") {
+        code(Some(drug), is_drug);
+    }
     for g in items(f, "drug_guidance") {
+        code(g.get_mut("drug"), is_drug);
         code(g.get_mut("rxnorm"), is_rxnorm);
         code(g.get_mut("level"), is_guidance_level);
         code(g.get_mut("url"), is_https_url);

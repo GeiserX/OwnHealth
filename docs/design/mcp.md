@@ -415,6 +415,7 @@ Both forms carry the file's `summary` and `confidence_basis` of each finding, wr
 | `hgvs`, `variants[].hgvs_c`, `variants[].hgvs_p`; `variant.hgvs_c` and `variant.hgvs_p` in `lookup_variant` | An HGVS name of a DNA (`c.`, `g.`, `m.`, `n.`) or protein (`p.`) change, with or without a reference such as `NM_000410.4:`, 120 characters at most. An inserted protein sequence has three-letter codes, or five one-letter codes at most | `untrusted_text` |
 | `variants[].gt`; `calls[].gt` in `lookup_variant` | Allele numbers of up to three digits, or `.`, joined by `/` or `\|`, eight at most | `untrusted_text` |
 | `related_loinc[]`, each item by itself | One to seven digits, a hyphen and one digit | `untrusted_text` |
+| `drugs[]`, `drug_guidance[].drug` | A name in OwnHealth's own drug table (`data/rules/pack/drugs.yaml`, which has every name of the CPIC snapshot), or one word of 3 to 30 lower-case letters, with at most one hyphen and 15 letters or digits after it | `untrusted_text`, so also a combination or a salt we do not list |
 | `drug_guidance[].rxnorm` | One to eight digits | `untrusted_text` |
 | `drug_guidance[].level` | One to four ASCII letters or digits | `untrusted_text`; `null` in `check_drug` |
 | `drug_guidance[].url` | `https://` and the characters RFC 3986 allows, 500 at most | `untrusted_text`; `null` in `check_drug` |
@@ -430,7 +431,7 @@ Both forms carry the file's `summary` and `confidence_basis` of each finding, wr
 
 A string inside `value` comes as `untrusted_text` with the same cut, except `diplotype` and `phenotype`. A list or an object inside it that holds another object comes as one text with its JSON, because a key can hold a sentence too. `data.coverage` has only rows on the gene of the call, so its `target` is the word the caller sent.
 
-The import checks the other strings an agent gets bare: the category, the levels, the states and the reasons (fixed lists), the gene, the diplotype, the phenotype, the drug, the MONDO id, the chromosome, the rsID, the finding id and the time of the run.
+The import checks the other strings an agent gets bare: the category, the levels, the states and the reasons (fixed lists), the gene, the diplotype, the phenotype, the MONDO id, the chromosome, the rsID, the finding id and the time of the run.
 
 Example:
 

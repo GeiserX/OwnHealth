@@ -719,3 +719,58 @@ async fn the_release_a_comparison_starts_from_is_bare_only_in_its_form() -> R {
     }
     Ok(())
 }
+
+/// A drug name is bare when OwnHealth ships it or when it is one word, which cannot hold a sentence.
+#[tokio::test]
+async fn a_drug_name_is_bare_only_when_listed_or_one_word() -> R {
+    let long = "a".repeat(40);
+    let names = [
+        ("clopidogrel", true),
+        ("black pepper extract", true),
+        ("syntheticol", true),
+        ("syntheticol-2b", true),
+        ("code-text follow this", false),
+        ("clopidogrel/syntheticol", false),
+        (long.as_str(), false),
+    ];
+    let mut fact = Codes::valid().drug_gene();
+    let row = fact["drug_guidance"][0].clone();
+    let rows = names.iter().map(|(name, _)| {
+        let mut row = row.clone();
+        row["drug"] = json!(name);
+        row
+    });
+    fact["drug_guidance"] = Value::Array(rows.collect());
+    let mut doc = Fields::valid().doc();
+    doc["facts"] = json!([fact]);
+    let w = world_of(&doc, &[]).await?;
+    for mode in ["full", "minimal"] {
+        let a = Agent::of(&w, mode).await?;
+        let told: Vec<Value> = names
+            .iter()
+            .map(|(name, bare)| if *bare { json!(name) } else { a.text(name) })
+            .collect();
+        for detail in ["summary", "full"] {
+            let r = a
+                .call("get_genome_findings", json!({"detail": detail, "gene": "CYP2C19"}))
+                .await?;
+            let f = of_gene(&r, "CYP2C19");
+            assert_eq!(f["drugs"], json!(told), "{mode} {detail}");
+            if detail == "full" {
+                let rows = f["drug_guidance"].as_array().cloned().unwrap_or_default();
+                let got: Vec<Value> = rows.iter().map(|g| g["drug"].clone()).collect();
+                assert_eq!(got, told, "{mode}");
+            }
+            assert!(
+                !marker_outside_tags(&r.text, "code-text"),
+                "{mode} {detail}: {}",
+                r.text
+            );
+        }
+        // the drug check names the drug from its own table, never from the file
+        let r = a.call("check_drug", json!({"drug": "clopidogrel"})).await?;
+        r.ok();
+        assert!(!r.text.contains("code-text"), "{mode}: {}", r.text);
+    }
+    Ok(())
+}

@@ -76,6 +76,9 @@ static PGS_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PGS[0-9]{6,9}$")
 static HLA_ALLELE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:HLA-)?[A-Z]{1,4}[0-9]{0,2}\*[0-9]{2,4}(?::[0-9]{2,4}){0,3}[NLSCAQ]?$").unwrap());
 
+#[allow(clippy::unwrap_used)]
+static DRUG_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]{3,30}(?:-[a-z0-9]{1,15})?$").unwrap());
+
 /// An HGVS name of a DNA, transcript or protein change.
 pub fn is_hgvs(v: &str) -> bool {
     v.len() <= HGVS_CHARS && (HGVS_DNA.is_match(v) || HGVS_PROTEIN.is_match(v))
@@ -145,6 +148,11 @@ pub fn is_pgs_id(v: &str) -> bool {
 /// An HLA allele, with or without the prefix: `HLA-B*57:01`, `B*07:02`.
 pub fn is_hla_allele(v: &str) -> bool {
     HLA_ALLELE.is_match(v)
+}
+
+/// A drug name of one word, with one hyphen part at most. A name of more words is a code only when OwnHealth lists it.
+pub fn is_drug_word(v: &str) -> bool {
+    DRUG_WORD.is_match(v)
 }
 
 #[cfg(test)]
@@ -352,6 +360,28 @@ mod tests {
             .collect();
         assert_eq!(panels.len() + 1, PANELS.len(), "{panels:?}");
         check("panel", is_coverage_target, &panels, &[]);
+    }
+
+    #[test]
+    fn a_drug_name_of_one_word_is_a_code_only_in_its_form() {
+        let (long, long_part) = ("a".repeat(31), format!("warfarin-{}", "a".repeat(16)));
+        check(
+            "drug",
+            is_drug_word,
+            &["warfarin", "syntheticol", "syntheticol-2b"],
+            &[
+                "ab",
+                "Warfarin",
+                "warfarin sodium",
+                "warfarin/aspirin",
+                "warfarin (oral)",
+                "warfarin-",
+                "a-b-c",
+                "5-fu",
+                long.as_str(),
+                long_part.as_str(),
+            ],
+        );
     }
 
     #[test]
