@@ -56,3 +56,9 @@ served, on this reading:
   `read:wearables` can create an MCP token for that profile, and their agent then reads the
   readings. The grant is the member's explicit permission, so give it only to someone whose agent the
   member agrees may read them.
+
+## Compatible hardware
+
+- **Polar** watches, chest straps (H10, Verity Sense) and accessories are available in Spain and the EU via **[Amazon.es](https://www.amazon.es/?tag=cashpilotclub-21)**.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you. As an Amazon Associate I earn from qualifying purchases.</sub>
