@@ -228,6 +228,38 @@ test('a row that changed after the page showed it is not stored, and the page sa
 	await expect.poll(() => reads).toBe(1);
 });
 
+test('a correction stays open when the row changed and is still in the list', async ({ page }) => {
+	let reads = 0;
+	let refused = false;
+	const sent: { edits?: Record<string, unknown> }[] = [];
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
+	await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({ json: { items: [{ ...report, flags: {} }] } }));
+	// the answer only gave the row another day, so it stays a row of the report
+	const dated = { ...item, payload: { ...item.payload, observation: { ...item.payload.observation, effective_at: '2025-11-03T00:00:00+00:00' } } };
+	await page.route('**/api/review?**', (route) => {
+		if (refused) reads++;
+		return route.fulfill({ json: { items: [refused ? dated : item], open: 1 } });
+	});
+	await page.route(`**/api/review/${itemId}/accept`, (route) => {
+		refused = true;
+		sent.push(route.request().postDataJSON());
+		return route.fulfill({ status: 409, json: { detail: { code: 'review_item_changed', message: 'refused' } } });
+	});
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const row = page.locator(`[data-row="${itemId}"]`);
+	await row.getByRole('button', { name: 'Edit', exact: true }).click();
+	const value = row.getByRole('textbox', { name: 'Value', exact: true });
+	await value.fill('87.5');
+	await row.getByRole('button', { name: 'Save and accept' }).click();
+	const said = page.getByText('This result changed after the page showed it');
+	await expect(said).toBeVisible();
+	await expect.poll(() => reads).toBeGreaterThan(0);
+	await expect(value).toHaveValue('87.5');
+	// the page says it once
+	await expect(said).toHaveCount(1);
+	expect(sent.map((body) => body.edits?.value_num)).toEqual(['87.5']);
+});
+
 test('an archive row that the page did not load brings up the question until an answer is saved', async ({ page, request }) => {
 	const me = await (await request.get('/api/me')).json();
 	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');

@@ -416,21 +416,23 @@
 		try {
 			await fn();
 		} catch (e) {
+			const itemChanged = e instanceof ApiError && e.code === 'review_item_changed';
 			// the document changed since the page read it: the question comes with its new flags
 			if (asksDateOrder(e)) {
 				askedFor = decided?.document_id ?? at;
 				if (!decided || askedFor === at) reloadDoc();
 				// somebody who went elsewhere meanwhile stays there
 				else if (here()) void goto(documentLink(decided));
-			} else if (e instanceof ApiError && e.code === 'review_item_changed') reloadDoc(); // another answer: show it
-			// a row that is another one by now can leave the list, so the page says it, not the row
-			if (inRow && !(e instanceof ApiError && e.code === 'review_item_changed')) throw e;
-			// said only beside the report it is about: elsewhere the lists that load again show the row still waiting
-			if (here()) actionError = {
+			} else if (itemChanged) reloadDoc(); // another answer: show it
+			// a row that is another one by now can leave the list, so the page says it, not the row; said only
+			// beside the report it is about: elsewhere the lists that load again show the row still waiting
+			if ((!inRow || itemChanged) && here()) actionError = {
 				text: errText(e),
 				raw: errRaw(e),
 				recovery: e instanceof ApiError && e.code === 'gadgetbridge_recovery_unverified'
 			};
+			// the row keeps its form, and what was typed there, for as long as it is in the list
+			if (inRow) throw e;
 		} finally {
 			busy = false;
 			refreshReviewTotal();
