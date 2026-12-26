@@ -258,6 +258,14 @@ test('a correction stays open when the row changed and is still in the list', as
 	// the page says it once
 	await expect(said).toHaveCount(1);
 	expect(sent.map((body) => body.edits?.value_num)).toEqual(['87.5']);
+
+	// the same for an accept without the form
+	await row.getByRole('button', { name: 'Cancel', exact: true }).click();
+	const before = reads;
+	await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
+	await expect.poll(() => reads).toBeGreaterThan(before);
+	expect(sent).toHaveLength(2);
+	await expect(said).toHaveCount(1);
 });
 
 test('an archive row that the page did not load brings up the question until an answer is saved', async ({ page, request }) => {
