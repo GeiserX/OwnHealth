@@ -1200,6 +1200,9 @@ async fn a_made_up_answer_is_asked_again() -> R {
     Ok(())
 }
 
+/// An audit row of the question: the document, how many results it named, and their sources.
+type ShownResults = (Vec<String>, i32, Vec<String>);
+
 /// The question names saved results, so the audit records who was shown them, with their sources. Nothing else of the
 /// refused accept stays, and an accept that is refused for another reason leaves no such record.
 #[tokio::test]
@@ -1211,7 +1214,7 @@ async fn the_audit_records_the_saved_results_that_a_question_names() -> R {
         .bind(Vec::from_iter(results.clone()))
         .fetch_all(&app.rt.pool)
         .await?;
-    let recorded = async || -> anyhow::Result<Vec<(Vec<String>, i32, Vec<String>)>> {
+    let recorded = async || -> anyhow::Result<Vec<ShownResults>> {
         Ok(sqlx::query_as(
             "select resource_ids, rows_out, src_ids from audit_event \
              where action = 'archive_match' and actor_id = $1 and profile_id = $2 order by id",
@@ -1230,7 +1233,7 @@ async fn the_audit_records_the_saved_results_that_a_question_names() -> R {
     let (named, question) = asked(&app, id, to_ldl(), None).await?;
     assert_eq!(named, results);
     let event = (vec![id.to_string()], 2, sources);
-    assert_eq!(recorded().await?, [event.clone()]);
+    assert_eq!(recorded().await?, std::slice::from_ref(&event));
     let accepted = "select count(*) from audit_event where action = 'archive_approve'";
     assert_eq!(app.count(accepted).await?, 0);
 
