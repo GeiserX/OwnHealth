@@ -103,7 +103,8 @@ The Python rules (CONTRACTS.md section 3) hold, with these Rust names:
     named for every caller with read:records on its profile, whatever it shows; a response that names no
     job writes no row (an empty response still writes one row with no profile). A response that shows a
     job's filename, error or result writes one row per profile it read, naming those jobs. A PDF import's
-    counts leave out the changed values its own run wrote when those do not show (`extraction_run.job_id`). An
+    counts leave out the changed values its own run wrote when those do not show (`extraction_run.job_id`; the
+    last run, when a job ran again after its worker died). An
     import from before that column which overlapped another one of the same document has a null `result` for
     every caller.
   - `GET /api/inboxes/health` and `GET /api/inboxes/{id}/health`, for a person or an agent, in either

@@ -522,7 +522,7 @@ async fn without_their_run(conn: &mut PgConnection, asked: &[(Uuid, i64)]) -> R<
         "select distinct j.id from unnest($1::uuid[], $2::bigint[]) as asked (document, id) \
              join job j on j.id = asked.id \
              join extraction_run r on r.document_id = asked.document and r.job_id is null and r.extractor <> 'agent' \
-                 and r.started_at between j.created_at and j.finished_at \
+                 and r.started_at > j.created_at and r.started_at <= j.finished_at \
          where not exists (select 1 from extraction_run own where own.document_id = asked.document \
                            and own.job_id = j.id)",
     )
@@ -548,7 +548,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     }
     // the amendments of a result whose file left the profile, and those that name no result that can be read; one
     // that the date order moved to another day counts as before (`review::MOVED_FROM`). A document can be read more
-    // than once, and each job counts the amendments it wrote: those of the run that names it
+    // than once, and each job counts the amendments it wrote: those of the run that names it. A job whose worker died
+    // before it could finish runs again, and its result holds the counts of its last run only
     let left: Vec<LeftRow> = sqlx::query_as(
         "select i.document_id, r.job_id, old.id is null, d.id, case when d.id is null then o.id end, count(i.id) \
          from review_item i \
@@ -560,6 +561,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
              left join document d on d.id = coalesce(o.document_id, s.document_id) \
              left join candidate_row c on c.id = i.candidate_row_id \
              left join extraction_run r on r.id = c.extraction_run_id \
+                 and not exists (select 1 from extraction_run later where later.document_id = r.document_id \
+                                 and later.job_id = r.job_id and later.started_at > r.started_at) \
          where i.document_id = any($1) and (i.kind = 'amended_report' or i.payload->>'moved_from_result' is not null) \
            and (old.id is null or d.id is null or d.profile_id is distinct from i.profile_id) \
          group by i.document_id, r.job_id, old.id is null, d.id, case when d.id is null then o.id end",

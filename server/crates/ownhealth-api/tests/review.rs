@@ -13582,73 +13582,89 @@ async fn an_import_that_does_not_know_its_cards_shows_no_counts_to_anyone() -> R
     Ok(())
 }
 
-/// 1921 gives a run from before to the one job that can have made it: the run started while that job was open, and no
-/// other import of the same document was. In every other case the run stays without one.
+/// 1921 gives a run from before to the one job that can have made it: the run started while that job was open, that
+/// job has started, and no other import of the same document was open. In every other case the run stays without one.
 #[tokio::test]
 async fn the_update_gives_a_run_to_the_only_job_that_was_open() -> R {
     use ownhealth_core::arrive::OCR_JOB;
     use ownhealth_core::blobs::BlobOwner;
     const PDF: &str = "import.pdf";
-    // (the case, the jobs with the minutes since they were queued and finished, the minutes since the run started, who
-    // made the run, which job it gets)
+    // (the case, the jobs with the minutes since they were queued and finished and how often they started, the minutes
+    // since the run started, who made the run, which job it gets)
     type Case = (
         &'static str,
-        &'static [(&'static str, i32, Option<i32>)],
+        &'static [(&'static str, i32, Option<i32>, i32)],
         i32,
         &'static str,
         Option<usize>,
     );
-    let cases: [Case; 10] = [
-        ("one job", &[(PDF, 60, Some(50))], 55, "rules", Some(0)),
+    let cases: [Case; 13] = [
+        ("one job", &[(PDF, 60, Some(50), 1)], 55, "rules", Some(0)),
         (
             "two jobs",
-            &[(PDF, 60, Some(50)), (PDF, 58, Some(40))],
+            &[(PDF, 60, Some(50), 1), (PDF, 58, Some(40), 1)],
             55,
             "rules",
             None,
         ),
         (
             "another one still waits",
-            &[(PDF, 60, Some(50)), (PDF, 58, None)],
+            &[(PDF, 60, Some(50), 1), (PDF, 58, None, 0)],
             55,
             "rules",
             None,
         ),
         (
             "another one was queued later",
-            &[(PDF, 60, Some(50)), (PDF, 54, None)],
+            &[(PDF, 60, Some(50), 1), (PDF, 54, None, 0)],
             55,
             "rules",
             Some(0),
         ),
-        ("one that has not finished", &[(PDF, 60, None)], 55, "rules", Some(0)),
-        ("after the job", &[(PDF, 60, Some(50))], 45, "rules", None),
+        ("one that has not finished", &[(PDF, 60, None, 1)], 55, "rules", Some(0)),
+        ("one that never started", &[(PDF, 60, None, 0)], 55, "rules", None),
+        (
+            "the text pages of an import that queued its scanned pages",
+            &[(PDF, 60, Some(50), 1), (OCR_JOB, 55, Some(40), 1)],
+            55,
+            "rules",
+            Some(0),
+        ),
+        (
+            "the scanned pages of the same import",
+            &[(PDF, 60, Some(50), 1), (OCR_JOB, 55, Some(40), 1)],
+            45,
+            "ocr",
+            Some(1),
+        ),
+        ("after the job", &[(PDF, 60, Some(50), 1)], 45, "rules", None),
         (
             "a scan, while an import waits",
-            &[(OCR_JOB, 60, Some(50)), (PDF, 58, None)],
+            &[(OCR_JOB, 60, Some(50), 1), (PDF, 58, None, 0)],
             55,
             "ocr",
             None,
         ),
         (
             "a scan, after its import",
-            &[(PDF, 60, Some(50)), (OCR_JOB, 52, Some(40))],
+            &[(PDF, 60, Some(50), 1), (OCR_JOB, 52, Some(40), 1)],
             45,
             "ocr",
             Some(1),
         ),
         (
             "a job of another kind",
-            &[(PDF, 60, Some(50)), ("normalize.rederive", 58, Some(40))],
+            &[(PDF, 60, Some(50), 1), ("normalize.rederive", 58, Some(40), 1)],
             55,
             "rules",
             Some(0),
         ),
-        ("an assistant's reading", &[(PDF, 60, Some(50))], 55, "agent", None),
+        ("an assistant's reading", &[(PDF, 60, Some(50), 1)], 55, "agent", None),
     ];
     let a = app().await?;
     let carmen = a.family.profile("carmen");
-    let mut c = a.conn().await?;
+    // one transaction, so that every time below counts from the same instant
+    let mut c = a.rt.pool.begin().await?;
     let mut expected = Vec::new();
     for (case, jobs, started, extractor, whose) in cases {
         let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), case.as_bytes())?;
@@ -13661,18 +13677,20 @@ async fn the_update_gives_a_run_to_the_only_job_that_was_open() -> R {
         );
         let doc = create_document(&mut c, &new).await?.id;
         let mut ids: Vec<i64> = Vec::new();
-        for (kind, queued, finished) in jobs {
+        for (kind, queued, finished, attempts) in jobs {
             ids.push(
                 sqlx::query_scalar(
-                    "insert into job (kind, payload, state, created_at, finished_at) \
+                    "insert into job (kind, payload, state, attempts, created_at, finished_at) \
                      values ($1, jsonb_build_object('document_id', $2::text), \
-                             case when $4::int is null then 'queued' else 'done' end, \
+                             case when $4::int is not null then 'done' when $5 > 0 then 'running' \
+                                  else 'queued' end, $5, \
                              now() - make_interval(mins => $3), now() - make_interval(mins => $4)) returning id",
                 )
                 .bind(kind)
                 .bind(doc)
                 .bind(queued)
                 .bind(finished)
+                .bind(attempts)
                 .fetch_one(&mut *c)
                 .await?,
             );
@@ -13685,7 +13703,7 @@ async fn the_update_gives_a_run_to_the_only_job_that_was_open() -> R {
             .await?;
         expected.push((case, run, whose.map(|job| ids[job])));
     }
-    drop(c);
+    c.commit().await?;
     before_run_jobs(&a).await?;
     assert_eq!(
         ownhealth_core::migrate::migrate_embedded(&a.rt.pool).await?,
@@ -13732,6 +13750,75 @@ async fn an_import_that_runs_after_the_update_knows_its_cards() -> R {
         "only its own two cards are left out: {after}"
     );
     assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, Value::Null);
+    Ok(())
+}
+
+/// The worker of an import dies after it stored everything and before the job ended, so the same job runs again and
+/// writes its cards a second time. Its result holds the counts of the last run, so only the cards of that run are left
+/// out, also when the update gave both runs their job.
+#[tokio::test]
+async fn an_import_that_ran_twice_leaves_out_the_cards_of_its_last_run() -> R {
+    for updated in [false, true] {
+        let a = app().await?;
+        let two = overlapping_imports(&a, true).await?;
+        // this test needs one import only
+        sqlx::query("delete from job where id = $1")
+            .bind(two.first)
+            .execute(&a.rt.pool)
+            .await?;
+        assert_eq!(next_import(&a).await?, two.second);
+        sqlx::query("update job set state = 'queued', finished_at = null, result = null where id = $1")
+            .bind(two.second)
+            .execute(&a.rt.pool)
+            .await?;
+        assert_eq!(next_import(&a).await?, two.second, "the same job again");
+        if updated {
+            before_run_jobs(&a).await?;
+            assert_eq!(
+                ownhealth_core::migrate::migrate_embedded(&a.rt.pool).await?,
+                [1921],
+                "the update runs"
+            );
+        }
+        assert_eq!(
+            jobs_of_runs(&a, two.doc).await?,
+            [Some(two.second), Some(two.second)],
+            "updated: {updated}"
+        );
+        // one card less from the first run, so that the two runs differ
+        let gone = sqlx::query(
+            "delete from review_item where id = (select i.id from review_item i \
+                 join candidate_row c on c.id = i.candidate_row_id join extraction_run r on r.id = c.extraction_run_id \
+                 where r.document_id = $1 and i.kind = 'amended_report' order by r.started_at, i.id limit 1)",
+        )
+        .bind(two.doc)
+        .execute(&a.rt.pool)
+        .await?;
+        assert_eq!(gone.rows_affected(), 1);
+        let cards: i64 = sqlx::query_scalar(
+            "select count(*) from review_item where document_id = $1 and kind = 'amended_report' and status = 'open'",
+        )
+        .bind(two.doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(
+            cards, 3,
+            "updated: {updated}: one card of the first run, two of the last"
+        );
+        let stored = stored_result(&a, two.second).await?;
+        assert_eq!(stored["queued"], json!(2), "updated: {updated}: {stored}");
+        assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, stored);
+
+        let earlier = two.earlier.ok_or_else(|| anyhow::anyhow!("no earlier report"))?;
+        move_to_lucia(&a, earlier).await?;
+        alex_leaves_lucia(&a).await?;
+        let after = job_result(&a, &SENSITIVE_READER, two.second).await?;
+        assert_eq!(
+            (&after["accepted"], &after["queued"]),
+            (&json!(2), &json!(0)),
+            "updated: {updated}: a report of two rows: {after}"
+        );
+    }
     Ok(())
 }
 
