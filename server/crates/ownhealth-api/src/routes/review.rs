@@ -250,14 +250,33 @@ async fn item_out(
     if let Some(payload) = out.get_mut("payload") {
         shown_payload_issuer(conn, perms, item, payload).await?;
     }
-    // a person can have dated the earlier result on another day than the report did
+    // a person can have given the earlier result another day or value than its report prints (issue 650). A decided
+    // item keeps the result it names: the later version can be the very value that was accepted here
     if item.kind == "amended_report"
         && let Some(old) = replaced_result(item)
         && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
     {
-        let (day, unit) = review::stored_day_and_unit(&mut *conn, old).await?.unzip();
-        payload.insert("old_effective_date".into(), json!(day));
-        payload.insert("old_printed_unit".into(), json!(unit.flatten()));
+        let now = review::stored_now(&mut *conn, old, item.status == "open").await?;
+        // a version stored after the check that let the item show can be one that this reader may not read
+        let perm = item
+            .profile_id
+            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+        match perm {
+            Some(perm) if ownhealth_normalize::observations_readable(&mut *conn, perm, &[old]).await? => {
+                record_replaced_read(&mut *conn, item, perm).await?;
+            }
+            _ => return Ok(None),
+        }
+        payload.insert("old_effective_date".into(), json!(now.as_ref().map(|now| now.day)));
+        payload.insert(
+            "old_printed_unit".into(),
+            json!(now.as_ref().and_then(|now| now.value.printed_unit.as_ref())),
+        );
+        payload.insert(
+            "old_corrected".into(),
+            json!(now.as_ref().is_some_and(|now| now.corrected)),
+        );
+        payload.insert("old_value".into(), json!(now.map(|now| now.value)));
     }
     // an amendment names the file of the result it amends to who may open that file only (issue 621)
     if item.kind == "amended_report"

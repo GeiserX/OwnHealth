@@ -819,18 +819,126 @@ pub fn named_day(edits: Option<&Value>) -> Option<NaiveDate> {
     Some(crate::pyjson::parse_datetime(at).ok()?.date_naive())
 }
 
-/// The calendar day and the printed unit a stored result shows, or None when it is gone.
-pub async fn stored_day_and_unit(
-    conn: &mut PgConnection,
-    observation: Uuid,
-) -> Result<Option<(NaiveDate, Option<String>)>> {
-    Ok(sqlx::query_as(
-        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date), printed_unit \
+/// The calendar day a stored result shows, or None when it is gone.
+pub async fn stored_day(conn: &mut PgConnection, observation: Uuid) -> Result<Option<NaiveDate>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date) \
          from observation where id = $1",
     )
     .bind(observation)
     .fetch_optional(conn)
     .await?)
+}
+
+/// The value of a result: what its report prints, and the reading that is stored beside it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ResultValue {
+    pub printed_value: String,
+    #[serde(default)]
+    pub printed_unit: Option<String>,
+    #[serde(
+        default,
+        serialize_with = "row::decimal",
+        deserialize_with = "crate::pyjson::opt_decimal::deserialize"
+    )]
+    pub value_num: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub value_cmp: Option<String>,
+    #[serde(default)]
+    pub value_text: Option<String>,
+    #[serde(default)]
+    pub unit_ucum: Option<String>,
+}
+
+impl ResultValue {
+    /// Whether this is another value than `read`. A code that only one of the two has is no other unit: a later
+    /// derivation can find the code of a printed unit.
+    fn differs_from(&self, read: &ResultValue) -> bool {
+        let code_changed = match (&self.unit_ucum, &read.unit_ucum) {
+            (Some(now), Some(then)) => !now.eq_ignore_ascii_case(then),
+            _ => false,
+        };
+        code_changed
+            || self.printed_value != read.printed_value
+            || self.printed_unit != read.printed_unit
+            || self.value_num != read.value_num
+            || self.value_cmp != read.value_cmp
+            || self.value_text != read.value_text
+    }
+}
+
+/// A stored result as it is now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredNow {
+    pub day: NaiveDate,
+    pub value: ResultValue,
+    /// Whether a person gave it another value than its report prints, in its review or in a later correction.
+    pub corrected: bool,
+}
+
+/// The result `observation` as it is stored now: its current version, or the named one when none is on file any more.
+/// Without `later` always the named one. None when it is gone. A caller shows it only when the reader may read the
+/// result in its later versions, and checks that after this read: a version can be stored in between.
+pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool) -> Result<Option<StoredNow>> {
+    #[derive(sqlx::FromRow)]
+    struct Live {
+        id: Uuid,
+        document_id: Option<Uuid>,
+        candidate_row_id: Option<Uuid>,
+        day: NaiveDate,
+        #[sqlx(flatten)]
+        value: ResultValue,
+    }
+    let live: Option<Live> = sqlx::query_as(
+        "with recursive line (id, depth) as ( \
+           select id, 0 from observation where id = $1 \
+           union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
+         select o.id, o.document_id, o.candidate_row_id, \
+           coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
+           o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum \
+         from line join observation o on o.id = line.id \
+         order by o.status in ('current', 'provisional') desc, line.depth limit 1",
+    )
+    .bind(observation)
+    .bind(later)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(live) = live else { return Ok(None) };
+    // the review of the row keeps what was read, also when the accept changed it
+    let reviewed: Option<Value> = sqlx::query_scalar(
+        "select payload->'observation' from review_item \
+         where document_id = $1 and candidate_row_id = $2 and status = 'accepted' \
+           and payload->'observation'->>'printed_value' is not null \
+         order by decided_at limit 1",
+    )
+    .bind(live.document_id)
+    .bind(live.candidate_row_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    // one of another shape counts as not there: it must not take the whole review list with it
+    let read: ResultValue = match reviewed.and_then(|read| serde_json::from_value(read).ok()) {
+        Some(read) => read,
+        // a row that needed no review: its first version is what was read
+        None => {
+            sqlx::query_as(
+                "with recursive line (id, depth) as ( \
+                   select $1::uuid, 0 \
+                   union all select earlier.id, line.depth + 1 from line join observation o on o.id = line.id \
+                     join observation earlier on earlier.id = o.supersedes \
+                       and earlier.candidate_row_id is not distinct from o.candidate_row_id) \
+                 select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum \
+                 from line join observation o on o.id = line.id order by line.depth desc limit 1",
+            )
+            .bind(live.id)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+    };
+    Ok(Some(StoredNow {
+        day: live.day,
+        corrected: live.value.differs_from(&read),
+        value: live.value,
+    }))
 }
 
 /// Refuse to store the date of a held result while it is only a guess (#647): its `dates` check failed,

@@ -1018,7 +1018,7 @@
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
 					{@const hold = birthDateHold(it, i18n.lang)}
 					{@const rdiff = rederiveDiff(it)}
-					{@const amended = amendedValue(it)}
+					{@const amended = amendedValue(it, fmtNum)}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.id === itemParam ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
 						<td class="mtxt">
@@ -1061,6 +1061,7 @@
 										<dt>{t('wd_value')}</dt>
 										<dd>
 											{#if amended.before}<span class="dim">{t('i2_mc_before')} · {amended.before}{amended.beforeDay ? ` · ${day(amended.beforeDay)}` : ''}</span>{/if}
+											{#if amended.corrected}<span class="dim">{t('i2_mc_corrected')}</span>{/if}
 											<span>{amended.after || '—'}{amended.day ? ` · ${day(amended.day)}` : ''}</span>
 										</dd>
 									</dl>
