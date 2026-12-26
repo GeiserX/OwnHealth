@@ -637,6 +637,7 @@ export const de: Table = {
 	h1_src_status: "Status",
 	h1_src_doc: "Dokument",
 	h1_src_page: "Seite",
+	h1_src_printed: "Gedruckt auf",
 	h1_src_collected: "Entnahme",
 	h1_src_ref: "Importreferenz",
 	h1_src_noimg: "Seitenbild nicht verfügbar.",

@@ -19,8 +19,10 @@ use ownhealth_core::access::{
 };
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_core::documents::{
-    document_is_sensitive, document_profile_scope, file_opens, files_open, http_genome_document_refusal,
+    document_is_sensitive, document_profile_scope, file_opens, file_opens_anywhere, files_open,
+    http_genome_document_refusal,
 };
+use ownhealth_core::observations::{category_scope, observation_history};
 use ownhealth_core::provenance::{ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_sources};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::gate::{self, Why};
@@ -380,7 +382,158 @@ async fn redact_hidden_source_fact_reasons(
     Ok(())
 }
 
-/// Provenance of one value: document, page, bbox, extraction, and the facts that cite it.
+/// Whether the caller opens this file's pages now: the file route's own rules, on the profile the file
+/// is on today. Emergency access to another profile than `perm`'s opens nothing here.
+async fn printed_file_opens(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    document_id: Uuid,
+) -> Result<bool, ApiError> {
+    if !file_opens_anywhere(&mut *conn, perm, document_id).await? {
+        return Ok(false);
+    }
+    match super::documents::visible_document(conn, principal, document_id, None, false).await {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Where a corrected value came from, as far back as the caller may read.
+#[derive(Default)]
+struct Trail {
+    /// The document and place of the nearest earlier version read from a page.
+    printed: Option<Value>,
+    /// Each edit, oldest first.
+    corrections: Vec<Value>,
+    /// The sources of the versions told, newest first.
+    src_ids: Vec<String>,
+}
+
+/// Follow the versions behind an observation's source back from the one that cites it. Each version
+/// and the printed page's file are checked at this read. The first version the caller may not see
+/// ends the way back, and nothing in the answer says that there was one.
+async fn trail(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    perm: &Permission,
+    resolved: &ResolvedSrc,
+) -> Result<Trail, ApiError> {
+    let mut out = Trail::default();
+    let cited: Vec<Uuid> = resolved
+        .facts
+        .iter()
+        .filter(|f| f.get("table").and_then(Value::as_str) == Some("observation"))
+        .filter_map(|f| source_uuid(f, "id"))
+        .collect();
+    let Some(first) = cited.first() else {
+        return Ok(out);
+    };
+    let mut versions = observation_history(&mut *conn, *first).await?;
+    let places: Vec<usize> = cited
+        .iter()
+        .filter_map(|id| versions.iter().position(|v| source_uuid(v, "id") == Some(*id)))
+        .collect();
+    // a source of several separate results has no one history to tell
+    if places.len() != cited.len() {
+        return Ok(out);
+    }
+    versions.truncate(places.into_iter().max().map_or(0, |last| last + 1));
+    // Newest first, one step per source: a re-derivation keeps the source of the version it
+    // replaces, so it is no edit. The step keeps the time its first version was recorded.
+    let mut steps: Vec<Map<String, Value>> = Vec::new();
+    for version in versions.into_iter().rev() {
+        match steps.last_mut() {
+            Some(step) if step.get("src_id") == version.get("src_id") => {
+                step.insert(
+                    "recorded_at".into(),
+                    version.get("recorded_at").cloned().unwrap_or(Value::Null),
+                );
+            }
+            _ => steps.push(version),
+        }
+    }
+    let earlier: Vec<&str> = steps
+        .iter()
+        .skip(1)
+        .filter_map(|v| v.get("src_id").and_then(Value::as_str))
+        .collect();
+    if earlier.is_empty() {
+        return Ok(out);
+    }
+    let visible = visible_sources(&mut *conn, principal, &earlier).await?;
+    let sources = resolve_sources(&mut *conn, &earlier).await?;
+    let has_page = |src: &Map<String, Value>| src.get("page_no").and_then(Value::as_i64).is_some_and(|n| n != 0);
+    // a value read from a page itself needs no way back to one
+    let mut found_page = has_page(&resolved.src);
+    for pair in steps.windows(2) {
+        let (newer, older) = (&pair[0], &pair[1]);
+        let Some(src_id) = older.get("src_id").and_then(Value::as_str) else {
+            break;
+        };
+        let Some(source) = sources.get(src_id) else { break };
+        let document = source.document.as_ref();
+        let document_id = document.and_then(|d| source_uuid(d, "id"));
+        if !visible.contains(src_id) {
+            // The gate hides a source whose file moved to another profile. The version still reads for
+            // a caller who may read the value here and opens the file there.
+            let moved = document.is_some_and(|d| source_uuid(d, "profile_id") != Some(perm.profile.id));
+            let scope = category_scope(older.get("category").and_then(Value::as_str).unwrap_or_default());
+            // gate: labels of an observation, never a relative's
+            let labels = older.get("sensitivity").and_then(Value::as_array);
+            let plain = labels.is_some_and(Vec::is_empty);
+            let opens = match document_id {
+                Some(id) if moved && perm.has(scope) && (plain || perm.may_read_sensitive(scope)) => {
+                    printed_file_opens(&mut *conn, principal, perm, id).await?
+                }
+                _ => false,
+            };
+            if !opens {
+                break;
+            }
+        }
+        let field = |v: &Map<String, Value>, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+        let reading =
+            |v: &Map<String, Value>| json!({"value": field(v, "printed_value"), "unit": field(v, "printed_unit")});
+        let mut edit = json!({
+            "recorded_at": field(newer, "recorded_at"),
+            "reason": field(older, "status_reason"),
+            "from": reading(older),
+            "to": reading(newer),
+        });
+        pydantic_datetimes(&mut edit, &["recorded_at"]);
+        out.corrections.push(edit);
+        out.src_ids.push(src_id.to_string());
+        if !found_page
+            && let (Some(d), Some(id)) = (document, document_id)
+            && has_page(&source.src)
+        {
+            found_page = true;
+            if printed_file_opens(&mut *conn, principal, perm, id).await? {
+                out.printed = Some(json!({
+                    "document": {
+                        "id": id,
+                        "doc_type": field(d, "doc_type"),
+                        "mime": field(d, "mime"),
+                        "pages": field(d, "pages"),
+                    },
+                    "location": {
+                        "page": field(&source.src, "page_no"),
+                        "bbox": field(&source.src, "bbox"),
+                        "units": "pt",
+                    },
+                }));
+            }
+        }
+    }
+    out.corrections.reverse();
+    Ok(out)
+}
+
+/// Provenance of one value: document, page, bbox, extraction, and the facts that cite it. A corrected
+/// observation also answers `printed` (the page its value was first read from) and `corrections` (each
+/// edit), both left out when there is nothing the caller may see.
 ///
 /// An id on a profile the caller cannot read answers 404, the same as an id that never existed.
 async fn source(
@@ -408,6 +561,7 @@ async fn source(
     };
     redact_hidden_source_fact_reasons(&mut tx, principal, &mut resolved.facts).await?;
     perm.read_scopes();
+    let trail = trail(&mut tx, principal, &perm, &resolved).await?;
     // the provider and the label's issuer show only with the document's own scope
     resolved.hide_issuer(&perm);
     let s = &resolved.src;
@@ -453,7 +607,7 @@ async fn source(
     audit.tool = Some("GET /api/sources".into());
     audit.profile_id = Some(profile_id);
     audit.resource_type = Some("src".into());
-    audit.src_ids = Some(vec![src_id.clone()]);
+    audit.src_ids = Some([vec![src_id.clone()], trail.src_ids].concat());
     tx.commit().await?;
     // The audit chain links entries in a read committed transaction.
     let mut audit_tx = rt.pool.begin().await?;
@@ -510,6 +664,12 @@ async fn source(
     });
     if let Some(reason) = content_withheld {
         out["content_withheld"] = json!(reason);
+    }
+    if let Some(printed) = trail.printed {
+        out["printed"] = printed;
+    }
+    if !trail.corrections.is_empty() {
+        out["corrections"] = json!(trail.corrections);
     }
     // `-> dict`: pydantic's JSON mode writes the datetimes with `Z`
     pydantic_datetimes(&mut out, &["created_at"]);
