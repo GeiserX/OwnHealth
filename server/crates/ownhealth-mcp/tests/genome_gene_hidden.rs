@@ -275,6 +275,51 @@ async fn the_number_of_sources_does_not_count_a_hidden_copy() -> R {
     assert_told(&worlds, "CYP2D6").await
 }
 
+/// Two files hold the same finding, and the copy that answers for both is labelled sensitive. The finding itself
+/// is withheld then: the weaker copy without the label does not stand in for it, and the answer says what it
+/// says of any gene.
+#[tokio::test]
+async fn a_visible_copy_does_not_stand_in_for_the_hidden_one_that_answers() -> R {
+    let weaker = call("CYP2D6", "normal", "medium");
+    let worlds = two_worlds(&[weaker], &call("CYP2D6", "sensitive", "high"), true).await?;
+    for reader in [Reader::SwitchOff, Reader::NoScope, Reader::Child, Reader::EveryRight] {
+        let [alone, both] = [reader.connect(&worlds[0]).await?, reader.connect(&worlds[1]).await?];
+        for detail in ["summary", "full"] {
+            let q = json!({"profile": reader.slug(), "gene": "CYP2D6", "detail": detail});
+            // without the other copy, every reader sees the weaker one
+            let env = alone.call_tool("get_genome_findings", q.clone()).await?.ok();
+            assert_eq!(
+                col(&env["data"]["findings"], "confidence"),
+                vec![json!("medium")],
+                "{reader:?}: {env}"
+            );
+
+            let res = both.call_tool("get_genome_findings", q).await?;
+            let env = res.ok();
+            let found = &env["data"]["findings"];
+            if reader == Reader::EveryRight {
+                assert_eq!(col(found, "confidence"), vec![json!("high")], "{env}");
+                continue;
+            }
+            assert_eq!(found, &json!([]), "{reader:?}: {env}");
+            assert!(
+                !format!("{env}{}", res.text).contains("SYNTHETIC-TEXT"),
+                "{reader:?}: {env}"
+            );
+            assert_eq!(
+                env["withheld"],
+                json!({"sensitive": "not_told", "by_scope": [], "minor_rule": "not_told"}),
+                "{reader:?}: {env}"
+            );
+            assert!(
+                strs(&env["limitations"]).iter().any(|l| l.contains(COULD_EXIST)),
+                "{reader:?}: {env}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A child's one copy in a drug gene of the carrier panel shows only beside a second variant. The second one is
 /// hidden, so the first may not tell of it.
 #[tokio::test]
