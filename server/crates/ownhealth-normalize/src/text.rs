@@ -481,7 +481,8 @@ pub struct Parsed {
 }
 
 pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
-    let f = fold(printed);
+    // the shared fold keeps a capital ẞ as ß, and stored names depend on it
+    let f = fold(printed).replace('ß', "ss");
     let f = FLAG_TAIL.replace_all(&f, "");
     let f = f.trim();
     if let Some(code) = text_code(strip_chars(f, "() ")) {
@@ -508,7 +509,7 @@ pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
     let rest = f.trim_start_matches(['<', '>', '≤', '≥', '=']);
     let compared = normalize_comparator(&f[..f.len() - rest.len()])
         .map(|cmp| (cmp, rest))
-        .or_else(|| written_comparator(f));
+        .or_else(|| written_comparator(f).map(|(cmp, rest)| (cmp, rest.strip_prefix(':').unwrap_or(rest))));
     let (cmp, number) = compared.map_or((None, f), |(cmp, rest)| (Some(cmp), rest.trim()));
     let (num, reason) = parse_number(number, locale, is_count_unit(ucum));
     Parsed {

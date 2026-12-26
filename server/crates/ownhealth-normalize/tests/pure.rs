@@ -555,6 +555,41 @@ fn a_limit_in_words_reads_as_its_symbol() {
     }
 }
 
+/// A capital ß in a limit reads as ss, as the small one does.
+#[test]
+fn a_limit_with_a_capital_eszett_reads_as_its_symbol() {
+    for (words, symbol) in [
+        ("GRÖẞER ALS 90", ">"),
+        ("Größer als 90", ">"),
+        ("GRÖẞER ODER GLEICH 90", ">="),
+    ] {
+        let read = parse_value(words, "de", None).unwrap_or_else(|e| panic!("{e}"));
+        let value = read.value.map(|v| v.to_string());
+        assert_eq!(
+            (value.as_deref(), read.comparator.as_deref()),
+            (Some("90"), Some(symbol)),
+            "{words}"
+        );
+    }
+}
+
+#[test]
+fn a_colon_between_a_limit_and_its_number_is_read() {
+    for (words, symbol) in [
+        ("Inferior a: 5", "<"),
+        ("Superior o igual a : 5", ">="),
+        ("Less than:5", "<"),
+    ] {
+        let read = parse_value(words, "es", None).unwrap_or_else(|e| panic!("{e}"));
+        let value = read.value.map(|v| v.to_string());
+        assert_eq!(
+            (value.as_deref(), read.comparator.as_deref()),
+            (Some("5"), Some(symbol)),
+            "{words}"
+        );
+    }
+}
+
 /// Words that do not name one limit leave the number unread. They never make an exact result.
 #[test]
 fn an_unclear_limit_is_not_a_value() {
@@ -568,6 +603,11 @@ fn an_unclear_limit_is_not_a_value() {
         "inferior 5",
         "inferior a",
         "inferior a 1/80",
+        "inferior a: 1/80",
+        "(inferior a) 5",
+        "5 (o menos)",
+        "0,5 o menos",
+        "non inférieur à 5",
         "not less than 5",
         "less thanks 5",
     ] {

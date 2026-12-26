@@ -4,12 +4,13 @@ use ownhealth_core::acceptance::{DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept};
 use ownhealth_core::observations::retract_observation;
 use ownhealth_core::pdfwrite::{Font, Writer, text_width};
 use ownhealth_core::review::{accept, create_extraction_run, finish_extraction_run, reject};
-use ownhealth_ingest_pdf::extract::{Extraction, extract};
-use ownhealth_ingest_pdf::tables::{GENERIC, extract_unlabelled, find_headers};
-use ownhealth_ingest_pdf::textlayer::{PWord, PageModel};
+use ownhealth_ingest_pdf::extract::{CODE_VERSION, Extraction, extract};
+use ownhealth_ingest_pdf::tables::{GENERIC, extract_page, extract_unlabelled, find_headers};
+use ownhealth_ingest_pdf::textlayer::{ENGINE, ENGINE_VERSION, PWord, PageModel};
 use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use support::env::{env, items, obs, uuid};
 use support::pdf::{Image, Pdf};
 
@@ -3645,6 +3646,7 @@ fn a_limit_in_words_stays_with_its_number_and_waits() -> anyhow::Result<()> {
         "Inferior a 1/80",
         "No superior a 5",
         "Not less than 5",
+        "Non inférieur à 5",
     ] {
         let row = [(56.0, "Creatinina"), (245.0, value), (400.0, "mg/dL"), (460.0, "< 5")];
         let (cells, stored) = limit_row(LIMIT_COLUMNS, &row)?;
@@ -3685,6 +3687,193 @@ fn a_limit_beside_the_result_waits() -> anyhow::Result<()> {
             assert_eq!(cells, ["Creatinina", flag, "0,9"]);
             assert!(!stored, "{words}");
         }
+    }
+    Ok(())
+}
+
+/// The capital and the small ß are read as ss, in the result cell and beside it.
+#[test]
+fn a_german_limit_with_an_eszett_waits() -> anyhow::Result<()> {
+    let header: Line<'_> = &[
+        (56.0, "Untersuchung"),
+        (150.0, "Kennz."),
+        (260.0, "Ergebnis"),
+        (400.0, "Einheit"),
+        (460.0, "Referenzbereich"),
+    ];
+    let name = (56.0, "Kreatinin");
+    let rest = [(400.0, "mg/dL"), (460.0, "< 100")];
+    let (cells, stored) = limit_row(header, &[&[name, (260.0, "90")][..], &rest].concat())?;
+    assert_eq!(cells, ["Kreatinin", "", "90"]);
+    assert!(stored);
+    for words in ["Größer als", "Größer oder gleich", "Nicht größer als"] {
+        let value = format!("{words} 90");
+        let (cells, stored) = limit_row(header, &[&[name, (260.0, value.as_str())][..], &rest].concat())?;
+        assert_eq!(cells, ["Kreatinin", "", value.as_str()]);
+        assert!(!stored, "{value}");
+        let (cells, stored) = limit_row(header, &[&[name, (150.0, words), (260.0, "90")][..], &rest].concat())?;
+        assert_eq!(cells, ["Kreatinin", words, "90"]);
+        assert!(!stored, "{words}");
+    }
+    // the test fonts have no capital ß, so its words are placed directly
+    let word =
+        |text: &str, x: f64, top: f64| PWord::new(text, x, top, x + 5.0 * text.chars().count() as f64, top + 10.0);
+    let mut words: Vec<PWord> = header.iter().map(|&(x, text)| word(text, x, 100.0)).collect();
+    words.extend([
+        word("Kreatinin", 56.0, 120.0),
+        word("GRÖẞER", 150.0, 120.0),
+        word("ALS", 185.0, 120.0),
+        word("90", 260.0, 120.0),
+        word("mg/dL", 400.0, 120.0),
+    ]);
+    let page = PageModel {
+        page_no: 1,
+        width: 594.0,
+        height: 840.0,
+        text_layer_ok: true,
+        words,
+        flags: Default::default(),
+    };
+    let rows = extract_page(&page, &GENERIC).rows;
+    let read: Vec<_> = rows.iter().map(|row| [row.text("flag"), row.text("value")]).collect();
+    assert_eq!(read, [["GRÖẞER ALS", "90"]]);
+    assert!(rows[0].conf(GENERIC.prior) < MIN_THRESHOLD);
+    Ok(())
+}
+
+/// Punctuation around the words of a limit does not hide them.
+#[test]
+fn a_limit_with_punctuation_waits() -> anyhow::Result<()> {
+    let name = (56.0, "Creatinina");
+    let rest = [(400.0, "mg/dL"), (460.0, "< 5")];
+    for value in ["Inferior a: 5", "(Inferior a) 5"] {
+        let (cells, stored) = limit_row(LIMIT_COLUMNS, &[&[name, (245.0, value)][..], &rest].concat())?;
+        assert_eq!(cells, ["Creatinina", "", value]);
+        assert!(!stored, "{value}");
+    }
+    for words in ["Inferior a:", "(Inferior a)"] {
+        let row = [&[name, (195.0, words), (252.0, "5")][..], &rest].concat();
+        let (cells, stored) = limit_row(LIMIT_FLAG_COLUMNS, &row)?;
+        assert_eq!(cells, ["Creatinina", words, "5"]);
+        assert!(!stored, "{words}");
+    }
+    let remarks: Line<'_> = &[
+        (56.0, "Prueba"),
+        (200.0, "Resultado"),
+        (267.0, "Estado"),
+        (400.0, "Unidades"),
+        (460.0, "Referencia"),
+    ];
+    for (remark, waits) in [("(o menos)", true), ("(validado)", false)] {
+        let row = [&[name, (200.0, "5"), (267.0, remark)][..], &rest].concat();
+        let (cells, stored) = limit_row(remarks, &row)?;
+        assert_eq!(cells, ["Creatinina", "", "5"]);
+        assert_eq!(stored, !waits, "{remark}");
+    }
+    Ok(())
+}
+
+/// The words of a limit after the number, in the unit column or in a table without one.
+#[test]
+fn a_limit_in_the_unit_waits() -> anyhow::Result<()> {
+    let no_unit: Line<'_> = &[(56.0, "Prueba"), (245.0, "Resultado"), (460.0, "Referencia")];
+    let name = (56.0, "Creatinina");
+    let range = (480.0, "< 1,2");
+    for (unit, waits) in [
+        ("mg/dL", false),
+        ("o menos", true),
+        ("mg/dL o menos", true),
+        ("(o más)", true),
+    ] {
+        let printed = format!("0,5 {unit}");
+        for (header, row) in [
+            (LIMIT_COLUMNS, vec![name, (245.0, "0,5"), (400.0, unit), range]),
+            (no_unit, vec![name, (245.0, printed.as_str()), range]),
+        ] {
+            let (cells, stored) = limit_row(header, &row)?;
+            assert_eq!(cells, ["Creatinina", "", "0,5"]);
+            assert_eq!(stored, !waits, "{row:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A limit on a line of its own can belong to the result above or below it, so both wait. The number is
+/// left as printed.
+#[test]
+fn a_limit_on_its_own_line_holds_the_results_beside_it() -> anyhow::Result<()> {
+    fn result<'a>(name: &'a str, value: &'a str) -> [(f64, &'a str); 4] {
+        [(56.0, name), (245.0, value), (400.0, "mg/dL"), (460.0, "< 500")]
+    }
+    let [glucose, urea, creatinine, calcium] = [
+        result("Glucosa", "86"),
+        result("Urea", "30"),
+        result("Creatinina", "5"),
+        result("Calcio", "9"),
+    ];
+    // the second set of heights puts the limit after a wide gap, where only clean results are read
+    for heights in [[629.0, 611.0, 593.0, 575.0, 557.0], [629.0, 611.0, 499.0, 481.0, 463.0]] {
+        for (x, words) in [
+            (245.0, "Inferior a"),
+            (245.0, "No superior a"),
+            (245.0, "(o menos)"),
+            (195.0, "Less than"),
+            (56.0, "Inferior a:"),
+        ] {
+            let limit = [(x, words)];
+            let lines: [Line<'_>; 5] = [&glucose, &urea, &limit, &creatinine, &calcium];
+            let lines: Vec<_> = heights.into_iter().zip(lines).collect();
+            let rows = limit_rows(LIMIT_FLAG_COLUMNS, &lines)?;
+            let read: Vec<_> = rows
+                .iter()
+                .filter(|(cells, _)| !cells[0].is_empty())
+                .map(|(cells, stored)| (cells[0].as_str(), cells[2].as_str(), *stored))
+                .collect();
+            assert_eq!(
+                read,
+                [
+                    ("Glucosa", "86", true),
+                    ("Urea", "30", false),
+                    ("Creatinina", "5", false),
+                    ("Calcio", "9", true)
+                ],
+                "{words} at {x}, {heights:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A limit below a result in the reference column belongs to the range, and one word alone can be the
+/// lab's own flag. Neither makes a result wait.
+#[test]
+fn a_limit_in_a_wrapped_range_does_not_hold_the_result() -> anyhow::Result<()> {
+    for next in [(460.0, "Inferior a"), (200.0, "above")] {
+        let rows = limit_rows(
+            LIMIT_FLAG_COLUMNS,
+            &[
+                (
+                    629.0,
+                    &[
+                        (56.0, "Colesterol total"),
+                        (245.0, "130"),
+                        (400.0, "mg/dL"),
+                        (460.0, "Adultos:"),
+                    ],
+                ),
+                (617.0, &[next]),
+                (
+                    593.0,
+                    &[(56.0, "Glucosa"), (245.0, "86"), (400.0, "mg/dL"), (460.0, "70 - 100")],
+                ),
+            ],
+        )?;
+        let read: Vec<_> = rows
+            .iter()
+            .filter(|(cells, _)| !cells[0].is_empty())
+            .map(|(cells, stored)| (cells[2].as_str(), *stored))
+            .collect();
+        assert_eq!(read, [("130", true), ("86", true)], "{next:?}");
     }
     Ok(())
 }
@@ -3785,13 +3974,17 @@ fn a_denied_limit_in_a_late_name_does_not_drop_the_row() -> anyhow::Result<()> {
             ),
         ],
     )?;
-    let read: Vec<_> = rows.iter().map(|(cells, _)| [&cells[0], &cells[2]]).collect();
+    let read: Vec<_> = rows
+        .iter()
+        .map(|(cells, stored)| (cells[0].as_str(), cells[2].as_str(), *stored))
+        .collect();
+    // the reader never judges a name: the import holds the last row, as no test has that name
     assert_eq!(
         read,
         [
-            ["Glucosa", "86"],
-            ["Sodio", "142"],
-            ["Ferritina plasmática No superior a", "5"]
+            ("Glucosa", "86", true),
+            ("Sodio", "142", true),
+            ("Ferritina plasmática No superior a", "5", true)
         ]
     );
     Ok(())
@@ -3901,5 +4094,59 @@ async fn a_limit_in_words_is_never_stored_without_a_person() -> anyhow::Result<(
         assert_eq!(row["value_cmp"], "<", "{lines:?}");
         assert_eq!(row["value_num"].to_string(), "0.9", "{lines:?}");
     }
+    Ok(())
+}
+
+/// A report read before the limits were known can hold an exact number that is wrong. A copy of it is read
+/// for itself, and its limit waits. The copy of a report read by this version is still linked.
+#[tokio::test]
+async fn a_report_read_by_the_version_before_lends_no_result_to_a_copy() -> anyhow::Result<()> {
+    let config = |code: &str| Sha256::digest(format!("{code}|{ENGINE}{ENGINE_VERSION}|generic")).to_vec();
+    let mut w = report("Informe de análisis clínicos");
+    line(&mut w, 647.0, LIMIT_FLAG_COLUMNS);
+    line(
+        &mut w,
+        629.0,
+        &[
+            (56.0, "Creatinina"),
+            (196.0, "Inferior a"),
+            (252.0, "0,9"),
+            (400.0, "mg/dL"),
+            (460.0, "< 1,2"),
+        ],
+    );
+    let pdf = w.finish().pdf;
+    assert_eq!(extract(&pdf)?.config_hash(), config(CODE_VERSION));
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let original = e.store_pdf(&mut c, &pdf, "original.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, original, false).await?;
+    // stored as the exact number, as the version before did without a person
+    for item in items(&mut c, original, Some("candidate_row")).await? {
+        accept(&mut c, uuid(&item["id"]), e.fam.user("alex"), None).await?;
+    }
+    let stored = obs(&mut c, original).await?;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["printed_value"], "0,9");
+    assert_eq!(stored[0]["value_cmp"], Value::Null);
+
+    let same = e.store_pdf(&mut c, &reshared(&pdf, "same version"), "same.pdf").await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, same, false).await?;
+    assert_eq!(
+        copy_citations(&mut c, same).await?,
+        [("0,9".into(), uuid(&stored[0]["id"]))]
+    );
+
+    sqlx::query("update extraction_run set config_hash = $2 where document_id = any($1)")
+        .bind(vec![original, same])
+        .bind(config("b-16"))
+        .execute(&mut *c)
+        .await?;
+    let later = e
+        .store_pdf(&mut c, &reshared(&pdf, "later version"), "later.pdf")
+        .await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, later, false).await?;
+    assert!(copy_citations(&mut c, later).await?.is_empty());
+    assert_eq!(items(&mut c, later, Some("candidate_row")).await?.len(), 1);
     Ok(())
 }
