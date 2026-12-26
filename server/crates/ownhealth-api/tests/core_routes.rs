@@ -560,7 +560,9 @@ async fn the_printed_row_follows_the_readers_access_to_the_file() -> R {
     Ok(())
 }
 
-/// The way back stops at the first version the reader may not see: nothing older is told.
+/// The way back stops at the first version the reader may not see: nothing older is told. A new version
+/// keeps the labels of the one it replaces, so the last one gets none in the database here, as in a store
+/// that is older than that rule or where a person took the label off.
 #[tokio::test]
 async fn a_version_the_reader_may_not_see_ends_the_way_back() -> R {
     let a = app().await?;
@@ -577,6 +579,26 @@ async fn a_version_the_reader_may_not_see_ends_the_way_back() -> R {
     let second = supersede_observation(&mut c, first, &private, &typed(), "person", "private edit", None).await?;
     let plain = obs(pid, "99", json!({}));
     let third = supersede_observation(&mut c, second.id, &plain, &typed(), "person", "plain edit", None).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "alter table observation disable trigger user; \
+         update observation set sensitivity = '{{}}' where id = '{}'; \
+         alter table observation enable trigger user;",
+        third.id
+    )))
+    .execute(&mut *c)
+    .await?;
+    let labels: Vec<(Uuid, Vec<String>)> =
+        sqlx::query_as("select id, sensitivity from observation where id = any($1) order by recorded_at, id")
+            .bind(vec![second.id, third.id])
+            .fetch_all(&mut *c)
+            .await?;
+    assert_eq!(
+        labels,
+        [
+            (second.id, vec!["reproductive".to_string()]),
+            (third.id, Vec::<String>::new())
+        ]
+    );
     drop(c);
 
     sam_reads(&a, &["read:labs"]).await?;

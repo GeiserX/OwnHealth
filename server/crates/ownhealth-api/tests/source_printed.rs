@@ -244,36 +244,83 @@ async fn another_record_behind_the_source_does_not_change_the_state_of_the_value
     Ok(())
 }
 
-/// A reader without sensitive records sees that the value was corrected, never by what, and nothing
+/// The sources each read of `who` names in the audit, oldest first.
+async fn audited(a: &App, who: &str) -> anyhow::Result<Vec<Vec<String>>> {
+    Ok(
+        sqlx::query_scalar("select src_ids from audit_event where tool = $1 and actor_id = $2 order by id")
+            .bind(TOOL)
+            .bind(a.family.user(who))
+            .fetch_all(&a.rt.pool)
+            .await?,
+    )
+}
+
+/// A sensitive newer version closes the versions before it. For a reader without sensitive records the
+/// source is then as unknown as one that never existed, also after that version is withdrawn.
+#[tokio::test]
+async fn a_sensitive_newer_version_closes_the_source_before_it() -> R {
+    let a = app().await?;
+    grant(&a, "sam", "alex", &["read:summary", "read:labs"]).await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    // control: Sam opens the value until the sensitive version replaces it
+    assert_eq!(printed(&a, "sam", &first.src_id).await?["state"], "unchanged");
+    let unknown = raw(&a, "sam", "src_neverexisted").await?;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+
+    let private = json!({"sensitivity": ["sexual_health"]});
+    let second = correct(&a, first.id, "98", private, manual_src().into()).await?;
+    for src in [&first.src_id, &second.src_id] {
+        assert_eq!(raw(&a, "sam", src).await?, unknown, "{src}");
+    }
+    let owner = printed(&a, "alex", &first.src_id).await?;
+    assert_eq!(owner["in_use"], json!([in_use("98", &second.src_id)]));
+
+    withdraw(&a, second.id).await?;
+    for src in [&first.src_id, &second.src_id] {
+        assert_eq!(raw(&a, "sam", src).await?, unknown, "withdrawn: {src}");
+    }
+    assert_eq!(printed(&a, "alex", &first.src_id).await?["state"], "withdrawn");
+
+    // the one read that Sam was shown, and no line for a refusal
+    assert_eq!(audited(&a, "sam").await?, [vec![first.src_id]]);
+    Ok(())
+}
+
+/// A correction can put a result in another category, whose scope the reader does not hold. That closes
+/// the newer version alone: the reader sees that the value was corrected, never by what, and nothing
 /// changes for that reader when the hidden version is withdrawn.
 #[tokio::test]
 async fn a_hidden_newer_version_and_its_withdrawal_stay_hidden() -> R {
     let a = app().await?;
     grant(&a, "sam", "alex", &["read:summary", "read:labs"]).await?;
     let first = add(&a, "alex", "97", json!({})).await?;
-    let private = json!({"sensitivity": ["sexual_health"]});
-    let second = correct(&a, first.id, "98", private, manual_src().into()).await?;
+    let body = json!({"name": "Colesterol LDL", "value": "98", "unit": "mg/dL", "date": "2026-09-14",
+                      "category": "vital-signs", "corrects": first.id, "reason": "wrong category"});
+    let (s, second) = a.post("alex", "/profiles/alex/manual-observations", Some(body)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{second}");
+    let second_id: Uuid = second["id"].as_str().unwrap_or_default().parse()?;
+    let second_src = second["src"].as_str().unwrap_or_default();
+    let unknown = raw(&a, "sam", "src_neverexisted").await?;
+    assert_eq!(raw(&a, "sam", second_src).await?, unknown);
 
     let before = raw(&a, "sam", &first.src_id).await?;
     let v: Value = serde_json::from_slice(&before.2)?;
     assert_eq!(before.0, StatusCode::OK, "{v}");
     assert_eq!(v, json!({"state": "corrected", "printed": [ldl("97")], "in_use": []}));
     let owner = printed(&a, "alex", &first.src_id).await?;
-    assert_eq!(owner["in_use"], json!([in_use("98", &second.src_id)]));
+    assert_eq!(owner["in_use"][0]["src_id"], json!(second_src), "{owner}");
+    assert_eq!(owner["in_use"][0]["value"], "98", "{owner}");
 
-    withdraw(&a, second.id).await?;
+    withdraw(&a, second_id).await?;
     assert_eq!(raw(&a, "sam", &first.src_id).await?, before);
     // the owner does see the withdrawal
     assert_eq!(printed(&a, "alex", &first.src_id).await?["state"], "withdrawn");
 
     // the audit of Sam's reads names the cited source alone
-    let named: Vec<Vec<String>> =
-        sqlx::query_scalar("select src_ids from audit_event where tool = $1 and actor_id = $2")
-            .bind(TOOL)
-            .bind(a.family.user("sam"))
-            .fetch_all(&a.rt.pool)
-            .await?;
-    assert_eq!(named, [vec![first.src_id.clone()], vec![first.src_id.clone()]]);
+    assert_eq!(
+        audited(&a, "sam").await?,
+        [vec![first.src_id.clone()], vec![first.src_id]]
+    );
     Ok(())
 }
 
