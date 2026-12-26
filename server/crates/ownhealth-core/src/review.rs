@@ -850,20 +850,26 @@ pub struct ResultValue {
     pub unit_ucum: Option<String>,
 }
 
-impl ResultValue {
-    /// Whether this is another value than `read`. A code that only one of the two has is no other unit: a later
-    /// derivation can find the code of a printed unit.
-    fn differs_from(&self, read: &ResultValue) -> bool {
-        let code_changed = match (&self.unit_ucum, &read.unit_ucum) {
-            (Some(now), Some(then)) => !now.eq_ignore_ascii_case(then),
-            _ => false,
-        };
-        code_changed
-            || self.printed_value != read.printed_value
-            || self.printed_unit != read.printed_unit
-            || self.value_num != read.value_num
-            || self.value_cmp != read.value_cmp
-            || self.value_text != read.value_text
+/// A value, and the code of its unit that a source or a person gave, when the printed unit does not say the same.
+#[derive(sqlx::FromRow)]
+struct GivenValue {
+    #[sqlx(flatten)]
+    value: ResultValue,
+    /// `ref_basis.carried_ucum`. An archive approval can change it and nothing else of the value.
+    given_ucum: Option<String>,
+}
+
+impl GivenValue {
+    /// Whether this is another value than `read`. `unit_ucum` does not count: the server derives it, so it can
+    /// change when nobody corrected the result.
+    fn differs_from(&self, read: &GivenValue) -> bool {
+        let (now, then) = (&self.value, &read.value);
+        self.given_ucum != read.given_ucum
+            || now.printed_value != then.printed_value
+            || now.printed_unit != then.printed_unit
+            || now.value_num != then.value_num
+            || now.value_cmp != then.value_cmp
+            || now.value_text != then.value_text
     }
 }
 
@@ -887,7 +893,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
         candidate_row_id: Option<Uuid>,
         day: NaiveDate,
         #[sqlx(flatten)]
-        value: ResultValue,
+        given: GivenValue,
     }
     let live: Option<Live> = sqlx::query_as(
         "with recursive line (id, depth) as ( \
@@ -895,7 +901,8 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
            union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
          select o.id, o.document_id, o.candidate_row_id, \
            coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
-           o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum \
+           o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
+           o.ref_basis->>'carried_ucum' as given_ucum \
          from line join observation o on o.id = line.id \
          order by o.status in ('current', 'provisional') desc, line.depth limit 1",
     )
@@ -916,7 +923,12 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
     .fetch_optional(&mut *conn)
     .await?;
     // one of another shape counts as not there: it must not take the whole review list with it
-    let read: ResultValue = match reviewed.and_then(|read| serde_json::from_value(read).ok()) {
+    let reviewed = reviewed.and_then(|read| {
+        let given_ucum = read["ref_basis"]["carried_ucum"].as_str().map(str::to_string);
+        let value = serde_json::from_value(read).ok()?;
+        Some(GivenValue { value, given_ucum })
+    });
+    let read: GivenValue = match reviewed {
         Some(read) => read,
         // a row that needed no review: its first version is what was read
         None => {
@@ -926,7 +938,8 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
                    union all select earlier.id, line.depth + 1 from line join observation o on o.id = line.id \
                      join observation earlier on earlier.id = o.supersedes \
                        and earlier.candidate_row_id is not distinct from o.candidate_row_id) \
-                 select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum \
+                 select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
+                   o.ref_basis->>'carried_ucum' as given_ucum \
                  from line join observation o on o.id = line.id order by line.depth desc limit 1",
             )
             .bind(live.id)
@@ -936,8 +949,8 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
     };
     Ok(Some(StoredNow {
         day: live.day,
-        corrected: live.value.differs_from(&read),
-        value: live.value,
+        corrected: live.given.differs_from(&read),
+        value: live.given.value,
     }))
 }
 

@@ -12053,6 +12053,91 @@ async fn a_changed_value_shows_the_stored_value_and_its_correction() -> R {
     Ok(())
 }
 
+/// #650: a later derivation can give the printed unit another code. Nobody corrected the result then.
+#[tokio::test]
+async fn a_code_derived_again_is_no_correction() -> R {
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let old: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // an earlier version of the server derived another code
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set unit_ucum = 'g/L' where id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(a.family.profile("carmen")), None).await?;
+    tx.commit().await?;
+    assert_eq!(stored_as(&a, old).await?.0, "superseded");
+
+    let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::OK, "{card}");
+    let payload = &card["payload"];
+    assert_eq!(payload["old_value"]["unit_ucum"], "mg/dL", "{payload}");
+    assert_eq!(payload["old_corrected"], false, "{payload}");
+    Ok(())
+}
+
+/// #650: an archive approval can give a value another code and keep its number and its printed unit. That is a
+/// correction, unless the value already had that code when it was read.
+#[tokio::test]
+async fn a_code_that_a_person_gave_is_a_correction() -> R {
+    use ownhealth_core::observations::{ObservationEdit, get_observation, judged, supersede_observation};
+    use ownhealth_core::provenance::SrcRef;
+    ownhealth_ingest_structured::register_judge();
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let first: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut c = a.conn().await?;
+    let old = get_observation(&mut c, first).await?.expect("the earlier result");
+    let edit: ObservationEdit = serde_json::from_value(json!({"unit_ucum": "cg/L"}))?;
+    let input = old.correction_input(old.preserved_effective_at());
+    let (input, _, edited) = edit.apply_with_archive(input, old.precision(), true)?;
+    let new = judged(&mut c, input, old.timing(), None, &edited).await?;
+    let src = SrcRef::Id(old.src_id.clone());
+    let new = supersede_observation(&mut c, first, &new, &src, "person", "synthetic", None).await?;
+    drop(c);
+
+    let shown = async || -> anyhow::Result<Value> {
+        let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(s, StatusCode::OK, "{card}");
+        let (value, corrected) = (&card["payload"]["old_value"], &card["payload"]["old_corrected"]);
+        Ok(json!([
+            value["printed_value"],
+            value["value_num"],
+            value["printed_unit"],
+            value["unit_ucum"],
+            corrected
+        ]))
+    };
+    assert_eq!(shown().await?, json!(["92", 92, "mg/dL", "cg/L", true]));
+
+    // the review that accepted the result had read that code
+    let mut tx = editing_stored(&a).await?;
+    let filed = sqlx::query(
+        "insert into review_item (household_id, profile_id, kind, document_id, candidate_row_id, payload, status, \
+           decided_at) \
+         select r.household_id, r.profile_id, 'candidate_row', o.document_id, o.candidate_row_id, \
+           jsonb_build_object('observation', to_jsonb(o)), 'accepted', now() \
+         from review_item r, observation o where r.id = $1 and o.id = $2 and o.candidate_row_id is not null",
+    )
+    .bind(item)
+    .bind(new.id)
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(filed.rows_affected(), 1);
+    tx.commit().await?;
+    assert_eq!(shown().await?, json!(["92", 92, "mg/dL", "cg/L", false]));
+    Ok(())
+}
+
 /// #650: the review that accepted the earlier result can hold a reading of another shape. It counts as not there, and
 /// the list still answers.
 #[tokio::test]
