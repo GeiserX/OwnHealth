@@ -1381,7 +1381,7 @@ async fn correction_item(c: &mut PgConnection, f: &Family, old: Uuid, value: &st
 }
 
 #[tokio::test]
-async fn a_correction_falls_back_to_a_new_fact_only_when_the_old_one_was_retracted() -> R {
+async fn a_correction_of_a_retracted_result_becomes_its_next_version_and_no_other_is_added() -> R {
     let db = TestDb::new().await?;
     let mut c = db.pool.acquire().await?;
     let f = family(&mut c).await?;
@@ -1391,7 +1391,7 @@ async fn a_correction_falls_back_to_a_new_fact_only_when_the_old_one_was_retract
             "select count(*) from observation where profile_id = '{p}' and status = 'current' and printed_value = '{s}'"
         )
     };
-    // Retracted meanwhile: the correction becomes a new current fact.
+    // Retracted meanwhile: the correction becomes the version after it, and it stays retracted.
     let gone = commit_observation(
         &mut c,
         &obs(p, "97"),
@@ -1405,7 +1405,14 @@ async fn a_correction_falls_back_to_a_new_fact_only_when_the_old_one_was_retract
     let row = get_observation(&mut c, created[0])
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
-    assert!(row.status == "current" && row.supersedes.is_none());
+    assert_eq!((row.status.as_str(), row.supersedes), ("current", Some(gone.id)));
+    let gone = get_observation(&mut c, gone.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing"))?;
+    assert_eq!(
+        (gone.status.as_str(), gone.status_reason.as_deref()),
+        ("retracted", Some("entered in error"))
+    );
     // Superseded by another correction meanwhile: accepting must not add a second current version.
     let old = commit_observation(
         &mut c,

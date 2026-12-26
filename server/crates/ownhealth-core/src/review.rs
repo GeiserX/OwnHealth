@@ -1143,6 +1143,32 @@ fn accept_candidate_boxed<'c>(
     Box::pin(accept_candidate(conn, item, user_id, edits, false, None))
 }
 
+/// The version that an update of the withdrawn result `old` comes after, and its labels: `old`, or the last of the
+/// updates accepted since when that one was withdrawn too. None when `old` was not withdrawn, or when one of those
+/// updates is on file: a result has one version on file.
+async fn last_withdrawn(conn: &mut PgConnection, old: Uuid, profile: Uuid) -> Result<Option<(Uuid, Vec<String>)>> {
+    let mut version = old;
+    loop {
+        // an insert of the next version waits for this lock, or it is over and the query below finds it
+        let row: Option<(String, Vec<String>)> =
+            sqlx::query_as("select status, sensitivity from observation where id = $1 and profile_id = $2 for update")
+                .bind(version)
+                .bind(profile)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let next: Option<Uuid> = sqlx::query_scalar("select id from observation where supersedes = $1")
+            .bind(version)
+            .fetch_optional(&mut *conn)
+            .await?;
+        match (row, next) {
+            (Some((status, _)), _) if version == old && status != "retracted" => return Ok(None),
+            (Some(_), Some(next)) => version = next,
+            (Some((status, labels)), None) if status == "retracted" => return Ok(Some((version, labels))),
+            _ => return Ok(None),
+        }
+    }
+}
+
 async fn accept_candidate(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -1224,35 +1250,35 @@ async fn accept_candidate(
     }
     .with_timing(&timing);
     let mut committed = None;
+    let mut withdrawn = None;
     if let Some(old) = previous {
         review_locks::hold_replaced_result(&mut *conn, old).await?;
-        // A changed upstream version replaces the value it corrects; if that one left the current
-        // view meanwhile (retracted), the correction is committed as a new fact. Any other refusal
+        // A changed upstream version replaces the value it corrects. If that one was withdrawn meanwhile,
+        // the correction becomes the version after it, and the withdrawn one stays withdrawn. Any other refusal
         // (superseded by another correction, missing, another profile) stands: falling back there
         // would leave the fact with two current versions.
         match supersede_observation_with_options(&mut *conn, old, &obs, &src, "updated at the source", &options).await {
             Ok(c) => committed = Some(c),
             Err(e @ Error::Lifecycle(_)) => {
-                let left: Option<(String, Vec<String>)> =
-                    sqlx::query_as("select status, sensitivity from observation where id = $1 and profile_id = $2")
-                        .bind(old)
-                        .bind(obs.profile_id)
-                        .fetch_optional(&mut *conn)
-                        .await?;
-                match left {
-                    // the new fact is still a version of the withdrawn one, so it keeps its labels
-                    Some((status, labels)) if status == "retracted" => {
-                        crate::observations::keep_labels(&mut obs, labels);
-                    }
-                    _ => return Err(e),
-                }
+                let Some((last, labels)) = last_withdrawn(&mut *conn, old, obs.profile_id).await? else {
+                    return Err(e);
+                };
+                crate::observations::keep_labels(&mut obs, labels);
+                withdrawn = Some(last);
             }
             Err(e) => return Err(e),
         }
     }
     let committed = match committed {
         Some(c) => c,
-        None => commit_observation(&mut *conn, &obs, &src, options).await?,
+        // linked to the withdrawn version, so that a sensitive label on this one or a later one closes that one too
+        None => {
+            let options = CommitOptions {
+                supersedes: withdrawn,
+                ..options
+            };
+            commit_observation(&mut *conn, &obs, &src, options).await?
+        }
     };
     if let Some(row_id) = item.candidate_row_id {
         sqlx::query("update candidate_row set state = 'confirmed', observation_id = $1 where id = $2")

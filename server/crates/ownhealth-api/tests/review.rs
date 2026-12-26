@@ -5748,7 +5748,8 @@ async fn accept_meets_a_change_of_the_replaced_file(format: Format, reviewed: bo
         met.old_was_free,
         "the accept held the result while it waited for its file"
     );
-    // the old version is withdrawn, so the accepted one is stored as a result of its own
+    // the accepted one comes after the version its item names, which is withdrawn now; an item of a reviewed file names
+    // none, and then finds none on file
     assert_eq!(*status, StatusCode::OK, "{body}");
     let live: Vec<(String, Option<Uuid>)> = sqlx::query_as(
         "select printed_value, supersedes from observation where profile_id = $1 and status = 'current'",
@@ -5757,7 +5758,7 @@ async fn accept_meets_a_change_of_the_replaced_file(format: Format, reviewed: bo
     .fetch_all(&a.rt.pool)
     .await?;
     assert_eq!(live.len(), 1, "{live:?}");
-    assert_eq!(live[0].1, None);
+    assert_eq!(live[0].1, (!reviewed).then_some(old));
     Ok(())
 }
 

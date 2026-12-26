@@ -5,11 +5,16 @@ mod lane_i;
 
 use http::StatusCode;
 use lane_i::{App, R, app};
+use ownhealth_core::access::{Principal, effective_permission};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::jobs::{EnqueueOptions, drain, enqueue};
-use ownhealth_core::observations::{CommitOptions, commit_observation, retract_observation};
+use ownhealth_core::lifecycle::VersionView;
+use ownhealth_core::observations::{
+    CommitOptions, ObservationQuery, commit_observation, get_observation, list_observation_versions, list_observations,
+    retract_observation, supersede_observation,
+};
 use ownhealth_core::provenance::SrcRef;
 use serde_json::json;
 use uuid::Uuid;
@@ -159,6 +164,138 @@ async fn i618_an_accepted_update_from_the_source_keeps_the_label() -> R {
         assert_eq!(status, StatusCode::OK, "{case}: {body}");
         let expected: Vec<String> = expected.iter().map(|label| label.to_string()).collect();
         assert_eq!(current(&a).await?, [("98".to_string(), expected)], "{case}");
+    }
+    Ok(())
+}
+
+/// A result of Carmen's on file.
+async fn stored(a: &App, value: &str, labels: &[&str]) -> anyhow::Result<Uuid> {
+    let mut c = a.conn().await?;
+    let row = lane_i::obs(
+        a.family.profile("carmen"),
+        value,
+        json!({"day": "2026-05-05", "sensitivity": labels}),
+    );
+    let src = SrcRef::New(lane_i::manual_src());
+    Ok(commit_observation(&mut c, &row, &src, CommitOptions::new("person"))
+        .await?
+        .id)
+}
+
+/// The item of an update of `old` from its source.
+async fn update_of(a: &App, old: Uuid, value: &str, labels: &[&str]) -> anyhow::Result<Uuid> {
+    let carmen = a.family.profile("carmen");
+    let row = lane_i::obs(carmen, value, json!({"day": "2026-05-05", "sensitivity": labels}));
+    let payload = json!({"observation": row, "supersedes": old, "src": {"kind": "manual", "profile_id": carmen}});
+    lane_i::item(a, "carmen", "candidate_row", Some(payload), json!({})).await
+}
+
+/// Where Alex, with these categories, finds the result `id`: among all versions, on the day it was on file, in the
+/// archive.
+async fn places(a: &App, categories: &[&str], id: Uuid) -> anyhow::Result<[bool; 3]> {
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+    use std::io::{Cursor, Read as _};
+    alex_on_carmen(a, categories).await?;
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let alex = Principal::session(a.family.user("alex"), a.family.household_id);
+    let perm = effective_permission(&mut c, &alex, carmen).await?;
+    let versions = list_observation_versions(&mut c, &perm, None, VersionView::All).await?;
+    let then = ObservationQuery {
+        as_of: get_observation(&mut c, id).await?.map(|row| row.recorded_at),
+        exclude_sensitive: !perm.may_read_sensitive("read:labs"),
+        ..Default::default()
+    };
+    let then = list_observations(&mut c, carmen, &then).await?;
+    let mut archive = Cursor::new(Vec::new());
+    export_profile_for(&mut c, &a.rt.blobs, carmen, &mut archive, "zip", ExportReach::of(&perm)).await?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive.into_inner()))?;
+    let mut exported = false;
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i)?;
+        if file.name()?.ends_with("fhir/Observation.ndjson") {
+            let mut rows = String::new();
+            file.read_to_string(&mut rows)?;
+            exported |= rows.contains(&id.to_string());
+        }
+    }
+    Ok([
+        versions.iter().any(|row| row.id == id),
+        then.iter().any(|row| row.id == id),
+        exported,
+    ])
+}
+
+/// An update accepted after its result was withdrawn is a version of that result. When it is sensitive, or a later
+/// version is, the withdrawn result is closed too, and stays withdrawn with its reason. Without a label it stays open.
+#[tokio::test]
+async fn a_sensitive_update_closes_the_withdrawn_result_before_it() -> R {
+    let mental = "mental_health";
+    for (labels, labelled_later) in [(&[mental][..], false), (&[][..], true), (&[][..], false)] {
+        let case = format!("{labels:?}, labelled later {labelled_later}");
+        let a = app().await?;
+        let old = stored(&a, "97", &[]).await?;
+        let item = update_of(&a, old, "98", labels).await?;
+        let mut c = a.conn().await?;
+        retract_observation(&mut c, old, "synthetic retraction").await?;
+        let new = ownhealth_core::review::accept(&mut c, item, a.family.user("alex"), None).await?[0];
+        if labelled_later {
+            let carmen = a.family.profile("carmen");
+            let row = lane_i::obs(carmen, "98", json!({"day": "2026-05-05", "sensitivity": [mental]}));
+            let src = SrcRef::New(lane_i::manual_src());
+            supersede_observation(&mut c, new, &row, &src, "person", "synthetic label", None).await?;
+        }
+        drop(c);
+        let open = labels.is_empty() && !labelled_later;
+        assert_eq!(places(&a, &SENSITIVE_READER, old).await?, [true; 3], "{case}");
+        assert_eq!(places(&a, &LAB_READER, old).await?, [open; 3], "{case}");
+        let withdrawn: (String, Option<String>) =
+            sqlx::query_as("select status, status_reason from observation where id = $1")
+                .bind(old)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let expected = ("retracted".to_string(), Some("synthetic retraction".to_string()));
+        assert_eq!(withdrawn, expected, "{case}");
+    }
+    Ok(())
+}
+
+/// Three updates wait for one result that is withdrawn. The first one takes its place. The second is refused while that
+/// one is on file, as it is for a result that was not withdrawn, and comes after it once it is withdrawn too.
+#[tokio::test]
+async fn updates_of_a_withdrawn_result_follow_each_other() -> R {
+    let a = app().await?;
+    let old = stored(&a, "97", &["mental_health"]).await?;
+    let mut items = Vec::new();
+    for value in ["98", "99", "101"] {
+        items.push(update_of(&a, old, value, &[]).await?);
+    }
+    let mut c = a.conn().await?;
+    retract_observation(&mut c, old, "synthetic retraction").await?;
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    let label = vec!["mental_health".to_string()];
+    let mut before = old;
+    for (i, value) in ["98", "99", "101"].into_iter().enumerate() {
+        let accept = format!("/review/{}/accept", items[i]);
+        let (status, body) = a.post("alex", &accept, Some(json!({}))).await?;
+        assert_eq!(status, StatusCode::OK, "{value}: {body}");
+        let new: Uuid = serde_json::from_value(body["result_ids"][0].clone())?;
+        let after: Option<Uuid> = sqlx::query_scalar("select supersedes from observation where id = $1")
+            .bind(new)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert_eq!(after, Some(before), "{value}");
+        if let Some(next) = items.get(i + 1) {
+            let (status, body) = a
+                .post("alex", &format!("/review/{next}/accept"), Some(json!({})))
+                .await?;
+            assert_eq!(status, StatusCode::CONFLICT, "after {value}: {body}");
+        }
+        assert_eq!(current(&a).await?, [(value.to_string(), label.clone())]);
+        if i < 2 {
+            retract_observation(&mut c, new, "synthetic retraction").await?;
+        }
+        before = new;
     }
     Ok(())
 }
