@@ -211,7 +211,7 @@ class Extractor(Protocol):
 Rules for the chain:
 - There is no model inside the chain. A page that steps 1 and 2 cannot read waits as pending for an outside agent (7.2) or for manual entry.
 - When two extractors read the same row and agree on (alias_group, value, unit), confidence rises by 0.1 (cap 0.99). When they disagree, the row goes to review with both readings.
-- **Template learning:** after a person corrects rows from an unknown layout, the UI offers "save as template for this provider". It records anchors and column x-ranges only, no values and no patient block. Templates live in the repo as YAML under `src/ownhealth/ingest/pdf/vendors/<country>/<provider>.yaml` ([architecture.md section 5](architecture.md#5-code-repository-layout)), reviewed like code.
+- **Template learning:** after a person corrects rows from an unknown layout, the UI offers "save as template for this provider". It records anchors and column x-ranges only, no values and no patient block. Templates live in the repo as YAML under `src/ownhealth/ingest/pdf/vendors/<country>/<provider>.yaml` ([architecture.md section 5](architecture.md#5-code-repository-layout)), reviewed like code. A contributed template comes with a definition in `fixtures/labtemplates/`, from which a kit generates a fictional bilingual sample, its expected rows and a first template. The kit never reads a report ([CONTRIBUTING.md](https://github.com/GeiserX/OwnHealth/blob/main/CONTRIBUTING.md#how-to-add-a-lab-template)).
 
 ### 7.1 CandidateRow
 
