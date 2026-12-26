@@ -1,5 +1,7 @@
 mod lane_i;
 
+use std::collections::BTreeSet;
+
 use anyhow::Context;
 use axum::body::Body;
 use http::{Request, StatusCode, header};
@@ -906,22 +908,33 @@ async fn archive_conflict_can_be_edited_and_saved_as_a_separate_pdf_reading() ->
 }
 
 /// Correct the one row of the archive file `id`, and return the answer.
-async fn correct_row(app: &App, id: Uuid, edits: Value, separate: bool) -> anyhow::Result<(StatusCode, Value)> {
+async fn correct_row(
+    app: &App,
+    id: Uuid,
+    edits: Value,
+    separate_for: Option<&str>,
+) -> anyhow::Result<(StatusCode, Value)> {
     let path = format!("/documents/{id}/archive");
     let (_, preview) = app.get("alex", &path).await?;
     let row = &preview["rows"][0];
     assert_eq!(row["can_edit"], true, "{preview}");
     let mut decision = json!({"version":preview["version"], "key":row["key"], "edits":edits});
-    if separate {
-        decision["separate"] = json!(true);
+    if let Some(question) = separate_for {
+        decision["separate_for"] = json!(question);
     }
     app.post("alex", &path, Some(decision)).await
 }
 
-/// The correction is answered with the question, nothing is stored and the row stays open.
-async fn assert_asked(app: &App, id: Uuid, edits: Value) -> R {
+/// The correction is answered with the question, nothing is stored and the row stays open. Returns the saved
+/// results it is about and its value for `separate_for`.
+async fn asked(
+    app: &App,
+    id: Uuid,
+    edits: Value,
+    separate_for: Option<&str>,
+) -> anyhow::Result<(BTreeSet<Uuid>, String)> {
     let before = app.count("select count(*) from observation").await?;
-    let (status, answer) = correct_row(app, id, edits.clone(), false).await?;
+    let (status, answer) = correct_row(app, id, edits.clone(), separate_for).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{edits}: {answer}");
     assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{edits}: {answer}");
     assert_eq!(app.count("select count(*) from observation").await?, before, "{edits}");
@@ -929,15 +942,23 @@ async fn assert_asked(app: &App, id: Uuid, edits: Value) -> R {
         "select count(*) from review_item where document_id = '{id}' and kind = 'candidate_row' and status = 'open'"
     );
     assert_eq!(app.count(&open).await?, 1, "{edits}");
+    let question = answer["detail"]["question"].as_str().context("the question")?;
+    assert!(question.starts_with("v1:"), "{answer}");
+    let saved = serde_json::from_value(answer["detail"]["result_ids"].clone())?;
+    Ok((saved, question.to_owned()))
+}
+
+async fn assert_asked(app: &App, id: Uuid, edits: Value) -> R {
+    asked(app, id, edits, None).await?;
     Ok(())
 }
 
 /// The same correction is stored when the person says that it is a result of its own.
 async fn assert_94_asked_then_stored(app: &App, id: Uuid) -> R {
     let edits = json!({"value_num":"94"});
-    assert_asked(app, id, edits.clone()).await?;
+    let (_, question) = asked(app, id, edits.clone(), None).await?;
     let before = app.count("select count(*) from observation").await?;
-    let (status, answer) = correct_row(app, id, edits, true).await?;
+    let (status, answer) = correct_row(app, id, edits, Some(&question)).await?;
     assert_eq!((status, answer), (StatusCode::OK, json!({"accepted":1})));
     assert_eq!(app.count("select count(*) from observation").await?, before + 1);
     let stored = format!("select count(*) from observation where document_id = '{id}' and value_num = 94");
@@ -964,6 +985,282 @@ async fn a_corrected_archive_row_that_may_be_saved_already_is_stored_only_after_
     assert_94_asked_then_stored(&app, id).await
 }
 
+/// A saved LDL result of 92 mg/dL, written as `printed`. The preview of a glucose row does not show it.
+async fn saved_ldl(app: &App, printed: &str) -> anyhow::Result<Uuid> {
+    let mut obs = lab_observation(app, "92")?;
+    obs.printed_name = "Colesterol LDL".into();
+    obs.printed_value = printed.into();
+    obs.alias_group = "ldl_c".into();
+    store_lab(app, &obs, EffectivePrecision::Date).await
+}
+
+/// The correction that turns the glucose row of 92 mg/dL into that LDL result.
+fn to_ldl() -> Value {
+    json!({"alias_group":"ldl_c"})
+}
+
+/// An archive file whose glucose row of 92 mg/dL can be corrected: a saved glucose result has another value.
+async fn correctable_row(app: &App) -> anyhow::Result<Uuid> {
+    saved_lab(app, "103").await?;
+    upload_archive_pdf(app, &glucose_report("14/09/2026", "70 - 110")).await
+}
+
+async fn preview_version(app: &App, id: Uuid) -> anyhow::Result<Value> {
+    let (status, preview) = app.get("alex", &format!("/documents/{id}/archive")).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    Ok(preview["version"].clone())
+}
+
+async fn retract(app: &App, result: Uuid) -> R {
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_core::observations::retract_observation(&mut conn, result, "typed twice").await?;
+    Ok(())
+}
+
+/// The answer counts for the saved results that the question was about. Another one, which the preview does not show,
+/// is asked about too.
+#[tokio::test]
+async fn a_result_saved_after_the_question_is_asked_about_too() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let version = preview_version(&app, id).await?;
+    let (saved, question) = asked(&app, id, to_ldl(), None).await?;
+    assert_eq!(saved, BTreeSet::from([first]));
+    let second = saved_ldl(&app, "92.0").await?;
+    assert_eq!(preview_version(&app, id).await?, version);
+    let (saved, again) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([first, second]));
+    assert_ne!(again, question);
+    let stored = correct_row(&app, id, to_ldl(), Some(&again)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// A corrected result is another version, so the question about the earlier one does not cover it.
+#[tokio::test]
+async fn a_result_corrected_after_the_question_is_asked_about_again() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let version = preview_version(&app, id).await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let mut corrected = lab_observation(&app, "92")?;
+    corrected.printed_name = "LDL".into();
+    corrected.alias_group = "ldl_c".into();
+    let mut conn = app.rt.pool.acquire().await?;
+    let second = ownhealth_core::observations::supersede_observation_with_precision(
+        &mut conn,
+        first,
+        &corrected,
+        &SrcRef::New(SrcIn::manual(Some(app.family.user("alex")))),
+        "person",
+        "typing error",
+        None,
+        EffectivePrecision::Date,
+    )
+    .await?;
+    drop(conn);
+    assert_eq!(preview_version(&app, id).await?, version);
+    let (saved, _) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([second.id]));
+    Ok(())
+}
+
+/// One of two results is withdrawn: the question is another one. Without any left there is no question.
+#[tokio::test]
+async fn a_result_withdrawn_after_the_question_changes_the_question() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let second = saved_ldl(&app, "92.0").await?;
+    let version = preview_version(&app, id).await?;
+    let (saved, question) = asked(&app, id, to_ldl(), None).await?;
+    assert_eq!(saved, BTreeSet::from([first, second]));
+    retract(&app, second).await?;
+    assert_eq!(preview_version(&app, id).await?, version);
+    let (saved, _) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([first]));
+    retract(&app, first).await?;
+    let stored = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// The answer counts for the edits it was given on, in any order of their names.
+#[tokio::test]
+async fn an_answer_does_not_count_for_other_edits() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let result = saved_ldl(&app, "92").await?;
+    let version = preview_version(&app, id).await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let with_unit = json!({"alias_group":"ldl_c", "unit_ucum":"mg/dL"});
+    let (saved, question) = asked(&app, id, with_unit, Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([result]));
+    assert_eq!(preview_version(&app, id).await?, version);
+    let turned = json!({"unit_ucum":"mg/dL", "alias_group":"ldl_c"});
+    let stored = correct_row(&app, id, turned, Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// Two rows of one file can become the same saved result. The answer for one says nothing about the other.
+#[tokio::test]
+async fn an_answer_does_not_count_for_another_row() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let mut total = lab_observation(&app, "150")?;
+    total.printed_name = "Colesterol total".into();
+    total.alias_group = "total_cholesterol".into();
+    store_lab(&app, &total, EffectivePrecision::Date).await?;
+    let result = saved_ldl(&app, "92").await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-ARCHIVE-TWO-ROWS",
+        pages: vec![vec![
+            LabRow::new("Glucosa", "92", "mg/dL", "70 - 110"),
+            LabRow::new("Colesterol total", "182", "mg/dL", "< 200"),
+        ]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let rows = preview["rows"].as_array().context("rows")?;
+    assert_eq!(rows.len(), 2, "{preview}");
+    assert!(rows.iter().all(|row| row["can_edit"] == true), "{preview}");
+    let mut question = Value::Null;
+    for row in rows {
+        // the second row is sent with the answer to the question about the first one
+        let decision = json!({
+            "version":preview["version"], "key":row["key"], "separate_for":question,
+            "edits":{"alias_group":"ldl_c", "value_num":"92"},
+        });
+        let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{answer}");
+        assert_eq!(answer["detail"]["result_ids"], json!([result]), "{answer}");
+        assert_ne!(answer["detail"]["question"], question, "{answer}");
+        question = answer["detail"]["question"].clone();
+    }
+    assert_eq!(app.count("select count(*) from observation").await?, 3);
+    Ok(())
+}
+
+/// An answer to an older preview is refused as any decision on it, before the question.
+#[tokio::test]
+async fn an_answer_does_not_open_an_older_preview() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    saved_lab(&app, "104").await?;
+    let decision = json!({
+        "version":preview["version"], "key":preview["rows"][0]["key"], "edits":to_ldl(), "separate_for":question,
+    });
+    let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "conflict", "{answer}");
+    assert_eq!(app.count("select count(*) from observation").await?, 3);
+    Ok(())
+}
+
+/// Only the value of the question is an answer to it.
+#[tokio::test]
+async fn a_made_up_answer_is_asked_again() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let zeros = format!("v1:{}", "0".repeat(64));
+    for (name, value) in [
+        ("separate_for", json!(zeros)),
+        ("separate_for", json!("")),
+        ("separate_for", Value::Null),
+        ("separate", json!(true)),
+    ] {
+        let mut decision = json!({"version":preview["version"], "key":preview["rows"][0]["key"], "edits":to_ldl()});
+        decision[name] = value.clone();
+        let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{name} {value}: {answer}");
+        assert_eq!(
+            answer["detail"]["code"], "result_may_be_saved",
+            "{name} {value}: {answer}"
+        );
+    }
+    assert_eq!(app.count("select count(*) from observation").await?, 2);
+    Ok(())
+}
+
+/// The value comes from health data: no table keeps it, so neither the audit nor an export holds it.
+#[tokio::test]
+async fn the_answer_is_kept_nowhere() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let stored = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    let holding = async |text: &str| -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "select (select count(*) from audit_event t where strpos(t::text, $1) > 0)
+                  + (select count(*) from review_item t where strpos(t::text, $1) > 0)
+                  + (select count(*) from observation t where strpos(t::text, $1) > 0)
+                  + (select count(*) from src t where strpos(t::text, $1) > 0)",
+        )
+        .bind(text)
+        .fetch_one(&app.rt.pool)
+        .await?)
+    };
+    assert!(holding(&id.to_string()).await? > 0);
+    assert_eq!(holding(question.trim_start_matches("v1:")).await?, 0);
+    Ok(())
+}
+
+/// The answer says that a saved result is another one. It does not let a row replace a result that has a newer version.
+#[tokio::test]
+async fn an_answer_does_not_replace_a_result_with_a_newer_version() -> R {
+    let app = app().await?;
+    let old = saved_lab(&app, "104").await?;
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_core::observations::supersede_observation_with_precision(
+        &mut conn,
+        old,
+        &lab_observation(&app, "103")?,
+        &SrcRef::New(SrcIn::manual(Some(app.family.user("alex")))),
+        "person",
+        "typing error",
+        None,
+        EffectivePrecision::Date,
+    )
+    .await?;
+    drop(conn);
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    sqlx::query(
+        "update review_item set payload = payload || jsonb_build_object('supersedes', $2::text)
+         where document_id = $1 and kind = 'candidate_row'",
+    )
+    .bind(id)
+    .bind(old.to_string())
+    .execute(&app.rt.pool)
+    .await?;
+    saved_ldl(&app, "92").await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let (status, answer) = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "conflict", "{answer}");
+    assert_eq!(app.count("select count(*) from observation").await?, 3);
+    Ok(())
+}
+
 /// #652: a value that no saved result holds is stored at once. Another category than lab results does not count.
 #[tokio::test]
 async fn a_corrected_archive_row_without_a_saved_match_is_stored_at_once() -> R {
@@ -973,7 +1270,7 @@ async fn a_corrected_archive_row_without_a_saved_match_is_stored_at_once() -> R 
     exam.category = "exam".into();
     store_lab(&app, &exam, EffectivePrecision::Date).await?;
     let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
-    let (status, answer) = correct_row(&app, id, json!({"value_num":"94"}), false).await?;
+    let (status, answer) = correct_row(&app, id, json!({"value_num":"94"}), None).await?;
     assert_eq!((status, answer), (StatusCode::OK, json!({"accepted":1})));
     Ok(())
 }
@@ -1017,10 +1314,10 @@ async fn an_archive_decision_without_a_correction_cannot_be_separate() -> R {
     let (_, preview) = app.get("alex", &path).await?;
     let (version, key) = (&preview["version"], &preview["rows"][0]["key"]);
     for decision in [
-        json!({"version":version, "separate":true}),
-        json!({"version":version, "key":key, "separate":true}),
-        json!({"version":version, "key":key, "target":target, "separate":true}),
-        json!({"version":version, "edits":{"value_num":"94"}, "separate":true}),
+        json!({"version":version, "separate_for":"v1:0"}),
+        json!({"version":version, "key":key, "separate_for":"v1:0"}),
+        json!({"version":version, "key":key, "target":target, "separate_for":"v1:0"}),
+        json!({"version":version, "edits":{"value_num":"94"}, "separate_for":"v1:0"}),
     ] {
         let (status, answer) = app.post("alex", &path, Some(decision.clone())).await?;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{decision}: {answer}");
@@ -1098,7 +1395,7 @@ async fn a_corrected_archive_row_is_compared_after_waiting_for_a_manual_entry() 
     let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
     let mut blocker = app.rt.pool.begin().await?;
     ownhealth_core::dedup::lock_manual_entry(&mut blocker, app.family.profile("alex"), "glucose").await?;
-    let (answer, inserted) = tokio::join!(correct_row(&app, id, json!({"value_num":"94"}), false), async {
+    let (answer, inserted) = tokio::join!(correct_row(&app, id, json!({"value_num":"94"}), None), async {
         let wait = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
@@ -1127,6 +1424,38 @@ async fn a_corrected_archive_row_is_compared_after_waiting_for_a_manual_entry() 
     let (status, answer) = answer?;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{answer}");
+    assert_eq!(
+        app.count("select count(*) from observation where document_id is not null")
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+/// The same for the second request: the answer is compared after the wait, with the result saved meanwhile.
+#[tokio::test]
+async fn an_answer_is_compared_after_waiting_for_a_manual_entry() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let mut blocker = app.rt.pool.begin().await?;
+    ownhealth_core::dedup::lock_manual_entry(&mut blocker, app.family.profile("alex"), "ldl_c").await?;
+    let (answer, second) = tokio::join!(correct_row(&app, id, to_ldl(), Some(&question)), async {
+        let second = match lock_wait(&app.rt.pool, None, &["advisory"]).await {
+            Ok(()) => saved_ldl(&app, "92.0").await,
+            Err(e) => Err(e),
+        };
+        blocker.commit().await?;
+        second
+    });
+    let second = second?;
+    let (status, answer) = answer?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{answer}");
+    let saved: BTreeSet<Uuid> = serde_json::from_value(answer["detail"]["result_ids"].clone())?;
+    assert_eq!(saved, BTreeSet::from([first, second]));
+    assert_ne!(answer["detail"]["question"], json!(question), "{answer}");
     assert_eq!(
         app.count("select count(*) from observation where document_id is not null")
             .await?,
@@ -2148,7 +2477,7 @@ async fn accept_archive_pdf_refuses_non_archive_review_item() -> R {
     .fetch_one(&app.rt.pool)
     .await?;
     let mut tx = app.rt.pool.begin().await?;
-    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None, false)
+    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None, None)
         .await
         .expect_err("accept_archive_pdf must refuse a non-archive review item");
     assert!(
