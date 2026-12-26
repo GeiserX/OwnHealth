@@ -3171,13 +3171,15 @@ async fn call_mcp(app: &App, token: &str, name: &str, args: Value) -> anyhow::Re
 }
 
 /// Wait until `count` backends of this database wait for a lock at the same time.
+/// A commit that queues a job sends a notification, and the server makes such commits of all its databases take
+/// turns. That short wait has the event `object` and is not a wait for a row, so it does not count.
 async fn lock_waits(pool: &sqlx::PgPool, count: i64) -> anyhow::Result<()> {
     use std::time::Duration;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
                 "select count(*) from pg_stat_activity where datname = current_database() \
-                 and pid <> pg_backend_pid() and wait_event_type = 'Lock'",
+                 and pid <> pg_backend_pid() and wait_event_type = 'Lock' and wait_event <> 'object'",
             )
             .fetch_one(pool)
             .await?;
