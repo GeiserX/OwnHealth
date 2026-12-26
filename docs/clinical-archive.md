@@ -2,7 +2,7 @@
 
 In **Import & review**, choose the profile and open **Upload**. **Upload clinical archive** saves originals and holds extracted PDF rows for review. Open an uploaded file to preview its rows. If a scan has no readable table, open its entry in the review queue and check the original.
 
-**Accept exact matches** links each saved record to its source page and keeps its value. Open a row to compare the saved record with the page. You can edit and save a separate PDF reading or reject a row that the importer read in error. In **Documents**, **Accepted facts** shows the current facts cited by the original.
+**Accept exact matches** links each saved record to its source page and keeps its value. Open a row to compare the saved record with the page. You can edit and save a separate PDF reading or reject a row that the importer read in error. If a saved result may already hold the edited reading, OwnHealth stores nothing and asks: reject the row, or choose **Save as a separate result**. In **Documents**, **Accepted facts** shows the current facts cited by the original.
 
 The preview shows how many rows match, differ or need more information. Open a skipped row to see what needs checking. You can upload a retracted sidecar again to reopen its preview.
 

@@ -39,13 +39,14 @@ use ownhealth_core::review::register_accept_handler;
 use uuid::Uuid;
 
 pub use import::{
-    COPY_ROW_UNMATCHED, ImportOptions, Normalizer, OcrPages, OcrRowCheck, add_pending_pages, assign_document_as_system,
-    assign_locked_document, copied_files, identity_destination, import_ocr, import_pdf, import_pdf_opts,
+    AMENDED_ANOTHER_DAY, AMENDED_CHOOSE_ORDER, ImportOptions, Normalizer, OcrPages, OcrRowCheck, add_pending_pages,
+    assign_document_as_system, assign_locked_document, identity_destination, import_ocr, import_pdf, import_pdf_opts,
     import_pdf_with, use_normalizer,
 };
 pub use pages::{decode_image, ground_value, grounding_words, page_words, render_page_png};
 
 pub use ownhealth_core::documents::page_words::Word;
+pub use ownhealth_normalize::{COPY_ROW_UNMATCHED, copied_files};
 
 /// Python `UUID(str(job.payload["document_id"]))` and its error text.
 fn payload_document_id(job: &Job) -> Result<Uuid, JobError> {

@@ -57,8 +57,10 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// includes cycle records in every lifecycle state. The shared-relative routing state (which stay of a
 /// file fed which household ancestor, and which ancestor a stream means) is household bookkeeping:
 /// it names other people and files that moved to other profiles, and nothing reads it back; the
-/// profile's relatives leave through the family files below (#305).
-const SKIP_RAW: [&str; 21] = [
+/// profile's relatives leave through the family files below (#305). `amended_row_original` is a second copy of a
+/// waiting row, for a changed date order: the review item says what waits, and nothing reads the copy back (#647).
+const SKIP_RAW: [&str; 22] = [
+    "amended_row_original",
     "imaging_import",
     "profile",
     "break_glass_contact",

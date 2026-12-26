@@ -4639,3 +4639,229 @@ async fn reviewed_daily_csv_commit_failure_leaves_no_original() -> R {
     assert!(!a.rt.blobs.exists(owner, &sha), "the rolled-back approval left the CSV");
     Ok(())
 }
+
+/// Issue 635: neither the log page nor the archive tells whether an accepted upload repeated a file that the proposer
+/// may not see. Such an upload becomes no document and no job, so its entry stores fewer ids than one of a new file.
+#[tokio::test]
+async fn the_log_does_not_tell_an_accepted_hidden_duplicate_from_a_new_file() -> R {
+    let a = app().await?;
+    let hidden = glucose_pdf("LN-HIDDEN-DUPLICATE");
+    let new = glucose_pdf("LN-VISIBLE-ORDINARY");
+    let (code, upload) = a
+        .upload("alex", &[("profile", "alex")], &[("synthetic.pdf", &hidden)])
+        .await?;
+    assert_eq!(code, StatusCode::OK, "{upload}");
+    sqlx::query("update document set doc_type = 'lab_report', flags = '{\"sensitive\": 1}'")
+        .execute(&a.rt.pool)
+        .await?;
+    let token = transfer_token(&a).await?;
+    let mut sent = Vec::new();
+    for pdf in [&hidden, &new] {
+        let item = stage_document(&a, token, "synthetic.pdf", pdf).await?.proposal_id;
+        let (code, result) = a
+            .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+            .await?;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        sent.push(item);
+    }
+
+    // the stored log names the new document and its job, the shown log and the archive do not (#635)
+    let stored: Vec<i32> = sqlx::query_scalar(
+        "select cardinality(resource_ids) from audit_event \
+         where action = 'mcp_change_apply' and resource_type = 'import_transfer' order by id",
+    )
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(stored, [2, 4]);
+    let (code, log) = a.get("alex", "/audit?profile=alex&limit=500").await?;
+    assert_eq!(code, StatusCode::OK, "{log}");
+    let mut on_page = log["items"].as_array().cloned().unwrap_or_default();
+    on_page.reverse();
+    let request = Request::post("/profiles/alex/export")
+        .header(header::COOKIE, a.cookie("alex").await?)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"fmt": "zip"}).to_string()))?;
+    let (code, _, zip) = a.send_raw(request).await?;
+    assert_eq!(code, StatusCode::OK);
+    let files = ownhealth_auth::testing::unzip(&zip)?;
+    let raw = files
+        .iter()
+        .find(|(name, _)| name.ends_with("audit_event.ndjson"))
+        .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        .unwrap_or_default();
+    let mut in_zip = Vec::new();
+    for line in raw.lines() {
+        in_zip.push(serde_json::from_str::<serde_json::Value>(line)?);
+    }
+    in_zip.sort_by_key(|entry| entry["id"].as_i64());
+    for (view, entries) in [("page", on_page), ("archive", in_zip)] {
+        let about: Vec<_> = entries
+            .iter()
+            .filter(|e| e["action"] == "mcp_change_apply" && e["resource_type"] == "import_transfer")
+            .map(|e| e["resource_ids"].as_array().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(about.len(), 2, "{view}");
+        for (ids, proposal) in about.iter().zip(&sent) {
+            assert_eq!(
+                ids.len(),
+                2,
+                "the {view} tells which upload was a hidden duplicate: {about:?}"
+            );
+            assert_eq!(ids[1], json!(proposal), "{view}");
+        }
+    }
+    Ok(())
+}
+
+/// Runs the queued PDF imports, and fails unless `job` is one that ended well.
+async fn pdf_import_ends(a: &App, job: i64) -> R {
+    ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&["import.pdf".to_string()])).await?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    Ok(())
+}
+
+/// Imports a report of Carmen's of 5 May with these results (name, value, unit, range) by a job. Returns the document
+/// and the job.
+async fn carmen_report(a: &App, report_id: &str, results: &[[&str; 4]]) -> anyhow::Result<(uuid::Uuid, i64)> {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::jobs::{EnqueueOptions, enqueue};
+    let carmen = a.family.profile("carmen");
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: "05/05/2026",
+        report_id,
+        pages: vec![
+            results
+                .iter()
+                .map(|[name, value, unit, range]| LabRow::new(name, value, unit, range))
+                .collect(),
+        ],
+    });
+    let sha =
+        a.rt.blobs
+            .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(carmen), &pdf)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let new = NewDocument::upload(
+        a.family.household_id,
+        Some(carmen),
+        &sha,
+        "application/pdf",
+        pdf.len() as i64,
+    );
+    let doc = create_document(&mut tx, &new).await?.id;
+    let payload = json!({"document_id": doc, "profile_id": carmen, "filename": "report"});
+    let job = enqueue(&mut tx, "import.pdf", &payload, EnqueueOptions::default()).await?;
+    tx.commit().await?;
+    let job = job.ok_or_else(|| anyhow::anyhow!("no job was queued"))?;
+    pdf_import_ends(a, job).await?;
+    Ok((doc, job))
+}
+
+/// Moves `doc` to the profile of `slug` and runs the import the move queues. Returns its job.
+async fn move_and_read(a: &App, doc: uuid::Uuid, slug: &str) -> anyhow::Result<i64> {
+    let mut tx = a.rt.pool.begin().await?;
+    let (to, by) = (a.family.profile(slug), a.family.user("alex"));
+    let job = ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &a.rt.blobs, doc, to, by, None).await?;
+    tx.commit().await?;
+    let job = job.ok_or_else(|| anyhow::anyhow!("the move queued no import"))?;
+    pdf_import_ends(a, job).await?;
+    Ok(job)
+}
+
+/// A report changes one result of each of two earlier reports, and is read twice: it went to another profile and came
+/// back, which dismissed the cards of the first reading. Once one of the earlier reports has left, each import counts
+/// the one change it found there itself, so its total stays the number of its rows, and the change that still shows
+/// counts as waiting.
+#[tokio::test]
+async fn each_import_of_a_document_counts_only_its_own_changes_of_a_file_that_left() -> R {
+    ownhealth_ingest_pdf::register();
+    let a = app().await?;
+    sqlx::query(
+        "update profile_grant set categories = '{read:summary,read:labs,read:sensitive}' \
+         where user_id = $1 and profile_id = $2",
+    )
+    .bind(a.family.user("alex"))
+    .bind(a.family.profile("carmen"))
+    .execute(&a.rt.pool)
+    .await?;
+    let (glucose, creatinine) = (["mg/dL", "70 - 110"], ["mg/dL", "0,70 - 1,30"]);
+    let row = |name, value, [unit, range]: [&'static str; 2]| [name, value, unit, range];
+    // a report is compared with one earlier report for its ordinary results and with one for its sensitive ones
+    let (stays, _) = carmen_report(&a, "LN-CR-1", &[row("Creatinina", "0,95", creatinine)]).await?;
+    let (leaves, _) = carmen_report(&a, "LN-CR-2", &[row("Glucosa", "92", glucose)]).await?;
+    let mut tx = a.rt.pool.begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    let marked = sqlx::query("update observation set sensitivity = '{mental_health}' where document_id = $1")
+        .bind(leaves)
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(marked.rows_affected(), 1);
+    sqlx::query("update document set flags = flags - 'sample_hash' where id = any($1)")
+        .bind([stays, leaves])
+        .execute(&mut *tx)
+        .await?;
+    // without fingerprints no report counts as "probably the same", which would add an item of its own
+    sqlx::query("update document_page set phash = null, text_simhash = null where document_id = any($1)")
+        .bind([stays, leaves])
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let changed = [row("Glucosa", "95", glucose), row("Creatinina", "0,85", creatinine)];
+    let (doc, first) = carmen_report(&a, "LN-CR-3", &changed).await?;
+    move_and_read(&a, doc, "lucia").await?;
+    let second = move_and_read(&a, doc, "carmen").await?;
+    let counts = async || -> anyhow::Result<Vec<[i64; 3]>> {
+        let mut out = Vec::new();
+        for job in [first, second] {
+            let (s, v) = a.get("alex", &format!("/jobs?ids={job}")).await?;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let result = &v["jobs"][0]["result"];
+            out.push(["accepted", "queued", "skipped"].map(|key| result[key].as_i64().unwrap_or(-1)));
+        }
+        Ok(out)
+    };
+    let cards = async || -> anyhow::Result<usize> {
+        let (s, v) = a
+            .get("alex", &format!("/review?profile=carmen&document_id={doc}"))
+            .await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        Ok(v["items"].as_array().map_or(0, Vec::len))
+    };
+    let written: Vec<(String, i64)> = sqlx::query_as(
+        "select status, count(*) from review_item where document_id = $1 and kind = 'amended_report' \
+         group by status order by status",
+    )
+    .bind(doc)
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(written, [("dismissed".to_string(), 2), ("open".to_string(), 2)]);
+    assert_eq!(
+        (counts().await?, cards().await?),
+        (vec![[0, 2, 0]; 2], 2),
+        "both files are here"
+    );
+
+    move_and_read(&a, leaves, "lucia").await?;
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("lucia"))
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(
+        (counts().await?, cards().await?),
+        (vec![[1, 1, 0]; 2], 1),
+        "one has left"
+    );
+    Ok(())
+}

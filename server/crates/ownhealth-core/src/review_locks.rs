@@ -15,8 +15,10 @@ use uuid::Uuid;
 
 use crate::blobs::BlobOwner;
 use crate::documents::RETRACTED_WITH_DOCUMENT;
+use crate::fhir::versions::reviewed_candidates;
 use crate::lock_set::{
     BlobMode, Gathered, Held, LockPlan, LockSet, MAX_LOCK_ATTEMPTS, RowMode, lock_planned, lock_profile,
+    share_documents_now,
 };
 use crate::review::{MCP_CHANGE_KIND, ReviewItem, family_approval_profile, get_item, identity_destination};
 use crate::{Error, Result};
@@ -908,7 +910,15 @@ struct ReviewDecision<'d> {
     first: ReviewItem,
     decision: Decision<'d>,
     prelocked: Option<&'d DocumentState>,
+    /// Also lock, and wait for, the documents of the result an accept replaces. Only for the first locks of
+    /// a request: a later plan already holds the candidate row, where a wait for a document can deadlock,
+    /// so it leaves them to [`hold_replaced_result`].
+    replaced: bool,
 }
+
+/// The two kinds of a changed value: an answer about the date order turns one into the other, under the same id
+/// (#647).
+const DATE_ORDER_KINDS: [&str; 2] = ["amended_report", "candidate_row"];
 
 /// What a decision locked: the item as it is under the locks, and for an accepted move, the move's locks.
 pub struct LockedDecision {
@@ -955,6 +965,38 @@ async fn add_decision(
     Ok(())
 }
 
+/// The documents the new version names when `item` is accepted and replaces a stored result: an amended
+/// report, or a changed version from the same source. They are locked with the item's own document, before
+/// its candidate row. An item of a reviewed file does not name the result; with `search` the results that
+/// share its upstream identity are read, more than the accept may choose from.
+async fn add_replaced_documents(
+    conn: &mut PgConnection,
+    set: &mut LockSet,
+    item: &ReviewItem,
+    decision: Decision<'_>,
+    search: bool,
+) -> Result<()> {
+    if !matches!(decision, Decision::Accept(_)) {
+        return Ok(());
+    }
+    let named = match item.kind.as_str() {
+        "amended_report" => &item.payload["old_observation_id"],
+        "candidate_row" => &item.payload["supersedes"],
+        _ => return Ok(()),
+    };
+    let replaced = match named.as_str().and_then(|id| Uuid::parse_str(id).ok()) {
+        Some(old) => vec![old],
+        None if search && item.kind == "candidate_row" => reviewed_candidates(&mut *conn, item).await?,
+        None => return Ok(()),
+    };
+    for old in replaced {
+        for document in correction_documents(&mut *conn, old).await? {
+            set.document(document, RowMode::KeyShare);
+        }
+    }
+    Ok(())
+}
+
 /// Whether a profile the decision on `item` needs is gone under the locks.
 fn decision_lost_profile(held: &Held, item: &ReviewItem, decision: Decision<'_>) -> bool {
     let (family, _) = decision_profiles(item, decision);
@@ -980,8 +1022,15 @@ impl LockPlan for ReviewDecision<'_> {
                     None => return Ok(None),
                 },
             };
-            // Authorization was checked against the first read.
-            if item.profile_id != self.first.profile_id || item.kind != self.first.kind {
+            // Authorization was checked against the first read. The first locks of an accept also follow a row that
+            // the date order moved meanwhile: the route checks the row again, and refuses it when its caller saw
+            // the other kind.
+            let moved = self.replaced
+                && matches!(self.decision, Decision::Accept(_))
+                && [&item.kind, &self.first.kind]
+                    .iter()
+                    .all(|kind| DATE_ORDER_KINDS.contains(&kind.as_str()));
+            if item.profile_id != self.first.profile_id || (item.kind != self.first.kind && !moved) {
                 return Ok(None);
             }
             let moving = item.kind == "document_identity" && matches!(self.decision, Decision::Accept(_));
@@ -1011,6 +1060,9 @@ impl LockPlan for ReviewDecision<'_> {
                 }
                 (None, _) => add_decision(conn, &mut set, &item, self.decision, None).await?,
             }
+            if self.replaced {
+                add_replaced_documents(conn, &mut set, &item, self.decision, true).await?;
+            }
             if let Some(held) = held
                 && decision_lost_profile(held, &item, self.decision)
             {
@@ -1025,20 +1077,30 @@ impl LockPlan for ReviewDecision<'_> {
     }
 }
 
-/// Lock a review item and the dependencies a decision might touch. The initial item may have
-/// been read to check authorization. Callers must recheck permission against the returned row.
+/// Lock a review item and the dependencies a decision might touch, before any other row of the request:
+/// for an accept that replaces a result, its documents too. The initial item may have been read to check
+/// authorization. Callers must recheck permission against the returned row. For an accept that row can have the
+/// other one of [`DATE_ORDER_KINDS`], so callers must also refuse a kind that the person did not see.
 pub async fn lock_review_item(
     conn: &mut PgConnection,
     hint: ReviewItem,
     decision: Decision<'_>,
 ) -> Result<Option<ReviewItem>> {
-    Ok(lock_decision(conn, hint, decision, None)
+    let mut plan = ReviewDecision {
+        first: hint,
+        decision,
+        prelocked: None,
+        replaced: true,
+    };
+    Ok(lock_planned(conn, &mut plan)
         .await?
+        .and_then(|(locked, _)| locked)
         .map(|locked| locked.item))
 }
 
-/// [`lock_review_item`] that also answers an accepted move's locks. `prelocked` is what a route that
-/// locked the move itself holds ([`try_lock_document_change`]).
+/// The locks of the decision itself, which a route may hold already ([`lock_review_item`]), and an accepted
+/// move's locks. `prelocked` is what a route that locked the move itself holds
+/// ([`try_lock_document_change`]). It never waits for the documents of a result the accept replaces.
 pub async fn lock_decision(
     conn: &mut PgConnection,
     hint: ReviewItem,
@@ -1049,6 +1111,7 @@ pub async fn lock_decision(
         first: hint,
         decision,
         prelocked,
+        replaced: false,
     };
     Ok(lock_planned(conn, &mut plan).await?.and_then(|(locked, held)| {
         locked.map(|mut locked| {
@@ -1102,6 +1165,9 @@ impl LockPlan for BulkCandidates<'_> {
                     continue;
                 }
                 add_decision(&mut *conn, &mut set, &item, decision, owner).await?;
+                // without the search: it reads the profile's results once per item, and the accept
+                // itself never waits for a document it finds later
+                add_replaced_documents(&mut *conn, &mut set, &item, decision, false).await?;
                 eligible.push(item);
             }
             Ok(Some((set, eligible)))
@@ -1674,19 +1740,38 @@ pub async fn lock_mcp_change_documents(
 /// of the document, which in turn waits for the result to withdraw it. So a correction takes them before
 /// the result's row (step 3 before step 9); one that waited then reads the row as the move left it.
 pub async fn lock_correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
-    let documents: Vec<Uuid> = sqlx::query_scalar(
-        "select document_id from observation where id = $1 and document_id is not null \
-         union select document_id from observation_link where observation_id = $1 and document_id is not null",
-    )
-    .bind(observation)
-    .fetch_all(&mut *conn)
-    .await?;
     let mut set = LockSet::new();
-    for document in documents {
+    for document in correction_documents(&mut *conn, observation).await? {
         set.document(document, RowMode::KeyShare);
     }
     set.acquire(conn).await?;
     Ok(())
+}
+
+/// The documents the next version of `observation` names: every path that replaces a result reads them here.
+async fn correction_documents(conn: &mut PgConnection, observation: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select document_id from observation where id = $1 and document_id is not null \
+         union select document_id from observation_link where observation_id = $1 and document_id is not null",
+    )
+    .bind(observation)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Hold the result an accept is about to replace, then every document its new version names. The request
+/// locked those documents first ([`lock_review_item`], [`lock_bulk_candidates`]), so this takes nothing new,
+/// unless a source was linked to the result since or only now it is known which result is replaced. The
+/// request holds its candidate row and the result by then, so it never waits for such a document: a
+/// change of it that waits for the result would close a cycle. It fails with `lock_not_available` instead,
+/// which a route answers as busy, to be sent again. No source can be linked while the result is held.
+pub async fn hold_replaced_result(conn: &mut PgConnection, observation: Uuid) -> Result<()> {
+    sqlx::query("select 1 from observation where id = $1 for update")
+        .bind(observation)
+        .execute(&mut *conn)
+        .await?;
+    let documents = correction_documents(&mut *conn, observation).await?;
+    share_documents_now(conn, &documents).await
 }
 
 /// The profiles and documents of the current lab results a re-derivation reads.

@@ -553,6 +553,7 @@ async fn get_document(
     let doc = visible_document(&mut tx, &principal, document_id, None, false).await?;
     let open = super::review::shown_per_document(&mut tx, &doc.perm, &[document_id]).await?;
     let hide_card_rows = card_rows_hidden(&mut tx, &doc.row, &doc.perm).await?;
+    let opens = ownhealth_core::documents::file_opens(&mut tx, &doc.perm, document_id).await?;
     let pages: Vec<PgRow> = sqlx::query(
         "select page_no, width_pt, height_pt, text_layer_ok, flags from document_page where document_id = $1 \
          order by page_no",
@@ -560,11 +561,15 @@ async fn get_document(
     .bind(document_id)
     .fetch_all(&mut *tx)
     .await?;
-    let expected: Vec<(Option<String>, Option<String>, Option<String>)> =
-        sqlx::query_as("select printed_name, alias_group, reason from expected_test where report_document_id = $1")
-            .bind(document_id)
-            .fetch_all(&mut *tx)
-            .await?;
+    // the names of the pending tests are text of the file: none for a caller who may not open it, as for a report
+    // that has none (#620)
+    let expected: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "select printed_name, alias_group, reason from expected_test where report_document_id = $1 and $2",
+    )
+    .bind(document_id)
+    .bind(opens)
+    .fetch_all(&mut *tx)
+    .await?;
     audit(
         &mut tx,
         &principal,
