@@ -80,6 +80,7 @@ async fn run_import_pdf(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         }
         Err(e) => return Err(e.into()),
     };
+    ownhealth_core::review::record_run_job(&mut tx, summary.run, job.id).await?;
     tx.commit().await?;
     Ok(Some(summary.to_value()))
 }

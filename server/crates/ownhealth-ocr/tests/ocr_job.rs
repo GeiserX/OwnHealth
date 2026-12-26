@@ -202,6 +202,45 @@ async fn every_row_of_a_scan_gets_exactly_one_outcome() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The run of a scan names the `ocr.document` job that read it, never the `import.pdf` job that sent it to OCR. A
+/// reading without a job names none.
+#[tokio::test]
+async fn the_run_of_a_scan_names_the_job_that_read_it() -> anyhow::Result<()> {
+    let _turn = TURN.lock().await;
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    for by_a_job in [true, false] {
+        let e = setup().await?;
+        let mut c = e.conn().await?;
+        reader_on(&pdf, 0.99);
+        let doc = if by_a_job {
+            import_with_ocr(&e, &mut c, &scan(&pdf), "application/pdf", "alex").await?
+        } else {
+            let doc = e
+                .store(&mut c, &scan(&pdf), "alex", "application/pdf", "scan.pdf")
+                .await?;
+            let options = ImportOptions {
+                threshold: DEFAULT_THRESHOLD,
+                ocr: true,
+            };
+            import_pdf_opts(&mut c, &e.blobs, doc, false, options).await?;
+            ownhealth_ocr::ocr_document(&e.job_context(), doc, &[1, 2, 3]).await?;
+            doc
+        };
+        use_reader(None);
+        let named: Vec<Option<i64>> = sqlx::query_scalar("select job_id from extraction_run where document_id = $1")
+            .bind(doc)
+            .fetch_all(&mut *c)
+            .await?;
+        let job: i64 =
+            sqlx::query_scalar("select id from job where kind = 'ocr.document' and payload->>'document_id' = $1::text")
+                .bind(doc)
+                .fetch_one(&mut *c)
+                .await?;
+        assert_eq!(named, [by_a_job.then_some(job)], "read by a job: {by_a_job}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn reviewed_ocr_keeps_high_confidence_rows_in_review() -> anyhow::Result<()> {
     let _turn = TURN.lock().await;

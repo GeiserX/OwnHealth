@@ -374,8 +374,18 @@ fn payload(job: &Job) -> Result<(Uuid, Vec<i32>), JobError> {
     Ok((id, pages))
 }
 
-/// The job body, also called directly by the eval and the tests.
+/// Reads the pages without a job of its own: the eval and the tests.
 pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) -> Result<Value, JobError> {
+    read_document(ctx, document_id, pages, None).await
+}
+
+/// The job body. `job` goes on the run it makes.
+async fn read_document(
+    ctx: &JobContext,
+    document_id: Uuid,
+    pages: &[i32],
+    job: Option<i64>,
+) -> Result<Value, JobError> {
     let mut conn = ctx.pool.acquire().await?;
     let Some(mut doc) = load_doc(&mut conn, document_id).await? else {
         return Err(JobError::permanent(format!("document {document_id} not found")));
@@ -471,15 +481,18 @@ pub async fn ocr_document(ctx: &JobContext, document_id: Uuid, pages: &[i32]) ->
             engine_version: crate::ENGINE_VERSION.into(),
             check: row_check(&ok),
         };
-        summary = import_ocr(
+        let imported = import_ocr(
             &mut tx,
             &ctx.blobs,
             document_id,
             &ocr,
             ctx.settings.auto_accept_threshold,
         )
-        .await?
-        .to_value();
+        .await?;
+        if let Some(job) = job {
+            ownhealth_core::review::record_run_job(&mut tx, imported.run, job).await?;
+        }
+        summary = imported.to_value();
         sqlx::query(
             "update candidate_row c set word_layer = 'ocr', grounding = case when 'not_grounded' = any(c.reasons) \
              then 'ungrounded' else 'grounded' end from extraction_run r where r.id = c.extraction_run_id \
@@ -562,7 +575,7 @@ pub async fn backfill(pool: &sqlx::PgPool) -> Result<usize, Error> {
 
 async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
     let (document_id, pages) = payload(&job)?;
-    Ok(Some(ocr_document(&ctx, document_id, &pages).await?))
+    Ok(Some(read_document(&ctx, document_id, &pages, Some(job.id)).await?))
 }
 
 pub fn register() {

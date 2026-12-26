@@ -52,6 +52,10 @@ for k in ["doc_type", "provider_name", "collected_at", "pages", "status"] {
 "group": k.map(|k| k.group.as_str()),
 "label": with_texts(json!({}), "", Some(&rel.names())),
 
+== ownhealth-api/src/routes/imports.rs
+-- leaves an agent's readings out when it looks for the run of an import; only the id of the job comes out, never the extractor
+join extraction_run r on r.document_id = asked.document and r.job_id is null and r.extractor <> 'agent' \
+
 == ownhealth-api/src/routes/observations.rs
 -- the source label and lab come from Shown, built from the returned rows through issuer::src_labels and DocIssuer::shown
 "src_label": issuers.src_label(r),

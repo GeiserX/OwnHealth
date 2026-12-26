@@ -10208,6 +10208,11 @@ async fn mcp_review_open(a: &App, user: &str, profile: &str) -> anyhow::Result<V
 
 /// What `tool` answers about `profile` to an agent of `user` without read:sensitive.
 async fn mcp_read(a: &App, user: &str, profile: &str, tool: &str) -> anyhow::Result<Value> {
+    mcp_call(a, user, profile, tool, json!({"profile": profile})).await
+}
+
+/// What `tool` answers to an agent of `user` without read:sensitive, for these arguments.
+async fn mcp_call(a: &App, user: &str, profile: &str, tool: &str, arguments: Value) -> anyhow::Result<Value> {
     use axum::body::Body;
     use http::{Request, header};
     use tower::ServiceExt as _;
@@ -10235,7 +10240,7 @@ async fn mcp_read(a: &App, user: &str, profile: &str, tool: &str) -> anyhow::Res
         "method": "tools/call",
         "params": {
             "name": tool,
-            "arguments": {"profile": profile},
+            "arguments": arguments,
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {}
@@ -13302,5 +13307,596 @@ async fn i636_each_version_of_a_result_follows_its_own_report() -> R {
             assert!(!after.to_string().contains("old_printed_value"), "{case}: {after}");
         }
     }
+    Ok(())
+}
+
+/// Two imports of one report of Carmen's, both queued before either ran.
+struct Overlapping {
+    /// The report whose values it changes.
+    earlier: Option<Uuid>,
+    doc: Uuid,
+    /// The first one queued. It waits while the other one runs.
+    first: i64,
+    second: i64,
+}
+
+/// Queues an import that reads `doc` whether or not it was read before; the lower `priority` runs first.
+async fn queued_import(a: &App, doc: Uuid, priority: i16) -> anyhow::Result<i64> {
+    use ownhealth_core::jobs::{EnqueueOptions, enqueue};
+    let payload = json!({
+        "document_id": doc, "profile_id": a.family.profile("carmen"), "filename": "report", "force": true,
+    });
+    let mut c = a.conn().await?;
+    let options = EnqueueOptions {
+        priority,
+        ..EnqueueOptions::default()
+    };
+    let job = enqueue(&mut c, "import.pdf", &payload, options).await?;
+    job.ok_or_else(|| anyhow::anyhow!("no job was queued"))
+}
+
+/// Runs the next queued import and returns its job.
+async fn next_import(a: &App) -> anyhow::Result<i64> {
+    let kinds = ["import.pdf".to_string()];
+    let job = ownhealth_core::jobs::run_one(&a.rt.job_context(), "core", Some(&kinds))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no import was waiting"))?;
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(job.id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(state, "done");
+    Ok(job.id)
+}
+
+/// Queues both imports. With `changes` an earlier report holds other values for the same tests.
+async fn overlapping_imports(a: &App, changes: bool) -> anyhow::Result<Overlapping> {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::demo_pdf::{LabReport, lab_report_pdf};
+    ownhealth_ingest_pdf::register();
+    let (names, day) = (["Glucosa", "Creatinina"], "05/05/2026");
+    let mut earlier = None;
+    if changes {
+        let (file, _) = imported_by_a_job(a, "LN-1921-1", day, day_rows(&names, 0)).await?;
+        sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+            .bind(file)
+            .execute(&a.rt.pool)
+            .await?;
+        earlier = Some(file);
+    }
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "ORTEGA, CARMEN",
+        birth: "30/01/1955",
+        collected: day,
+        report_id: "LN-1921-2",
+        pages: vec![day_rows(&names, 1)],
+    });
+    let carmen = a.family.profile("carmen");
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), &pdf)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let new = NewDocument::upload(
+        a.family.household_id,
+        Some(carmen),
+        &sha,
+        "application/pdf",
+        pdf.len() as i64,
+    );
+    let doc = create_document(&mut tx, &new).await?.id;
+    tx.commit().await?;
+    let first = queued_import(a, doc, 5).await?;
+    let second = queued_import(a, doc, 1).await?;
+    Ok(Overlapping {
+        earlier,
+        doc,
+        first,
+        second,
+    })
+}
+
+/// The jobs that the runs of `doc` name, in the order they ran.
+async fn jobs_of_runs(a: &App, doc: Uuid) -> anyhow::Result<Vec<Option<i64>>> {
+    Ok(
+        sqlx::query_scalar("select job_id from extraction_run where document_id = $1 order by started_at")
+            .bind(doc)
+            .fetch_all(&a.rt.pool)
+            .await?,
+    )
+}
+
+/// The database as the release before 1921 left it: no run names its job.
+async fn before_run_jobs(a: &App) -> R {
+    sqlx::raw_sql(
+        "delete from schema_migrations where version = 1921; \
+         alter table extraction_run drop column if exists job_id;",
+    )
+    .execute(&a.rt.pool)
+    .await?;
+    Ok(())
+}
+
+/// Two imports of one report overlap: the second one queued runs first, while the first one waits. Each one's counts
+/// leave out only the changed values it wrote itself, whether those show to nobody because the earlier file moved, because
+/// it was deleted, or after the date order gave them another day.
+#[tokio::test]
+async fn an_import_leaves_out_only_its_own_changed_values() -> R {
+    let twin = app().await?;
+    let rows = day_rows(&["Glucosa", "Creatinina"], 1);
+    let (_, job) = imported_by_a_job(&twin, "LN-1921-2", "05/05/2026", rows).await?;
+    let expected = job_result(&twin, &SENSITIVE_READER, job).await?;
+    assert_eq!(expected["accepted"], json!(2), "{expected}");
+
+    for case in ["moved", "moved, on another day", "deleted"] {
+        let a = app().await?;
+        let two = overlapping_imports(&a, true).await?;
+        assert_eq!(
+            [next_import(&a).await?, next_import(&a).await?],
+            [two.second, two.first],
+            "{case}: the one queued last ran first"
+        );
+        for job in [two.first, two.second] {
+            let stored = stored_result(&a, job).await?;
+            assert_eq!(
+                (&stored["queued"], &stored["reasons"]["amended_value"]),
+                (&json!(2), &json!(2)),
+                "{case}: each import wrote its own cards: {stored}"
+            );
+            assert_eq!(
+                job_result(&a, &SENSITIVE_READER, job).await?,
+                stored,
+                "{case}: opens both"
+            );
+        }
+        if case == "moved, on another day" {
+            // as an answer to the date order writes them
+            let rows = sqlx::query(
+                "update review_item set kind = 'candidate_row', observation_id = null, \
+                 payload = payload - '{old_observation_id,old_printed_value,old_document_id}'::text[] \
+                   || jsonb_build_object('moved_from_result', payload->'old_observation_id') \
+                 where document_id = $1 and kind = 'amended_report'",
+            )
+            .bind(two.doc)
+            .execute(&a.rt.pool)
+            .await?;
+            assert_eq!(rows.rows_affected(), 4, "{case}");
+        }
+        let earlier = two.earlier.ok_or_else(|| anyhow::anyhow!("no earlier report"))?;
+        move_to_lucia(&a, earlier).await?;
+        if case == "deleted" {
+            // nobody is told of a result that lost its file, whatever their rights
+            delete_lucia(&a).await?;
+            sqlx::query("update profile_grant set role = 'owner' where user_id = $1 and profile_id = $2")
+                .bind(a.family.user("alex"))
+                .bind(a.family.profile("carmen"))
+                .execute(&a.rt.pool)
+                .await?;
+        } else {
+            alex_leaves_lucia(&a).await?;
+        }
+        // `job_result` asks for the job alone and in the list, where the other import is beside it
+        for (which, job) in [("first", two.first), ("second", two.second)] {
+            assert_eq!(
+                job_result(&a, &SENSITIVE_READER, job).await?,
+                expected,
+                "{case}: the {which} import"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every import writes its job on the run it makes.
+#[tokio::test]
+async fn an_import_names_its_job_on_its_run() -> R {
+    let a = app().await?;
+    let two = overlapping_imports(&a, true).await?;
+    assert_eq!(next_import(&a).await?, two.second);
+    assert_eq!(jobs_of_runs(&a, two.doc).await?, [Some(two.second)]);
+    assert_eq!(next_import(&a).await?, two.first);
+    assert_eq!(jobs_of_runs(&a, two.doc).await?, [Some(two.second), Some(two.first)]);
+    Ok(())
+}
+
+/// The jobs `two` as Alex reads them at `uri`, without what differs from one household to the next.
+async fn both_shown(a: &App, two: &Overlapping, uri: &str) -> anyhow::Result<Vec<Value>> {
+    let (status, body) = a.get("alex", uri).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut shown = Vec::new();
+    for (name, job) in [("first", two.first), ("second", two.second)] {
+        let found = body["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|j| j["id"] == json!(job));
+        let Some(mut found) = found.cloned() else {
+            continue;
+        };
+        for (field, value) in [
+            ("id", json!(job)),
+            ("document_id", json!(two.doc)),
+            ("profile_id", json!(a.family.profile("carmen"))),
+        ] {
+            assert_eq!(found[field], value, "{uri}: {found}");
+            found[field] = json!(name);
+        }
+        for time in ["created_at", "finished_at"] {
+            assert!(found[time].is_string(), "{uri}: {found}");
+            found[time] = json!("a time");
+        }
+        shown.push(found);
+    }
+    Ok(shown)
+}
+
+/// Two overlapping imports from before 1921, of which nothing says who wrote which card, show no counts. That is so for
+/// every reader, also one with all rights, and the whole answer is the same for a report whose changed values show to
+/// nobody and for one that changes nothing. Otherwise the missing counts would tell of the hidden cards.
+#[tokio::test]
+async fn an_import_that_does_not_know_its_cards_shows_no_counts_to_anyone() -> R {
+    let mut answers = Vec::new();
+    for changes in [true, false] {
+        let a = app().await?;
+        let two = overlapping_imports(&a, changes).await?;
+        next_import(&a).await?;
+        next_import(&a).await?;
+        sqlx::query("update extraction_run set job_id = null where document_id = $1")
+            .bind(two.doc)
+            .execute(&a.rt.pool)
+            .await?;
+        if let Some(earlier) = two.earlier {
+            move_to_lucia(&a, earlier).await?;
+            alex_leaves_lucia(&a).await?;
+        }
+        let mut shown = Vec::new();
+        for role in ["guardian", "owner"] {
+            sqlx::query("update profile_grant set role = $3 where user_id = $1 and profile_id = $2")
+                .bind(a.family.user("alex"))
+                .bind(a.family.profile("carmen"))
+                .bind(role)
+                .execute(&a.rt.pool)
+                .await?;
+            alex_on_carmen(&a, &SENSITIVE_READER).await?;
+            for (asked, uri, jobs) in [
+                ("the first", format!("/jobs?ids={}", two.first), 1),
+                ("the second", format!("/jobs?ids={}", two.second), 1),
+                ("both", format!("/jobs?ids={},{}", two.first, two.second), 2),
+                ("the list", "/jobs?limit=200".to_string(), 2),
+            ] {
+                let answer = both_shown(&a, &two, &uri).await?;
+                assert_eq!(answer.len(), jobs, "{role}, {asked}");
+                for job in &answer {
+                    assert_eq!(job["result"], Value::Null, "{role}, {asked}: {job}");
+                    assert_eq!(
+                        (&job["state"], &job["filename"]),
+                        (&json!("done"), &json!("report")),
+                        "{role}, {asked}: the rest still shows"
+                    );
+                }
+                shown.push((role, asked, answer));
+            }
+        }
+        answers.push(shown);
+    }
+    assert_eq!(answers[0], answers[1], "the answer tells of the hidden cards");
+    Ok(())
+}
+
+/// 1921 gives a run from before to the one job that can have made it: the run started while that job was open, that
+/// job has started, and no other import of the same document was open. In every other case the run stays without one.
+#[tokio::test]
+async fn the_update_gives_a_run_to_the_only_job_that_was_open() -> R {
+    use ownhealth_core::arrive::OCR_JOB;
+    use ownhealth_core::blobs::BlobOwner;
+    const PDF: &str = "import.pdf";
+    // (the case, the jobs with the minutes since they were queued and finished and how often they started, the minutes
+    // since the run started, who made the run, which job it gets)
+    type Case = (
+        &'static str,
+        &'static [(&'static str, i32, Option<i32>, i32)],
+        i32,
+        &'static str,
+        Option<usize>,
+    );
+    let cases: [Case; 13] = [
+        ("one job", &[(PDF, 60, Some(50), 1)], 55, "rules", Some(0)),
+        (
+            "two jobs",
+            &[(PDF, 60, Some(50), 1), (PDF, 58, Some(40), 1)],
+            55,
+            "rules",
+            None,
+        ),
+        (
+            "another one still waits",
+            &[(PDF, 60, Some(50), 1), (PDF, 58, None, 0)],
+            55,
+            "rules",
+            None,
+        ),
+        (
+            "another one was queued later",
+            &[(PDF, 60, Some(50), 1), (PDF, 54, None, 0)],
+            55,
+            "rules",
+            Some(0),
+        ),
+        ("one that has not finished", &[(PDF, 60, None, 1)], 55, "rules", Some(0)),
+        ("one that never started", &[(PDF, 60, None, 0)], 55, "rules", None),
+        (
+            "the text pages of an import that queued its scanned pages",
+            &[(PDF, 60, Some(50), 1), (OCR_JOB, 55, Some(40), 1)],
+            55,
+            "rules",
+            Some(0),
+        ),
+        (
+            "the scanned pages of the same import",
+            &[(PDF, 60, Some(50), 1), (OCR_JOB, 55, Some(40), 1)],
+            45,
+            "ocr",
+            Some(1),
+        ),
+        ("after the job", &[(PDF, 60, Some(50), 1)], 45, "rules", None),
+        (
+            "a scan, while an import waits",
+            &[(OCR_JOB, 60, Some(50), 1), (PDF, 58, None, 0)],
+            55,
+            "ocr",
+            None,
+        ),
+        (
+            "a scan, after its import",
+            &[(PDF, 60, Some(50), 1), (OCR_JOB, 52, Some(40), 1)],
+            45,
+            "ocr",
+            Some(1),
+        ),
+        (
+            "a job of another kind",
+            &[(PDF, 60, Some(50), 1), ("normalize.rederive", 58, Some(40), 1)],
+            55,
+            "rules",
+            Some(0),
+        ),
+        ("an assistant's reading", &[(PDF, 60, Some(50), 1)], 55, "agent", None),
+    ];
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    // one transaction, so that every time below counts from the same instant
+    let mut c = a.rt.pool.begin().await?;
+    let mut expected = Vec::new();
+    for (case, jobs, started, extractor, whose) in cases {
+        let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(carmen), case.as_bytes())?;
+        let new = NewDocument::upload(
+            a.family.household_id,
+            Some(carmen),
+            &sha,
+            "application/pdf",
+            case.len() as i64,
+        );
+        let doc = create_document(&mut c, &new).await?.id;
+        let mut ids: Vec<i64> = Vec::new();
+        for (kind, queued, finished, attempts) in jobs {
+            ids.push(
+                sqlx::query_scalar(
+                    "insert into job (kind, payload, state, attempts, created_at, finished_at) \
+                     values ($1, jsonb_build_object('document_id', $2::text), \
+                             case when $4::int is not null then 'done' when $5 > 0 then 'running' \
+                                  else 'queued' end, $5, \
+                             now() - make_interval(mins => $3), now() - make_interval(mins => $4)) returning id",
+                )
+                .bind(kind)
+                .bind(doc)
+                .bind(queued)
+                .bind(finished)
+                .bind(attempts)
+                .fetch_one(&mut *c)
+                .await?,
+            );
+        }
+        let run = ownhealth_core::review::create_extraction_run(&mut c, doc, extractor, "1", b"t", None, None).await?;
+        sqlx::query("update extraction_run set started_at = now() - make_interval(mins => $2) where id = $1")
+            .bind(run)
+            .bind(started)
+            .execute(&mut *c)
+            .await?;
+        expected.push((case, run, whose.map(|job| ids[job])));
+    }
+    c.commit().await?;
+    before_run_jobs(&a).await?;
+    assert_eq!(
+        ownhealth_core::migrate::migrate_embedded(&a.rt.pool).await?,
+        [1921],
+        "the update runs"
+    );
+    for (case, run, job) in expected {
+        let named: Option<i64> = sqlx::query_scalar("select job_id from extraction_run where id = $1")
+            .bind(run)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert_eq!(named, job, "{case}");
+    }
+    Ok(())
+}
+
+/// An import waits while the update runs, and another one of the same report has already written its cards. The waiting
+/// one names its job on its own run and shows its counts. The run from before keeps its state, and so does its import.
+#[tokio::test]
+async fn an_import_that_runs_after_the_update_knows_its_cards() -> R {
+    let a = app().await?;
+    let two = overlapping_imports(&a, true).await?;
+    assert_eq!(next_import(&a).await?, two.second);
+    before_run_jobs(&a).await?;
+    assert_eq!(
+        ownhealth_core::migrate::migrate_embedded(&a.rt.pool).await?,
+        [1921],
+        "the update runs"
+    );
+    assert_eq!(jobs_of_runs(&a, two.doc).await?, [None], "either job can have made it");
+    assert_eq!(next_import(&a).await?, two.first);
+    assert_eq!(jobs_of_runs(&a, two.doc).await?, [None, Some(two.first)]);
+
+    let stored = stored_result(&a, two.first).await?;
+    assert_eq!(job_result(&a, &SENSITIVE_READER, two.first).await?, stored);
+    assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, Value::Null);
+    let earlier = two.earlier.ok_or_else(|| anyhow::anyhow!("no earlier report"))?;
+    move_to_lucia(&a, earlier).await?;
+    alex_leaves_lucia(&a).await?;
+    let after = job_result(&a, &SENSITIVE_READER, two.first).await?;
+    assert_eq!(
+        (&after["accepted"], &after["queued"]),
+        (&json!(2), &json!(0)),
+        "only its own two cards are left out: {after}"
+    );
+    assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, Value::Null);
+    Ok(())
+}
+
+/// The worker of an import dies after it stored everything and before the job ended, so the same job runs again and
+/// writes its cards a second time. Its result holds the counts of the last run, so only the cards of that run are left
+/// out, also when the update gave both runs their job.
+#[tokio::test]
+async fn an_import_that_ran_twice_leaves_out_the_cards_of_its_last_run() -> R {
+    for updated in [false, true] {
+        let a = app().await?;
+        let two = overlapping_imports(&a, true).await?;
+        // this test needs one import only
+        sqlx::query("delete from job where id = $1")
+            .bind(two.first)
+            .execute(&a.rt.pool)
+            .await?;
+        assert_eq!(next_import(&a).await?, two.second);
+        sqlx::query("update job set state = 'queued', finished_at = null, result = null where id = $1")
+            .bind(two.second)
+            .execute(&a.rt.pool)
+            .await?;
+        assert_eq!(next_import(&a).await?, two.second, "the same job again");
+        if updated {
+            before_run_jobs(&a).await?;
+            assert_eq!(
+                ownhealth_core::migrate::migrate_embedded(&a.rt.pool).await?,
+                [1921],
+                "the update runs"
+            );
+        }
+        assert_eq!(
+            jobs_of_runs(&a, two.doc).await?,
+            [Some(two.second), Some(two.second)],
+            "updated: {updated}"
+        );
+        // one card less from the first run, so that the two runs differ
+        let gone = sqlx::query(
+            "delete from review_item where id = (select i.id from review_item i \
+                 join candidate_row c on c.id = i.candidate_row_id join extraction_run r on r.id = c.extraction_run_id \
+                 where r.document_id = $1 and i.kind = 'amended_report' order by r.started_at, i.id limit 1)",
+        )
+        .bind(two.doc)
+        .execute(&a.rt.pool)
+        .await?;
+        assert_eq!(gone.rows_affected(), 1);
+        let cards: i64 = sqlx::query_scalar(
+            "select count(*) from review_item where document_id = $1 and kind = 'amended_report' and status = 'open'",
+        )
+        .bind(two.doc)
+        .fetch_one(&a.rt.pool)
+        .await?;
+        assert_eq!(
+            cards, 3,
+            "updated: {updated}: one card of the first run, two of the last"
+        );
+        let stored = stored_result(&a, two.second).await?;
+        assert_eq!(stored["queued"], json!(2), "updated: {updated}: {stored}");
+        assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, stored);
+
+        let earlier = two.earlier.ok_or_else(|| anyhow::anyhow!("no earlier report"))?;
+        move_to_lucia(&a, earlier).await?;
+        alex_leaves_lucia(&a).await?;
+        let after = job_result(&a, &SENSITIVE_READER, two.second).await?;
+        assert_eq!(
+            (&after["accepted"], &after["queued"]),
+            (&json!(2), &json!(0)),
+            "updated: {updated}: a report of two rows: {after}"
+        );
+    }
+    Ok(())
+}
+
+/// The job on a run is for the counts alone: no review place, no file of a full archive and no source an assistant asks
+/// for shows it.
+#[tokio::test]
+async fn the_job_of_a_run_shows_nowhere() -> R {
+    use ownhealth_core::access::{Principal, effective_permission};
+    use ownhealth_ops::export::{ExportReach, export_profile_for};
+    use std::io::{Cursor, Read};
+    // no other number in an answer is this one by chance
+    const JOB: i64 = 7_391_846_520_173;
+    let a = app().await?;
+    let day = "05/05/2026";
+    let names = ["Glucosa", "Creatinina"];
+    let (earlier, _) = imported_by_a_job(&a, "LN-1921-1", day, day_rows(&names, 0)).await?;
+    sqlx::query("update document set flags = flags - 'sample_hash' where id = $1")
+        .bind(earlier)
+        .execute(&a.rt.pool)
+        .await?;
+    sqlx::raw_sql("alter table job alter column id restart with 7391846520173")
+        .execute(&a.rt.pool)
+        .await?;
+    // the sodium is new, so it is stored and cites its run
+    let rows = day_rows(&["Glucosa", "Creatinina", "Sodio"], 1);
+    let (doc, job) = imported_by_a_job(&a, "LN-1921-2", day, rows).await?;
+    assert_eq!(job, JOB);
+    assert_eq!(jobs_of_runs(&a, doc).await?, [Some(JOB)]);
+    let item: Uuid = sqlx::query_scalar(
+        "select id from review_item where document_id = $1 and kind = 'amended_report' order by id limit 1",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let mut places: Vec<(String, String)> = review_places(&a, &SENSITIVE_READER, doc, item)
+        .await?
+        .into_iter()
+        .map(|(place, shown)| (place, shown.to_string()))
+        .collect();
+
+    let src: String = sqlx::query_scalar(
+        "select s.id::text from observation o join src s on s.id = o.src_id \
+         where o.document_id = $1 and s.extraction_run_id is not null",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let source = mcp_call(&a, "alex", "carmen", "get_source", json!({"src_id": src})).await?;
+    let source = source.to_string();
+    assert!(source.contains("parser"), "tells of the run: {source}");
+    places.push(("get_source".into(), source));
+
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let alex = Principal::session(a.family.user("alex"), a.family.household_id);
+    let reach = ExportReach::of(&effective_permission(&mut c, &alex, carmen).await?);
+    let mut archive = Cursor::new(Vec::new());
+    export_profile_for(&mut c, &a.rt.blobs, carmen, &mut archive, "zip", reach).await?;
+    drop(c);
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive.into_inner()))?;
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let name = format!("archive: {}", file.name()?);
+        places.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    assert!(
+        places
+            .iter()
+            .any(|(place, shown)| place.ends_with("review_item.ndjson") && shown.contains(&doc.to_string())),
+        "the archive holds the cards"
+    );
+    for (place, shown) in &places {
+        assert!(!shown.contains(&JOB.to_string()), "{place}: {shown}");
+    }
+    // the import itself is listed by its id, so the search above can find the number
+    let (_, jobs) = a.get("alex", "/jobs?limit=200").await?;
+    assert!(jobs.to_string().contains(&JOB.to_string()), "{jobs}");
     Ok(())
 }
