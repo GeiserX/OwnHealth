@@ -262,7 +262,8 @@ pub async fn finish_extraction_run(
 /// Notes on the run an import made which job ran it: the counts of that job leave out the changed values of its own
 /// runs only. An import that made no run has nothing to note.
 ///
-/// A job handler calls this last in the transaction that stores its import, with or without a run. It fails unless
+/// A job handler calls this last in the transaction that stores its import, with or without a run, and in any earlier
+/// transaction of the job that writes about the document. It fails unless
 /// `worker` still holds the job, as `jobs::complete` asks, so an import whose job went to another worker is rolled back
 /// and not stored beside that worker's. The job row stays locked until the commit: nobody else can take the job before
 /// this run is stored, so the newest run of a job is that of the worker that held it last.

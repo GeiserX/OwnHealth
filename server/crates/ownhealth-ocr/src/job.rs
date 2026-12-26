@@ -403,18 +403,28 @@ async fn read_document(
         return Err(JobError::permanent(format!("document {document_id} not found")));
     };
     let todo = pages_to_read(&mut conn, document_id, pages).await?;
+    drop(conn);
+    let mut tx = ctx.pool.begin().await?;
     if todo.is_empty() {
         // a page read earlier keeps its `done`; a stray job for a good text layer was never needed
         sqlx::query(
             "update document set ocr_state = 'not_needed' where id = $1 and ocr_state in ('queued', 'pending', 'running')",
         )
         .bind(document_id)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
+    } else {
+        set_ocr_state(&mut tx, document_id, "running").await?;
+    }
+    // a worker that lost the job since it began says nothing about the scan: it may be read by now, and this worker's
+    // reading, which is not stored, would leave it `running`
+    if let Some(job) = job {
+        ownhealth_core::review::record_run_job(&mut tx, None, job, &ctx.worker_id).await?;
+    }
+    tx.commit().await?;
+    if todo.is_empty() {
         return Ok(json!({"document_id": document_id.to_string(), "pages_read": 0}));
     }
-    set_ocr_state(&mut conn, document_id, "running").await?;
-    drop(conn);
 
     let mut read_as = BlobOwner::of_document(doc.profile_id, document_id);
     let mut read = Vec::<PageRead>::new();

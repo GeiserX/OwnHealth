@@ -327,6 +327,107 @@ async fn a_worker_that_lost_the_job_leaves_the_scan_as_it_was_read() -> anyhow::
     Ok(())
 }
 
+/// A worker stops just before it says that it reads the scan. Its lease ends and another worker does the whole job. When
+/// the first one goes on, it leaves the state of the scan as it is and reads no page. The same holds when it found no
+/// page to read, while the scan is read for another job.
+#[tokio::test]
+async fn a_worker_that_lost_the_job_before_it_reads_changes_nothing() -> anyhow::Result<()> {
+    use ownhealth_core::arrive::{OCR_JOB, enqueue_ocr, set_ocr_state};
+    use ownhealth_core::jobs::{JobContext, reap_expired, run_one};
+    const GATE: i64 = 26;
+    let _turn = TURN.lock().await;
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    let kinds = [OCR_JOB.to_string()];
+    for scanned in [true, false] {
+        let e = setup().await?;
+        let mut c = e.conn().await?;
+        let calls = reader_on(&pdf, 0.99);
+        let data = if scanned { scan(&pdf) } else { pdf.clone() };
+        let doc = e.store(&mut c, &data, "alex", "application/pdf", "scan.pdf").await?;
+        let options = ImportOptions {
+            threshold: DEFAULT_THRESHOLD,
+            ocr: true,
+        };
+        import_pdf_opts(&mut c, &e.blobs, doc, false, options).await?;
+        if !scanned {
+            enqueue_ocr(&mut c, doc, &[1, 2, 3], "test").await?;
+        }
+
+        // the first write of the late worker to a document waits here, before it locks the row
+        sqlx::raw_sql(
+            "create function late_worker_waits() returns trigger language plpgsql as $$ begin \
+               if current_setting('application_name') = 'late' then perform pg_advisory_xact_lock_shared(26); end if; \
+               return null; end $$; \
+             create trigger late_worker_waits before update on document \
+               for each statement execute function late_worker_waits();",
+        )
+        .execute(&e.db.pool)
+        .await?;
+        sqlx::query("select pg_advisory_lock($1)")
+            .bind(GATE)
+            .execute(&mut *c)
+            .await?;
+        let named = (*e.db.pool.connect_options()).clone().application_name("late");
+        let ctx = JobContext {
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .max_connections(5)
+                .connect_with(named)
+                .await?,
+            worker_id: "late".into(),
+            ..e.job_context()
+        };
+        let late_kinds = kinds.clone();
+        let late = tokio::spawn(async move { run_one(&ctx, "ocr", Some(&late_kinds)).await });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and application_name = 'late' and wait_event_type = 'Lock' and wait_event = 'advisory')",
+            )
+            .fetch_one(&mut *c)
+            .await?;
+            if waits {
+                break;
+            }
+            anyhow::ensure!(!late.is_finished(), "the late worker did not wait");
+            anyhow::ensure!(tokio::time::Instant::now() < deadline, "no late worker");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        let expired = "update job set locked_until = now() - interval '1 second' where state = 'running'";
+        sqlx::query(expired).execute(&mut *c).await?;
+        assert_eq!(reap_expired(&e.db.pool).await?, 1, "the lease ends");
+        sqlx::query("update job set run_after = now() where state = 'queued'")
+            .execute(&mut *c)
+            .await?;
+        run_ocr_queue(&e).await?;
+        let expected = if scanned {
+            ("done".to_string(), 3)
+        } else {
+            set_ocr_state(&mut c, doc, "running").await?;
+            ("running".to_string(), 0)
+        };
+        let stored = (state(&mut c, doc).await?, calls.load(Ordering::SeqCst));
+        assert_eq!(stored, expected, "scanned: {scanned}: the other worker");
+
+        sqlx::query("select pg_advisory_unlock($1)")
+            .bind(GATE)
+            .execute(&mut *c)
+            .await?;
+        let ran = late.await?;
+        use_reader(None);
+        let job = ran?.ok_or_else(|| anyhow::anyhow!("no OCR job ran"))?.id;
+        let stored = (state(&mut c, doc).await?, calls.load(Ordering::SeqCst));
+        assert_eq!(stored, expected, "scanned: {scanned}: the late worker");
+        let ended: (String, Option<String>) = sqlx::query_as("select state, last_error from job where id = $1")
+            .bind(job)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(ended, ("done".to_string(), None), "scanned: {scanned}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn reviewed_ocr_keeps_high_confidence_rows_in_review() -> anyhow::Result<()> {
     let _turn = TURN.lock().await;

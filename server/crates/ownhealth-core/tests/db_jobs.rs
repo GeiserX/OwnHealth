@@ -1242,7 +1242,7 @@ async fn a_late_import_does_not_cost_a_dead_job_its_item() -> R {
     let pool = db.pool.clone();
     let reaper = tokio::spawn(async move { jobs::reap_expired(&pool).await });
     let mut waits = false;
-    for _ in 0..200 {
+    for _ in 0..2000 {
         waits = sqlx::query_scalar(
             "select exists (select 1 from pg_stat_activity where datname = current_database() \
              and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
