@@ -189,21 +189,28 @@ export interface HlaLike {
 	src?: string;
 	summary?: { text: string } | null;
 	confidence_basis?: string | null;
+	condition?: { name?: string | null } | null;
+	limitations?: { text: string }[] | null;
 }
 
 /**
  * One tested allele of a grouped HLA row: its own finding id, so it can still be linked and withdrawn, its own
- * source (each fact id may come from a different genome file), the typing its finding reported, and what its
- * file says about it.
+ * source (each fact id may come from a different genome file), the typing its finding reported, and what the
+ * same finding says about it.
  */
 export interface HlaMarker {
 	id: string;
 	marker: string;
 	present: boolean | null;
+	/** Its site was not read. A read result can be unknown too: then `present` is null and this is false. */
+	unread?: boolean;
 	src?: string;
 	alleles: string[];
+	/** None for a marker that was not read: the summary could pass for a result. */
 	summary?: { text: string } | null;
 	confidence_basis?: string | null;
+	condition?: string;
+	limits?: string[];
 }
 
 const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium: 2, high: 3 };
@@ -214,7 +221,7 @@ const CONFIDENCE_RANK: Record<string, number> = { unconfirmed: 0, low: 1, medium
  * confidence of its markers, reads `alt` when any marker is present, keeps `confirm_clinically` when any
  * finding requires it, unions `drugs`, and collects every distinct `evidence` level. Each marker keeps its own
  * source and typing; the row's own `value` is its first finding's. A marker whose site was not read is neither
- * present nor absent and brings no typing, drug or call state while another marker was read. Every other finding passes unchanged, in its place.
+ * present nor absent and brings no typing, drug, summary or call state while another marker was read. Every other finding passes unchanged, in its place.
  */
 export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] {
 	const out: (F & { hla_markers?: HlaMarker[]; hla_evidences?: string[] })[] = [];
@@ -230,10 +237,13 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 			id: f.id,
 			marker: String(v.marker ?? f.gene),
 			present: typeof v.present === 'boolean' && !unread ? v.present : null,
+			unread,
 			src: f.src,
 			alleles: Array.isArray(v.alleles) && !unread ? v.alleles.map(String) : [],
-			summary: f.summary,
-			confidence_basis: f.confidence_basis
+			summary: unread ? null : f.summary,
+			confidence_basis: f.confidence_basis,
+			condition: f.condition?.name?.trim() ?? '',
+			limits: (f.limitations ?? []).map((l) => l.text.trim()).filter(Boolean)
 		};
 		const key = `${f.gene}|${f.sensitive ? 1 : 0}`;
 		const row = rows.get(key);
@@ -241,7 +251,7 @@ export function groupHla<F extends HlaLike>(findings: F[]): (F & { hla_markers?:
 			const first = {
 				...f,
 				...(f.drugs ? { drugs: unread ? [] : [...f.drugs] } : {}),
-				...(unread ? { value: { ...v, alleles: [] } } : {}),
+				...(unread ? { value: { ...v, alleles: [] }, summary: null } : {}),
 				hla_markers: [marker],
 				hla_evidences: f.evidence ? [f.evidence] : []
 			};
@@ -318,6 +328,33 @@ export function hlaMarkerText(m: HlaMarker, t: T): string {
 /** The result cell of a grouped HLA row: the typing once, then each tested allele and whether it is there. */
 export function hlaResult(alleles: string[] | undefined, markers: HlaMarker[], t: T): string {
 	return [hlaTyping(alleles, markers), ...markers.map((m) => hlaMarkerText(m, t))].filter(Boolean).join(' · ');
+}
+
+/** What a row adds about one marker, under the marker and its result. The summary itself stands in the row (`findingTexts`). */
+export interface HlaFileNote {
+	id: string;
+	result: string;
+	/** Why the row shows no summary for it: its site was not read, or the file has none. */
+	missing: 'unread' | 'none' | null;
+	limits: string[];
+}
+
+export function hlaFileNotes(markers: HlaMarker[], t: T): HlaFileNote[] {
+	return markers
+		.map((m): HlaFileNote => ({
+			id: m.id,
+			result: hlaMarkerText(m, t),
+			missing: m.unread ? 'unread' : m.summary?.text.trim() ? null : 'none',
+			limits: m.limits ?? []
+		}))
+		.filter((n) => n.missing || n.limits.length);
+}
+
+/** Each condition the file names for the markers of a row, always with their results: a name alone reads as a diagnosis. */
+export function hlaConditions(markers: HlaMarker[], t: T): string[] {
+	const by = new Map<string, string[]>();
+	for (const m of markers) if (m.condition) by.set(m.condition, [...(by.get(m.condition) ?? []), hlaMarkerText(m, t)]);
+	return [...by].map(([name, results]) => `${name}: ${results.join(' · ')}`);
 }
 
 /** HLA genes OwnGenome types whose results its facts file does not carry yet (HLA-C, class II, coeliac DQ). */

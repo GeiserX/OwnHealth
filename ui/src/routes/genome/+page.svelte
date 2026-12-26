@@ -14,10 +14,11 @@
 	import GenomeComparisons from './GenomeComparisons.svelte';
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
+	import HlaFileText from '#lib/components/HlaFileText.svelte';
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
 	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { dataSize, datasetsWithFiles, draftAfterSubmit, findingTexts, genomeEmpty, genomeQuery, gridCall, groupHla, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
+	import { dataSize, datasetsWithFiles, draftAfterSubmit, findingTexts, genomeEmpty, genomeQuery, gridCall, groupHla, hlaConditions, hlaFileNotes, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import { reinterpText } from '#lib/logic/inbox';
@@ -400,6 +401,7 @@
 									{#if w.basis}<div>{w.label && !w.summary ? w.label + ' · ' : ''}{t('gen_src_basis')}: {w.basis}</div>{/if}
 								</div>
 							{/each}
+							{#if f.hla_markers}<HlaFileText conditions={hlaConditions(f.hla_markers, t)} notes={hlaFileNotes(f.hla_markers, t)} title={t('gen_hla_file_more')} none={t('gen_hla_none')} unread={t('gen_hla_unread')} />{/if}
 						</td>
 						<td>{#each f.hla_evidences?.length ? f.hla_evidences : [f.evidence] as ev, i (ev)}{i ? ' ' : ''}<span class="pgx ev-{ev}" title={t('i2_ev_' + ev)}>{ev}</span>{/each}</td>
 						<td>{#if f.confidence}<span class="pill {conf(f.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + f.confidence)}</span>{:else}<span class="dim">—</span>{/if}</td>
