@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use ownhealth_genome::findings::gene_is_closed;
-use ownhealth_genome::forms::{is_genotype, is_guidance_level, is_hgvs, is_https_url, is_loinc, is_rxnorm};
+use ownhealth_genome::forms::*;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -59,6 +59,34 @@ const SUMMARY_FIELDS: [&str; 23] = [
 ];
 /// Checked as vocabulary at import (genome/schema.py).
 const VALIDATED_VALUE_KEYS: [&str; 2] = ["phenotype", "diplotype"];
+/// The keys of a finding's `value` that the design and the synthetic files use. The schema allows any.
+const VALUE_KEYS: [&str; 21] = [
+    "activity_score",
+    "alleles",
+    "call",
+    "call_state",
+    "condition",
+    "diplotype",
+    "effect_evaluated_in",
+    "evaluated_in",
+    "haplotype",
+    "kiv2_ci95",
+    "kiv2_copies",
+    "marker",
+    "matched_pct",
+    "most_similar_pop",
+    "percentile",
+    "pgs_id",
+    "phenotype",
+    "present",
+    "reference",
+    "trait",
+    "z_norm2",
+];
+/// Databases a facts file names beside the ones every identity mode shows.
+const FACTS_DB_VERSIONS: [&str; 2] = ["ipd_imgt_hla", "pgs_catalog"];
+/// The most alleles a title names.
+const TITLE_ALLELES: usize = 8;
 
 #[allow(clippy::unwrap_used)]
 // The region pattern is a source literal.
@@ -98,7 +126,7 @@ fn wrap_native(clinvar: Option<&mut Value>) {
 }
 
 /// A code of the file: bare in the exact form of its field, text from the file in any other.
-fn code(v: Option<&mut Value>, fits: fn(&str) -> bool) {
+pub(super) fn code(v: Option<&mut Value>, fits: fn(&str) -> bool) {
     if let Some(v) = v
         && !v.as_str().is_some_and(fits)
     {
@@ -118,6 +146,12 @@ fn wrap_codes(f: &mut Map<String, Value>) {
         code(v.get_mut("hgvs_c"), is_hgvs);
         code(v.get_mut("hgvs_p"), is_hgvs);
         code(v.get_mut("gt"), is_genotype);
+        code(v.get_mut("ref"), is_allele);
+        code(v.get_mut("alt"), is_allele);
+    }
+    code(f.get_mut("guidance_cpic_version"), is_release);
+    if !title_fits(f) {
+        code(f.get_mut("title"), |_| false);
     }
     for v in items(f, "related_loinc") {
         code(Some(v), is_loinc);
@@ -131,38 +165,107 @@ fn wrap_codes(f: &mut Map<String, Value>) {
     code(f.get_mut("source").and_then(|s| s.get_mut("tool")), |_| false);
 }
 
-fn wrap_strings(v: &Value) -> Value {
-    match v {
-        Value::String(_) => fact_text(v),
-        Value::Array(a) => Value::Array(a.iter().map(wrap_strings).collect()),
-        other => other.clone(),
+/// Whether every part of a title is a code: the import checks the gene, the diplotype, the phenotype and the rsID,
+/// and a title without a call names a score or alleles, which it does not check (`ownhealth_genome::findings`).
+fn title_fits(f: &Map<String, Value>) -> bool {
+    let named = |k: &str| f.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let Some(value) = f.get("value").filter(|_| !named("diplotype") && !named("phenotype")) else {
+        return true;
+    };
+    if let Some(pgs) = value.get("pgs_id").filter(|v| !v.is_null()) {
+        let percentile = value.get("percentile").unwrap_or(&Value::Null);
+        return pgs.as_str().is_some_and(is_pgs_id) && (percentile.is_number() || percentile.is_null());
     }
+    let Some(alleles) = value.get("alleles").and_then(Value::as_array) else {
+        return true;
+    };
+    alleles.len() <= TITLE_ALLELES && alleles.iter().all(|a| a.as_str().is_some_and(is_hla_allele))
 }
 
-/// The full finding for an agent: the facts file's prose (condition name, value strings) wrapped.
-fn full(f: &Map<String, Value>) -> Value {
-    let mut out = f.clone();
-    if let Some(Value::Object(c)) = f.get("condition") {
-        let mut c = c.clone();
-        let name = fact_text(c.get("name").unwrap_or(&Value::Null));
-        c.insert("name".into(), name);
-        out.insert("condition".into(), Value::Object(c));
+/// How this call shows a part of the file that has no fixed shape.
+struct Loose<'a> {
+    mode: &'a str,
+    day: chrono::NaiveDate,
+}
+
+impl Loose<'_> {
+    /// An object as one text, because its keys are text of the file too. The identity mode reads the keys, so it
+    /// applies before they become text.
+    fn text(&self, v: &Value) -> Value {
+        let v = crate::redact::apply(v.clone(), self.mode, self.day, &[]);
+        reason_text(&Value::String(v.to_string()))
     }
-    if let Some(Value::Object(v)) = f.get("value") {
-        let wrapped: Map<String, Value> = v
-            .iter()
-            .map(|(k, x)| {
-                let x = if VALIDATED_VALUE_KEYS.contains(&k.as_str()) {
-                    x.clone()
-                } else {
-                    wrap_strings(x)
-                };
-                (k.clone(), x)
-            })
-            .collect();
-        out.insert("value".into(), Value::Object(wrapped));
+
+    fn value(&self, v: &Value) -> Value {
+        match v {
+            Value::String(_) => reason_text(v),
+            Value::Array(a) if !a.iter().any(|x| x.is_array() || x.is_object()) => {
+                Value::Array(a.iter().map(|x| self.value(x)).collect())
+            }
+            Value::Array(_) | Value::Object(_) => self.text(v),
+            other => other.clone(),
+        }
     }
-    Value::Object(out)
+
+    /// The entries under a known key, each as `show` gives it, and all others together as one text under `other`.
+    fn object(
+        &self,
+        m: &Map<String, Value>,
+        known: impl Fn(&str) -> bool,
+        show: impl Fn(&str, &Value) -> Value,
+    ) -> Map<String, Value> {
+        let (mut out, mut other) = (Map::new(), Map::new());
+        for (k, v) in m {
+            if known(k) {
+                out.insert(k.clone(), show(k, v));
+            } else {
+                other.insert(k.clone(), v.clone());
+            }
+        }
+        if !other.is_empty() {
+            out.insert("other".into(), self.text(&Value::Object(other)));
+        }
+        out
+    }
+
+    /// The full finding for an agent: the facts file's prose (condition name, value strings) wrapped.
+    fn full(&self, f: &Map<String, Value>) -> Value {
+        let mut out = f.clone();
+        if let Some(Value::Object(c)) = f.get("condition") {
+            let known = |k: &str| matches!(k, "name" | "mondo" | "inheritance");
+            let mut c = self.object(c, known, |k, v| if k == "name" { fact_text(v) } else { v.clone() });
+            c.entry("name").or_insert(Value::Null);
+            out.insert("condition".into(), Value::Object(c));
+        }
+        if let Some(Value::Object(v)) = f.get("value") {
+            let v = self.object(
+                v,
+                |k| VALUE_KEYS.contains(&k),
+                |k, x| {
+                    if VALIDATED_VALUE_KEYS.contains(&k) {
+                        x.clone()
+                    } else {
+                        self.value(x)
+                    }
+                },
+            );
+            out.insert("value".into(), Value::Object(v));
+        }
+        Value::Object(out)
+    }
+
+    /// The releases the file was made with.
+    fn db_versions(&self, m: &Map<String, Value>) -> Map<String, Value> {
+        self.object(
+            m,
+            |k| crate::redact::KNOWN_DB_VERSIONS.contains(&k) || FACTS_DB_VERSIONS.contains(&k),
+            |_, v| {
+                let mut v = v.clone();
+                code(Some(&mut v), is_release);
+                v
+            },
+        )
+    }
 }
 
 /// How well the newest file read `gene`. A gene the file does not list says "unknown", so an empty list never
@@ -310,6 +413,10 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         findings.retain(|f| f.get("category").and_then(Value::as_str) != Some("trait"));
     }
     let detail_full = call.arg_str("detail") == Some("full");
+    let loose = Loose {
+        mode: &call.mode,
+        day: call.as_of.day,
+    };
     for f in &mut findings {
         for key in ["confidence_basis", "evidence_native"] {
             if let Some(reason) = f.get_mut(key) {
@@ -320,7 +427,7 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         wrap_codes(f);
     }
     let findings: Vec<Value> = if detail_full {
-        findings.iter().map(full).collect()
+        findings.iter().map(|f| loose.full(f)).collect()
     } else {
         findings
             .iter()
@@ -362,6 +469,14 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // a call that names a gene gets only rows on that gene, in the caller's own word
+    if gene.is_none() {
+        for row in &mut a.not_assessed {
+            for scope in ["gene", "locus", "panel"] {
+                code(row.get_mut(scope), is_coverage_target);
+            }
+        }
+    }
     a.withheld = Some(if hidden_as_absent {
         untold()
     } else {
@@ -374,7 +489,7 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
     a.db_versions = found
         .get("db_versions")
         .and_then(Value::as_object)
-        .cloned()
+        .map(|m| loose.db_versions(m))
         .unwrap_or_default();
     a.limitations = limitations;
     Ok(a)
@@ -439,8 +554,21 @@ pub async fn lookup_variant(call: &mut Call<'_>) -> ToolResult<Answer> {
     for key in ["hgvs_c", "hgvs_p"] {
         code(data.get_mut("variant").and_then(|v| v.get_mut(key)), is_hgvs);
     }
-    for c in items(&mut data, "calls") {
-        code(c.get_mut("gt"), is_genotype);
+    for key in ["ref", "alt"] {
+        code(data.get_mut("variant").and_then(|v| v.get_mut(key)), is_allele);
+    }
+    for list in ["calls", "records"] {
+        for c in items(&mut data, list) {
+            code(c.get_mut("gt"), is_genotype);
+            code(c.get_mut("genotype"), is_allele_genotype);
+        }
+    }
+    for r in items(&mut data, "records") {
+        code(r.get_mut("id"), is_variant_id);
+        code(r.get_mut("ref"), is_allele);
+        for alt in r.get_mut("alts").and_then(Value::as_array_mut).into_iter().flatten() {
+            code(Some(alt), is_allele);
+        }
     }
     let inner_next = data.shift_remove("next_cursor").filter(|v| !v.is_null());
     let mut bits = Map::new();

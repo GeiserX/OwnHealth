@@ -408,7 +408,7 @@ A call without `gene`, and every answer to a token with the right, keep their co
 
 Both forms carry the file's `summary` and `confidence_basis` of each finding, wrapped as `untrusted_text`, or `null` when the file has none. A label such as `monogenic_pathogenic` alone does not say that a call is uncertain. The importer caps `summary` at 2000 characters; a longer `confidence_basis` is cut there and carries `truncated: true`. `evidence_native` (full form) and `clinvar.native` are wrapped and cut the same way; so is `annotations.clinvar.native` in `lookup_variant`.
 
-**A code of the file comes bare only in its exact form.** The file's schema allows any string in these fields, and the importer refuses no file for them. A value of the right form comes back as it is. Any other value comes back as `untrusted_text`, cut at 2,000 characters, and is `null` in `minimal` mode. It is never left out in silence. The forms live in one place, `ownhealth-genome/src/forms.rs`.
+**A code of the file comes bare only in its exact form.** The file's schema allows any string in these fields, and the importer refuses no file for them. A value of the right form comes back as it is. Any other value comes back as `untrusted_text`, cut at 2,000 characters, and is `null` in `minimal` mode. It is never left out in silence. The same holds for what `lookup_variant` reads from the VCF, and for the releases in `list_genome_comparisons`. The forms live in one place, `ownhealth-genome/src/forms.rs`.
 
 | Field | Bare in this form only | Otherwise |
 |---|---|---|
@@ -418,7 +418,19 @@ Both forms carry the file's `summary` and `confidence_basis` of each finding, wr
 | `drug_guidance[].rxnorm` | One to eight digits | `untrusted_text` |
 | `drug_guidance[].level` | One to four ASCII letters or digits | `untrusted_text`; `null` in `check_drug` |
 | `drug_guidance[].url` | `https://` and the characters RFC 3986 allows, 500 at most | `untrusted_text`; `null` in `check_drug` |
+| `variants[].ref`, `variants[].alt`; in `lookup_variant` `variant.ref`, `variant.alt`, `records[].ref` and each `records[].alts[]` | Up to 120 of the letters `ACGTUN`; `*`; `.`; or one of `<DEL>`, `<DUP>`, `<INS>`, `<INV>`, `<CNV>`, `<NON_REF>`, `<*>` | `untrusted_text`, also for `<DUP:TANDEM>`, `<CN3>`, a breakend and lower-case bases |
+| `calls[].genotype`, `records[].genotype` | Alleles of the row above, joined by `/` or `\|`, eight at most. `records[].gt` follows the row of `gt` | `untrusted_text` |
+| `records[].id` | `rs` and up to 12 digits, or `.` | `untrusted_text` |
+| The `gene`, `locus` or `panel` of a `not_assessed` row | A gene symbol of up to 20 characters, or a panel of the schema or `repeat_expansions` | `untrusted_text` |
+| `db_versions`, `guidance_cpic_version`; `facts_release` and `release_from` in `list_genome_comparisons` | A version or a date: digits in up to six parts joined by `.` or `-`, with at most one letter `v` or `b` in front | `untrusted_text`. In `db_versions` it stays out of the two stricter modes, as before; the two release fields say `redacted` in `minimal` |
+| A key of `db_versions` | The name of a database we know | All entries under other names come together under `other`, as one `untrusted_text`, in `full` mode only |
+| `title` | Every part is a code: a gene, a diplotype, a phenotype or an rsID (checked at import), a PGS Catalog id (`PGS` and six to nine digits) with a number, or up to eight HLA alleles | The whole title as `untrusted_text` |
+| A key of `value` or `condition` | A key OwnHealth knows: for `condition` the three of the schema, for `value` the ones of `VALUE_KEYS` in the tool | All entries under other keys come together under `other`, as one `untrusted_text` with the JSON |
 | `assay.platform`, `assay.source_tool`, `source.tool` | Never: no list says which platforms and versions there are | `untrusted_text` |
+
+A string inside `value` comes as `untrusted_text` with the same cut, except `diplotype` and `phenotype`. A list or an object inside it that holds another object comes as one text with its JSON, because a key can hold a sentence too. `data.coverage` has only rows on the gene of the call, so its `target` is the word the caller sent.
+
+The import checks the other strings an agent gets bare: the category, the levels, the states and the reasons (fixed lists), the gene, the diplotype, the phenotype, the drug, the MONDO id, the chromosome, the rsID, the finding id and the time of the run.
 
 Example:
 

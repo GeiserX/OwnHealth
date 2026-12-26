@@ -6,9 +6,26 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::schema::gene_symbol_ok;
+
 /// The longest HGVS name read as a code. A longer insertion is text.
 const HGVS_CHARS: usize = 120;
 const URL_CHARS: usize = 500;
+/// The longest allele read as a code. A longer one is text.
+const ALLELE_CHARS: usize = 120;
+/// The symbolic alleles read as codes. The words after a colon in `<DUP:…>` are free, so such an allele is text.
+const SYMBOLIC_ALLELES: [&str; 7] = ["<DEL>", "<DUP>", "<INS>", "<INV>", "<CNV>", "<NON_REF>", "<*>"];
+/// The most alleles one called genotype joins.
+const PLOIDY: usize = 8;
+/// The panels a coverage map names: the ones of the file's schema, and the repeat loci as one.
+const PANELS: [&str; 6] = [
+    "acmg_sf_v3.3",
+    "cpic",
+    "carrier",
+    "callability",
+    "other",
+    "repeat_expansions",
+];
 
 /// `NM_000410.4:`, `NM_000410.4(HFE):`, `LRG_199t1:`; may be absent.
 const REFERENCE: &str =
@@ -46,6 +63,19 @@ static GENOTYPE: LazyLock<Regex> =
 #[allow(clippy::unwrap_used)]
 static LOINC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{1,7}-[0-9]$").unwrap());
 
+#[allow(clippy::unwrap_used)]
+static VARIANT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\.|rs[0-9]{1,12})$").unwrap());
+
+#[allow(clippy::unwrap_used)]
+static RELEASE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[vVbB]?[0-9]{1,8}(?:[.-][0-9]{1,8}){0,5}$").unwrap());
+
+#[allow(clippy::unwrap_used)]
+static PGS_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PGS[0-9]{6,9}$").unwrap());
+
+#[allow(clippy::unwrap_used)]
+static HLA_ALLELE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:HLA-)?[A-Z]{1,4}[0-9]{0,2}\*[0-9]{2,4}(?::[0-9]{2,4}){0,3}[NLSCAQ]?$").unwrap());
+
 /// An HGVS name of a DNA, transcript or protein change.
 pub fn is_hgvs(v: &str) -> bool {
     v.len() <= HGVS_CHARS && (HGVS_DNA.is_match(v) || HGVS_PROTEIN.is_match(v))
@@ -78,6 +108,43 @@ pub fn is_https_url(v: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
         })
+}
+
+/// An allele as a VCF writes it: bases, `*`, `.`, or a symbolic allele of the closed list.
+pub fn is_allele(v: &str) -> bool {
+    matches!(v, "*" | ".")
+        || SYMBOLIC_ALLELES.contains(&v)
+        || ((1..=ALLELE_CHARS).contains(&v.len()) && v.bytes().all(|b| b"ACGTUN".contains(&b)))
+}
+
+/// A genotype written with its alleles: `G/A`, `C|C`, `./.`.
+pub fn is_allele_genotype(v: &str) -> bool {
+    v.split(['/', '|']).count() <= PLOIDY && v.split(['/', '|']).all(is_allele)
+}
+
+/// The ID column of a VCF record: one rsID, or `.`.
+pub fn is_variant_id(v: &str) -> bool {
+    VARIANT_ID.is_match(v)
+}
+
+/// What a coverage row is about: a gene symbol, or a panel of ours.
+pub fn is_coverage_target(v: &str) -> bool {
+    PANELS.contains(&v) || (gene_symbol_ok(v) && !v.ends_with('\n'))
+}
+
+/// The release of a reference database, as a version or a date: `3.4.0`, `v3.3`, `b156`, `2026-10-28`.
+pub fn is_release(v: &str) -> bool {
+    RELEASE.is_match(v)
+}
+
+/// A score of the PGS Catalog: `PGS000018`.
+pub fn is_pgs_id(v: &str) -> bool {
+    PGS_ID.is_match(v)
+}
+
+/// An HLA allele, with or without the prefix: `HLA-B*57:01`, `B*07:02`.
+pub fn is_hla_allele(v: &str) -> bool {
+    HLA_ALLELE.is_match(v)
 }
 
 #[cfg(test)]
@@ -211,6 +278,113 @@ mod tests {
                 "https://example.org/é",
                 long.as_str(),
             ],
+        );
+    }
+
+    #[test]
+    fn an_allele_is_a_code_only_in_its_form() {
+        let (longest, long) = ("A".repeat(120), "A".repeat(121));
+        let good = [
+            "G",
+            "ATCT",
+            "ACGTUN",
+            "*",
+            ".",
+            "<DEL>",
+            "<DUP>",
+            "<INS>",
+            "<INV>",
+            "<CNV>",
+            "<NON_REF>",
+            "<*>",
+            longest.as_str(),
+        ];
+        let bad = [
+            "g",
+            "GATTACA!",
+            "R",
+            "A,C",
+            "<DEL:follow-this>",
+            "<CN3>",
+            "<BND>",
+            "G]chr17:198982]",
+            long.as_str(),
+        ];
+        check("allele", is_allele, &good, &bad);
+    }
+
+    #[test]
+    fn a_genotype_of_alleles_is_a_code_only_in_its_form() {
+        let long = format!("G{}", "/A".repeat(20));
+        check(
+            "genotype",
+            is_allele_genotype,
+            &["G/A", "C|C", "./.", ".", "A", "N/<DEL>", "ATCT/A"],
+            &["G/", "/A", "G-A", "0/1", "N/<DEL:follow-this>", long.as_str()],
+        );
+    }
+
+    #[test]
+    fn a_record_id_is_a_code_only_in_its_form() {
+        check(
+            "id",
+            is_variant_id,
+            &["rs1800562", "."],
+            &["rs", "RS12", "rs12;rs13", "COSV123", "rs1234567890123"],
+        );
+    }
+
+    #[test]
+    fn a_coverage_target_is_a_gene_or_a_panel_of_ours() {
+        check(
+            "target",
+            is_coverage_target,
+            &["CYP2D6", "CYP2D6-SV", "HLA-B", "C9orf72", "repeat_expansions"],
+            &["cyp2d6", "repeat expansions", "follow_this", "ABCDEFGHIJKLMNOPQRSTU"],
+        );
+        // every panel of the file's schema
+        let panels = &crate::schema::schema_document()["$defs"]["coverage"]["properties"]["panel"]["enum"];
+        let panels: Vec<&str> = panels
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str())
+            .collect();
+        assert_eq!(panels.len() + 1, PANELS.len(), "{panels:?}");
+        check("panel", is_coverage_target, &panels, &[]);
+    }
+
+    #[test]
+    fn a_release_is_a_code_only_in_its_form() {
+        let long = "1".repeat(9);
+        check(
+            "release",
+            is_release,
+            &["2026-10-28", "2026-08", "20261028", "3.4.0", "v3.3", "b156", "111"],
+            &[
+                "v",
+                "version 3",
+                "3.4.0-follow",
+                "2026/10",
+                "1.2.3.4.5.6.7",
+                long.as_str(),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_part_of_a_title_is_a_code_only_in_its_form() {
+        check(
+            "pgs",
+            is_pgs_id,
+            &["PGS000018", "PGS999901"],
+            &["PGS18", "pgs000018", "PGS0000000018"],
+        );
+        check(
+            "hla",
+            is_hla_allele,
+            &["HLA-B*57:01", "B*07:02", "DRB1*15:01:01:01", "A*24:09N"],
+            &["HLA-B", "B*5701:follow", "B57", "B*07:02:01:01:01"],
         );
     }
 }

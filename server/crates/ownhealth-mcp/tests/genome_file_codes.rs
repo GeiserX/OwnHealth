@@ -1,11 +1,13 @@
-//! The codes of a genome-facts file (HGVS names, genotypes, LOINC and RxNorm codes, a guideline's level and link)
-//! reach an agent bare only in the exact form of their field. Any other value is text from the file and comes
+//! The codes of a genome-facts file (HGVS names, genotypes, alleles, LOINC and RxNorm codes, a guideline's level and
+//! link, releases, coverage targets) and of its VCF reach an agent bare only in the exact form of their field. Any other value is text from the file and comes
 //! wrapped, never dropped. The platform and the version have no list to check, so they are always wrapped. All
 //! data is made up.
 
 mod common;
 
 use common::*;
+use ownhealth_core::blobs::BlobOwner;
+use ownhealth_genome::synthetic::VcfRow;
 use ownhealth_genome::{fact_id, synthetic};
 use serde_json::{Value, json};
 
@@ -314,6 +316,405 @@ async fn the_platform_and_the_version_are_always_text() -> R {
                     assert_eq!(source["assay"], "vcf_only", "{mode}");
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// The words of [`HOSTILE`] without an angle bracket, which only a structural variant may have in its alt.
+const HOSTILE_ALT: &str = "CODE-TEXT follow this";
+
+/// One value for every other field an agent reads bare, without the VCF.
+struct Fields {
+    reference: String,
+    alt: String,
+    gene: String,
+    panel: String,
+    release: String,
+    pgs: String,
+    hla: String,
+}
+
+impl Fields {
+    fn valid() -> Fields {
+        Fields {
+            reference: "G".into(),
+            alt: "A".into(),
+            gene: "GLA".into(),
+            panel: "repeat_expansions".into(),
+            release: "2026-10".into(),
+            pgs: "PGS000559".into(),
+            hla: "HLA-A*02:01".into(),
+        }
+    }
+
+    fn hostile() -> Fields {
+        let text = || HOSTILE.to_string();
+        Fields {
+            reference: text(),
+            alt: HOSTILE_ALT.into(),
+            gene: text(),
+            panel: text(),
+            release: text(),
+            pgs: text(),
+            hla: text(),
+        }
+    }
+
+    /// Only characters the form allows, but longer than any real value.
+    fn long() -> Fields {
+        Fields {
+            reference: "ACGT".repeat(40),
+            alt: "ACGT".repeat(40),
+            gene: "ABCDEFGHIJKLMNOPQRSTUVWXY".into(),
+            panel: "ABCDEFGHIJKLMNOPQRSTUVWXYZ".into(),
+            release: "9".repeat(60),
+            pgs: format!("PGS{}", "1".repeat(20)),
+            hla: format!("HLA-A*02{}", ":01".repeat(10)),
+        }
+    }
+
+    fn doc(&self) -> Value {
+        let codes = Codes::valid();
+        let mut site = codes.fact();
+        site["variants"][0]["ref"] = json!(self.reference);
+        site["variants"][0]["alt"] = json!(self.alt);
+        let score = json!({
+            "id": fact_id("prs", "", &self.pgs),
+            "category": "prs",
+            "value": {"pgs_id": self.pgs, "percentile": 86, "matched_pct": 97.2, "most_similar_pop": "EUR",
+                      "evaluated_in": ["EUR"]},
+            "summary": "synthetic score",
+            "evidence": {"level": "E3", "native": "synthetic"},
+            "confidence": {"level": "medium", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        });
+        let typing = json!({
+            "id": fact_id("hla", "HLA-A", "HLA-A*31:01"),
+            "category": "hla",
+            "gene": "HLA-A",
+            "value": {"alleles": [self.hla], "marker": "HLA-A*31:01", "present": false},
+            "summary": "synthetic",
+            "evidence": {"level": "E1", "native": "synthetic"},
+            "confidence": {"level": "high", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        });
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!("FC-01");
+        doc["provenance"]["db_versions"]["clinvar"] = json!(self.release);
+        doc["provenance"]["db_versions"]["cpic"] = json!(self.release);
+        doc["coverage"] = json!([
+            {"scope": "gene", "id": self.gene, "panel": "other", "state": "not_assessed", "reason": "not_run"},
+            {"scope": "panel", "id": self.panel, "panel": "other", "state": "not_assessed", "reason": "not_run"},
+        ]);
+        doc["facts"] = json!([site, codes.drug_gene(), score, typing]);
+        doc
+    }
+}
+
+/// The world with one more file of alex, with `vcf` as its calls.
+async fn world_of(doc: &Value, vcf: &[VcfRow]) -> anyhow::Result<World> {
+    let w = world().await?;
+    w.set_switch("alex", true).await?;
+    let owner = BlobOwner::Profile(w.pid("alex"));
+    let raw = if vcf.is_empty() {
+        Vec::new()
+    } else {
+        vec![(
+            "calls_vcf".to_string(),
+            synthetic::write_vcf("FC-01.vcf.gz", vcf, "FC-01")?,
+        )]
+    };
+    let (doc, attachments) = synthetic::with_files(doc, &w.rt.blobs, owner, &raw)?;
+    let mut c = w.conn().await?;
+    synthetic::seed_genome(
+        &mut c,
+        &w.rt.blobs,
+        w.family.household_id,
+        w.pid("alex"),
+        &doc,
+        &attachments,
+        "genome-facts.json",
+        None,
+    )
+    .await?;
+    drop(c);
+    Ok(w)
+}
+
+/// The finding with this category and summary: the older file has scores and typings of its own.
+fn of_category(r: &ToolRes, category: &str, summary: &str, minimal: bool) -> Value {
+    let env = r.ok();
+    let mut findings = env["data"]["findings"].as_array().into_iter().flatten();
+    findings
+        .find(|f| f["category"] == category && (minimal || f["summary"]["text"] == summary))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Every place an agent reads one of the fields, as [`codes_told`]. The text of a title is the title.
+async fn fields_told(a: &Agent, f: &Fields) -> anyhow::Result<Vec<(String, Value, String)>> {
+    let mut out = Vec::new();
+    let mut add = |at: &str, got: &Value, file: &str| out.push((at.to_string(), got.clone(), file.to_string()));
+    let r = a
+        .call("get_genome_findings", json!({"detail": "full", "gene": "HFE"}))
+        .await?;
+    let variant = of_gene(&r, "HFE")["variants"][0].clone();
+    add("ref", &variant["ref"], &f.reference);
+    add("alt", &variant["alt"], &f.alt);
+    let r = a.call("get_genome_findings", json!({})).await?;
+    let env = r.ok();
+    // a row on a gene names its panel too; a row on a panel has no other target
+    let rows = env["not_assessed"].as_array().cloned().unwrap_or_default();
+    let (genes, panels): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r.get("gene").is_some());
+    assert_eq!((genes.len(), panels.len()), (1, 1), "{env}");
+    add("not_assessed gene", &genes[0]["gene"], &f.gene);
+    add("not_assessed panel", &panels[0]["panel"], &f.panel);
+    add("clinvar release", &env["db_versions"]["clinvar"], &f.release);
+    add("cpic release", &env["db_versions"]["cpic"], &f.release);
+    let r = a
+        .call("get_genome_findings", json!({"detail": "full", "gene": "CYP2C19"}))
+        .await?;
+    let guided = of_gene(&r, "CYP2C19");
+    add("guidance release", &guided["guidance_cpic_version"], &f.release);
+    let r = a
+        .call(
+            "get_genome_findings",
+            json!({"detail": "full", "gene": "HLA-A", "category": "hla"}),
+        )
+        .await?;
+    let typing = of_category(&r, "hla", "synthetic", a.minimal);
+    add("title of a typing", &typing["title"], &format!("HLA-A · {}", f.hla));
+    if !a.minimal {
+        // without a gene or a summary, minimal mode leaves nothing to tell this score from the older one
+        let r = a
+            .call(
+                "get_genome_findings",
+                json!({"detail": "full", "category": "prs", "min_evidence": "E3"}),
+            )
+            .await?;
+        let score = of_category(&r, "prs", "synthetic score", false);
+        let title = format!("prs · {} · 86th percentile", f.pgs);
+        add("title of a score", &score["title"], &title);
+    }
+    let r = a.call("lookup_variant", json!({"rsid": "rs999000559"})).await?;
+    let variant = r.ok()["data"]["variant"].clone();
+    add("lookup ref", &variant["ref"], &f.reference);
+    add("lookup alt", &variant["alt"], &f.alt);
+    assert_eq!(out.len(), if a.minimal { 10 } else { 11 }, "{out:?}");
+    Ok(out)
+}
+
+#[tokio::test]
+async fn an_allele_a_release_a_target_and_a_title_of_the_right_form_stay_bare() -> R {
+    let f = Fields::valid();
+    let w = world_of(&f.doc(), &[]).await?;
+    for mode in ["full", "minimal"] {
+        let a = Agent::of(&w, mode).await?;
+        for (at, got, file) in fields_told(&a, &f).await? {
+            assert_eq!(got, json!(file), "{mode} {at}");
+        }
+    }
+    // the releases of the synthetic files, with the two databases only the full mode names
+    let a = Agent::of(&w, "full").await?;
+    let env = a.call("get_genome_findings", json!({})).await?.ok();
+    let told = json!({
+        "acmg_sf": "v3.3", "clinvar": f.release, "cpic": f.release, "ipd_imgt_hla": "3.62",
+        "pgs_catalog": "2026-08", "pharmcat": "3.1.0",
+    });
+    assert_eq!(env["db_versions"], told);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sentence_or_a_long_string_in_those_fields_is_text() -> R {
+    for f in [Fields::hostile(), Fields::long()] {
+        let w = world_of(&f.doc(), &[]).await?;
+        for mode in ["full", "minimal"] {
+            let a = Agent::of(&w, mode).await?;
+            for (at, got, file) in fields_told(&a, &f).await? {
+                assert_eq!(got, a.text(&file), "{mode} {at}");
+            }
+            for (tool, args) in [
+                ("get_genome_findings", json!({})),
+                ("get_genome_findings", json!({"detail": "full", "min_evidence": "E3"})),
+                ("lookup_variant", json!({"rsid": "rs999000559"})),
+                ("list_genome_comparisons", json!({})),
+            ] {
+                let r = a.call(tool, args).await?;
+                r.ok();
+                assert_eq!(
+                    marker_outside_wrappers(&r.sc, MARKER),
+                    Vec::<String>::new(),
+                    "{mode} {tool}"
+                );
+                assert!(!marker_outside_tags(&r.text, MARKER), "{mode} {tool}: {}", r.text);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A call that names a gene repeats the caller's own spelling, which is no text of the file.
+#[tokio::test]
+async fn the_gene_a_call_names_stays_bare() -> R {
+    let w = world_of(&Fields::valid().doc(), &[]).await?;
+    let a = Agent::of(&w, "full").await?;
+    let env = a
+        .call("get_genome_findings", json!({"gene": "zzz3", "category": "carrier"}))
+        .await?
+        .ok();
+    assert_eq!(env["not_assessed"][0]["gene"], "zzz3", "{env}");
+    Ok(())
+}
+
+/// An object has no fixed keys, so a key can hold a sentence too. A known key stays, the rest is one text.
+#[tokio::test]
+async fn an_unknown_key_of_a_finding_or_a_release_list_is_text() -> R {
+    let mut doc = Fields::valid().doc();
+    let site = &mut doc["facts"][0];
+    site["condition"] = json!({"name": "synthetic", "inheritance": "AD", HOSTILE: "x", "note": HOSTILE});
+    site["value"] = json!({
+        "present": true, "trait": "t".repeat(2500), "kiv2_ci95": [15, 22], "reference": {HOSTILE: 1},
+        "evaluated_in": [{"note": HOSTILE}], HOSTILE: "x", "lab": "Laboratorio Norte",
+    });
+    doc["provenance"]["db_versions"][HOSTILE] = json!("3.1");
+    doc["provenance"]["db_versions"]["made_up"] = json!(HOSTILE);
+    let w = world_of(&doc, &[]).await?;
+    for mode in ["full", "pseudonymous", "minimal"] {
+        let a = Agent::of(&w, mode).await?;
+        let r = a
+            .call("get_genome_findings", json!({"detail": "full", "gene": "HFE"}))
+            .await?;
+        let f = of_gene(&r, "HFE");
+        assert_eq!(f["condition"]["name"], a.text("synthetic"), "{mode} {f}");
+        assert_eq!(f["condition"]["inheritance"], "AD", "{mode} {f}");
+        assert_eq!(f["value"]["present"], true, "{mode} {f}");
+        assert_eq!(f["value"]["kiv2_ci95"], json!([15, 22]), "{mode} {f}");
+        assert_eq!(f["value"]["trait"], a.text(&"t".repeat(2500)), "{mode} {f}");
+        // nothing is left out in silence: the rest is there as text
+        for (at, part) in [
+            ("condition", &f["condition"]["other"]),
+            ("value", &f["value"]["other"]),
+            ("reference", &f["value"]["reference"]),
+            ("evaluated_in", &f["value"]["evaluated_in"]),
+        ] {
+            let told = part["text"].as_str().unwrap_or_default();
+            assert_eq!(told.contains(MARKER), !a.minimal, "{mode} {at} {f}");
+            assert_eq!(part.is_null(), a.minimal, "{mode} {at} {f}");
+        }
+        // a laboratory inside that text is named only in full mode, as before
+        assert_eq!(
+            r.text.contains("Laboratorio Norte"),
+            mode == "full",
+            "{mode} {}",
+            r.text
+        );
+        let other = &r.ok()["db_versions"]["other"];
+        let told = other["text"].as_str().unwrap_or_default();
+        assert_eq!(
+            told.matches(MARKER).count(),
+            if mode == "full" { 2 } else { 0 },
+            "{mode}"
+        );
+        assert_eq!(
+            marker_outside_wrappers(&r.sc, MARKER),
+            Vec::<String>::new(),
+            "{mode} {f}"
+        );
+        assert!(!marker_outside_tags(&r.text, MARKER), "{mode}: {}", r.text);
+    }
+    Ok(())
+}
+
+/// The import checks the REF of a VCF, but neither the ID nor the words after the type of a symbolic allele.
+#[tokio::test]
+async fn a_record_of_the_vcf_is_bare_only_in_its_form() -> R {
+    let (symbolic, bases) = ("<DEL:CODE-TEXT-follow-this>", "ACGT".repeat(40));
+    let long_id = format!("rs{}", "1".repeat(20));
+    let rows = [
+        VcfRow::new("chr3", 5_000_100, "G", "A", "0/1").id("rs999000560"),
+        VcfRow::new("chr3", 5_000_300, "N", symbolic, "0/1")
+            .id(HOSTILE)
+            .block_end(5_000_400),
+        VcfRow::new("chr3", 5_000_900, &bases, "A", "0/1").id(&long_id),
+    ];
+    let w = world_of(&Fields::valid().doc(), &rows).await?;
+    for mode in ["full", "minimal"] {
+        let a = Agent::of(&w, mode).await?;
+        let r = a
+            .call("lookup_variant", json!({"region": "chr3:5000000-5002000"}))
+            .await?;
+        let records = r.ok()["data"]["records"].clone();
+        let told = |i: usize| {
+            let v = &records[i];
+            json!([v["id"], v["ref"], v["alts"], v["genotype"], v["gt"]])
+        };
+        assert_eq!(told(0), json!(["rs999000560", "G", ["A"], "G/A", "0/1"]), "{mode}");
+        let genotype = a.text(&format!("N/{symbolic}"));
+        assert_eq!(
+            told(1),
+            json!([a.text(HOSTILE), "N", [a.text(symbolic)], genotype, "0/1"]),
+            "{mode}"
+        );
+        let genotype = a.text(&format!("{bases}/A"));
+        assert_eq!(
+            told(2),
+            json!([a.text(&long_id), a.text(&bases), ["A"], genotype, "0/1"]),
+            "{mode}"
+        );
+        assert_eq!(
+            marker_outside_wrappers(&r.sc, MARKER),
+            Vec::<String>::new(),
+            "{mode} {records}"
+        );
+        assert!(!marker_outside_tags(&r.text, MARKER), "{mode}: {}", r.text);
+        // a lookup of one site reads the same record
+        let r = a
+            .call("lookup_variant", json!({"hgvs": "NC_000003.12:g.5000100G>A"}))
+            .await?;
+        let data = r.ok()["data"].clone();
+        let mut calls = data["calls"].as_array().into_iter().flatten();
+        let call = calls.find(|c| c["assay"] == "vcf_only").cloned().unwrap_or_default();
+        assert_eq!(call["genotype"], "G/A", "{mode} {data}");
+    }
+    Ok(())
+}
+
+/// The ClinVar comparison names the release the file gives, and an event the one it was compared from.
+#[tokio::test]
+async fn the_release_a_comparison_starts_from_is_bare_only_in_its_form() -> R {
+    for f in [Fields::valid(), Fields::hostile(), Fields::long()] {
+        let w = world_of(&f.doc(), &[]).await?;
+        let mut c = w.conn().await?;
+        sqlx::query(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_from, release_to, alerted) \
+             select profile_id, id, 999002, 'significance_changed', 'HFE', false, false, false, '{}'::jsonb, \
+             '{\"class\": \"plp\", \"stars\": 2}'::jsonb, $2::text, '2026-11-12', false \
+             from genome_dataset where profile_id = $1 and assay = 'vcf_only'",
+        )
+        .bind(w.pid("alex"))
+        .bind(&f.release)
+        .execute(&mut *c)
+        .await?;
+        drop(c);
+        let valid = f.release == Fields::valid().release;
+        for mode in ["full", "minimal"] {
+            let a = Agent::of(&w, mode).await?;
+            let told = match (valid, a.minimal) {
+                (true, _) => json!(f.release),
+                (false, false) => wrapped(&f.release),
+                (false, true) => json!("redacted"),
+            };
+            let env = a.call("list_genome_comparisons", json!({})).await?.ok();
+            let mut rows = env["data"]["items"].as_array().into_iter().flatten();
+            let row = rows.find(|r| r["assay"] == "vcf_only").cloned().unwrap_or_default();
+            assert_eq!(row["facts_release"], told, "{mode} {env}");
+            let env = a.call("list_genome_comparisons", json!({"view": "events"})).await?.ok();
+            let mut rows = env["data"]["items"].as_array().into_iter().flatten();
+            let row = rows.find(|r| r["variation_id"] == 999_002).cloned().unwrap_or_default();
+            assert_eq!(row["release_from"], told, "{mode} {env}");
         }
     }
     Ok(())
