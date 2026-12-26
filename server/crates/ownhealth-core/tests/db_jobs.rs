@@ -1142,3 +1142,129 @@ async fn finalize_stays_failed_when_job_failed_item_insert_fails() -> R {
     assert_eq!(item_count().await?, 1);
     Ok(())
 }
+
+/// A document of Alex's and an extraction run of it.
+async fn a_run(pool: &PgPool, ctx: &JobContext) -> anyhow::Result<(uuid::Uuid, uuid::Uuid)> {
+    let mut tx = pool.begin().await?;
+    let f = family(&mut tx).await?;
+    let (doc, _) = lab_document(&mut tx, &ctx.blobs, &f, "alex").await?;
+    let run = ownhealth_core::review::create_extraction_run(&mut tx, doc, "rules", "1", b"t", None, None).await?;
+    tx.commit().await?;
+    Ok((doc, run))
+}
+
+/// Puts the job on the run as `worker`, as an import does last.
+async fn record(pool: &PgPool, run: Option<uuid::Uuid>, job: i64, worker: &str) -> ownhealth_core::Result<()> {
+    let mut tx = pool.begin().await?;
+    ownhealth_core::review::record_run_job(&mut tx, run, job, worker).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A run gets its job only from the worker that holds the job. An ended lease changes nothing until somebody else takes
+/// the job, and a heartbeat that has not committed yet neither stops the worker nor makes it wait.
+#[tokio::test]
+async fn only_the_worker_that_holds_a_job_stores_a_run_of_it() -> R {
+    let (db, ctx, _dir) = setup().await?;
+    let (_, run) = a_run(&db.pool, &ctx).await?;
+    let run = Some(run);
+    let jid = add(&db.pool, "test.run", json!({}), EnqueueOptions::default())
+        .await?
+        .expect("queued");
+    assert!(record(&db.pool, run, jid, "w0").await.is_err(), "nobody has the job");
+    claim(&db.pool, "core", "w0", Some(&only("test.run")))
+        .await?
+        .expect("claimed");
+    expire(&db.pool, jid).await?;
+    record(&db.pool, run, jid, "w0").await?;
+    let named: Option<i64> = sqlx::query_scalar("select job_id from extraction_run where id = $1")
+        .bind(run)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(named, Some(jid));
+    assert!(record(&db.pool, run, jid, "w1").await.is_err(), "another worker");
+
+    let mut heartbeat = db.pool.begin().await?;
+    sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+        .bind(jid)
+        .execute(&mut *heartbeat)
+        .await?;
+    let beside = tokio::time::timeout(Duration::from_secs(5), record(&db.pool, run, jid, "w0")).await;
+    heartbeat.commit().await?;
+    assert!(matches!(beside, Ok(Ok(()))), "beside a heartbeat: {beside:?}");
+
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert!(record(&db.pool, run, jid, "w0").await.is_err(), "the job waits again");
+    ready(&db.pool, jid).await?;
+    let second = claim(&db.pool, "core", "w1", Some(&only("test.run")))
+        .await?
+        .expect("claimed again");
+    for made in [run, None] {
+        let error = record(&db.pool, made, jid, "w0")
+            .await
+            .expect_err("the job has another worker");
+        let error = JobError::from(error);
+        assert!(!error.permanent && !error.waits, "{error}");
+        record(&db.pool, made, jid, "w1").await?;
+    }
+    assert!(jobs::complete(&db.pool, &second, "w1", None).await?);
+    assert!(record(&db.pool, run, jid, "w1").await.is_err(), "the job has ended");
+    Ok(())
+}
+
+/// The reaper ends a job for good while its late worker holds the document, so the reaper waits for that worker before
+/// it can file the `job_failed` item. The late worker must not wait for the reaper in turn: the database would end one
+/// of the two, and the job would be dead with no item.
+#[tokio::test]
+async fn a_late_import_does_not_cost_a_dead_job_its_item() -> R {
+    let (db, ctx, _dir) = setup().await?;
+    let (doc, run) = a_run(&db.pool, &ctx).await?;
+    let once = EnqueueOptions {
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let jid = add(&db.pool, "test.late", json!({"document_id": doc.to_string()}), once)
+        .await?
+        .expect("queued");
+    claim(&db.pool, "core", "w0", Some(&only("test.late")))
+        .await?
+        .expect("claimed");
+    expire(&db.pool, jid).await?;
+
+    let mut import = db.pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(doc)
+        .execute(&mut *import)
+        .await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *import)
+        .await?;
+    let pool = db.pool.clone();
+    let reaper = tokio::spawn(async move { jobs::reap_expired(&pool).await });
+    let mut waits = false;
+    for _ in 0..2000 {
+        waits = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&db.pool)
+        .await?;
+        if waits {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let late = ownhealth_core::review::record_run_job(&mut import, Some(run), jid, "w0").await;
+    import.rollback().await?;
+    assert_eq!(reaper.await??, 1);
+    assert!(waits, "the reaper did not wait for the document");
+    let items: i64 =
+        sqlx::query_scalar("select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1")
+            .bind(jid.to_string())
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!((state(&db.pool, jid).await?.state.as_str(), items), ("dead", 1));
+    assert!(late.is_err(), "the late import kept a job that ended");
+    Ok(())
+}

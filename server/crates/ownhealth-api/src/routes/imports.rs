@@ -513,8 +513,30 @@ struct Earlier {
 /// result, a result without a file, and how many amendments.
 type LeftRow = (Uuid, Option<i64>, bool, Option<Uuid>, Option<Uuid>, i64);
 
-/// The [`Earlier`] files of the imports of `documents` by `jobs`.
-async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid], jobs: &[i64]) -> R<HashMap<Uuid, Earlier>> {
+/// The jobs, of the finished PDF imports `asked` (the document, the job), that do not know which review items they wrote:
+/// a run that names no job started while the import was open, and the import has no run of its own from then or later.
+/// The run is from before the runs named their job, and another import of the document was open then too, or the
+/// migration (1921) would have given it the run. Or a worker of the earlier version wrote it after the migration. A run
+/// of its own that started before it does not help: an import that ran twice holds the counts of its last run.
+async fn without_their_run(conn: &mut PgConnection, asked: &[(Uuid, i64)]) -> R<BTreeSet<i64>> {
+    let (documents, jobs): (Vec<Uuid>, Vec<i64>) = asked.iter().copied().unzip();
+    let unknown: Vec<i64> = sqlx::query_scalar(
+        "select distinct j.id from unnest($1::uuid[], $2::bigint[]) as asked (document, id) \
+             join job j on j.id = asked.id \
+             join extraction_run r on r.document_id = asked.document and r.job_id is null and r.extractor <> 'agent' \
+                 and r.started_at > j.created_at and r.started_at <= j.finished_at \
+         where not exists (select 1 from extraction_run own where own.document_id = asked.document \
+                           and own.job_id = j.id and own.started_at >= r.started_at)",
+    )
+    .bind(documents)
+    .bind(jobs)
+    .fetch_all(conn)
+    .await?;
+    Ok(unknown.into_iter().collect())
+}
+
+/// The [`Earlier`] files of the imports of `documents`.
+async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap<Uuid, Earlier>> {
     let mut out: HashMap<Uuid, Earlier> = HashMap::new();
     let named: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> =
         sqlx::query_as("select id, near_duplicate_of, supersedes_document from document where id = any($1)")
@@ -528,9 +550,10 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid], jobs: &[i64]
     }
     // the amendments of a result whose file left the profile, and those that name no result that can be read; one
     // that the date order moved to another day counts as before (`review::MOVED_FROM`). A document can be read more
-    // than once, and each job counts the amendments it wrote: those from between its start and its end
+    // than once, and each job counts the amendments it wrote: those of the run that names it. A job whose worker died
+    // before it could finish runs again, and its result holds the counts of its last run only
     let left: Vec<LeftRow> = sqlx::query_as(
-        "select i.document_id, j.id, old.id is null, d.id, case when d.id is null then o.id end, count(i.id) \
+        "select i.document_id, r.job_id, old.id is null, d.id, case when d.id is null then o.id end, count(i.id) \
          from review_item i \
              cross join lateral (select coalesce(i.payload->>'old_observation_id', \
                                                  i.payload->>'moved_from_result') as id) named \
@@ -538,14 +561,15 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid], jobs: &[i64]
                                              then named.id::uuid end as id) old \
              left join observation o on o.id = old.id left join src s on s.id = o.src_id \
              left join document d on d.id = coalesce(o.document_id, s.document_id) \
-             left join job j on j.id = any($2) and j.payload->>'document_id' = i.document_id::text \
-                 and i.created_at between j.created_at and j.finished_at \
+             left join candidate_row c on c.id = i.candidate_row_id \
+             left join extraction_run r on r.id = c.extraction_run_id \
+                 and not exists (select 1 from extraction_run later where later.document_id = r.document_id \
+                                 and later.job_id = r.job_id and later.started_at > r.started_at) \
          where i.document_id = any($1) and (i.kind = 'amended_report' or i.payload->>'moved_from_result' is not null) \
            and (old.id is null or d.id is null or d.profile_id is distinct from i.profile_id) \
-         group by i.document_id, j.id, old.id is null, d.id, case when d.id is null then o.id end",
+         group by i.document_id, r.job_id, old.id is null, d.id, case when d.id is null then o.id end",
     )
     .bind(documents)
-    .bind(jobs)
     .fetch_all(&mut *conn)
     .await?;
     let (mut unnamed, mut copies) = (BTreeSet::new(), BTreeSet::new());
@@ -670,7 +694,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid], jobs: &[i64]
 ///   that scope, shows none of them; so does a PDF job that names no document. A structured job whose
 ///   document does not exist yet shows its filename and error with read:records on its profile.
 /// - the matches a PDF job counts with an earlier file: only to who may open that one
-///   ([`earlier_files`]).
+///   ([`earlier_files`]). An import from before the runs named their job, that overlapped another one of the same
+///   document, shows no result to anyone ([`without_their_run`]).
 /// - a [`WEARABLE_JOBS`] job: read:wearables on its profile; a DICOM import: read:records.
 ///
 /// A response that shows a job's filename, error or result writes one read audit row per profile it
@@ -716,20 +741,32 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         .collect::<Result<Vec<_>, _>>()?;
     // A file can move to another profile, or close, after the job ended: what the counts tell of an earlier file is
     // settled each time they are read, here for the PDF imports.
-    let (matched, matching): (Vec<Uuid>, Vec<i64>) = jobs
+    let imports: Vec<(Uuid, i64, bool)> = jobs
         .iter()
-        .filter(|j| j["kind"] == "import.pdf" && tells_of_matches(&j["result"]))
+        .filter(|j| j["kind"] == "import.pdf" && !j["result"].is_null())
         .filter_map(|j| {
             let document = j["document_id"]
                 .as_str()
                 .or_else(|| j["result"]["document_id"].as_str())?;
-            Some((Uuid::parse_str(document).ok()?, j["id"].as_i64()?))
+            let matched = tells_of_matches(&j["result"]);
+            Some((Uuid::parse_str(document).ok()?, j["id"].as_i64()?, matched))
         })
-        .unzip();
+        .collect();
+    let finished: Vec<(Uuid, i64)> = imports.iter().map(|(document, job, _)| (*document, *job)).collect();
+    let unknown = if finished.is_empty() {
+        BTreeSet::new()
+    } else {
+        without_their_run(&mut tx, &finished).await?
+    };
+    let matched: Vec<Uuid> = imports
+        .iter()
+        .filter(|(_, _, matched)| *matched)
+        .map(|(document, ..)| *document)
+        .collect();
     let earlier = if matched.is_empty() {
         HashMap::new()
     } else {
-        earlier_files(&mut tx, &matched, &matching).await?
+        earlier_files(&mut tx, &matched).await?
     };
     let asked: BTreeSet<Uuid> = earlier
         .values()
@@ -803,7 +840,10 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                 match shown {
                     Some((perm, scope)) => {
                         perm.record_read(&[scope]);
-                        if !perm.may_read_sensitive(scope) {
+                        // an import that does not know its cards shows its counts to nobody, whatever they are:
+                        // else the missing ones would tell of the hidden cards
+                        let unknown = j["id"].as_i64().is_some_and(|id| unknown.contains(&id));
+                        if unknown || !perm.may_read_sensitive(scope) {
                             j["result"] = Value::Null;
                         } else if !structured
                             && let Some(Some(d)) = doc

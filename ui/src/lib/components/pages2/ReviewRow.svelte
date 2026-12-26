@@ -120,6 +120,8 @@
 			await p();
 			if (close) mode = '';
 		} catch (e) {
+			// the page says this one, as the row can leave the list; the form stays open here
+			if (e instanceof ApiError && e.code === 'review_item_changed') return;
 			err = { text: e instanceof ApiError && e.code === 'recheck_unavailable' ? t('i2_recheck_unavailable') : errText(e), raw: errRaw(e), date: asksDateOrder(e) };
 		}
 	}

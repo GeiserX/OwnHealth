@@ -1088,6 +1088,7 @@ export const dict = {
 		i2_mc_sensitivity: "Sensitivity",
 		i2_mc_reason: "Reason",
 		i2_mc_before: "Current",
+		i2_mc_corrected: "Corrected by hand: the earlier report prints another value.",
 		i2_mc_target: "Target procedure",
 		i2_mc_empty: "Empty",
 		i2_mc_relationship: "Relationship",
@@ -2001,6 +2002,7 @@ export const dict = {
 		err_future_date: "The date is in the future. A value is dated on the day it was measured.",
 		err_date_order_unanswered: "The date of this result is not settled. Choose the date order of the report first.",
 		err_review_item_changed: "This result changed after the page showed it: the date order was answered again. Check it before you accept it.",
+		err_earlier_result_changed: "The saved result has changed since this card was made, so nothing was stored. Look at the saved result first. If the value on this card is right, reject the card and correct the saved result by hand.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Inbox",
 		fu_tile_sources: "{n} sources",
@@ -4580,6 +4582,7 @@ export const dict = {
 		i2_mc_sensitivity: "Sensibilidad",
 		i2_mc_reason: "Motivo",
 		i2_mc_before: "Actual",
+		i2_mc_corrected: "Corregido a mano: el informe anterior muestra otro valor.",
 		i2_mc_target: "Procedimiento seleccionado",
 		i2_mc_empty: "Vacío",
 		i2_mc_relationship: "Parentesco",
@@ -5493,6 +5496,7 @@ export const dict = {
 		err_future_date: "La fecha está en el futuro. Un valor lleva la fecha del día en que se midió.",
 		err_date_order_unanswered: "La fecha de este resultado no está decidida. Elige primero el orden de las fechas del informe.",
 		err_review_item_changed: "Este resultado cambió después de mostrarse en la página: se volvió a responder al orden de las fechas. Revísalo antes de aceptarlo.",
+		err_earlier_result_changed: "El resultado guardado ha cambiado desde que se creó esta tarjeta, así que no se ha guardado nada. Mira primero el resultado guardado. Si el valor de esta tarjeta es el correcto, rechaza la tarjeta y corrige a mano el resultado guardado.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Bandeja de entrada",
 		fu_tile_sources: "{n} orígenes",

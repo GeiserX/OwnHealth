@@ -2938,7 +2938,7 @@ async fn record_history_keeps_sensitive_versions_behind_read_sensitive() -> R {
         .alex
         .post(
             &format!("/api/profiles/alex/records/condition/{id}/correct"),
-            &json!({"text": "Plain condition", "onset": "2023-01-01"}),
+            &json!({"text": "Plain condition", "onset": "2023-01-01", "sensitivity": []}),
         )
         .await?;
     assert_eq!(fixed.status, 201, "{:?}", fixed.json);

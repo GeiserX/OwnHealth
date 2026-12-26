@@ -14,7 +14,7 @@ use ownhealth_core::archive::{
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::observations::ObservationIn;
-use ownhealth_core::review::{self, ReviewItem};
+use ownhealth_core::review::{self, ArchiveAnswer, ReviewItem};
 use ownhealth_core::{Error, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -23,7 +23,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::Caller;
-use crate::routes::auth::R;
+use crate::error::ApiError;
+use crate::routes::auth::{Fail, R};
 
 use super::documents::{Doc, visible_document};
 
@@ -523,8 +524,8 @@ struct Decision {
     target: Option<Uuid>,
     edits: Option<serde_json::Map<String, Value>>,
     /// The person was asked (409 `result_may_be_saved`) and says that the corrected row is a result of its own.
-    #[serde(default)]
-    separate: bool,
+    /// The `question` of that refusal: the answer counts for that question only.
+    separate_for: Option<String>,
 }
 
 /// A batch links each exact row to its one match. Hold the manual-entry turn of every analyte it links,
@@ -582,16 +583,40 @@ async fn save_pdf_reading(
     item: Uuid,
     user: Uuid,
     edits: Option<&Value>,
-    ask: bool,
+    ask: Option<ArchiveAnswer<'_>>,
     src_ids: &mut Vec<String>,
 ) -> R<()> {
     let created = review::accept_archive_pdf(conn, item, user, edits, ask).await?;
-    let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
-        .bind(&created)
-        .fetch_all(conn)
-        .await?;
-    src_ids.extend(sources);
+    src_ids.extend(sources_of(conn, &created).await?);
     Ok(())
+}
+
+async fn sources_of(conn: &mut PgConnection, results: &[Uuid]) -> R<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
+            .bind(results)
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// The question whether a corrected row is a saved result names those results, so it is a read of them. The audit
+/// keeps their sources, not the `question`.
+async fn audit_question(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    id: Uuid,
+    profile: Uuid,
+    asked: &ApiError,
+) -> R<()> {
+    let named = asked.extra.get("result_ids").and_then(Value::as_array);
+    let results: Vec<Uuid> = named
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str()?.parse().ok())
+        .collect();
+    let sources = sources_of(&mut *conn, &results).await?;
+    audit(conn, principal, id, profile, "archive_match", results.len(), sources).await
 }
 
 async fn approve(
@@ -612,7 +637,7 @@ async fn approve(
     {
         return Err(Error::Invalid("Select one archive row and edit its value, unit, LOINC or group.".into()).into());
     }
-    if decision.separate && decision.edits.is_none() {
+    if decision.separate_for.is_some() && decision.edits.is_none() {
         return Err(Error::Invalid("Only one edited archive row can be saved as a separate result.".into()).into());
     }
     let user = principal
@@ -639,7 +664,24 @@ async fn approve(
                 && let Some(item) = entry.pdf
             {
                 let edits = Value::Object(edits.clone());
-                save_pdf_reading(&mut tx, item.id, user, Some(&edits), !decision.separate, &mut src_ids).await?;
+                let answer = ArchiveAnswer {
+                    version: &decision.version,
+                    separate_for: decision.separate_for.as_deref(),
+                };
+                let mut saving = sqlx::Connection::begin(&mut *tx).await?;
+                let saved =
+                    save_pdf_reading(&mut saving, item.id, user, Some(&edits), Some(answer), &mut src_ids).await;
+                match saved {
+                    Ok(()) => saving.commit().await?,
+                    Err(Fail::Api(asked)) if asked.code == review::RESULT_MAY_BE_SAVED => {
+                        // nothing of the accept stays, only the record of what the answer shows
+                        saving.rollback().await?;
+                        audit_question(&mut tx, &principal, id, perm.profile.id, &asked).await?;
+                        tx.commit().await?;
+                        return Err(Fail::Api(asked));
+                    }
+                    Err(other) => return Err(other),
+                }
                 n += 1;
             }
             continue;
@@ -671,7 +713,7 @@ async fn approve(
                         return Err(Error::Review("The saved records changed. Refresh the preview.".into()).into());
                     }
                     // compared just above
-                    save_pdf_reading(&mut tx, item.id, user, None, false, &mut src_ids).await?;
+                    save_pdf_reading(&mut tx, item.id, user, None, None, &mut src_ids).await?;
                     n += 1;
                 }
                 continue;

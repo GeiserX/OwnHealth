@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { approveArchive, previewArchive, type ArchiveRow, type ArchiveOutcome } from '#lib/api/archive';
-	import { documentFileUrl, getReviewItem, rejectReview } from '#lib/api';
+	import { ApiError, documentFileUrl, getReviewItem, rejectReview } from '#lib/api';
 	import { errText, Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import ReviewRowEditor from './ReviewRowEditor.svelte';
@@ -49,8 +49,8 @@
 	}
 	$effect(() => { void id; void answers; error = ''; void load(); });
 
-	/** Whether the server asks if the row is another result than a saved one. The editor of the row shows that question. */
-	async function decide(action: () => Promise<number | undefined>): Promise<boolean | undefined> {
+	/** The question of the server, when it asks if the row is another result than a saved one. The editor of the row shows it. */
+	async function decide(action: () => Promise<number | undefined>): Promise<string | undefined> {
 		if (busy) return;
 		busy = true;
 		error = '';
@@ -64,14 +64,17 @@
 			await load();
 			ondone();
 		} catch (e) {
-			let asks = e instanceof Error && (e as { code?: unknown }).code === 'result_may_be_saved';
+			const question = e instanceof ApiError && e.code === 'result_may_be_saved' ? e.detail.question : undefined;
+			let asks = typeof question === 'string' ? question : undefined;
 			if (!asks) error = asksDateOrder(e) ? errText(e) : t('arc_error');
 			await load();
 			if (asks) {
 				askedOn = version;
 				// the rows changed meanwhile: a question about the earlier ones is no question about these
-				asks = data.data?.version === version;
-				if (!asks) error = t('arc_error');
+				if (data.data?.version !== version) {
+					asks = undefined;
+					error = t('arc_error');
+				}
 			}
 			// the page still has the document as it was before its date order was open
 			if (asksDateOrder(e)) ondone(at);
@@ -81,10 +84,10 @@
 		}
 	}
 
-	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>, separate?: boolean) {
+	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>, separateFor?: string) {
 		const version = data.data?.version;
 		if (!version) return Promise.resolve();
-		if (separate && version !== askedOn) {
+		if (separateFor && version !== askedOn) {
 			error = t('arc_error');
 			return Promise.resolve();
 		}
@@ -93,7 +96,7 @@
 			onask();
 			return Promise.resolve();
 		}
-		return decide(async () => (await approveArchive(id, version, row?.key, target, edits, separate)).accepted);
+		return decide(async () => (await approveArchive(id, version, row?.key, target, edits, separateFor)).accepted);
 	}
 
 	function reject(row: ArchiveRow) {
@@ -221,7 +224,7 @@
 									{:else if observation}
 										{#if !row.can_edit}<p role="status">{t('arc_match_changed')}</p>{/if}
 										<ReviewRowEditor obs={observation} busy={busy || data.loading || !row.can_edit}
-											onsave={(edits, separate) => approve(row, undefined, edits, separate)}
+											onsave={(edits, separateFor) => approve(row, undefined, edits, separateFor)}
 											oncancel={() => (editing = undefined)} />
 									{/if}
 								{:else}

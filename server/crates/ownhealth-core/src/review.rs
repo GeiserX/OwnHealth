@@ -17,6 +17,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
@@ -255,6 +256,41 @@ pub async fn finish_extraction_run(
         .bind(run_id)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// Notes on the run an import made which job ran it: the counts of that job leave out the changed values of its own
+/// runs only. An import that made no run has nothing to note.
+///
+/// A job handler calls this last in the transaction that stores its import, with or without a run, and in any earlier
+/// transaction of the job that writes about the document. It fails unless
+/// `worker` still holds the job, as `jobs::complete` asks, so an import whose job went to another worker is rolled back
+/// and not stored beside that worker's. The job row stays locked until the commit: nobody else can take the job before
+/// this run is stored, so the newest run of a job is that of the worker that held it last.
+///
+/// The lock never waits. The import holds its document here, and the reaper waits for that document with the job row
+/// locked `for update`. A job row locked that way has an expired lease and is lost. The worker's own heartbeat takes a
+/// weaker lock, which `for key share` lets through.
+pub async fn record_run_job(conn: &mut PgConnection, run_id: Option<Uuid>, job: i64, worker: &str) -> Result<()> {
+    let held: Option<i64> = sqlx::query_scalar(
+        "select id from job where id = $1 and locked_by = $2 and state = 'running' for key share skip locked",
+    )
+    .bind(job)
+    .bind(worker)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if held.is_none() {
+        return Err(Error::Lifecycle(
+            "this worker no longer holds the job, so its import is not stored".into(),
+        ));
+    }
+    if let Some(run_id) = run_id {
+        sqlx::query("update extraction_run set job_id = $2 where id = $1")
+            .bind(run_id)
+            .bind(job)
+            .execute(conn)
+            .await?;
+    }
     Ok(())
 }
 
@@ -819,18 +855,139 @@ pub fn named_day(edits: Option<&Value>) -> Option<NaiveDate> {
     Some(crate::pyjson::parse_datetime(at).ok()?.date_naive())
 }
 
-/// The calendar day and the printed unit a stored result shows, or None when it is gone.
-pub async fn stored_day_and_unit(
-    conn: &mut PgConnection,
-    observation: Uuid,
-) -> Result<Option<(NaiveDate, Option<String>)>> {
-    Ok(sqlx::query_as(
-        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date), printed_unit \
+/// The calendar day a stored result shows, or None when it is gone.
+pub async fn stored_day(conn: &mut PgConnection, observation: Uuid) -> Result<Option<NaiveDate>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date) \
          from observation where id = $1",
     )
     .bind(observation)
     .fetch_optional(conn)
     .await?)
+}
+
+/// The value of a result: what its report prints, and the reading that is stored beside it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ResultValue {
+    pub printed_value: String,
+    #[serde(default)]
+    pub printed_unit: Option<String>,
+    #[serde(
+        default,
+        serialize_with = "row::decimal",
+        deserialize_with = "crate::pyjson::opt_decimal::deserialize"
+    )]
+    pub value_num: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub value_cmp: Option<String>,
+    #[serde(default)]
+    pub value_text: Option<String>,
+    #[serde(default)]
+    pub unit_ucum: Option<String>,
+}
+
+/// A value, and the code of its unit that a source or a person gave, when the printed unit does not say the same.
+#[derive(sqlx::FromRow)]
+struct GivenValue {
+    #[sqlx(flatten)]
+    value: ResultValue,
+    /// `ref_basis.carried_ucum`. An archive approval can change it and nothing else of the value.
+    given_ucum: Option<String>,
+}
+
+impl GivenValue {
+    /// Whether this is another value than `read`. `unit_ucum` does not count: the server derives it, so it can
+    /// change when nobody corrected the result.
+    fn differs_from(&self, read: &GivenValue) -> bool {
+        let (now, then) = (&self.value, &read.value);
+        self.given_ucum != read.given_ucum
+            || now.printed_value != then.printed_value
+            || now.printed_unit != then.printed_unit
+            || now.value_num != then.value_num
+            || now.value_cmp != then.value_cmp
+            || now.value_text != then.value_text
+    }
+}
+
+/// A stored result as it is now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredNow {
+    pub day: NaiveDate,
+    pub value: ResultValue,
+    /// Whether a person gave it another value than its report prints, in its review or in a later correction.
+    pub corrected: bool,
+}
+
+/// The result `observation` as it is stored now: its current version, or the named one when none is on file any more.
+/// Without `later` always the named one. None when it is gone. A caller shows it only when the reader may read the
+/// result in its later versions, and checks that after this read: a version can be stored in between.
+pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool) -> Result<Option<StoredNow>> {
+    #[derive(sqlx::FromRow)]
+    struct Live {
+        id: Uuid,
+        document_id: Option<Uuid>,
+        candidate_row_id: Option<Uuid>,
+        day: NaiveDate,
+        #[sqlx(flatten)]
+        given: GivenValue,
+    }
+    let live: Option<Live> = sqlx::query_as(
+        "with recursive line (id, depth) as ( \
+           select id, 0 from observation where id = $1 \
+           union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
+         select o.id, o.document_id, o.candidate_row_id, \
+           coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
+           o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
+           o.ref_basis->>'carried_ucum' as given_ucum \
+         from line join observation o on o.id = line.id \
+         order by o.status in ('current', 'provisional') desc, line.depth limit 1",
+    )
+    .bind(observation)
+    .bind(later)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(live) = live else { return Ok(None) };
+    // the review of the row keeps what was read, also when the accept changed it
+    let reviewed: Option<Value> = sqlx::query_scalar(
+        "select payload->'observation' from review_item \
+         where document_id = $1 and candidate_row_id = $2 and status = 'accepted' \
+           and payload->'observation'->>'printed_value' is not null \
+         order by decided_at limit 1",
+    )
+    .bind(live.document_id)
+    .bind(live.candidate_row_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    // one of another shape counts as not there: it must not take the whole review list with it
+    let reviewed = reviewed.and_then(|read| {
+        let given_ucum = read["ref_basis"]["carried_ucum"].as_str().map(str::to_string);
+        let value = serde_json::from_value(read).ok()?;
+        Some(GivenValue { value, given_ucum })
+    });
+    let read: GivenValue = match reviewed {
+        Some(read) => read,
+        // a row that needed no review: its first version is what was read
+        None => {
+            sqlx::query_as(
+                "with recursive line (id, depth) as ( \
+                   select $1::uuid, 0 \
+                   union all select earlier.id, line.depth + 1 from line join observation o on o.id = line.id \
+                     join observation earlier on earlier.id = o.supersedes \
+                       and earlier.candidate_row_id is not distinct from o.candidate_row_id) \
+                 select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
+                   o.ref_basis->>'carried_ucum' as given_ucum \
+                 from line join observation o on o.id = line.id order by line.depth desc limit 1",
+            )
+            .bind(live.id)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+    };
+    Ok(Some(StoredNow {
+        day: live.day,
+        corrected: live.given.differs_from(&read),
+        value: live.given.value,
+    }))
 }
 
 /// Refuse to store the date of a held result while it is only a guess (#647): its `dates` check failed,
@@ -879,15 +1036,34 @@ pub const RESULT_MAY_BE_SAVED: &str = "result_may_be_saved";
 pub const RESULT_MAY_BE_SAVED_MESSAGE: &str = "A saved result may already hold this value, so nothing was stored. \
      Reject the row, or save it as a separate result.";
 
+/// What a person decided on when they corrected an archive row: the preview, and the question they answered.
+#[derive(Clone, Copy)]
+pub struct ArchiveAnswer<'a> {
+    pub version: &'a str,
+    /// The `question` of the refusal that the person answered with "this is a separate result".
+    pub separate_for: Option<&'a str>,
+}
+
+/// The identity of a question to a person: its kind and what it is about, whatever the order of the keys. It
+/// keeps a "yes" from counting for another question. It is no secret and gives no access.
+fn question_id(kind: &str, mut about: Value) -> String {
+    about.sort_all_objects();
+    format!("v1:{}", hex::encode(Sha256::digest(json!([kind, about]).to_string())))
+}
+
 /// Ask before a corrected archive reading is stored beside a saved result that is, or may be, the same one
 /// (#652), by the rule of the import. A correction can give the row the value, the unit or the test of a saved
 /// result, so `obs` is the reading as it would be stored. `replaced` is the version this accept replaces.
+/// The reading is stored when `answer` is the answer to exactly this question: this row, these edits, this
+/// preview and these saved results.
 ///
 /// Only a caller who may read every lab result can correct an archive row, and only lab results count here, as
 /// in the preview: the question tells nobody about a result that they may not see.
 async fn ask_if_saved(
     conn: &mut PgConnection,
     item: &ReviewItem,
+    edits: Option<&Value>,
+    answer: ArchiveAnswer<'_>,
     obs: &ObservationIn,
     replaced: Option<Uuid>,
 ) -> Result<()> {
@@ -911,19 +1087,26 @@ async fn ask_if_saved(
             ObservationMatch::New => None,
         })
         .collect();
-    let saved: bool = sqlx::query_scalar(
-        "select exists (select 1 from observation where id = any($1) and category = 'laboratory'
-         and id is distinct from $2)",
+    let saved: Vec<Uuid> = sqlx::query_scalar(
+        "select id from observation where id = any($1) and category = 'laboratory'
+         and id is distinct from $2 order by id",
     )
     .bind(&matches)
     .bind(replaced)
-    .fetch_one(conn)
+    .fetch_all(conn)
     .await?;
-    if saved {
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let question = question_id(
+        "separate",
+        json!({"row": item.id, "edits": edits, "version": answer.version, "matches": saved}),
+    );
+    if answer.separate_for != Some(question.as_str()) {
         return Err(Error::coded(
             RESULT_MAY_BE_SAVED,
             RESULT_MAY_BE_SAVED_MESSAGE,
-            json!({}),
+            json!({"result_ids": saved, "question": question}),
             true,
         ));
     }
@@ -979,7 +1162,33 @@ fn accept_candidate_boxed<'c>(
     user_id: Uuid,
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
-    Box::pin(accept_candidate(conn, item, user_id, edits, false, false))
+    Box::pin(accept_candidate(conn, item, user_id, edits, false, None))
+}
+
+/// The version that an update of the withdrawn result `old` comes after, and its labels: `old`, or the last of the
+/// updates accepted since when that one was withdrawn too. None when `old` was not withdrawn, or when one of those
+/// updates is on file: a result has one version on file.
+async fn last_withdrawn(conn: &mut PgConnection, old: Uuid, profile: Uuid) -> Result<Option<(Uuid, Vec<String>)>> {
+    let mut version = old;
+    loop {
+        // an insert of the next version waits for this lock, or it is over and the query below finds it
+        let row: Option<(String, Vec<String>)> =
+            sqlx::query_as("select status, sensitivity from observation where id = $1 and profile_id = $2 for update")
+                .bind(version)
+                .bind(profile)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let next: Option<Uuid> = sqlx::query_scalar("select id from observation where supersedes = $1")
+            .bind(version)
+            .fetch_optional(&mut *conn)
+            .await?;
+        match (row, next) {
+            (Some((status, _)), _) if version == old && status != "retracted" => return Ok(None),
+            (Some(_), Some(next)) => version = next,
+            (Some((status, labels)), None) if status == "retracted" => return Ok(Some((version, labels))),
+            _ => return Ok(None),
+        }
+    }
 }
 
 async fn accept_candidate(
@@ -988,7 +1197,7 @@ async fn accept_candidate(
     user_id: Uuid,
     edits: Option<&Value>,
     archive_reexpression: bool,
-    ask: bool,
+    ask: Option<ArchiveAnswer<'_>>,
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     let received = payload
@@ -1047,13 +1256,13 @@ async fn accept_candidate(
     let received =
         (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
     let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
-    if ask {
-        ask_if_saved(&mut *conn, item, &obs, previous).await?;
+    if let Some(answer) = ask {
+        ask_if_saved(&mut *conn, item, edits, answer, &obs, previous).await?;
     }
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received
-    let obs = reconcile_fhir(obs, &edited);
+    let mut obs = reconcile_fhir(obs, &edited);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {
@@ -1063,29 +1272,35 @@ async fn accept_candidate(
     }
     .with_timing(&timing);
     let mut committed = None;
+    let mut withdrawn = None;
     if let Some(old) = previous {
         review_locks::hold_replaced_result(&mut *conn, old).await?;
-        // A changed upstream version replaces the value it corrects; if that one left the current
-        // view meanwhile (retracted), the correction is committed as a new fact. Any other refusal
+        // A changed upstream version replaces the value it corrects. If that one was withdrawn meanwhile,
+        // the correction becomes the version after it, and the withdrawn one stays withdrawn. Any other refusal
         // (superseded by another correction, missing, another profile) stands: falling back there
         // would leave the fact with two current versions.
         match supersede_observation_with_options(&mut *conn, old, &obs, &src, "updated at the source", &options).await {
             Ok(c) => committed = Some(c),
             Err(e @ Error::Lifecycle(_)) => {
-                let status: Option<String> = sqlx::query_scalar("select status from observation where id = $1")
-                    .bind(old)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-                if status.as_deref() != Some("retracted") {
+                let Some((last, labels)) = last_withdrawn(&mut *conn, old, obs.profile_id).await? else {
                     return Err(e);
-                }
+                };
+                crate::observations::keep_labels(&mut obs, labels);
+                withdrawn = Some(last);
             }
             Err(e) => return Err(e),
         }
     }
     let committed = match committed {
         Some(c) => c,
-        None => commit_observation(&mut *conn, &obs, &src, options).await?,
+        // linked to the withdrawn version, so that a sensitive label on this one or a later one closes that one too
+        None => {
+            let options = CommitOptions {
+                supersedes: withdrawn,
+                ..options
+            };
+            commit_observation(&mut *conn, &obs, &src, options).await?
+        }
     };
     if let Some(row_id) = item.candidate_row_id {
         sqlx::query("update candidate_row set state = 'confirmed', observation_id = $1 where id = $2")
@@ -1098,9 +1313,9 @@ async fn accept_candidate(
 }
 
 #[derive(Default)]
-struct AcceptOpts {
+struct AcceptOpts<'a> {
     archive_reexpression: bool,
-    ask_if_saved: bool,
+    ask_if_saved: Option<ArchiveAnswer<'a>>,
     can_touch_cycle: bool,
     card_range: Option<Value>,
 }
@@ -1129,13 +1344,14 @@ pub async fn accept_on_card(
 
 /// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
 /// (bound conversion on unit scale changes, analyte-change bound clearing, and keeping chosen identity).
-/// With `ask`, a reading that a saved result may already hold is not stored ([`RESULT_MAY_BE_SAVED`]).
+/// With `ask`, a reading that a saved result may already hold is stored only with the answer to that question
+/// ([`RESULT_MAY_BE_SAVED`]).
 pub async fn accept_archive_pdf(
     conn: &mut PgConnection,
     item_id: Uuid,
     user_id: Uuid,
     edits: Option<&Value>,
-    ask: bool,
+    ask: Option<ArchiveAnswer<'_>>,
 ) -> Result<Vec<Uuid>> {
     accept_in(
         conn,
@@ -1290,7 +1506,7 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
-    opts: AcceptOpts,
+    opts: AcceptOpts<'_>,
 ) -> Result<Vec<Uuid>> {
     let AcceptOpts {
         archive_reexpression,

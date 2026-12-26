@@ -102,7 +102,11 @@ The Python rules (CONTRACTS.md section 3) hold, with these Rust names:
     `result`) is not a read of health data, so it is named in no row, except a DICOM import, which is
     named for every caller with read:records on its profile, whatever it shows; a response that names no
     job writes no row (an empty response still writes one row with no profile). A response that shows a
-    job's filename, error or result writes one row per profile it read, naming those jobs.
+    job's filename, error or result writes one row per profile it read, naming those jobs. A PDF import's
+    counts leave out the changed values its own run wrote when those do not show (`extraction_run.job_id`; the
+    last run, when a job ran again after its worker died). An
+    import from before that column which overlapped another one of the same document has a null `result` for
+    every caller.
   - `GET /api/inboxes/health` and `GET /api/inboxes/{id}/health`, for a person or an agent, in either
     format: a response that shows at least one source writes one row per profile it shows (no profile
     for the household's own sources), naming those sources, since a source's kind names a device. A
@@ -194,6 +198,7 @@ Check::pass(name) / Check::fail(name, reason); REASON_CODES, SOURCE_ALLOWANCES
 // review
 route_fact(conn, RouteFact::new(&obs, effective_precision, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
 create_extraction_run(conn, document_id, extractor, version, config_hash, engine, engine_version) -> Uuid
+record_run_job(conn, ImportSummary::run, job_id, worker_id)   // the job handler, last before each commit; an error once the worker lost the job
 submit_candidate(conn, run_id, &CandidateIn, allowance, identity, threshold, provisional) -> RouteResult
 create_item(conn, &ReviewItemIn) -> Uuid; get_item; list_items(conn, &ItemQuery); count_open
 accept(conn, item, user, edits) -> Vec<Uuid>; reject(reason); reopen; dismiss; bulk_accept
@@ -244,6 +249,7 @@ Each crate's `src/lib.rs` documents them. The shapes:
 | ingest-pdf (B) | `import_pdf(conn, blobs, document_id, force) -> Result<ImportSummary>` | job `import.pdf` |
 | | `page_words(conn, blobs, document_id, page_no) -> Result<Vec<Word>>` | F, I |
 | | `render_page_png(blobs, sha, page_no, scale) -> Result<Vec<u8>>` (blocking) | I |
+| | `pages::OpenPdf::open(blobs, owner, sha) -> Result<OpenPdf>`; `render_png(page_no, scale)`, `render_rgb(page_no, scale) -> Result<(Vec<u8>, u32, u32)>`: one open for several pages (blocking) | ocr |
 | | `ground_value(conn, blobs, document_id, page_no, name, value) -> Result<Option<[f64; 4]>>` | F |
 | ingest-structured (C) | `fhir::import_fhir`, `apple_health::import_apple_health` `-> Result<ImportSummary>` | jobs |
 | | `fhir::import_pull(conn, blobs, source_id, document_id) -> Result<PullSummary>`: a connector's stored bundle; `source_item` keyed `<type>/<id>@<versionId or sha>` (the sha leaves out `meta.lastUpdated`, `versionId`, `source`), an Observation keyed row by row (`#component<n>`), a medicine named by reference keyed with its Medication's sha (or `unresolved`), one `fhir_unmapped_summary` per type with no table; `flags.unprojected` and `flags.sensitive` (any entry labelled or mapped sensitive, read before the ledger skips it) make the bundle sensitive. The caller owns the transaction and runs one pull per source at a time (the `source.poll` dedupe key) | connector pollers |

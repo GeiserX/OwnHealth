@@ -38,7 +38,7 @@ use ownhealth_core::fhir::versions::{
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{EffectiveTiming, ObservationIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record_from_source};
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, RouteFact, create_item, route_fact};
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize as normalize;
@@ -341,6 +341,7 @@ pub(crate) fn summary_from(v: &Value) -> ImportSummary {
             .and_then(Value::as_object)
             .map(|m| m.iter().map(|(k, c)| (k.clone(), c.as_i64().unwrap_or(0))).collect())
             .unwrap_or_default(),
+        run: None,
     }
 }
 
@@ -2751,7 +2752,9 @@ async fn accept_fhir_item(
     .await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
-        Version::Changed(old) => supersede_record(conn, old, &record, &src, "person", "updated at the source").await?,
+        Version::Changed(old) => {
+            supersede_record_from_source(conn, old, &record, &src, "person", "updated at the source").await?
+        }
         Version::New => add_record(conn, &record, &src, RecordOptions::new("person")).await?,
     };
     if let Some(check) = dropped {
@@ -2881,16 +2884,7 @@ async fn accept_family_item(
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
         Version::Changed(old) => {
-            family::supersede(
-                conn,
-                old,
-                &member,
-                &src,
-                "person",
-                "updated at the source",
-                family::LinkChange::Keep,
-            )
-            .await?
+            family::supersede_from_source(conn, old, &member, &src, "person", "updated at the source").await?
         }
         Version::New => family::add(conn, &member, &src, "person", None, None).await?,
     };

@@ -1434,6 +1434,144 @@ async fn hold_reviewed_resource(
     Ok(item.clone())
 }
 
+/// The labels of the only current record of `kind` after a labelled resource and then an update of it are approved.
+async fn labels_after_update(
+    kind: &str,
+    resource: &Value,
+    update: &Value,
+    edits: Option<&Value>,
+) -> anyhow::Result<Value> {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "https://records.example";
+    let first = hold_reviewed_resource(&mut tx, &env, &fam, "label-first", issuer, resource).await?;
+    let old = review::accept(&mut tx, first.id, fam.user("alex"), None).await?;
+    let before = records(&mut tx, kind, fam.profile("alex")).await?;
+    assert_eq!(before.len(), 1, "{kind}");
+    assert_eq!(before[0]["sensitivity"], json!(["mental_health"]), "{kind}");
+    let second = hold_reviewed_resource(&mut tx, &env, &fam, "label-second", issuer, update).await?;
+    let new = review::accept(&mut tx, second.id, fam.user("alex"), edits).await?;
+    let after = records(&mut tx, kind, fam.profile("alex")).await?;
+    assert_eq!(after.len(), 1, "{kind}");
+    assert_eq!(after[0]["id"], json!(new[0]), "{kind}");
+    assert_eq!(after[0]["supersedes"], json!(old[0]), "{kind}");
+    Ok(after[0]["sensitivity"].clone())
+}
+
+fn labelled(mut resource: Value, code: &str) -> Value {
+    resource["meta"] =
+        json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": code}]});
+    resource
+}
+
+/// A source mostly sends an update without the sensitive label of the earlier version (#639).
+#[tokio::test]
+async fn an_update_from_the_source_keeps_the_label_of_a_record() -> R {
+    let mut medicine = ips_resource("alex-rivera-enalapril")?;
+    medicine
+        .as_object_mut()
+        .expect("synthetic medicine")
+        .shift_remove("medicationReference");
+    medicine["medicationCodeableConcept"] = json!({"text": "Enalapril 10 mg"});
+    let mut lost = Vec::new();
+    for (kind, resource, field, value) in [
+        (
+            "condition",
+            ips_resource("alex-rivera-htn")?,
+            "/clinicalStatus/coding/0/code",
+            "remission",
+        ),
+        ("medication", medicine, "/dosage/0/text", "20 mg once a day"),
+        ("allergy", ips_resource("alex-rivera-pen")?, "/criticality", "low"),
+        (
+            "immunization",
+            ips_resource("alex-rivera-flu-2025")?,
+            "/lotNumber",
+            "SYN-0426",
+        ),
+        (
+            "procedure",
+            ips_resource("alex-rivera-cataract")?,
+            "/performedDateTime",
+            "2022-09-13",
+        ),
+        (
+            "visit",
+            ips_resource("alex-enc-1")?,
+            "/period/start",
+            "2026-05-12T09:30:00+02:00",
+        ),
+    ] {
+        let mut update = resource.clone();
+        *update.pointer_mut(field).expect("a field of the resource") = json!(value);
+        let labels = labels_after_update(kind, &labelled(resource, "PSY"), &update, None).await?;
+        if labels != json!(["mental_health"]) {
+            lost.push(format!("{kind}: {labels}"));
+        }
+    }
+    assert!(lost.is_empty(), "the update took the label off: {lost:#?}");
+    Ok(())
+}
+
+/// The same for a relative: the labels of the earlier version stay, and the update adds its own (#639).
+#[tokio::test]
+async fn an_update_from_the_source_keeps_the_label_of_a_relative() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let issuer = "https://records.example";
+    let relative = |born: &str| {
+        json!({
+            "resourceType": "FamilyMemberHistory", "id": "synthetic-mother", "status": "completed",
+            "patient": {"reference": "Patient/alex-rivera"},
+            "relationship": {"coding": [
+                {"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "MTH"}]},
+            "bornDate": born,
+        })
+    };
+    let mut stored = Vec::new();
+    for (export, resource) in [
+        ("label-first", labelled(relative("1962"), "PSY")),
+        ("label-second", relative("1963")),
+        ("label-third", labelled(relative("1964"), "STD")),
+    ] {
+        let item = hold_reviewed_resource(&mut tx, &env, &fam, export, issuer, &resource).await?;
+        let id = review::accept(&mut tx, item.id, fam.user("alex"), None).await?[0];
+        let row: (Option<Uuid>, Vec<String>) =
+            sqlx::query_as("select supersedes, sensitivity from family_member where id = $1 and status = 'current'")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        stored.push((id, row));
+    }
+    let [(first, (none, a)), (second, (b_old, b)), (_, (c_old, c))] = stored.as_slice() else {
+        panic!("three versions");
+    };
+    assert_eq!((*none, *b_old, *c_old), (None, Some(*first), Some(*second)));
+    assert_eq!(*a, ["mental_health"]);
+    assert_eq!(*b, ["mental_health"], "the update took the label off");
+    assert_eq!(*c, ["mental_health", "sexual_health"]);
+    Ok(())
+}
+
+/// The update brings a label of its own, which joins that of the record. A reviewer's edit can take the new label off,
+/// but not the one of the stored record: only a correction does that.
+#[tokio::test]
+async fn an_update_from_the_source_adds_its_label_to_those_of_the_record() -> R {
+    let resource = ips_resource("alex-rivera-htn")?;
+    let mut update = resource.clone();
+    update["clinicalStatus"]["coding"][0]["code"] = json!("remission");
+    let update = labelled(update, "STD");
+    let resource = labelled(resource, "PSY");
+    let labels = labels_after_update("condition", &resource, &update, None).await?;
+    assert_eq!(labels, json!(["mental_health", "sexual_health"]));
+    let edits = json!({"sensitivity": []});
+    let labels = labels_after_update("condition", &resource, &update, Some(&edits)).await?;
+    assert_eq!(labels, json!(["mental_health"]), "the label of the stored record");
+    Ok(())
+}
+
 /// A bundle of one card or file from `issuer`: Alex's patient record and `resources`.
 async fn issued_bundle(
     conn: &mut PgConnection,

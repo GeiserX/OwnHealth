@@ -8,8 +8,8 @@
 	let { obs, busy, onsave, oncancel }: {
 		obs: Observation;
 		busy: boolean;
-		/** Gives `true` when a saved result may already hold the reading: it is then stored only with `separate`. */
-		onsave: (edits: Record<string, unknown>, separate?: boolean) => Promise<unknown>;
+		/** Gives a question when a saved result may already hold the reading: it is then stored only with `separateFor` that question. */
+		onsave: (edits: Record<string, unknown>, separateFor?: string) => Promise<unknown>;
 		oncancel: () => void;
 	} = $props();
 	const fields = ['value_num', 'unit_ucum', 'loinc', 'alias_group'] as const;
@@ -18,9 +18,11 @@
 	let invalid = $state(false);
 	/** The question about the fields as they are now. It lives here, so the answer always sends what is on screen. */
 	let asked = $state<'arc_maybe_saved' | 'arc_error'>();
+	/** What the server asked last, for the answer. */
+	let question: string | undefined;
 	let typed = false;
 
-	async function save(separate?: boolean) {
+	async function save(separateFor?: string) {
 		asked = undefined;
 		const value = ed[0].trim() === '' ? '' : decimalText(ed[0]);
 		if (value == null) {
@@ -35,7 +37,10 @@
 		}
 		typed = false;
 		// a question about fields that changed meanwhile is no question about these
-		if ((await onsave(edits, separate)) === true) asked = typed ? 'arc_error' : 'arc_maybe_saved';
+		const answer = await onsave(edits, separateFor);
+		if (typeof answer !== 'string') return;
+		question = answer;
+		asked = typed ? 'arc_error' : 'arc_maybe_saved';
 	}
 
 	function checkDecimal(e: Event) {
@@ -56,7 +61,7 @@
 	{#if invalid}<span role="alert">{t('err_decimal')}</span>{/if}
 	{#if asked}<p role="alert">{t(asked)}</p>{/if}
 	{#if asked === 'arc_maybe_saved'}
-		<button class="btn sm" type="button" disabled={busy} onclick={() => save(true)}>{t('arc_separate')}</button>
+		<button class="btn sm" type="button" disabled={busy} onclick={() => save(question)}>{t('arc_separate')}</button>
 	{/if}
 </form>
 

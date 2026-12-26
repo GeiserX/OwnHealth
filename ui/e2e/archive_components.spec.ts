@@ -104,7 +104,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 			items: accepted ? [] : [candidate], open: Number(!accepted)
 		} }));
 		await page.route(`**/api/review/${itemId}/accept`, route => {
-			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', edits: { value_num: '94.5' } });
+			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' } });
 			accepted = true;
 			return route.fulfill({ json: { id: itemId, status: 'accepted', result_ids: [] } });
 		});
@@ -275,7 +275,7 @@ test('a correction that may be saved already asks before it is stored', async ({
 	const me = await (await request.get('/api/me')).json();
 	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
 	const key = '19c7430c-bb62-429e-b311-92286a9ca5e3';
-	const sent: { edits?: unknown; separate?: boolean }[] = [];
+	const sent: { edits?: unknown; separate_for?: string }[] = [];
 	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
 	await page.route(`**/api/review/${key}`, route => route.fulfill({ json: {
 		id: key, document_id: docId, kind: 'candidate_row', status: 'open', reasons: [], row_conf: 1,
@@ -284,12 +284,14 @@ test('a correction that may be saved already asks before it is stored', async ({
 		} }
 	} }));
 	await page.route(`**/api/documents/${docId}/archive`, route => {
-		const saved = sent.some((decision) => decision.separate);
+		const saved = sent.some((decision) => decision.separate_for === 'v1:third');
 		if (route.request().method() === 'POST') {
 			const decision = route.request().postDataJSON();
 			sent.push(decision);
-			if (decision.separate) return route.fulfill({ json: { accepted: 1 } });
-			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused' } } });
+			if (decision.separate_for === 'v1:third') return route.fulfill({ json: { accepted: 1 } });
+			// each refusal has its own question: the third one comes for an answer that is out of date
+			const question = ['v1:first', 'v1:second', 'v1:third'][sent.length - 1];
+			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused', result_ids: [key], question } } });
 		}
 		return route.fulfill({ json: { version: 'preview', facts: {}, rows: saved ? [] : [{
 			key, line: null, kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL',
@@ -317,11 +319,17 @@ test('a correction that may be saved already asks before it is stored', async ({
 	await expect(question).toHaveCount(0);
 	await save.click();
 	await separate.click();
+	// another result was saved meanwhile: the server asks again, and the answer is for the new question
+	await expect.poll(() => sent.length).toBe(3);
+	await expect(separate).toBeEnabled();
+	await expect(question).toHaveText(/^A saved result may already hold this value/);
+	await separate.click();
 	await expect(section.getByText('There are no archive rows to review for this file.')).toBeVisible();
-	expect(sent.map(({ edits, separate }) => ({ edits, separate }))).toEqual([
-		{ edits: { value_num: '94' }, separate: undefined },
-		{ edits: { value_num: '95' }, separate: undefined },
-		{ edits: { value_num: '95' }, separate: true }
+	expect(sent.map(({ edits, separate_for }) => ({ edits, separate_for }))).toEqual([
+		{ edits: { value_num: '94' }, separate_for: undefined },
+		{ edits: { value_num: '95' }, separate_for: undefined },
+		{ edits: { value_num: '95' }, separate_for: 'v1:second' },
+		{ edits: { value_num: '95' }, separate_for: 'v1:third' }
 	]);
 });
 
@@ -331,7 +339,7 @@ test('a "yes" to the question counts only for the rows it was asked about', asyn
 	const key = '19c7430c-bb62-429e-b311-92286a9ca5e5';
 	let version = 'first';
 	let afterRefusal: string | undefined;
-	const sent: { version: string; separate?: boolean }[] = [];
+	const sent: { version: string; separate_for?: string }[] = [];
 	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
 	await page.route(`**/api/review/${key}`, route => route.fulfill({ json: {
 		id: key, document_id: docId, kind: 'candidate_row', status: 'open', reasons: [], row_conf: 1,
@@ -341,11 +349,11 @@ test('a "yes" to the question counts only for the rows it was asked about', asyn
 	} }));
 	await page.route(`**/api/documents/${docId}/archive`, route => {
 		if (route.request().method() === 'POST') {
-			const { version: on, separate } = route.request().postDataJSON();
-			sent.push({ version: on, separate });
-			if (separate) return route.fulfill({ json: { accepted: 1 } });
+			const { version: on, separate_for } = route.request().postDataJSON();
+			sent.push({ version: on, separate_for });
+			if (separate_for) return route.fulfill({ json: { accepted: 1 } });
 			version = afterRefusal ?? version;
-			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused' } } });
+			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused', result_ids: [key], question: `v1:${on}` } } });
 		}
 		return route.fulfill({ json: { version, facts: {}, rows: [{
 			key, line: null, kind: 'observation', label: 'Glucose', value: '92', unit: 'mg/dL',
@@ -386,10 +394,10 @@ test('a "yes" to the question counts only for the rows it was asked about', asyn
 	await save.click();
 	await separate.click();
 	await expect.poll(() => sent).toEqual([
-		{ version: 'first', separate: undefined },
-		{ version: 'second', separate: undefined },
-		{ version: 'third', separate: undefined },
-		{ version: 'third', separate: true }
+		{ version: 'first', separate_for: undefined },
+		{ version: 'second', separate_for: undefined },
+		{ version: 'third', separate_for: undefined },
+		{ version: 'third', separate_for: 'v1:third' }
 	]);
 });
 
@@ -412,7 +420,7 @@ test('the question about a correction goes away when the correction changes or c
 		if (route.request().method() === 'POST') {
 			sent.push(route.request().postDataJSON().edits.value_num);
 			await answer;
-			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused' } } });
+			return route.fulfill({ status: 409, json: { detail: { code: 'result_may_be_saved', message: 'refused', result_ids: [key], question: 'v1:one' } } });
 		}
 		await previewWaits;
 		if (previewFails) return route.fulfill({ status: 503, json: { detail: 'unavailable' } });
