@@ -590,7 +590,7 @@
 			const d = (queue.data?.docs ?? []).find((x) => x.id === i.document_id);
 			return tf('i2_cr_t', { name: String((p.observation as { printed_name?: string })?.printed_name ?? ''), doc: d ? docLabel(d) : '—' });
 		}
-		const amended = amendedValue(i);
+		const amended = amendedValue(i, fmtNum);
 		if (amended?.name) return amended.name;
 		// A row from a FHIR bundle or a SMART Health Card names its source: the card's signer, type and day.
 		if (i.kind === 'fhir_unmapped') {
