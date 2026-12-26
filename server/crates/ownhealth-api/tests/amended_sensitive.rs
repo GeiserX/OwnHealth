@@ -310,7 +310,8 @@ async fn i618_a_replaced_fhir_resource_keeps_the_label() -> R {
         .bind(old.to_string())
         .fetch_one(&a.rt.pool)
         .await?;
-    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    // the row came from a FHIR file, and who accepts it must be able to open that file
+    alex_on_carmen(&a, &[&SENSITIVE_READER[..], &["read:records"]].concat()).await?;
     let (status, body) = a
         .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
         .await?;
