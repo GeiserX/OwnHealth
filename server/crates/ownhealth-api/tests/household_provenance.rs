@@ -462,7 +462,7 @@ async fn provenance_follows_the_file_to_the_readers_of_its_new_profile() -> R {
     let mut bare = own_entry.1;
     for key in ["printed", "corrections"] {
         assert!(
-            bare.as_object_mut().and_then(|entry| entry.remove(key)).is_some(),
+            bare.as_object_mut().and_then(|entry| entry.shift_remove(key)).is_some(),
             "{key}"
         );
     }
