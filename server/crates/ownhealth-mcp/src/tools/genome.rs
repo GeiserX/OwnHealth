@@ -1,16 +1,18 @@
 //! get_genome_findings and lookup_variant (`mcp/tools/genome.py`, mcp.md 5.4, 5.5), backed by lane D.
 //! Both need read:genome. Sensitive findings need the profile's agents switch plus read:genome and
 //! read:sensitive; the minor rule withholds adult-onset, sensitive and carrier findings for a minor.
-//! Withheld findings are counted, never described.
+//! Withheld findings are counted, never described. A call that names a gene does not even count them: its answer
+//! is the same whether or not a hidden finding exists.
 
 use std::sync::LazyLock;
 
+use ownhealth_genome::findings::gene_is_closed;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::{Answer, Call, ToolResult, ToolSpec};
 use crate::envelope::ToolError;
-use crate::gate::lane_gate;
+use crate::gate::{NOT_TOLD, lane_gate};
 use crate::limits::REGION_MAX_BP;
 use crate::services::{FindingsArgs, LookupError, VariantArgs};
 
@@ -18,8 +20,14 @@ const GENOME_LIMITATION: &str =
     "Research-grade analysis, not a clinical laboratory report. Confirm actionable findings with a clinical test.";
 /// Said beside every answer on one gene.
 const GENE_LIMITATION: &str = "no_findings means only that no finding this token can see matches the query, \
-never a negative result. data.coverage says how well the newest file read the gene: partial, not_assessed, \
-unknown and withheld all leave open what is there.";
+never a negative result. data.coverage says how well the newest file read the gene: partial, not_assessed \
+and unknown all leave open what is there.";
+/// Said beside every answer on one gene to a reader who may not see every finding, whether or not one is hidden.
+const HIDDEN_LIMITATION: &str = "This answer is the same whether or not something is hidden: a finding on this \
+gene that this token may not see could exist. withheld says not_told instead of a count.";
+/// Said beside the fixed answer on a gene whose findings the gate may hide because of the gene.
+const CLOSED_LIMITATION: &str = "The findings and the coverage of this gene are withheld from this token, and \
+nothing was looked up. Never read this as a negative result. A call without gene lists what the token may see.";
 /// What an agent reads of a coverage row: fixed words and a number. The row's note is the file's free text and
 /// can tell of a result, so it stays out.
 const COVERAGE_FIELDS: [&str; 5] = ["target", "panel", "state", "reason", "fraction_callable"];
@@ -97,12 +105,9 @@ fn full(f: &Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
-/// How well the newest file read `gene`. A gene with a withheld finding says "withheld" and nothing else, and a
-/// gene the file does not list says "unknown", so an empty list never stands alone.
+/// How well the newest file read `gene`. A gene the file does not list says "unknown", so an empty list never
+/// stands alone. It is the file's own statement and never depends on a hidden finding.
 fn gene_coverage(found: &Value, gene: &str) -> Value {
-    if found.get("gene_withheld") == Some(&Value::Bool(true)) {
-        return json!([{"target": gene, "state": "withheld"}]);
-    }
     let rows: Vec<Value> = found
         .get("coverage")
         .and_then(Value::as_array)
@@ -122,6 +127,22 @@ fn gene_coverage(found: &Value, gene: &str) -> Value {
         return json!([{"target": gene, "state": "unknown", "reason": reason}]);
     }
     Value::Array(rows)
+}
+
+/// In place of the withheld counts of a call that names a gene, for a reader who may not see every finding.
+fn untold() -> Value {
+    json!({"sensitive": NOT_TOLD, "minor_rule": NOT_TOLD, "by_scope": []})
+}
+
+/// The one answer on a closed gene: the same for every profile, with a genome or without one.
+fn closed_gene(gene: &str) -> Answer {
+    let mut data = Map::new();
+    data.insert("findings".into(), json!([]));
+    data.insert("coverage".into(), json!([{"target": gene, "state": "withheld"}]));
+    let mut a = Answer::new(data);
+    a.withheld = Some(untold());
+    a.limitations = vec![json!(HIDDEN_LIMITATION), json!(CLOSED_LIMITATION)];
+    a
 }
 
 fn findings_schema() -> Value {
@@ -164,8 +185,9 @@ no_call, not_on_array, not_covered). Filter by category or gene. E4 and traits a
 asked for. not_assessed lists what the source could not test: not assessed is unknown, not negative. \
 no_findings means only that no visible finding matches the query, never a negative result. With gene, \
 coverage gives that gene's state (assessed, partial, not_assessed, unknown or withheld), with the reason and \
-fraction_callable when the file has them. \
-withheld.sensitive counts findings behind the profile's opt-in; their content is never shown. \
+fraction_callable when the file has them. For a token that may not see every finding, an answer on a gene is \
+the same whether or not a hidden finding exists, and withheld says not_told: never conclude from it that the \
+gene has nothing. Without gene, withheld.sensitive counts findings behind the profile's opt-in; their content is never shown. \
 A PGx or HLA call carries stale: null when no newer release is known (also when its versions are unreadable), else since when, the newer releases (by) and the \
 OwnGenome rerun_steps that make the call again. A PRS carries prs.status; not_interpretable means \
 it lost its percentile, and reason_code says why. A chip call of a rare-variant category carries \
@@ -203,12 +225,18 @@ fn int_of(v: Option<&Value>) -> i64 {
 pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
     let pid = call.profile_id()?;
     let gate = lane_gate(call.perm()?, call.gate()?);
+    let gene = call.arg_str("gene").map(str::to_string);
+    if let Some(gene) = gene.as_deref().filter(|g| gene_is_closed(g, &gate)) {
+        return Ok(closed_gene(gene));
+    }
+    let hidden_as_absent = gene.is_some() && (gate.minor || !gate.sensitive);
     let q = FindingsArgs {
         category: call.arg_str("category").map(str::to_string),
-        gene: call.arg_str("gene").map(str::to_string),
+        gene: gene.clone(),
         min_evidence: call.arg_str("min_evidence").unwrap_or("E2").to_string(),
         as_of: call.as_of.day,
         known_at: call.as_of.at_utc(),
+        hidden_as_absent,
     };
     let found = call.svc.list_findings(&mut *call.conn, pid, &gate, &q).await?;
     let mut findings: Vec<Map<String, Value>> = found
@@ -244,9 +272,12 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         data.insert("no_findings".into(), Value::Bool(true));
     }
     let mut limitations = vec![json!(GENOME_LIMITATION)];
-    if let Some(gene) = call.arg_str("gene") {
+    if let Some(gene) = &gene {
         data.insert("coverage".into(), gene_coverage(&found, gene));
         limitations.push(json!(GENE_LIMITATION));
+    }
+    if hidden_as_absent {
+        limitations.push(json!(HIDDEN_LIMITATION));
     }
     let mut a = Answer::new(data);
     a.pageable = Some("findings");
@@ -256,11 +287,15 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    a.withheld = Some(json!({
-        "sensitive": int_of(found.get("withheld_sensitive")),
-        "minor_rule": int_of(found.get("withheld_minor")),
-        "by_scope": [],
-    }));
+    a.withheld = Some(if hidden_as_absent {
+        untold()
+    } else {
+        json!({
+            "sensitive": int_of(found.get("withheld_sensitive")),
+            "minor_rule": int_of(found.get("withheld_minor")),
+            "by_scope": [],
+        })
+    });
     a.db_versions = found
         .get("db_versions")
         .and_then(Value::as_object)

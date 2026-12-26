@@ -23,6 +23,8 @@ pub struct FindingsArgs {
     pub as_of: NaiveDate,
     /// The answer's exact cutoff: a dataset imported later the same day is not yet on file.
     pub known_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Answer as if a finding the gate hides were not on file (`FindingsQuery::hidden_as_absent`).
+    pub hidden_as_absent: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,6 +231,7 @@ impl Services for Lanes {
                 min_evidence: Some(q.min_evidence.as_str()),
                 as_of: Some(q.as_of),
                 known_at: q.known_at,
+                hidden_as_absent: q.hidden_as_absent,
             };
             let mut found = ownhealth_genome::list_findings(&mut *conn, profile_id, gate, &lane_q).await?;
             ownhealth_genome::clinvar::attach_now(conn, profile_id, q.as_of, gate, &mut found).await?;

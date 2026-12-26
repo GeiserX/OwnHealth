@@ -212,7 +212,12 @@ pub struct Withheld {
     /// Days of wearable data from a provider whose terms keep it from agents
     /// (`data/connectors/providers.yaml`); in the envelope only when there are some.
     pub vendor_terms: i64,
+    /// The answer gives [`NOT_TOLD`] in place of both counts: a number would tell whether a hidden finding exists.
+    pub untold: bool,
 }
+
+/// Stands in place of a withheld count in an answer that may not tell whether a hidden finding exists.
+pub const NOT_TOLD: &str = "not_told";
 
 impl Withheld {
     pub(crate) fn record(&mut self, why: &Why) {
@@ -240,6 +245,7 @@ impl Withheld {
         self.sensitive += num("sensitive");
         self.minor_rule += num("minor_rule");
         self.vendor_terms += num("vendor_terms");
+        self.untold |= o.get("sensitive").and_then(Value::as_str) == Some(NOT_TOLD);
         if let Some(a) = o.get("by_scope").and_then(Value::as_array) {
             self.by_scope
                 .extend(a.iter().filter_map(|v| v.as_str().map(str::to_string)));
@@ -247,8 +253,9 @@ impl Withheld {
     }
 
     pub fn as_map(&self) -> Map<String, Value> {
-        let Value::Object(mut m) =
-            json!({"sensitive": self.sensitive, "by_scope": self.by_scope, "minor_rule": self.minor_rule})
+        let count = |n: i64| if self.untold { json!(NOT_TOLD) } else { json!(n) };
+        let Value::Object(mut m) = json!({"sensitive": count(self.sensitive), "by_scope": self.by_scope,
+                                          "minor_rule": count(self.minor_rule)})
         else {
             return Map::new();
         };

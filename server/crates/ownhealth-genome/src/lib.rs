@@ -399,6 +399,9 @@ pub struct FindingsQuery<'a> {
     /// The instant the store is read as of: a dataset imported after it is not yet on file. None reads
     /// it as of the end of the `as_of` day.
     pub known_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Answer as if a finding the gate hides were not on file: no count, no reason and no number comes from one.
+    /// The caller then says that one could exist, and gives no count.
+    pub hidden_as_absent: bool,
 }
 
 /// Gated findings with evidence, confidence, call_state and src; coverage first for a gene query.

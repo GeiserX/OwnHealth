@@ -186,9 +186,11 @@ An empty list carries `no_findings: true`. It means only that no finding the tok
 - `partial`: the file read part of the gene. `reason` says why the rest is missing.
 - `not_assessed`: the file could not read the gene.
 - `unknown`: the file does not list the gene (`not_in_coverage_map`), or the profile has no genome (`no_genome`).
-- `withheld`: the gene has a finding this token may not see, so its coverage stays out too.
+- `withheld`: the token may not see findings of this gene, so the answer is the same for everyone and says nothing about the person. `not_assessed` is empty and `no_findings` is absent.
 
-For example, a gene read in part, with no finding:
+While the profile's switch is off, the token lacks `read:sensitive`, or the profile is a child's, a call that names a gene never tells whether a hidden finding exists. A gene of the sensitive list always answers `withheld`. For a child, so does a gene of the carrier panel, except the genes that guide prescriptions. Any other gene keeps its coverage and the findings the token may see. In both cases `withheld.sensitive` and `withheld.minor_rule` say `not_told` in place of a number, and `limitations` says that a hidden finding could exist. A drug gene without a call the token may see has the reason `no_visible_call`. Never conclude from such an answer that the gene has nothing.
+
+For example, a gene read in part, with no finding, for a token that may see every finding:
 
 ```json
 "data": {
@@ -198,6 +200,13 @@ For example, a gene read in part, with no finding:
                 "fraction_callable": 0.81}],
   "…": "…"
 }
+```
+
+The same call without the right to sensitive findings, whatever the file holds:
+
+```json
+"data": {"findings": [], "coverage": [{"target": "PMS2", "state": "withheld"}]},
+"withheld": {"sensitive": "not_told", "by_scope": [], "minor_rule": "not_told"}
 ```
 
 A call without `gene` has no `coverage`.
