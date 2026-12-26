@@ -14,6 +14,7 @@ use ownhealth_auth::household::can_manage;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
+use ownhealth_core::documents::import_transfer;
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -120,6 +121,8 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 r.token_label.as_deref(),
                 r.client.as_deref(),
             );
+            let mut resource_ids = r.resource_ids.unwrap_or_default();
+            import_transfer::without_landed_ids(Some(&r.action), r.resource_type.as_deref(), &mut resource_ids);
             json!({
                 "id": r.id,
                 "ts": pydantic_datetime_utc(&r.ts),
@@ -130,7 +133,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 "tool": r.tool,
                 "profile": r.profile_slug,
                 "resource_type": r.resource_type,
-                "resource_ids": r.resource_ids.unwrap_or_default(),
+                "resource_ids": resource_ids,
                 "src_ids": r.src_ids.unwrap_or_default(),
                 "args_summary": r.args_summary,
                 "rows_out": r.rows_out,

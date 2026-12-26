@@ -494,54 +494,71 @@ fn leave_out_matches(result: &mut Value, near: bool, rows: bool, hidden: i64) {
 struct Earlier {
     /// The file it is probably the same as.
     near: Option<Uuid>,
-    /// The files of the results its rows met.
+    /// The files of the results its rows met, or the report it replaces when they met none.
     files: BTreeSet<Uuid>,
     /// The files with the same pages, when a row met no result in the one it copies. The counts tell nothing beyond
     /// what any of them shows, so one that opens is enough.
     same_pages: BTreeSet<Uuid>,
     /// Whether it met something, and every match names its result or has a file with the same pages.
     traced: bool,
-    /// Its amendments of a result whose file left the profile: the file, and how many. They show only to who opens
-    /// it there.
-    left: Vec<(Uuid, i64)>,
+    /// Its amendments of a result whose file left the profile: the job that wrote them, the file, and how many. They
+    /// show only to who opens it there.
+    left: Vec<(Option<i64>, Uuid, i64)>,
+    /// Its amendments that show to nobody, as the result is no longer on file and has lost its file: the job that
+    /// wrote them, and how many.
+    gone: Vec<(Option<i64>, i64)>,
 }
 
-/// The [`Earlier`] files of the imports of `documents`.
-async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap<Uuid, Earlier>> {
+/// The document, the job that wrote the amendments, whether they name no result that can be read, the file of the
+/// result, a result without a file, and how many amendments.
+type LeftRow = (Uuid, Option<i64>, bool, Option<Uuid>, Option<Uuid>, i64);
+
+/// The [`Earlier`] files of the imports of `documents` by `jobs`.
+async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid], jobs: &[i64]) -> R<HashMap<Uuid, Earlier>> {
     let mut out: HashMap<Uuid, Earlier> = HashMap::new();
     let named: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> =
         sqlx::query_as("select id, near_duplicate_of, supersedes_document from document where id = any($1)")
             .bind(documents)
             .fetch_all(&mut *conn)
             .await?;
+    let mut editions: Vec<(Uuid, Uuid)> = Vec::new();
     for (document, near, edition) in named {
-        let earlier = out.entry(document).or_default();
-        earlier.near = near;
-        earlier.traced = edition.is_some();
-        earlier.files.extend(edition);
+        out.entry(document).or_default().near = near;
+        editions.extend(edition.map(|edition| (document, edition)));
     }
-    // the amendments of a result whose file left the profile, and those that name no result that can be read
-    let left: Vec<(Uuid, bool, Option<Uuid>, i64)> = sqlx::query_as(
-        "select i.document_id, old.id is null, d.id, count(i.id) from review_item i \
-             cross join lateral (select case when pg_input_is_valid(i.payload->>'old_observation_id', 'uuid') \
-                                             then (i.payload->>'old_observation_id')::uuid end as id) old \
+    // the amendments of a result whose file left the profile, and those that name no result that can be read; one
+    // that the date order moved to another day counts as before (`review::MOVED_FROM`). A document can be read more
+    // than once, and each job counts the amendments it wrote: those from between its start and its end
+    let left: Vec<LeftRow> = sqlx::query_as(
+        "select i.document_id, j.id, old.id is null, d.id, case when d.id is null then o.id end, count(i.id) \
+         from review_item i \
+             cross join lateral (select coalesce(i.payload->>'old_observation_id', \
+                                                 i.payload->>'moved_from_result') as id) named \
+             cross join lateral (select case when pg_input_is_valid(named.id, 'uuid') \
+                                             then named.id::uuid end as id) old \
              left join observation o on o.id = old.id left join src s on s.id = o.src_id \
              left join document d on d.id = coalesce(o.document_id, s.document_id) \
-         where i.document_id = any($1) and i.kind = 'amended_report' \
-           and (old.id is null or (d.id is not null and d.profile_id is distinct from i.profile_id)) \
-         group by i.document_id, old.id is null, d.id",
+             left join job j on j.id = any($2) and j.payload->>'document_id' = i.document_id::text \
+                 and i.created_at between j.created_at and j.finished_at \
+         where i.document_id = any($1) and (i.kind = 'amended_report' or i.payload->>'moved_from_result' is not null) \
+           and (old.id is null or d.id is null or d.profile_id is distinct from i.profile_id) \
+         group by i.document_id, j.id, old.id is null, d.id, case when d.id is null then o.id end",
     )
     .bind(documents)
+    .bind(jobs)
     .fetch_all(&mut *conn)
     .await?;
     let (mut unnamed, mut copies) = (BTreeSet::new(), BTreeSet::new());
-    for (document, unreadable, file, items) in left {
+    // the results without a file that an import met, and how many amendments of each its job wrote
+    let mut fileless: Vec<(Uuid, Option<i64>, Uuid, i64)> = Vec::new();
+    for (document, job, unreadable, file, result, items) in left {
         if unreadable {
             unnamed.insert(document);
         }
         if let Some(file) = file {
-            out.entry(document).or_default().left.push((file, items));
+            out.entry(document).or_default().left.push((job, file, items));
         }
+        fileless.extend(result.map(|result| (document, job, result, items)));
     }
     // The results the checks name, reduced in the database: an import can hold hundreds of rows. The id ends the
     // detail, as `ownhealth_normalize::matched_result` reads it; the checks from before issue 551 name none,
@@ -575,12 +592,16 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     }
     // The results the import met: those its rows cite, those its items amend and those its checks name. One without
     // a file of its own came from the one it replaced, and so did one of this very report that amends an earlier one.
-    let met: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+    let met: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
         "with recursive met (document, id) as ( \
              select document_id, observation_id from observation_link where document_id = any($1) \
              union \
              select document_id, observation_id from review_item \
                  where document_id = any($1) and observation_id is not null \
+             union \
+             select document_id, case when pg_input_is_valid(payload->>'moved_from_result', 'uuid') \
+                                      then (payload->>'moved_from_result')::uuid end from review_item \
+                 where document_id = any($1) and payload->>'moved_from_result' is not null \
              union \
              select document, id from unnest($2::uuid[], $3::uuid[]) as named (document, id) \
              union \
@@ -589,7 +610,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
                  where o.supersedes is not null \
                    and coalesce(o.document_id, s.document_id, met.document) = met.document \
          ) \
-         select distinct met.document, coalesce(o.document_id, s.document_id) \
+         select distinct met.document, coalesce(o.document_id, s.document_id), \
+             case when coalesce(o.document_id, s.document_id) is null then o.id end \
              from met join observation o on o.id = met.id left join src s on s.id = o.src_id",
     )
     .bind(documents)
@@ -597,11 +619,30 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     .bind(&results)
     .fetch_all(&mut *conn)
     .await?;
-    for (document, file) in met {
+    for (document, file, result) in met {
         let earlier = out.entry(document).or_default();
         earlier.traced = true;
         // a row that repeats another one of this report tells of no earlier file
         earlier.files.extend(file.filter(|file| *file != document));
+        fileless.extend(result.map(|result| (document, None, result, 0)));
+    }
+    // The matches name their results, so the report this one replaces decides only when they name none. A report that no
+    // row met would otherwise change the counts on the day it is deleted (issue 658).
+    for (document, edition) in editions {
+        let earlier = out.entry(document).or_default();
+        if !earlier.traced {
+            earlier.traced = true;
+            earlier.files.insert(edition);
+        }
+    }
+    // nothing says whether the file of a result that is no longer on file had moved before it was deleted (issue 636)
+    let results: Vec<Uuid> = fileless.iter().map(|(_, _, result, _)| *result).collect();
+    let lost = ownhealth_normalize::results_without_their_file(&mut *conn, &results).await?;
+    for (document, job, result, items) in fileless {
+        if lost.contains(&result) {
+            unnamed.insert(document);
+            out.entry(document).or_default().gone.push((job, items));
+        }
     }
     // a copy's row without a result in the original names none: the original is found by its pages
     let asked: Vec<Uuid> = copies.iter().copied().collect();
@@ -675,20 +716,20 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         .collect::<Result<Vec<_>, _>>()?;
     // A file can move to another profile, or close, after the job ended: what the counts tell of an earlier file is
     // settled each time they are read, here for the PDF imports.
-    let matched: Vec<Uuid> = jobs
+    let (matched, matching): (Vec<Uuid>, Vec<i64>) = jobs
         .iter()
         .filter(|j| j["kind"] == "import.pdf" && tells_of_matches(&j["result"]))
         .filter_map(|j| {
-            j["document_id"]
+            let document = j["document_id"]
                 .as_str()
-                .or_else(|| j["result"]["document_id"].as_str())
+                .or_else(|| j["result"]["document_id"].as_str())?;
+            Some((Uuid::parse_str(document).ok()?, j["id"].as_i64()?))
         })
-        .filter_map(|d| Uuid::parse_str(d).ok())
-        .collect();
+        .unzip();
     let earlier = if matched.is_empty() {
         HashMap::new()
     } else {
-        earlier_files(&mut tx, &matched).await?
+        earlier_files(&mut tx, &matched, &matching).await?
     };
     let asked: BTreeSet<Uuid> = earlier
         .values()
@@ -783,8 +824,11 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                             let rows = !met.traced
                                 || !met.files.iter().all(opens)
                                 || !(met.same_pages.is_empty() || met.same_pages.iter().any(opens));
-                            let hidden = met.left.iter().filter(|(file, _)| !opens(file)).map(|(_, items)| items);
-                            leave_out_matches(&mut j["result"], near, rows, hidden.sum());
+                            let own = |job: Option<i64>| job.is_some() && job == j["id"].as_i64();
+                            let left = met.left.iter().filter(|(job, file, _)| own(*job) && !opens(file));
+                            let gone = met.gone.iter().filter(|(job, _)| own(*job));
+                            let hidden: i64 = left.map(|(_, _, n)| n).chain(gone.map(|(_, n)| n)).sum();
+                            leave_out_matches(&mut j["result"], near, rows, hidden);
                         }
                     }
                     None => {

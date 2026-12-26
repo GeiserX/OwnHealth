@@ -2269,10 +2269,11 @@ async fn profile_export_leaves_a_result_a_pregnancy_covers_unjudged() -> R {
 }
 
 /// Issues 550, 551 and 559: a held row keeps every stored result it matches in lists that never go out under their
-/// own name. The archive judges each match by who asks, as the review card does.
+/// own name. The archive judges each match by who asks, as the review card does. How the date of the row was read
+/// (#655) stays out too.
 #[tokio::test]
 async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
-    use ownhealth_core::review::{HIDDEN_CHECKS, ReviewItemIn, STORED_MATCHES, create_item};
+    use ownhealth_core::review::{DATE_READ_IN, HIDDEN_CHECKS, ReviewItemIn, STORED_MATCHES, create_item};
     use ownhealth_ops::export::{ExportReach, export_profile_for};
     let db = TestDb::new().await?;
     let dir = tempfile::tempdir()?;
@@ -2285,7 +2286,7 @@ async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
     for (kind, payload) in [
         (
             "candidate_row",
-            json!({"observation": {}, "checks": [], "stored_matches": other}),
+            json!({"observation": {}, "checks": [], "stored_matches": other, "date_read_in": "day_first"}),
         ),
         (
             "agent_proposal",
@@ -2316,6 +2317,7 @@ async fn an_export_leaves_out_the_other_matches_of_a_held_row() -> R {
             !items.contains(HIDDEN_CHECKS) && !items.contains(STORED_MATCHES),
             "{items}"
         );
+        assert!(!items.contains(DATE_READ_IN), "{items}");
         assert_eq!(items.contains("123.45"), told, "{items}");
         assert!(items.contains("Synthetic"), "{items}");
     }

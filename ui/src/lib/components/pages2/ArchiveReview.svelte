@@ -1,13 +1,27 @@
 <script lang="ts">
 	import { approveArchive, previewArchive, type ArchiveRow, type ArchiveOutcome } from '#lib/api/archive';
 	import { documentFileUrl, getReviewItem, rejectReview } from '#lib/api';
-	import { Loader, tf } from '#lib/components/pages1/util.svelte';
+	import { errText, Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { t } from '#lib/i18n/index.svelte';
 	import ReviewRowEditor from './ReviewRowEditor.svelte';
 	import { appForm } from '#lib/actions/appForm';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
+	import { asksDateOrder } from '#lib/logic/date_order';
 
-	let { id, name, person, ondone }: { id: string; name: string; person: string; ondone: () => void } = $props();
+	let { id, name, person, answers = 0, ready = true, waits = () => false, onask, ondone }: {
+		id: string;
+		name: string;
+		person: string;
+		/** How often the date order was answered here. Each answer can date the rows again, so the preview is read anew. */
+		answers?: number;
+		/** False until the page knows which rows wait: no row is approved or edited before. */
+		ready?: boolean;
+		/** Whether the date of a row waits for the date order of the document. `onask` leads to that question. */
+		waits?: (key: string) => boolean;
+		onask?: () => void;
+		/** `refused`: this document, when the server refused a decision until its date order is answered. */
+		ondone: (refused?: string) => void;
+	} = $props();
 	const data = new Loader<Awaited<ReturnType<typeof previewArchive>>>();
 	const rows = $derived(data.data?.rows ?? []);
 	const outcomes: ArchiveOutcome[] = ['exact', 'linked', 'ambiguous', 'conflict', 'unmatched', 'identity', 'source_unavailable', 'skipped'];
@@ -24,19 +38,24 @@
 	let rejecting = $state(false);
 	let reason = $state('');
 	let busy = $state(false);
-	let error = $state(false);
+	let error = $state('');
 	let accepted = $state<number>();
+	/** The preview that the server refused with the question about a saved result. A "yes" to it counts for that preview only. */
+	let askedOn: string | undefined;
 	function load() { return data.run(() => previewArchive(id), id); }
 	function refresh() {
-		error = false;
+		error = '';
 		return load();
 	}
-	$effect(() => { void id; void load(); });
+	$effect(() => { void id; void answers; error = ''; void load(); });
 
-	async function decide(action: () => Promise<number | undefined>) {
+	/** Whether the server asks if the row is another result than a saved one. The editor of the row shows that question. */
+	async function decide(action: () => Promise<number | undefined>): Promise<boolean | undefined> {
 		if (busy) return;
 		busy = true;
-		error = false;
+		error = '';
+		const at = id;
+		const version = data.data?.version;
 		try {
 			accepted = await action();
 			selected = undefined;
@@ -44,18 +63,37 @@
 			rejecting = false;
 			await load();
 			ondone();
-		} catch {
-			error = true;
+		} catch (e) {
+			let asks = e instanceof Error && (e as { code?: unknown }).code === 'result_may_be_saved';
+			if (!asks) error = asksDateOrder(e) ? errText(e) : t('arc_error');
 			await load();
+			if (asks) {
+				askedOn = version;
+				// the rows changed meanwhile: a question about the earlier ones is no question about these
+				asks = data.data?.version === version;
+				if (!asks) error = t('arc_error');
+			}
+			// the page still has the document as it was before its date order was open
+			if (asksDateOrder(e)) ondone(at);
+			return asks;
 		} finally {
 			busy = false;
 		}
 	}
 
-	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>) {
+	function approve(row?: ArchiveRow, target?: string, edits?: Record<string, unknown>, separate?: boolean) {
 		const version = data.data?.version;
 		if (!version) return Promise.resolve();
-		return decide(async () => (await approveArchive(id, version, row?.key, target, edits)).accepted);
+		if (separate && version !== askedOn) {
+			error = t('arc_error');
+			return Promise.resolve();
+		}
+		// a correction that is open already is sent: the server says when its date waits
+		if (onask && !edits && (row ? waits(row.key) : rows.some((r) => r.outcome === 'exact' && waits(r.key)))) {
+			onask();
+			return Promise.resolve();
+		}
+		return decide(async () => (await approveArchive(id, version, row?.key, target, edits, separate)).accepted);
 	}
 
 	function reject(row: ArchiveRow) {
@@ -68,6 +106,7 @@
 	}
 
 	function openEditor(key: string) {
+		if (onask && waits(key)) return onask();
 		rejecting = false;
 		editing = key;
 		void candidate.run(() => getReviewItem(key), key);
@@ -97,7 +136,7 @@
 	</div>
 	<p>{person} · {name}</p>
 	{#if data.loading}<p role="status">{t('loading')}</p>{/if}
-	{#if data.error || error}<p role="alert">{t('arc_error')}</p>{/if}
+	{#if data.error || error}<p role="alert">{error || t('arc_error')}</p>{/if}
 	{#if accepted != null}<p role="status">{tf('arc_accepted', { n: accepted })}</p>{/if}
 	{#if !data.loading && !data.error && !rows.length}
 		<p>{t('arc_empty')}</p>
@@ -112,7 +151,7 @@
 		</ul>
 	{/if}
 	{#if exact}
-		<button class="btn pri" onclick={() => approve()} disabled={busy || data.loading}>
+		<button class="btn pri" onclick={() => approve()} disabled={busy || data.loading || !ready}>
 			{tf('arc_batch', { n: exact })}
 		</button>
 		<p class="dim">{t('arc_batch_help')}</p>
@@ -150,7 +189,7 @@
 											<li>
 												{[fact.label, values(fact.value, fact.unit), fact.detail, fact.date].filter(Boolean).join(' · ')}
 												{#if match.exact && !row.matches_truncated && ['exact', 'ambiguous', 'identity'].includes(row.outcome)}
-													<button class="btn sm" disabled={busy || data.loading} onclick={() => approve(row, match.id)}
+													<button class="btn sm" disabled={busy || data.loading || !ready} onclick={() => approve(row, match.id)}
 														aria-label={tf('arc_link_to', {
 															n: index + 1,
 															record: [fact.label, values(fact.value, fact.unit), fact.date].filter(Boolean).join(' · ')
@@ -164,14 +203,15 @@
 								</ul>
 							{/if}
 							{#if row.line == null && (row.outcome === 'unmatched' || row.outcome === 'linked')}
-								<button class="btn sm" disabled={busy || data.loading} onclick={() => approve(row)}>
+								<button class="btn sm" disabled={busy || data.loading || !ready} onclick={() => approve(row)}>
 									{t(row.outcome === 'linked' ? 'arc_close' : 'arc_add')}
 								</button>
 							{/if}
 							{#if row.outcome === 'conflict'}
 								<p>{t(row.can_edit ? 'arc_conflict_edit' : 'arc_conflict_check')}</p>
 							{/if}
-							{#if row.can_edit}
+							<!-- an open correction stays on screen when a new date changes what the row matches -->
+							{#if row.can_edit || editing === row.key}
 								{#if editing === row.key}
 									{#if candidate.error}
 										<p role="alert">{t('arc_error')}</p>
@@ -179,11 +219,13 @@
 									{:else if candidate.loading}
 										<p role="status">{t('loading')}</p>
 									{:else if observation}
-										<ReviewRowEditor obs={observation} {busy} onsave={(edits) => approve(row, undefined, edits)}
+										{#if !row.can_edit}<p role="status">{t('arc_match_changed')}</p>{/if}
+										<ReviewRowEditor obs={observation} busy={busy || data.loading || !row.can_edit}
+											onsave={(edits, separate) => approve(row, undefined, edits, separate)}
 											oncancel={() => (editing = undefined)} />
 									{/if}
 								{:else}
-									<button class="btn sm" disabled={busy || data.loading} onclick={() => openEditor(row.key)}>{t('i2_edit')}</button>
+									<button class="btn sm" disabled={busy || data.loading || !ready} onclick={() => openEditor(row.key)}>{t('i2_edit')}</button>
 								{/if}
 							{/if}
 							{#if row.line == null}

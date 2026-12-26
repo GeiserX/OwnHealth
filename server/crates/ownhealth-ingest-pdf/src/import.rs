@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::RwLock;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
 use ownhealth_core::archive::PrintedTiming;
@@ -20,7 +20,7 @@ use ownhealth_core::observations::{
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
-    CandidateIn, ReviewItem, ReviewItemIn, STORED_MATCHES, create_extraction_run, create_item, dismiss,
+    CandidateIn, DATE_READ_IN, ReviewItem, ReviewItemIn, STORED_MATCHES, create_extraction_run, create_item, dismiss,
     finish_extraction_run, payload_precision, put_precision, submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::review_locks::DocumentState;
@@ -491,6 +491,7 @@ async fn import_locked(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
+    let date_read_in = crate::date_order::read_in(&ext.cls);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     let (effective_precision, timing) = printed_timing(&ext.cls);
@@ -653,6 +654,7 @@ async fn import_locked(
             } else {
                 submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
             };
+            keep_date_read_in(&mut *conn, result.review_item_id, date_read_in).await?;
             if !doc.reviewed_ingest {
                 // an archive row is compared here only by the normalizer
                 let others = normalizer_matches(&mut *conn, &input).await?;
@@ -697,7 +699,7 @@ async fn import_locked(
                 cand.checks.push(Check {
                     name: "edition".into(),
                     ok: false,
-                    detail: Some(COPY_ROW_UNMATCHED.into()),
+                    detail: Some(ownhealth_normalize::COPY_ROW_UNMATCHED.into()),
                     reason: Some("duplicate".into()),
                 });
             }
@@ -736,6 +738,7 @@ async fn import_locked(
                     });
                     for other in waiting {
                         let item = amended_item(&mut *conn, run_id, &doc, &cand, other, provisional).await?;
+                        keep_date_read_in(&mut *conn, Some(item), date_read_in).await?;
                         keep_amendment_matches(&mut *conn, item, &cand, &input, Vec::new()).await?;
                         summary.queued += 1;
                         bump(&mut summary, "amended_value");
@@ -759,6 +762,7 @@ async fn import_locked(
                     && (exact.is_none() || old.status == "provisional")
                 {
                     let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
+                    keep_date_read_in(&mut *conn, Some(item), date_read_in).await?;
                     let told = others.iter().map(|old| edition_check(old, &cand.observation)).collect();
                     keep_amendment_matches(&mut *conn, item, &cand, &input, told).await?;
                     summary.queued += 1;
@@ -819,6 +823,7 @@ async fn import_locked(
         if result.state == "auto_accepted" {
             summary.accepted += 1;
         } else {
+            keep_date_read_in(&mut *conn, result.review_item_id, date_read_in).await?;
             let facts = match_observations(&mut *conn, &cand.observation, provider.as_deref(), time_known).await?;
             let same = same_fact_checks(&mut *conn, facts, sample_hash.as_deref()).await?;
             let others = normalizer_matches(&mut *conn, &input).await?;
@@ -1279,9 +1284,6 @@ fn edition_row_changed(observation_id: Uuid) -> Check {
     )
 }
 
-/// What the check of a copy's row says when the original has no result for it. There is none to name: the original
-/// itself is found by [`copied_files`].
-pub const COPY_ROW_UNMATCHED: &str = "the original report has no stored result for this row";
 pub(crate) const MAYBE_SAME: &str = "maybe the same result as one already stored";
 pub(crate) const ALREADY_STORED: &str = "the same result is already stored";
 const OTHER_SAMPLE: &str = "the same reading is stored for a different printed sample ID";
@@ -1345,6 +1347,20 @@ fn equal_results<'a>(results: &[&'a OldObs], obs: &ObservationIn) -> (Option<&'a
     let mut equal = results.iter().copied().filter(|old| same_edition_result(old, obs));
     let first = equal.next();
     (first, first.filter(|_| equal.next().is_none()))
+}
+
+/// Keeps on the review item of a held row how its printed date was read ([`DATE_READ_IN`]).
+async fn keep_date_read_in(conn: &mut PgConnection, item: Option<Uuid>, read_in: Option<&str>) -> Result<()> {
+    let (Some(item), Some(read_in)) = (item, read_in) else {
+        return Ok(());
+    };
+    sqlx::query("update review_item set payload = payload || jsonb_build_object($2::text, $3::text) where id = $1")
+        .bind(item)
+        .bind(DATE_READ_IN)
+        .bind(read_in)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// What an earlier edition's result says of a row of the same analyte.
@@ -1438,6 +1454,10 @@ async fn link_confirmed_row(
     Ok(true)
 }
 
+/// The kind of a row that would replace a result of an earlier edition, and the reason it waits.
+pub(crate) const AMENDED_KIND: &str = "amended_report";
+pub(crate) const AMENDED_REASON: &str = "amended_value";
+
 async fn amended_item(
     conn: &mut PgConnection,
     run_id: Uuid,
@@ -1463,7 +1483,7 @@ async fn amended_item(
     }
     .validate()?;
     let mut reasons: BTreeSet<String> = failed_reasons(&cand.checks).into_iter().collect();
-    reasons.insert("amended_value".into());
+    reasons.insert(AMENDED_REASON.into());
     let mut payload = json!({
         "observation": serde_json::to_value(&obs)?,
         "src": serde_json::to_value(&src)?,
@@ -1482,7 +1502,7 @@ async fn amended_item(
     create_item(
         conn,
         &ReviewItemIn {
-            kind: "amended_report".into(),
+            kind: AMENDED_KIND.into(),
             household_id: Some(doc.household_id),
             profile_id: doc.profile_id,
             payload,
@@ -1505,6 +1525,40 @@ fn merge(base: &Value, over: Option<&Value>) -> Value {
         }
     }
     Value::Object(m)
+}
+
+/// The refusal of an accept on another day than the one of the result it replaces.
+pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earlier result it would replace. To \
+     replace that result, accept the value with the day of that result. To keep both, reject the value and enter it \
+     by hand.";
+
+/// The same while the date order of the document can still be chosen, which moves the row to its own day.
+pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value has another day than \
+     the earlier result it would replace.";
+
+/// An amended value replaces a result of its own day, so each of `days` has to be that day (#647): on another
+/// one the earlier result would leave the record, and it was not the same test. All are calendar days where the
+/// sample was taken, as a stored result shows its own.
+async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, days: &[NaiveDate]) -> Result<()> {
+    let old_day = ownhealth_core::review::stored_day_and_unit(&mut *conn, old)
+        .await?
+        .map(|(day, _)| day);
+    if old_day.is_none_or(|old_day| days.iter().all(|day| *day == old_day)) {
+        return Ok(()); // a missing result is refused by the write itself
+    }
+    let unanswered: Option<bool> = sqlx::query_scalar(
+        "select coalesce((flags #>> '{date_order,unclear}')::boolean, false) \
+           and flags #>> '{date_order,chosen}' is null from document where id = $1",
+    )
+    .bind(item.document_id)
+    .fetch_optional(conn)
+    .await?;
+    let message = if unanswered == Some(true) {
+        AMENDED_CHOOSE_ORDER
+    } else {
+        AMENDED_ANOTHER_DAY
+    };
+    Err(Error::Review(message.into()))
 }
 
 /// Accepting an amended value supersedes the earlier edition's observation.
@@ -1535,6 +1589,7 @@ pub(crate) async fn accept_amended(
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
+    ownhealth_core::review_locks::hold_replaced_result(&mut *conn, old_id).await?;
     let withdrawn: bool =
         sqlx::query_scalar("select exists (select 1 from observation where id = $1 and status = 'retracted')")
             .bind(old_id)
@@ -1545,6 +1600,13 @@ pub(crate) async fn accept_amended(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));
     }
+    // the day the value is stored on, and the one the accept names: at an equal instant they can differ
+    let named = match precision {
+        EffectivePrecision::Date => ownhealth_core::review::named_day(edits),
+        EffectivePrecision::Exact | EffectivePrecision::Unspecified => None,
+    };
+    let days: Vec<NaiveDate> = std::iter::once(timing.calendar_date()).chain(named).collect();
+    refuse_another_day(&mut *conn, item, old_id, &days).await?;
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"
     } else {
@@ -2185,29 +2247,6 @@ async fn matching_copies(
     .bind(pages)
     .bind(sample_hash)
     .bind(ext.config_hash())
-    .fetch_all(conn)
-    .await?)
-}
-
-/// The files each of `documents` is a copy of, on any profile of the household: (document, earlier file). The import
-/// keeps no link to them, so they are recognised as it did, by the same page layers ([`matching_copies`]).
-pub async fn copied_files(conn: &mut PgConnection, documents: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>> {
-    if documents.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(sqlx::query_as(
-        // the first page finds the few files to compare in full
-        "select c.id, d.id from document c \
-           join document_page mine on mine.document_id = c.id and mine.page_no = 1 \
-           join document_page theirs on theirs.page_no = 1 and theirs.words_blob = mine.words_blob \
-           join document d on d.id = theirs.document_id and d.household_id = c.household_id and d.id <> c.id \
-             and d.pages = c.pages and d.created_at <= c.created_at \
-         where c.id = any($1) and c.pages > 0 \
-           and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
-                where a.document_id = c.id and b.document_id = d.id \
-                  and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = c.pages",
-    )
-    .bind(documents)
     .fetch_all(conn)
     .await?)
 }

@@ -290,14 +290,16 @@ async fn opens_documents_of(
 /// The stored result an item would replace: the one of the earlier report (`amended_report`, which also
 /// holds its printed value), or the earlier version of a FHIR result. The item shows only to a reader of that
 /// result, as it tells of it and accepting it changes it (issue 551): the held result itself may carry no label when
-/// the stored one does, and may be of another category.
+/// the stored one does, and may be of another category. A changed value that the date order moved to another day
+/// replaces nothing any more, and still shows only to a reader of the result it was read as an edition of (#647).
 pub fn replaced_result(item: &ReviewItem) -> Option<Uuid> {
-    let field = match item.kind.as_str() {
-        "amended_report" => "old_observation_id",
-        "candidate_row" => "supersedes",
+    let fields: &[&str] = match item.kind.as_str() {
+        "amended_report" => &["old_observation_id"],
+        "candidate_row" => &["supersedes", review::MOVED_FROM],
         _ => return None,
     };
-    item.payload[field].as_str().and_then(|id| Uuid::parse_str(id).ok())
+    let mut named = fields.iter().filter_map(|field| item.payload[*field].as_str());
+    named.find_map(|id| Uuid::parse_str(id).ok())
 }
 
 /// Whether a held record that would replace the record `old` shows to `perm`: only to a reader of that record in

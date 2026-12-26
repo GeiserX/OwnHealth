@@ -4,11 +4,17 @@
 //! GET  /api/review                     ?status=open&profile=&kind=&document_id=&limit=100&offset=0
 //! GET  /api/review/{id}
 //! GET  /api/review/{id}/family-preview ?ancestor_id=
-//! POST /api/review/{id}/accept         {"edits": {...} | null}
+//! POST /api/review/{id}/accept         {"edits": {...} | null, "kind": "candidate_row" | null}
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
 //!      409 without it then, and when the range has changed since the card. An edit on a card that hides
 //!      the range replaces it whole, with or without "shown_range"
+//!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
+//!      the edits name no "effective_at". A changed value (`amended_report`) replaces a result of its own day:
+//!      409 on another day, as the edits name it or as the row holds it
+//!      "kind" is the item's kind as the caller saw it. 409 `review_item_changed` when the item has another one
+//!      now, and without it on a row that an answer about the date order moved (`amended_report` to
+//!      `candidate_row` or back)
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -39,7 +45,7 @@ use ownhealth_core::review_locks::{self, Decision};
 use ownhealth_core::{Error, Runtime};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document_in, opens_review_documents, record_replaced_read, shows_household_items, visible,
+    opens_document_in, opens_review_documents, record_replaced_read, replaced_result, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -225,6 +231,9 @@ async fn item_out(
             record_replaced_read(conn, item, perm).await?;
         }
     }
+    if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.shift_remove(review::MOVED_FROM);
+    }
     if let Some(src) = out
         .get_mut("payload")
         .and_then(|payload| payload.get_mut("src"))
@@ -236,6 +245,15 @@ async fn item_out(
     // terms of its own document, as the accepted row would show it to this reader
     if let Some(payload) = out.get_mut("payload") {
         shown_payload_issuer(conn, perms, item, payload).await?;
+    }
+    // a person can have dated the earlier result on another day than the report did
+    if item.kind == "amended_report"
+        && let Some(old) = replaced_result(item)
+        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
+    {
+        let (day, unit) = review::stored_day_and_unit(&mut *conn, old).await?.unzip();
+        payload.insert("old_effective_date".into(), json!(day));
+        payload.insert("old_printed_unit".into(), json!(unit.flatten()));
     }
     // an amendment names the file of the result it amends to who may open that file only (issue 621)
     if item.kind == "amended_report"
@@ -1014,6 +1032,15 @@ async fn accept(
             None
         }
     };
+    let saw = match body.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let mut e = Errors::new();
+            let kind = body_str(&mut e, &body, "kind");
+            e.done()?;
+            kind
+        }
+    };
     use ownhealth_core::documents::import_transfer;
     let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;
     if let Some(item) = found.as_ref().filter(|item| {
@@ -1224,6 +1251,7 @@ async fn accept(
     if review::archive_pdf(&item) {
         return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
     }
+    ownhealth_ingest_pdf::date_order::refuse_another_kind(&mut tx, &item, saw.as_deref()).await?;
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
     // the range the caller's card shows in place of one it hides, which their edits of the range are made on. The
@@ -1492,7 +1520,10 @@ fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
 /// 11 March) when its import could not tell. The choice is stored with the document and kept by every
 /// later import; the document's held rows are dated again in it, and those that waited only for their
 /// dates and pass every other check are accepted in the caller's name, as the import would have
-/// accepted them. Accepted and rejected rows stay as they are. The same order again changes nothing.
+/// accepted them. Accepted and rejected rows stay as they are. The same order again dates only the open rows
+/// on another day than it gives whose date check failed or whose date was read in the other order. A changed value
+/// that would replace an earlier result keeps that link only on the day of that result; on another day it waits as a
+/// result of its own, and a person decides on it.
 /// Needs `review` on the document's profile and the document's category on the caller's own grant,
 /// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
 /// and never named in `held` or `released`.
@@ -1541,13 +1572,14 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
     }
     doc.may_change("review", "review on this profile")?;
     let own = doc.perm.own_only();
+    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     let change = ownhealth_ingest_pdf::date_order::set_date_order(
         &mut tx,
         document_id,
         order,
         principal.user_id.unwrap_or_default(),
         rt.settings.auto_accept_threshold,
-        &|item| visible(item, &own),
+        &|item| visible(item, &own) && !closed.contains(&item.id),
     )
     .await?;
     if change.changed {
@@ -1572,6 +1604,21 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
         "released": change.released,
         "held": change.held,
     })))
+}
+
+/// The open rows of the document that would replace a result `own` does not read, or did before an answer moved
+/// them. Such a row is named to nobody who may not read that result, and none of them decides on it. Call it under
+/// a lock that keeps every decision off the document, or once the rows to decide on are locked: a row that was
+/// reopened just before is then among them.
+async fn rows_of_unread_results(conn: &mut PgConnection, own: &Permission, document_id: Uuid) -> R<HashSet<Uuid>> {
+    let replaced = ownhealth_ingest_pdf::date_order::replaced_results(&mut *conn, document_id).await?;
+    let ids: Vec<Uuid> = replaced.iter().filter_map(|(_, old)| *old).collect();
+    let unreadable = ownhealth_normalize::unreadable_observations(conn, own, &ids).await?;
+    Ok(replaced
+        .into_iter()
+        .filter(|(_, old)| old.is_none_or(|old| unreadable.contains(&old)))
+        .map(|(item, _)| item)
+        .collect())
 }
 
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
@@ -1646,11 +1693,15 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         |item| visible(item, &own) && !review::archive_pdf(item),
     )
     .await?;
+    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     let mut accepted = Vec::new();
     // the instant the first accepted row moved to: the document takes it, so its collection date
     // is the day picked where the row was taken, whatever the offset (`00:30+02:00` stays that day)
     let mut moved_to: Option<String> = None;
     for item in items {
+        if closed.contains(&item.id) {
+            continue;
+        }
         let moved = collected_on.map(|day| on_day(&item, day));
         let edits = moved.as_ref().map(|at| json!({"effective_at": at}));
         review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;

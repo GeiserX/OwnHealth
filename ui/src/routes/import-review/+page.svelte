@@ -35,7 +35,7 @@
 	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
-	import { DATE_ORDERS, dateOrderChoice } from '#lib/logic/date_order';
+	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate } from '#lib/logic/date_order';
 	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -323,15 +323,31 @@
 	const untrusted = $derived(!!doc.data?.flags?.possible_injection || flagged.length > 0 || rows.some((r) => r.reasons.includes('possible_injection')));
 	const duplicate = $derived(rows.flatMap((i) => ((i.payload as { checks?: { reason: string | null; detail: string | null }[] }).checks ?? []).filter((c) => c.reason === 'duplicate'))[0] ?? null);
 	// #438: a PDF whose printed dates read as two days; the person picks the reading (logic/date_order.ts).
-	const dateOrder = $derived(doc.data?.id === docId ? dateOrderChoice(doc.data?.flags, i18n.lang) : null);
+	// #647: the rows whose date is only one reading. Their accept and edit lead to the question first.
+	const waiting = $derived(
+		new Set(
+			items
+				.filter((i) => i.kind === 'candidate_row' && i.document_id === docId && doc.data?.id === docId && dateWaits(doc.data.flags, rowDate(i.payload)))
+				.map((i) => i.id)
+		)
+	);
+	// The document whose question the server asked for in a refusal. The queue holds only the first items, so a
+	// row that waits can be missing from `waiting`. The question then stays until an answer is saved.
+	let askedFor = $state<string | null>(null);
+	const asks = $derived(waiting.size > 0 || (!!docId && askedFor === docId));
+	const dateOrder = $derived(doc.data?.id === docId ? dateOrderChoice(doc.data?.flags, i18n.lang, asks) : null);
+	let orderAnswers = $state(0);
+	// Until the document is read nobody knows which rows wait. If it cannot be read, its error offers a retry.
+	const orderKnown = $derived(doc.data?.id === docId);
 	// #453: what is wrong with the dates, in words, and a day picker when the order choice does not settle them.
 	const dayPick = $derived(doc.data?.id === docId ? datePick(doc.data?.flags, rows, THRESHOLD, !!dateOrder) : null);
 	// The server refuses a day after its own UTC date. Read again when the person uses the picker or the
 	// accept, so a page left open past UTC midnight allows the new day.
 	let todayUtc = $state(utcDay());
 	const dayValue = $derived((docId && pickedDay[docId]) || dayPick?.chosen || '');
-	const bulkable = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD).length);
-	const picked = $derived(rows.filter((i) => checked[i.id]).map((i) => i.id));
+	const bulkRows = $derived(rows.filter((i) => !i.reasons.length && (i.row_conf ?? 0) >= THRESHOLD));
+	const bulkable = $derived(bulkRows.length);
+	const picked = $derived(rows.filter((i) => checked[i.id]));
 	// The header box: every row that can be ticked (quarantined rows cannot), all or none.
 	const tickable = $derived(selectableRows(rows));
 	const allPicked = $derived(tickable.length > 0 && tickable.every((id) => checked[id]));
@@ -365,16 +381,28 @@
 		document.getElementById(`rr-${id.slice(0, 8)}-n`)?.scrollIntoView({ block: 'nearest' });
 	}
 
+	function toDateQuestion() {
+		document.getElementById('dorder')?.focus();
+	}
+	const anyWaits = (list: readonly ReviewItem[]) => !!dateOrder && list.some((i) => waiting.has(i.id));
+
 	// `inRow`: the caller shows the error next to its own control, so the failure is thrown back to it.
 	async function act(fn: () => Promise<unknown>, inRow = false) {
 		const plan = focusPlan();
+		const at = docId;
 		busy = true;
 		actionError = null;
 		notice = null;
 		try {
 			await fn();
 		} catch (e) {
-			if (inRow) throw e;
+			// the document changed since the page read it: the question comes with its new flags
+			if (asksDateOrder(e)) {
+				askedFor = at;
+				reloadDoc();
+			}
+			// a row that is another one by now can leave the list, so the page says it, not the row
+			if (inRow && !(e instanceof ApiError && e.code === 'review_item_changed')) throw e;
 			actionError = {
 				text: errText(e),
 				raw: errRaw(e),
@@ -446,7 +474,9 @@
 			})
 			.catch(() => undefined);
 	}
-	const acceptPicked = () => act(async () => { for (const id of picked) await acceptReview(id); });
+	const acceptPicked = () =>
+		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const { id, kind } of picked) await acceptReview(id, undefined, kind); });
+	const acceptReady = () => (anyWaits(bulkRows) ? toDateQuestion() : docId && act(() => bulkAccept(docId, THRESHOLD)));
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
 		const id = docId;
@@ -593,6 +623,38 @@
 	const reasonsText = (i: ReviewItem) => i.reasons.map((r) => kindWord(i.kind === 'imaging_study' ? 'i2_img_reason_' : 'i2_reason_', r)).join(' · ');
 	const imagingAcceptable = (i: ReviewItem) => ['identity_mismatch', 'second_patient', 'unsupported_charset'].includes(String((i.payload as Record<string, unknown>).reason));
 </script>
+
+{#snippet dateQuestion(archive = false)}
+	{#if dateOrder && docId}
+		<div class="banner dorder" id="dorder" tabindex="-1" role="group" aria-labelledby="dorder-title">
+			<span style="font-size:12px"><b id="dorder-title" style="color:var(--watch)">{t('i2_date_order_title')}</b>{#if (doc.data?.flags?.date_order as { unclear?: boolean } | undefined)?.unclear !== false} · <span class="muted">{t(archive ? 'arc_date_order_d' : 'i2_date_order_d')}</span>{/if}</span>
+			<table class="dotab">
+				<thead>
+					<tr>
+						<th></th>
+						<th scope="col">{t('i2_date_order_printed')}</th>
+						{#each DATE_ORDERS as o (o)}<th scope="col">{t('i2_date_order_' + o)}</th>{/each}
+					</tr>
+				</thead>
+				<tbody>
+					{#each dateOrder.lines as l (l.field)}
+						<tr>
+							<th scope="row">{t('i2_date_order_' + l.field)}</th>
+							<td class="mono">{l.printed}</td>
+							{#each DATE_ORDERS as o (o)}<td class:now={dateOrder.current === o}>{l[o] || '—'}</td>{/each}
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+			<span class="p2row" style="gap:6px">
+				{#each DATE_ORDERS as o (o)}
+					<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || (dateOrder.chosen === o && !asks)} onclick={() => docId && act(async () => { await setDateOrder(docId, o); askedFor = null; orderAnswers++; reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
+				{/each}
+				{#if !dateOrder.chosen}<span class="muted" style="font-size:12px">{t('i2_date_order_now')}: {t('i2_date_order_' + dateOrder.current)}</span>{/if}
+			</span>
+		</div>
+	{/if}
+{/snippet}
 
 {#snippet proposals()}
 	{#each docProposals as p (p.item.id)}
@@ -762,8 +824,9 @@
 
 		{#if canReviewArchive && doc.data?.id === docId && doc.data.status === 'active' && (doc.data.flags?.clinical_archive || doc.data.flags?.archive_source)}
 			<div class="archive-panel">
+				{#if dateOrder}<div class="card" style="padding:0">{@render dateQuestion(true)}</div>{/if}
 				{#key docId}
-					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} ondone={() => { load(); reloadDoc(); refreshReviewTotal(); }} />
+					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} answers={orderAnswers} ready={orderKnown && !!queue.data} waits={(key) => waiting.has(key)} onask={dateOrder ? toDateQuestion : undefined} ondone={(refused) => { if (refused) askedFor = refused; load(); reloadDoc(); refreshReviewTotal(); }} />
 				{/key}
 				{#if scanNote}
 					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
@@ -779,10 +842,10 @@
 				<span class="dim" style="font-size:12px;white-space:nowrap">{tf('i2_rows_need', { n: rows.length })}</span>
 				<span class="rowacts">
 					{#if paperlessUrl}<a class="btn sm" href={paperlessUrl} target="_blank" rel="noopener noreferrer">{t('fu_open_paperless')} ↗</a>{/if}
-					{#if picked.length}<button class="btn sm ok" onclick={acceptPicked} disabled={busy}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
+					{#if picked.length}<button class="btn sm ok" onclick={acceptPicked} disabled={busy || !orderKnown}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
 					<!-- A document with nothing left to decide offers neither: there is nothing to accept or withdraw here. -->
 					{#if rows.length}
-						<button class="btn sm" onclick={() => docId && act(() => bulkAccept(docId, THRESHOLD))} disabled={busy || !bulkable} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
+						<button class="btn sm" onclick={acceptReady} disabled={busy || !bulkable || !orderKnown} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
 						<button class="btn sm no" onclick={() => (rejectingDoc = !rejectingDoc)} aria-expanded={rejectingDoc}>{t('i2_reject_doc')}</button>
 					{/if}
 				</span>
@@ -820,35 +883,7 @@
 					<span class="muted" style="font-size:12px">{t('i2_dup')} {duplicate.detail ?? ''}</span>
 				</div>
 			{/if}
-			{#if dateOrder && docId}
-				<div class="banner dorder" role="group" aria-labelledby="dorder-title">
-					<span style="font-size:12px"><b id="dorder-title" style="color:var(--watch)">{t('i2_date_order_title')}</b> · <span class="muted">{t('i2_date_order_d')}</span></span>
-					<table class="dotab">
-						<thead>
-							<tr>
-								<th></th>
-								<th scope="col">{t('i2_date_order_printed')}</th>
-								{#each DATE_ORDERS as o (o)}<th scope="col">{t('i2_date_order_' + o)}</th>{/each}
-							</tr>
-						</thead>
-						<tbody>
-							{#each dateOrder.lines as l (l.field)}
-								<tr>
-									<th scope="row">{t('i2_date_order_' + l.field)}</th>
-									<td class="mono">{l.printed}</td>
-									{#each DATE_ORDERS as o (o)}<td class:now={dateOrder.current === o}>{l[o] || '—'}</td>{/each}
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-					<span class="p2row" style="gap:6px">
-						{#each DATE_ORDERS as o (o)}
-							<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || dateOrder.chosen === o} onclick={() => docId && act(async () => { await setDateOrder(docId, o); reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
-						{/each}
-						{#if !dateOrder.chosen}<span class="muted" style="font-size:12px">{t('i2_date_order_now')}: {t('i2_date_order_' + dateOrder.current)}</span>{/if}
-					</span>
-				</div>
-			{/if}
+			{@render dateQuestion()}
 			{#if dayPick && docId}
 				<div class="banner dorder dpick" role="group" aria-labelledby="dpick-title">
 					<span style="font-size:12px"><b id="dpick-title" style="color:var(--watch)">{t('i2_dp_title')}</b>{#if dayOffer?.offered} · <span class="muted">{t('i2_dp_d')}</span>{/if}</span>
@@ -912,10 +947,12 @@
 					{busy}
 					docName={docNameOf}
 					{docReasons}
+					ready={orderKnown || !rowDate(it.payload)}
+					onask={dateOrder && waiting.has(it.id) ? toDateQuestion : undefined}
 					onselect={() => pick(it.id)}
 					onaccept={(edits) =>
 						rowAct(async () => {
-							await acceptReview(it.id, edits);
+							await acceptReview(it.id, edits, it.kind);
 							// the row leaves the list: say where its value went
 							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
 						})}

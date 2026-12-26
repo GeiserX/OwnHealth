@@ -8263,9 +8263,20 @@ async fn fixpoint_seed(a: &App, token: &str, pid: Uuid, tc: &FixpointCase) -> an
                     fixpoint_accept(a, item, &tc.via, "queued accept").await?;
                 }
                 Via::Amended(_) | Via::AmendedRefused(_) => {
-                    let old =
-                        commit_observation(&mut conn, &obs, &SrcRef::New(src.clone()), CommitOptions::new("auto"))
-                            .await?;
+                    // an amended value replaces a result of the day it is accepted on (#647)
+                    let mut earlier = obs.clone();
+                    if let Via::Amended(edits) = &tc.via
+                        && let Some(at) = edits["effective_at"].as_str()
+                    {
+                        earlier.effective_at = chrono::DateTime::parse_from_rfc3339(at)?;
+                    }
+                    let old = commit_observation(
+                        &mut conn,
+                        &earlier,
+                        &SrcRef::New(src.clone()),
+                        CommitOptions::new("auto"),
+                    )
+                    .await?;
                     let item = create_item(
                         &mut conn,
                         &ReviewItemIn {

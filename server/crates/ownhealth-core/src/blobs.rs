@@ -14,9 +14,10 @@
 //!
 //! A read for a profile or an item tries its sealed copy first, then the plain one, so an install that
 //! upgrades keeps every older file. A store that seals hashes such a plain file before it serves it
-//! for a profile or an item (once per process while the file stays the same), so a file planted at the
-//! plain path never stands in for a sealed one. A sealed folder whose key is gone (a deleted profile, a
-//! settled item) is removed by [`BlobStore::sweep_unkeyed`].
+//! for a profile or an item (once per process while the file stays the same, and at each read in the
+//! two seconds after a change), so a file planted at the plain path never stands in for a sealed one. A
+//! sealed folder whose key is gone (a deleted profile, a settled item) is removed by
+//! [`BlobStore::sweep_unkeyed`].
 //!
 //! A backup copies the files after its database snapshot, so a file a row of that snapshot names must
 //! stay until the copy has it. The backup holds the copy lock ([`hold_for_copy`]) from before the
@@ -315,12 +316,15 @@ type Stamp = (u64, u64, u64, i128, i128);
 fn stamp(meta: &fs::Metadata) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+    let changed = ns(meta.ctime(), meta.ctime_nsec());
+    #[cfg(test)]
+    let changed = FILE_CLOCK.with(std::cell::Cell::get).map_or(changed, |(at, _)| at);
     Some((
         meta.dev(),
         meta.ino(),
         meta.len(),
         ns(meta.mtime(), meta.mtime_nsec()),
-        ns(meta.ctime(), meta.ctime_nsec()),
+        changed,
     ))
 }
 
@@ -328,6 +332,32 @@ fn stamp(meta: &fs::Metadata) -> Option<Stamp> {
 #[cfg(not(unix))]
 fn stamp(_meta: &fs::Metadata) -> Option<Stamp> {
     None
+}
+
+/// How old the change time of a file must be, in nanoseconds, before its [`Stamp`] is kept. A file
+/// system moves its clock in steps, of a few milliseconds up to two seconds. Two changes in one step
+/// get the same change time, so the stamp of a file that changed just now can also be the stamp of its
+/// next change.
+const STAMP_SETTLES: i128 = 2_000_000_000;
+
+/// True when a write from now on gives the file another stamp than `st`. Ask before the file is read.
+/// This holds while the file system's clock follows the system clock. It does not hold for a server
+/// whose clock runs more than two seconds behind, after a clock that was set back later, or for writes
+/// through a memory map, which can leave the change time as it is.
+fn settled(st: &Stamp) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i128::try_from(d.as_nanos()).ok());
+    #[cfg(test)]
+    let now = FILE_CLOCK.with(std::cell::Cell::get).map_or(now, |(_, now)| Some(now));
+    now.is_some_and(|now| now - st.4 >= STAMP_SETTLES)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Files on this thread have this change time, and the clock shows this time (both in nanoseconds).
+    static FILE_CLOCK: std::cell::Cell<Option<(i128, i128)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Test support: every plain file [`BlobStore::checked_plain`] hashed in this process, with the name of
@@ -1972,7 +2002,7 @@ impl BlobStore {
     /// `file`, the plain copy of `sha256` read for `owner`, once its bytes hash to `sha256`, for a
     /// profile or a pending item in a store that seals: there every new file of theirs is sealed, so a
     /// plain one is a legacy file or a planted one. Checked once per process while the file stays the
-    /// same.
+    /// same, except that a file which changed in the last moments is hashed at each read ([`settled`]).
     fn checked_plain(&self, owner: BlobOwner, sha256: &str, mut file: File) -> Result<File, BlobError> {
         if !(owner.slot().is_some() && self.keys.is_some()) {
             return Ok(file);
@@ -1983,6 +2013,7 @@ impl BlobStore {
         if before.is_some_and(known) {
             return Ok(file);
         }
+        let keep = before.filter(settled);
         #[cfg(any(test, feature = "testing"))]
         if let Ok(mut seen) = PLAIN_HASHED.lock() {
             seen.push((h.clone(), std::thread::current().name().unwrap_or_default().to_string()));
@@ -1994,8 +2025,8 @@ impl BlobStore {
             )));
         }
         file.seek(SeekFrom::Start(0))?;
-        if let Some(st) = before
-            && stamp(&file.metadata()?) == before
+        if let Some(st) = keep
+            && stamp(&file.metadata()?) == keep
             && let Ok(mut c) = self.checked.lock()
         {
             c.insert(h, st);
@@ -4597,6 +4628,8 @@ mod tests {
         let sha = store.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, data.as_bytes())?;
         let plain = store.path(&sha)?;
         set_mode(&plain, 0o640)?;
+        // the link changed the file a while ago
+        FILE_CLOCK.with(|c| c.set(Some((0, STAMP_SETTLES))));
         let first = store.with_local_copy(owner, &sha)?;
         let second = store.clone().with_local_copy(owner, &sha)?;
         let path = first.path().to_path_buf();
@@ -4606,17 +4639,67 @@ mod tests {
         assert_eq!(fs::read(&path)?, data.as_bytes());
         drop(second);
         assert!(!path.exists());
+        // a new link is a change: hashed again, and its stamp takes the place of the old one
+        FILE_CLOCK.with(|c| c.set(Some((1, 1 + STAMP_SETTLES))));
         let third = store.with_local_copy(owner, &sha)?;
-        let before = fs::metadata(&plain)?.modified()?;
-        let mut changed = fs::OpenOptions::new().write(true).open(&plain)?;
-        changed.write_all(&vec![b'!'; data.len()])?;
-        changed.set_modified(before)?;
-        assert!(matches!(
-            store.with_local_copy(owner, &sha),
-            Err(BlobError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
-        ));
+        assert_eq!(plain_hashed_on(&sha).len(), 2);
         drop(third);
         assert_eq!(store.checked.lock().expect("hash cache is available").len(), 1);
+        FILE_CLOCK.with(|c| c.set(None));
+        Ok(())
+    }
+
+    /// A rewrite of the same length that sets the modification time back shows only in the change time.
+    /// In the same step of the file system's clock that time stays as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_changed_again_in_the_same_clock_step_is_caught() -> Result<(), BlobError> {
+        const AT: i128 = 1_000_000_000_000;
+        // the clock at the first read, the change time after the rewrite, how many stamps are kept
+        for (read_at, rewritten_at, kept) in [
+            // read in the step of the last change, and rewritten in it
+            (AT, AT, 0),
+            // read when that step can still last
+            (AT + STAMP_SETTLES - 1, AT, 0),
+            // read after a clock that was set back
+            (AT - STAMP_SETTLES, AT, 0),
+            // read when the step is over: the rewrite gets a time of its own
+            (AT + STAMP_SETTLES, AT + STAMP_SETTLES, 1),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let store = sealing_store(dir.path())?;
+            let owner = BlobOwner::Profile(Uuid::new_v4());
+            let data = format!("Rivera legacy file rewritten between two readers: {}", Uuid::new_v4());
+            let sha = store.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, data.as_bytes())?;
+            let plain = store.path(&sha)?;
+            set_mode(&plain, 0o640)?;
+            FILE_CLOCK.with(|c| c.set(Some((AT, read_at))));
+            let copy = store.with_local_copy(owner, &sha)?;
+            assert_eq!(store.get_bytes(owner, &sha)?, data.as_bytes());
+            let hashed = plain_hashed_on(&sha).len();
+            let stamps = store.checked.lock().expect("hash cache is available").len();
+            let before = fs::metadata(&plain)?.modified()?;
+            let mut changed = fs::OpenOptions::new().write(true).open(&plain)?;
+            changed.write_all(&vec![b'!'; data.len()])?;
+            changed.set_modified(before)?;
+            FILE_CLOCK.with(|c| c.set(Some((rewritten_at, read_at))));
+            let copied = store.with_local_copy(owner, &sha);
+            let read = store.get_bytes(owner, &sha);
+            FILE_CLOCK.with(|c| c.set(None));
+            for refused in [copied.map(|_| ()), read.map(|_| ())] {
+                assert!(
+                    matches!(refused, Err(BlobError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData),
+                    "read at {read_at}: {refused:?}"
+                );
+            }
+            assert_eq!((hashed, stamps), (2 - kept, kept), "read at {read_at}");
+            drop(copy);
+        }
+        // the real stamp reads the change time, which a modification time set back does not move back
+        let dir = tempfile::tempdir()?;
+        let file = File::create(dir.path().join("rewritten"))?;
+        file.set_modified(std::time::UNIX_EPOCH)?;
+        assert!(stamp(&file.metadata()?).is_some_and(|st| st.3 == 0 && st.4 > 0));
         Ok(())
     }
 
