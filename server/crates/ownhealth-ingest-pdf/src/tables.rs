@@ -908,7 +908,11 @@ fn holds_limit_words(words: &[PWord]) -> bool {
 /// The same for a unit, which can also stand before the words: "mg/dL o menos".
 fn unit_holds_limit_words(words: &[PWord]) -> bool {
     let text = limit_text(words);
-    holds_limit_words(words) || LIMIT_TAILS.iter().any(|tail| text.ends_with(tail))
+    holds_limit_words(words)
+        || LIMIT_TAILS.iter().any(|tail| {
+            text.strip_suffix(tail)
+                .is_some_and(|before| !before.ends_with(char::is_alphabetic))
+        })
 }
 
 /// Whether a line prints the words of a limit without a result. They belong to the result above or
@@ -1504,7 +1508,9 @@ fn rows_in_region<'a>(
         let value_text = text_of(value);
         let has_name = !part(&parts, "name").is_empty();
         let others: Vec<&str> = parts.iter().map(|(k, _)| k.as_str()).filter(|k| *k != "name").collect();
-        let kind = if has_name && !value_text.is_empty() && is_pending(&value_text) {
+        let kind = if is_limit_line(&parts) {
+            "limit"
+        } else if has_name && !value_text.is_empty() && is_pending(&value_text) {
             "pending"
         } else if has_name && !value_text.is_empty() {
             "result"
@@ -1526,9 +1532,10 @@ fn rows_in_region<'a>(
         let h = (max_bottom(seg) - top).max(1.0);
         let tight_range = kind == "range_only"
             && items.last().is_some_and(|(previous, words, _, _)| {
-                matches!(*previous, "result" | "value_only" | "range_only") && top - max_bottom(words) < TIGHT * h
+                matches!(*previous, "result" | "value_only" | "range_only" | "limit")
+                    && top - max_bottom(words) < TIGHT * h
             });
-        if after_gap && !clean && !tight_range && !is_limit_line(&parts) {
+        if after_gap && !clean && !tight_range && kind != "limit" {
             continue;
         }
         if let Some(lb) = last_bottom
@@ -1542,12 +1549,11 @@ fn rows_in_region<'a>(
     }
 
     // The nearest result above and below a line with only a limit: either can be the limited one.
-    let limits: Vec<bool> = items.iter().map(|(_, _, parts, _)| is_limit_line(parts)).collect();
     let beside_limit_line = |i: usize| {
-        let row_or_limit = |j: &usize| limits[*j] || !matches!(items[*j].0, "note" | "range_only" | "name_only");
+        let row_or_limit = |j: &usize| !matches!(items[*j].0, "note" | "range_only" | "name_only");
         let above = (0..i).rev().find(row_or_limit);
         let below = (i + 1..items.len()).find(row_or_limit);
-        above.into_iter().chain(below).any(|j| limits[j])
+        above.into_iter().chain(below).any(|j| items[j].0 == "limit")
     };
 
     let mut rows: Vec<Row> = Vec::new();
@@ -1559,22 +1565,29 @@ fn rows_in_region<'a>(
         let mut kind = kind;
         let (top, bottom) = (min_top(seg), max_bottom(seg));
         let h = if bottom - top == 0.0 { 1.0 } else { bottom - top };
-        let prev = if i > 0 { items.get(i - 1) } else { None };
-        let nxt = items.get(i + 1);
-        let tight_above = prev.is_some_and(|p| top - max_bottom(p.1) < TIGHT * h);
-        let tight_below = nxt.is_some_and(|n| min_top(n.1) - bottom < TIGHT * h);
-        let prev_kind = prev.map(|p| p.0);
+        // a line with only a limit is no neighbour: the lines around it join as if it were not there
+        let prev = (0..i).rev().find(|&j| items[j].0 != "limit");
+        let nxt = (i + 1..items.len()).find(|&j| items[j].0 != "limit");
+        let tight =
+            |from: usize, to: usize| (from..to).all(|j| min_top(items[j + 1].1) - max_bottom(items[j].1) < TIGHT * h);
+        let tight_above = prev.is_some_and(|p| tight(p, i));
+        let tight_below = nxt.is_some_and(|n| tight(i, n));
+        let prev_kind = prev.map(|p| items[p].0);
         if kind == "note" {
             if let Some(r) = rows.last_mut() {
                 r.notes.push(text_of(seg));
             }
             continue;
         }
+        // its words are no section, name or range; the results beside it wait
+        if kind == "limit" {
+            continue;
+        }
         if kind == "name_only" {
             if section_like(seg) && !(tight_above && matches!(prev_kind, Some("result" | "pending"))) {
                 section = Some(text_of(seg));
                 section_start = rows.len();
-            } else if tight_below && nxt.is_some_and(|n| n.0 == "value_only") {
+            } else if tight_below && nxt.is_some_and(|n| items[n].0 == "value_only") {
                 pending_prefix = seg.to_vec();
             } else if tight_above && !rows.is_empty() && matches!(prev_kind, Some("result" | "pending" | "value_only"))
             {

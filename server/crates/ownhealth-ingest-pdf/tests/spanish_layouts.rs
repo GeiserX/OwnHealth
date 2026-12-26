@@ -5,7 +5,7 @@ use ownhealth_core::observations::retract_observation;
 use ownhealth_core::pdfwrite::{Font, Writer, text_width};
 use ownhealth_core::review::{accept, create_extraction_run, finish_extraction_run, reject};
 use ownhealth_ingest_pdf::extract::{CODE_VERSION, Extraction, extract};
-use ownhealth_ingest_pdf::tables::{GENERIC, extract_page, extract_unlabelled, find_headers};
+use ownhealth_ingest_pdf::tables::{GENERIC, Row, extract_page, extract_unlabelled, find_headers};
 use ownhealth_ingest_pdf::textlayer::{ENGINE, ENGINE_VERSION, PWord, PageModel};
 use ownhealth_ingest_pdf::{ImportOptions, import_pdf_opts};
 use rust_decimal::Decimal;
@@ -3625,6 +3625,30 @@ fn limit_rows(header: Line<'_>, lines: &[(f64, Line<'_>)]) -> anyhow::Result<Vec
         .collect())
 }
 
+/// The rows of lines placed at their distance from the top of the page, each line 10 high.
+fn placed_rows(lines: &[(f64, Line<'_>)]) -> Vec<Row> {
+    let mut words = Vec::new();
+    for &(top, cells) in lines {
+        for &(start, text) in cells {
+            let mut x = start;
+            for word in text.split(' ') {
+                let end = x + 5.0 * word.chars().count() as f64;
+                words.push(PWord::new(word, x, top, end, top + 10.0));
+                x = end + 5.0;
+            }
+        }
+    }
+    let page = PageModel {
+        page_no: 1,
+        width: 594.0,
+        height: 840.0,
+        text_layer_ok: true,
+        words,
+        flags: Default::default(),
+    };
+    extract_page(&page, &GENERIC).rows
+}
+
 /// The same for one printed row.
 fn limit_row(header: Line<'_>, row: Line<'_>) -> anyhow::Result<([String; 3], bool)> {
     let mut rows = limit_rows(header, &[(629.0, row)])?;
@@ -3716,25 +3740,13 @@ fn a_german_limit_with_an_eszett_waits() -> anyhow::Result<()> {
         assert!(!stored, "{words}");
     }
     // the test fonts have no capital ß, so its words are placed directly
-    let word =
-        |text: &str, x: f64, top: f64| PWord::new(text, x, top, x + 5.0 * text.chars().count() as f64, top + 10.0);
-    let mut words: Vec<PWord> = header.iter().map(|&(x, text)| word(text, x, 100.0)).collect();
-    words.extend([
-        word("Kreatinin", 56.0, 120.0),
-        word("GRÖẞER", 150.0, 120.0),
-        word("ALS", 185.0, 120.0),
-        word("90", 260.0, 120.0),
-        word("mg/dL", 400.0, 120.0),
-    ]);
-    let page = PageModel {
-        page_no: 1,
-        width: 594.0,
-        height: 840.0,
-        text_layer_ok: true,
-        words,
-        flags: Default::default(),
-    };
-    let rows = extract_page(&page, &GENERIC).rows;
+    let row: Line<'_> = &[
+        (56.0, "Kreatinin"),
+        (150.0, "GRÖẞER ALS"),
+        (260.0, "90"),
+        (400.0, "mg/dL"),
+    ];
+    let rows = placed_rows(&[(100.0, header), (120.0, row)]);
     let read: Vec<_> = rows.iter().map(|row| [row.text("flag"), row.text("value")]).collect();
     assert_eq!(read, [["GRÖẞER ALS", "90"]]);
     assert!(rows[0].conf(GENERIC.prior) < MIN_THRESHOLD);
@@ -3826,7 +3838,6 @@ fn a_limit_on_its_own_line_holds_the_results_beside_it() -> anyhow::Result<()> {
             let rows = limit_rows(LIMIT_FLAG_COLUMNS, &lines)?;
             let read: Vec<_> = rows
                 .iter()
-                .filter(|(cells, _)| !cells[0].is_empty())
                 .map(|(cells, stored)| (cells[0].as_str(), cells[2].as_str(), *stored))
                 .collect();
             assert_eq!(
@@ -3840,6 +3851,71 @@ fn a_limit_on_its_own_line_holds_the_results_beside_it() -> anyhow::Result<()> {
                 "{words} at {x}, {heights:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// The words of a limit alone in the name column are no section and no part of a name. The lines around them
+/// are read as if they were not there, and the results beside them wait.
+#[test]
+fn a_limit_in_the_name_column_is_no_section_and_no_name() {
+    let heading: Line<'_> = &[(56.0, "ORINA")];
+    let glucose: Line<'_> = &[(56.0, "Glucosa"), (245.0, "86"), (400.0, "mg/dL"), (460.0, "< 500")];
+    let creatinine: Line<'_> = &[(56.0, "Creatinina"), (245.0, "5"), (400.0, "mg/dL"), (460.0, "< 500")];
+    let calcium: Line<'_> = &[(56.0, "Calcio"), (245.0, "9"), (400.0, "mg/dL"), (460.0, "< 500")];
+    let name: Line<'_> = &[(56.0, "Creatinina")];
+    let value: Line<'_> = &[(245.0, "5"), (400.0, "mg/dL"), (460.0, "< 500")];
+    for words in ["Inferior a", "INFERIOR A", "(o menos)"] {
+        let limit: Line<'_> = &[(56.0, words)];
+        // lines 20 apart stand alone; lines 12 apart belong together
+        let far = [(140.0, glucose), (160.0, limit), (180.0, creatinine), (200.0, calcium)];
+        let above_a_value = [(140.0, glucose), (160.0, limit), (172.0, value), (192.0, calcium)];
+        let below_a_result = [(140.0, glucose), (160.0, creatinine), (172.0, limit), (192.0, calcium)];
+        let inside_a_wrapped_row = [
+            (140.0, glucose),
+            (160.0, name),
+            (172.0, limit),
+            (184.0, value),
+            (204.0, calcium),
+        ];
+        // the name of the second row, and whether the first and the last row wait
+        for (body, second, waits) in [
+            (&far[..], "Creatinina", (true, false)),
+            (&above_a_value[..], "", (true, false)),
+            (&below_a_result[..], "Creatinina", (false, true)),
+            (&inside_a_wrapped_row[..], "Creatinina", (true, false)),
+        ] {
+            let lines = [&[(100.0, LIMIT_COLUMNS), (120.0, heading)][..], body].concat();
+            let rows = placed_rows(&lines);
+            let read: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let waits = row.conf(GENERIC.prior) < MIN_THRESHOLD;
+                    (row.text("name"), row.text("value"), waits)
+                })
+                .collect();
+            let expected = [
+                ("Glucosa", "86", waits.0),
+                (second, "5", true),
+                ("Calcio", "9", waits.1),
+            ];
+            assert_eq!(read, expected, "{lines:?}");
+            for row in &rows {
+                assert_eq!(row.section.as_deref(), Some("ORINA"), "{lines:?}");
+                assert_eq!(row.specimen.as_deref(), Some("urine"), "{lines:?}");
+            }
+        }
+    }
+}
+
+/// A unit whose last letters only look like the words of a limit holds nothing.
+#[test]
+fn a_unit_that_ends_in_the_letters_of_a_limit_does_not_wait() -> anyhow::Result<()> {
+    for (unit, waits) in [("factor less", false), ("factor or less", true)] {
+        let row = [(56.0, "Creatinina"), (245.0, "90"), (400.0, unit), (480.0, "< 100")];
+        let (cells, stored) = limit_row(LIMIT_COLUMNS, &row)?;
+        assert_eq!(cells, ["Creatinina", "", "90"]);
+        assert_eq!(stored, !waits, "{unit}");
     }
     Ok(())
 }
