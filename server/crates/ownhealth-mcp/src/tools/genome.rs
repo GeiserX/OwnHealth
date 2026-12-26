@@ -72,20 +72,28 @@ fn fact_text(v: &Value) -> Value {
     }
 }
 
-/// The longest `confidence.basis` an answer carries. The importer caps the summary at the same length, not the basis.
-const BASIS_CHARS: usize = 2000;
+/// The longest `confidence.basis` or `evidence.native` an answer carries. The importer caps the summary at the same
+/// length, not these.
+const REASON_CHARS: usize = 2000;
 
-/// Why the file trusts a call, as text from the file; one over the cap is cut and says so.
-fn basis_text(v: &Value) -> Value {
+/// Why the file trusts or grades a call, as text from the file; one over the cap is cut and says so.
+fn reason_text(v: &Value) -> Value {
     let mut out = fact_text(v);
     if let Value::String(s) = v
-        && s.chars().count() > BASIS_CHARS
+        && s.chars().count() > REASON_CHARS
     {
-        let cut: String = s.chars().take(BASIS_CHARS).collect::<String>() + "…";
+        let cut: String = s.chars().take(REASON_CHARS).collect::<String>() + "…";
         out["text"] = Value::String(cut);
         out["truncated"] = Value::Bool(true);
     }
     out
+}
+
+/// The file's own words on the evidence, beside a ClinVar record.
+fn wrap_native(clinvar: Option<&mut Value>) {
+    if let Some(native) = clinvar.and_then(|c| c.get_mut("native")) {
+        *native = reason_text(native);
+    }
 }
 
 fn wrap_strings(v: &Value) -> Value {
@@ -268,9 +276,12 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
     let detail_full = call.arg_str("detail") == Some("full");
     for f in &mut findings {
-        if let Some(basis) = f.get_mut("confidence_basis") {
-            *basis = basis_text(basis);
+        for key in ["confidence_basis", "evidence_native"] {
+            if let Some(reason) = f.get_mut(key) {
+                *reason = reason_text(reason);
+            }
         }
+        wrap_native(f.get_mut("clinvar"));
     }
     let findings: Vec<Value> = if detail_full {
         findings.iter().map(full).collect()
@@ -384,6 +395,7 @@ pub async fn lookup_variant(call: &mut Call<'_>) -> ToolResult<Answer> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    wrap_native(data.get_mut("annotations").and_then(|a| a.get_mut("clinvar")));
     let inner_next = data.shift_remove("next_cursor").filter(|v| !v.is_null());
     let mut bits = Map::new();
     for k in ["limitations", "db_versions", "withheld", "not_assessed"] {

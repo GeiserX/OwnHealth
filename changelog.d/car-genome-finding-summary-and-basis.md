@@ -1,3 +1,4 @@
 ### Fixed
 
 - **A genome finding now shows what the file says about it, not only its label.** A finding can be labelled as a pathogenic variant while the file itself calls it uncertain. The Genome screen, on a computer and on a phone, now shows the file's own summary and its reason for the confidence beside each finding. Agents get both in the default answer of `get_genome_findings` too, marked as text from the file, so a page of that answer holds fewer findings. An agent in `minimal` mode gets neither text.
+- **An agent now sees the file's words on the evidence marked as text from the file.** `evidence_native` and `clinvar.native` in `get_genome_findings`, and `clinvar.native` in `lookup_variant`, came as plain strings. They now come as `untrusted_text`, like the summary and the reason for the confidence. One over 2,000 characters is cut and says so, and an agent in `minimal` mode does not get it.

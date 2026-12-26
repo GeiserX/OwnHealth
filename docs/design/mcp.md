@@ -406,7 +406,7 @@ A call without `gene`, and every answer to a token with the right, keep their co
 
 `diplotype` and `phenotype` come back as bare strings, not `untrusted_text`, because the importer accepts only vocabulary terms in those fields (allele tokens and a fixed list of phenotype words; genomics.md section 2.2, rule 8). A facts file with a sentence there is rejected.
 
-Both forms carry the file's `summary` and `confidence_basis` of each finding, wrapped as `untrusted_text`, or `null` when the file has none. A label such as `monogenic_pathogenic` alone does not say that a call is uncertain. The importer caps `summary` at 2000 characters; a longer `confidence_basis` is cut there and carries `truncated: true`.
+Both forms carry the file's `summary` and `confidence_basis` of each finding, wrapped as `untrusted_text`, or `null` when the file has none. A label such as `monogenic_pathogenic` alone does not say that a call is uncertain. The importer caps `summary` at 2000 characters; a longer `confidence_basis` is cut there and carries `truncated: true`. `evidence_native` (full form) and `clinvar.native` are wrapped and cut the same way; so is `annotations.clinvar.native` in `lookup_variant`.
 
 Example:
 
@@ -525,7 +525,7 @@ Example 1 is PLAN.md's clopidogrel call for Alex (CYP2C19 *1/*2 with cenobamate,
     "drug": {"name": "Codeine", "cpic_drug_id": "RxNorm:2670", "codes_as_received": [], "currently_taking": false},
     "pgx": [{"gene": "CYP2D6", "diplotype": "*1/*1", "activity_score": 2.0,
              "phenotype": "Normal metabolizer", "evidence": "E1", "confidence": "medium",
-             "confidence_basis": {"trust": "untrusted_text", "origin": "genome_facts", "text": "single caller; SVs not assessed"}, "call_state": "ref", "src": "src_g27"}],
+             "call_state": "ref", "src": "src_g27"}],
     "phenoconversion": [{"gene": "CYP2D6", "by": "Fluoxetine 20 mg", "inhibitor_strength": "strong",
                          "activity_score_functional": 0.0,
                          "functional_phenotype": "Poor metabolizer (functional)",
