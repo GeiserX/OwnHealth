@@ -14260,6 +14260,91 @@ async fn an_import_that_ran_twice_leaves_out_the_cards_of_its_last_run() -> R {
     Ok(())
 }
 
+/// The one import of `overlapping_imports` that these tests need, run twice as after a worker that died before the job
+/// ended. `between` waits in the queue during the second run.
+async fn an_import_that_ran_twice(a: &App, between: bool) -> anyhow::Result<Overlapping> {
+    let two = overlapping_imports(a, true).await?;
+    sqlx::query("delete from job where id = $1")
+        .bind(two.first)
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(next_import(a).await?, two.second);
+    sqlx::query("update job set state = 'queued', finished_at = null, result = null where id = $1")
+        .bind(two.second)
+        .execute(&a.rt.pool)
+        .await?;
+    if between {
+        queued_import(a, two.doc, 9).await?;
+    }
+    assert_eq!(next_import(a).await?, two.second, "the same job again");
+    Ok(two)
+}
+
+/// An import from before the update ran twice, and another one was queued only during its second run. The update gives
+/// the first run its job and leaves the second one without. The counts are those of the second run, so they show to
+/// nobody.
+#[tokio::test]
+async fn an_import_whose_last_run_names_no_job_shows_no_counts() -> R {
+    let a = app().await?;
+    let two = an_import_that_ran_twice(&a, true).await?;
+    before_run_jobs(&a).await?;
+    assert_eq!(
+        ownhealth_core::migrate::migrate_embedded(&a.rt.pool).await?,
+        [1921],
+        "the update runs"
+    );
+    assert_eq!(jobs_of_runs(&a, two.doc).await?, [Some(two.second), None]);
+    assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, Value::Null);
+    let earlier = two.earlier.ok_or_else(|| anyhow::anyhow!("no earlier report"))?;
+    move_to_lucia(&a, earlier).await?;
+    alex_leaves_lucia(&a).await?;
+    assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, Value::Null);
+    Ok(())
+}
+
+/// Workers of two versions share the queue during an update. When the older one, which names no job on its run, repeats
+/// an import that the newer one began, the counts are those of the run without a job and show to nobody. When the newer
+/// one repeats it, its run is known, and the counts leave out the cards of that run.
+#[tokio::test]
+async fn an_import_repeated_by_an_older_worker_shows_no_counts() -> R {
+    for older_ran_last in [true, false] {
+        let a = app().await?;
+        let two = an_import_that_ran_twice(&a, false).await?;
+        // the older worker's run, as it writes it
+        let unnamed = sqlx::query(
+            "update extraction_run r set job_id = null where r.document_id = $1 \
+               and r.started_at = (select case when $2 then max(started_at) else min(started_at) end \
+                                   from extraction_run where document_id = $1)",
+        )
+        .bind(two.doc)
+        .bind(older_ran_last)
+        .execute(&a.rt.pool)
+        .await?;
+        assert_eq!(unnamed.rows_affected(), 1);
+        let named = Some(two.second);
+        let runs = if older_ran_last { [named, None] } else { [None, named] };
+        assert_eq!(jobs_of_runs(&a, two.doc).await?, runs);
+
+        let stored = stored_result(&a, two.second).await?;
+        let shown = if older_ran_last { Value::Null } else { stored };
+        assert_eq!(job_result(&a, &SENSITIVE_READER, two.second).await?, shown);
+        let earlier = two.earlier.ok_or_else(|| anyhow::anyhow!("no earlier report"))?;
+        move_to_lucia(&a, earlier).await?;
+        alex_leaves_lucia(&a).await?;
+        let after = job_result(&a, &SENSITIVE_READER, two.second).await?;
+        if older_ran_last {
+            assert_eq!(after, Value::Null);
+        } else {
+            assert_eq!(
+                (&after["accepted"], &after["queued"]),
+                (&json!(2), &json!(0)),
+                "a report of two rows: {after}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The job on a run is for the counts alone: no review place, no file of a full archive and no source an assistant asks
 /// for shows it.
 #[tokio::test]

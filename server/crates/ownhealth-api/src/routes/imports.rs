@@ -514,8 +514,10 @@ struct Earlier {
 type LeftRow = (Uuid, Option<i64>, bool, Option<Uuid>, Option<Uuid>, i64);
 
 /// The jobs, of the finished PDF imports `asked` (the document, the job), that do not know which review items they wrote:
-/// a run from before the runs named their job started while the import was open, and the import has no run of its own.
-/// Another import of the document was open then too, or the migration (1921) would have given it the run.
+/// a run that names no job started while the import was open, and the import has no run of its own from then or later.
+/// The run is from before the runs named their job, and another import of the document was open then too, or the
+/// migration (1921) would have given it the run. Or a worker of the earlier version wrote it after the migration. A run
+/// of its own that started before it does not help: an import that ran twice holds the counts of its last run.
 async fn without_their_run(conn: &mut PgConnection, asked: &[(Uuid, i64)]) -> R<BTreeSet<i64>> {
     let (documents, jobs): (Vec<Uuid>, Vec<i64>) = asked.iter().copied().unzip();
     let unknown: Vec<i64> = sqlx::query_scalar(
@@ -524,7 +526,7 @@ async fn without_their_run(conn: &mut PgConnection, asked: &[(Uuid, i64)]) -> R<
              join extraction_run r on r.document_id = asked.document and r.job_id is null and r.extractor <> 'agent' \
                  and r.started_at > j.created_at and r.started_at <= j.finished_at \
          where not exists (select 1 from extraction_run own where own.document_id = asked.document \
-                           and own.job_id = j.id)",
+                           and own.job_id = j.id and own.started_at >= r.started_at)",
     )
     .bind(documents)
     .bind(jobs)
