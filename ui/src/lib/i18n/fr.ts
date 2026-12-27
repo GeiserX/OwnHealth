@@ -1,7 +1,9 @@
 // UI strings, French (fr): every key of dict.en (langs.ts). Beta until a native speaker reviews it.
 import type { Table } from './langs.ts';
+import { cited_fr } from './cited.ts';
 
 export const fr: Table = {
+	...cited_fr,
 	i2_recheck_unavailable: "Le contenu FHIR enregistré ne suffit pas pour une nouvelle vérification.",
 	i2_recheck_button: "Nouvelle vérification",
 	i2_recheck_results: "Vérifications actuelles",
@@ -637,6 +639,7 @@ export const fr: Table = {
 	h1_src_status: "État",
 	h1_src_doc: "Document",
 	h1_src_page: "Page",
+	h1_src_printed: "Imprimé sur",
 	h1_src_collected: "Prélèvement",
 	h1_src_ref: "Référence d'import",
 	h1_src_noimg: "Image de la page indisponible.",
@@ -2580,7 +2583,12 @@ export const fr: Table = {
 	gen_prs_low_variant_match: "le score a retrouvé moins de 75 % de ses variants",
 	gen_prs_ancestry_outside_evaluation: "ascendance hors des groupes où le score a été validé",
 	gen_chip_note: "Résultat de puce non confirmé. Les résultats de puce pour les variants courants se confirment en général, mais pour les variants pathogènes très rares, seuls environ {pct} % étaient réels (UK Biobank, PMID 33589468).",
+	gen_hla_file_more: "Plus d'informations du fichier du génome",
+	gen_hla_none: "Le fichier n'explique pas ce que ce résultat signifie.",
+	gen_hla_unread: "Ce marqueur n'a pas été lu : le résumé du fichier n'est pas affiché.",
 	gen_phase_note: "Le fichier signale un autre variant pathogène ou probablement pathogène dans ce gène. On ne sait pas si les deux se trouvent sur la même copie du gène ou sur des copies différentes.",
+	gen_src_summary: "Le fichier indique",
+	gen_src_basis: "Raison de cette confiance",
 	gen_lim_chip: "Puce : les résultats pathogènes rares ne sont pas confirmés (seuls environ 16 % des résultats de puce très rares étaient réels dans la UK Biobank, PMID 33589468) et un résultat négatif n'est pas rassurant.",
 	gen_stale_steps: "OwnGenome refait ces résultats avec bin/og recheck --sample <name> --rerun, qui relance ces étapes :",
 	gen_grid_legend: "Cadre ambre : le résultat modifie la recommandation CPIC.",

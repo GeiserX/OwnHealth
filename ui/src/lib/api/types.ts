@@ -1,6 +1,7 @@
 // REST API types. This file mirrors CONTRACTS.md "REST API": change both together.
 // Ids are UUID strings, dates ISO 8601 strings, decimals arrive as JSON numbers or strings.
 
+import type { PrintedValue } from '#lib/logic/cited';
 import type { Features } from '#lib/logic/features';
 import type { Lang, Localized, McpLang } from '../i18n/langs';
 
@@ -97,6 +98,27 @@ export interface SourceDetail {
 	created_at: IsoDateTime;
 	text: UntrustedText | null;
 	content_withheld?: SourceContentWithheld;
+	/** The page a corrected value was first read from; absent when the reader cannot open one. */
+	printed?: {
+		document: { id: Uuid; doc_type: string | null; mime: string; pages: number | null };
+		location: { page: number; bbox: [number, number, number, number] | null; units: 'pt' };
+	};
+	/** Each edit of the value up to this version, oldest first. */
+	corrections?: {
+		recorded_at: IsoDateTime;
+		reason: string | null;
+		from: { value: string | null; unit: string | null };
+		to: { value: string | null; unit: string | null };
+	}[];
+}
+
+/** What is printed on file behind a citation, and what became of it. */
+export interface SourcePrinted {
+	/** Null for a source with no printed value. */
+	state: 'unchanged' | 'corrected' | 'withdrawn' | null;
+	printed: PrintedValue[];
+	/** The versions in use now that this reader can open. */
+	in_use: (PrintedValue & { src_id: string })[];
 }
 
 export interface Check {

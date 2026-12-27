@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use ownhealth_core::acceptance::MIN_THRESHOLD;
+use ownhealth_normalize::text::{ends_in_written_limit, written_comparator};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -855,6 +856,85 @@ fn split_value(words: &[PWord], spec: &TableSpec) -> (Vec<PWord>, Vec<PWord>, Ve
     (ws, units, flags, lead)
 }
 
+/// Words that deny the limit after them. The cell then keeps its text and gives no number.
+const NEGATIONS: [&str; 5] = ["no ", "not ", "nicht ", "pas ", "non "];
+/// Words after a number that make it a limit.
+const LIMIT_TAILS: [&str; 8] = [
+    "o menos",
+    "o mas",
+    "or less",
+    "or more",
+    "oder weniger",
+    "oder mehr",
+    "ou moins",
+    "ou plus",
+];
+
+/// The words as they are compared with a limit: folded, ß as ss, without the punctuation around them.
+fn limit_text(words: &[PWord]) -> String {
+    let folded = fold(&text_of(words)).replace('ß', "ss");
+    folded.trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+}
+
+/// Whether a text from [`limit_text`] is a limit that comes before its number, or the denial of one,
+/// and nothing else.
+fn is_comparator(text: &str) -> bool {
+    let limit = NEGATIONS
+        .iter()
+        .find_map(|word| text.strip_prefix(word))
+        .unwrap_or(text);
+    written_comparator(limit).is_some_and(|(_, rest)| rest.trim().is_empty())
+}
+
+/// Whether `lead`, the words before the number in a result cell, are a limit written in words
+/// ("Inferior a"), so they stay with the number. Words that run on from the name end the name.
+fn is_written_limit(lead: &[PWord], name: &[PWord], number: &[PWord]) -> bool {
+    is_comparator(&limit_text(lead))
+        && VALUE_RE.is_match(&fold(&text_of(number)))
+        && name.last().is_none_or(|last| lead[0].x0 - last.x1 >= COL_MARGIN)
+}
+
+/// Whether a cell beside the result holds the words of its limit: "Inferior a" or "o menos". A remark
+/// such as "Superior a lo normal" does not.
+fn holds_limit_words(words: &[PWord]) -> bool {
+    let text = limit_text(words);
+    ends_in_written_limit(&text)
+        || LIMIT_TAILS.iter().any(|tail| {
+            text.strip_prefix(tail)
+                .is_some_and(|rest| !rest.starts_with(char::is_alphabetic))
+        })
+}
+
+/// The same for a unit, which can also stand before the words: "mg/dL o menos".
+fn unit_holds_limit_words(words: &[PWord]) -> bool {
+    let text = limit_text(words);
+    holds_limit_words(words)
+        || LIMIT_TAILS.iter().any(|tail| {
+            text.strip_suffix(tail)
+                .is_some_and(|before| !before.ends_with(char::is_alphabetic))
+        })
+}
+
+/// Whether a line prints the words of a limit without a result. They belong to the result above or
+/// below it. In the reference column they belong to the range.
+fn is_limit_line(parts: &Parts) -> bool {
+    let is_limit = |words: &[PWord]| {
+        let text = limit_text(words);
+        LIMIT_TAILS.contains(&text.as_str()) || (text.contains(' ') && is_comparator(&text))
+    };
+    let printed: Vec<PWord> = parts
+        .iter()
+        .filter(|(kind, _)| kind != "ref_range")
+        .flat_map(|(_, words)| words.iter().cloned())
+        .collect();
+    !VALUE_RE.is_match(&fold(&text_of(part(parts, "value"))))
+        && (is_limit(&printed)
+            || (!has_part(parts, "name")
+                && ["value", "flag", "annotation", "unit"]
+                    .iter()
+                    .any(|kind| is_limit(part(parts, kind)))))
+}
+
 fn section_like(words: &[PWord]) -> bool {
     let letters: String = words
         .iter()
@@ -1428,7 +1508,10 @@ fn rows_in_region<'a>(
         let value_text = text_of(value);
         let has_name = !part(&parts, "name").is_empty();
         let others: Vec<&str> = parts.iter().map(|(k, _)| k.as_str()).filter(|k| *k != "name").collect();
-        let kind = if has_name && !value_text.is_empty() && is_pending(&value_text) {
+        let limit_line = is_limit_line(&parts);
+        let kind = if limit_line && others.is_empty() {
+            "limit"
+        } else if has_name && !value_text.is_empty() && is_pending(&value_text) {
             "pending"
         } else if has_name && !value_text.is_empty() {
             "result"
@@ -1450,9 +1533,10 @@ fn rows_in_region<'a>(
         let h = (max_bottom(seg) - top).max(1.0);
         let tight_range = kind == "range_only"
             && items.last().is_some_and(|(previous, words, _, _)| {
-                matches!(*previous, "result" | "value_only" | "range_only") && top - max_bottom(words) < TIGHT * h
+                matches!(*previous, "result" | "value_only" | "range_only" | "limit")
+                    && top - max_bottom(words) < TIGHT * h
             });
-        if after_gap && !clean && !tight_range {
+        if after_gap && !clean && !tight_range && !limit_line {
             continue;
         }
         if let Some(lb) = last_bottom
@@ -1465,6 +1549,15 @@ fn rows_in_region<'a>(
         last_bottom = Some(max_bottom(seg));
     }
 
+    // The nearest result above and below a line with only a limit: either can be the limited one.
+    let limits: Vec<bool> = items.iter().map(|(_, _, parts, _)| is_limit_line(parts)).collect();
+    let beside_limit_line = |i: usize| {
+        let row_or_limit = |j: &usize| limits[*j] || !matches!(items[*j].0, "note" | "range_only" | "name_only");
+        let above = (0..i).rev().find(row_or_limit);
+        let below = (i + 1..items.len()).find(row_or_limit);
+        above.into_iter().chain(below).any(|j| limits[j])
+    };
+
     let mut rows: Vec<Row> = Vec::new();
     let mut section: Option<String> = None;
     let mut section_start = 0;
@@ -1474,22 +1567,29 @@ fn rows_in_region<'a>(
         let mut kind = kind;
         let (top, bottom) = (min_top(seg), max_bottom(seg));
         let h = if bottom - top == 0.0 { 1.0 } else { bottom - top };
-        let prev = if i > 0 { items.get(i - 1) } else { None };
-        let nxt = items.get(i + 1);
-        let tight_above = prev.is_some_and(|p| top - max_bottom(p.1) < TIGHT * h);
-        let tight_below = nxt.is_some_and(|n| min_top(n.1) - bottom < TIGHT * h);
-        let prev_kind = prev.map(|p| p.0);
+        // a limit alone in the name column is no neighbour: the lines around it join as if it were not there
+        let prev = (0..i).rev().find(|&j| items[j].0 != "limit");
+        let nxt = (i + 1..items.len()).find(|&j| items[j].0 != "limit");
+        let tight =
+            |from: usize, to: usize| (from..to).all(|j| min_top(items[j + 1].1) - max_bottom(items[j].1) < TIGHT * h);
+        let tight_above = prev.is_some_and(|p| tight(p, i));
+        let tight_below = nxt.is_some_and(|n| tight(i, n));
+        let prev_kind = prev.map(|p| items[p].0);
         if kind == "note" {
             if let Some(r) = rows.last_mut() {
                 r.notes.push(text_of(seg));
             }
             continue;
         }
+        // its words are no section and no name; in another column they keep their own row
+        if kind == "limit" {
+            continue;
+        }
         if kind == "name_only" {
             if section_like(seg) && !(tight_above && matches!(prev_kind, Some("result" | "pending"))) {
                 section = Some(text_of(seg));
                 section_start = rows.len();
-            } else if tight_below && nxt.is_some_and(|n| n.0 == "value_only") {
+            } else if tight_below && nxt.is_some_and(|n| items[n].0 == "value_only") {
                 pending_prefix = seg.to_vec();
             } else if tight_above && !rows.is_empty() && matches!(prev_kind, Some("result" | "pending" | "value_only"))
             {
@@ -1553,6 +1653,13 @@ fn rows_in_region<'a>(
         pending_prefix.clear();
         row.specimen = specimen_of(section.as_deref());
         row.section = section.clone();
+        if beside_limit_line(i)
+            && let Some(mut cell) = row.cells.get("value").cloned()
+            && VALUE_RE.is_match(&fold(&cell.text))
+        {
+            cell.conf = cell.conf.min(0.8);
+            row.cells.set("value", cell);
+        }
         rows.push(row);
     }
 
@@ -1589,7 +1696,7 @@ fn make_row(
     words.extend(prefix.iter().cloned());
     let value_part = part(parts, "value");
     let mut name_part = part(parts, "name");
-    let (value_words, unit_words, mut flag_words, spilled) = split_value(value_part, spec);
+    let (value_words, unit_words, mut flag_words, mut spilled) = split_value(value_part, spec);
     if let [.., previous, flag] = name_part
         && !value_words.is_empty()
         && spec.is_flag(&flag.text)
@@ -1598,6 +1705,11 @@ fn make_row(
         flag_words.push(flag.clone());
         name_part = &name_part[..name_part.len() - 1];
     }
+    let limit = if is_written_limit(&spilled, name_part, &value_words) {
+        std::mem::take(&mut spilled)
+    } else {
+        Vec::new()
+    };
     let mut name_words: Vec<PWord> = prefix.to_vec();
     name_words.extend(name_part.iter().cloned());
     name_words.extend(spilled.iter().cloned());
@@ -1630,6 +1742,15 @@ fn make_row(
     if !value_words.is_empty() && straddles(value_part, "value", cols) {
         vconf = vconf.min(0.8);
     }
+    // a limit in words waits for a person, in the cell or beside it
+    let beside = || {
+        ["flag", "annotation"].iter().any(|k| holds_limit_words(part(parts, k)))
+            || unit_holds_limit_words(part(parts, "unit"))
+            || unit_holds_limit_words(&unit_words)
+    };
+    if !limit.is_empty() || (VALUE_RE.is_match(&fold(&vtext)) && beside()) {
+        vconf = vconf.min(0.8);
+    }
     if kind == "orphan" {
         vconf = vconf.min(0.5);
     }
@@ -1638,12 +1759,9 @@ fn make_row(
     } else {
         name_part.iter().all(|w| w.bold)
     };
-    let mut vcell = Cell::new(
-        vtext.clone(),
-        (!value_words.is_empty()).then(|| boxes(&value_words)),
-        vconf,
-    );
-    vcell.bold = !value_words.is_empty() && value_words.iter().all(|w| w.bold) && !name_all_bold;
+    let printed = [limit, value_words.clone()].concat();
+    let mut vcell = Cell::new(text_of(&printed), (!printed.is_empty()).then(|| boxes(&printed)), vconf);
+    vcell.bold = !printed.is_empty() && printed.iter().all(|w| w.bold) && !name_all_bold;
     let value_bbox = vcell.bbox;
     cells.set("value", vcell);
     if let Some(annotation) = ownhealth_normalize::text::result_annotation(&vtext) {

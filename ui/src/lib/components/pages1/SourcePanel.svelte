@@ -3,7 +3,8 @@
 	// document service can render it. Opened by any SourceChip through openSource().
 	import { ApiError, getDocument, getSource, pageImageUrl, requestPageImage } from '#lib/api';
 	import type { DocumentDetail, SourceContentWithheld, SourceDetail } from '#lib/api/types';
-	import { t } from '#lib/i18n/index.svelte';
+	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { intlLocale } from '#lib/i18n/langs';
 	import { paperlessLink } from '#lib/logic/inbox';
 	import { isGenomeDocument } from '#lib/logic/documents';
 	import { withStepUp } from '../pages2/stepup.svelte';
@@ -31,10 +32,14 @@
 		sensitive: 'source_page_sensitive'
 	};
 
+	/** The page to show: the source's own, else the one a corrected value was first read from. */
+	const pageOf = (s: SourceDetail) => (s.document && s.location ? { document: s.document, location: s.location } : s.printed);
+
 	async function loadImage(s: SourceDetail, confirm: boolean) {
-		if (!s.document || !s.location || imageBusy) return;
-		const { id } = s.document;
-		const { page } = s.location;
+		const shown = pageOf(s);
+		if (!shown || imageBusy) return;
+		const { id } = shown.document;
+		const { page } = shown.location;
 		const version = sourceVersion;
 		let requestError: unknown;
 		const request = () => requestPageImage(id, page).catch((error: unknown) => {
@@ -84,11 +89,12 @@
 			const s = await getSource(id);
 			// The page size comes from the document; drop it if another source was opened meanwhile.
 			const current = () => sourceVersion === version && sourcePanel.src === id;
-			if (s.document && s.location)
-				getDocument(s.document.id)
+			const shown = pageOf(s);
+			if (shown)
+				getDocument(shown.document.id)
 					.then((d) => current() && (doc = d))
 					.catch(() => current() && (doc = null));
-			if (current() && s.location && s.document?.mime === 'application/pdf' && isGenomeDocument(s.document.doc_type)) {
+			if (current() && shown?.document.mime === 'application/pdf' && isGenomeDocument(shown.document.doc_type)) {
 				imageWithheld = s.content_withheld;
 				if (!imageWithheld) void loadImage(s, false);
 			}
@@ -107,9 +113,9 @@
 	}
 
 	const box = $derived.by(() => {
-		const s = src.data;
-		const bbox = s?.location?.bbox;
-		const page = doc?.pages_info.find((p) => p.page_no === s?.location?.page);
+		const place = src.data ? pageOf(src.data)?.location : undefined;
+		const bbox = place?.bbox;
+		const page = doc?.pages_info.find((p) => p.page_no === place?.page);
 		if (!bbox || !page) return null;
 		const [x0, y0, x1, y1] = bbox;
 		const pct = (v: number, of: number) => `${((v / of) * 100).toFixed(2)}%`;
@@ -122,6 +128,7 @@
 		const k = prefix + code;
 		return t(k) === k ? code : t(k);
 	};
+	const reading = (v: { value: string | null; unit: string | null }) => [v.value, v.unit].filter(Boolean).join(' ');
 	// The date in a label such as 'OwnGenome · 2026-10-01', for a source with no document date.
 	const labelDate = (label: string | null | undefined) => /\b(\d{4}-\d{2}-\d{2})\b/.exec(label ?? '')?.[1] ?? null;
 </script>
@@ -139,6 +146,7 @@
 			<NotReady error={src.error} />
 		{:else if src.data}
 			{@const s = src.data}
+			{@const shown = pageOf(s)}
 			<table class="t" style="font-size:12px">
 				<tbody>
 					<tr><td class="dim">{t('h1_src_kind')}</td><td title={s.kind}>{word('src_k_', s.kind)}</td></tr>
@@ -156,14 +164,27 @@
 						<tr><td class="dim">{s.document?.collected_at ? t('h1_src_collected') : t('i2_date')}</td><td class="num" style="white-space:nowrap">{s.document?.collected_at ? day(s.document.collected_at) : labelDate(s.label)}</td></tr>
 					{/if}
 					{#if s.location}<tr><td class="dim">{t('h1_src_page')}</td><td class="num">{s.location.page}{s.document?.pages ? ' / ' + s.document.pages : ''}</td></tr>{/if}
+					{#if !s.location && s.printed}<tr><td class="dim">{t('h1_src_printed')}</td><td class="num">{t('h1_src_page')} {s.printed.location.page}{s.printed.document.pages ? ' / ' + s.printed.document.pages : ''}</td></tr>{/if}
 					{#if s.import_ref}<tr><td class="dim">{t('h1_src_ref')}</td><td class="mono" style="font-size:11px;word-break:break-all">{s.import_ref}</td></tr>{/if}
 					{#if paperlessLink(doc?.flags)}<tr><td class="dim">Paperless</td><td><a href={paperlessLink(doc?.flags)} target="_blank" rel="noopener noreferrer">{t('fu_open_paperless')} ↗</a></td></tr>{/if}
 				</tbody>
 			</table>
 			{#if s.status === 'gone'}<div class="note" style="margin-top:8px">{t('h1_src_gone')}</div>{/if}
-			{#if s.document && s.location}
-				{@const genome = isGenomeDocument(s.document.doc_type)}
-				{@const image = genome ? imageUrl : pageImageUrl(s.document.id, s.location.page)}
+			{#if s.corrections?.length}
+				<div class="dim" id="srcp-edits" style="font-size:12px;margin-top:8px">{t('cp_version_history')}</div>
+				<ol class="edits" aria-labelledby="srcp-edits">
+					{#each s.corrections as edit, i (i)}
+						<li>
+							<span class="num">{reading(edit.from)} → {reading(edit.to)}</span>
+							{#if edit.reason && edit.reason !== 'corrected'}<div class="dim">{t('me_reason')}: {edit.reason}</div>{/if}
+							<div class="dim">{new Date(edit.recorded_at).toLocaleString(intlLocale(i18n.lang))}</div>
+						</li>
+					{/each}
+				</ol>
+			{/if}
+			{#if shown}
+				{@const genome = isGenomeDocument(shown.document.doc_type)}
+				{@const image = genome ? imageUrl : pageImageUrl(shown.document.id, shown.location.page)}
 				{#if genome && (imageWithheld || imageError)}
 					<div class="note">
 						{#if imageWithheld}{t(messages[imageWithheld])}{/if}
@@ -173,11 +194,11 @@
 							<button class="btn sm" type="button" disabled={imageBusy} onclick={() => loadImage(s, true)}>{t('i2_su_t')}</button>
 						{/if}
 					</div>
-				{:else if imgFailed || (genome && s.document.mime !== 'application/pdf')}
+				{:else if imgFailed || (genome && shown.document.mime !== 'application/pdf')}
 					<div class="empty">{t('h1_src_noimg')}</div>
 				{:else if image}
 					<div class="pg">
-						<img src={image} alt="{t('h1_src_page')} {s.location.page}" onerror={() => (imgFailed = true)} />
+						<img src={image} alt="{t('h1_src_page')} {shown.location.page}" onerror={() => (imgFailed = true)} />
 						{#if box}<div class="bb" style="position:absolute;left:{box.left};top:{box.top};width:{box.width};height:{box.height}"></div>{/if}
 					</div>
 				{:else if imageBusy}
@@ -199,6 +220,13 @@
 	}
 	.srcp::backdrop {
 		background: rgba(0, 0, 0, 0.55);
+	}
+	.edits {
+		margin: 4px 0 0;
+		padding-left: 18px;
+		font-size: 12px;
+		display: grid;
+		gap: 6px;
 	}
 	.pg {
 		position: relative;

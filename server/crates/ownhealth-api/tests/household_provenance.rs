@@ -359,7 +359,8 @@ async fn a_move_leaves_no_live_value_behind_and_reads_the_page_again() -> R {
 
 /// Who may open the evidence follows the file. Sam reads only a summary of Alex and is Lucía's guardian:
 /// the page is closed to Sam before the move and open after it. Alex's old source of that page closes, as
-/// if it had never been, while his own entry stays readable to him and names no file.
+/// if it had never been. His own entry stays readable to him: it leads to the page while he opens the file
+/// on Lucía's profile, and it names neither the file nor his edit of its value once he does not.
 #[tokio::test]
 async fn provenance_follows_the_file_to_the_readers_of_its_new_profile() -> R {
     let h = Household::corrected().await?;
@@ -398,6 +399,23 @@ async fn provenance_follows_the_file_to_the_readers_of_its_new_profile() -> R {
     assert_eq!(own_entry.1["kind"], "manual", "{}", own_entry.1);
     assert!(own_entry.1["document"].is_null(), "{}", own_entry.1);
     assert!(own_entry.1["location"].is_null(), "{}", own_entry.1);
+    // Alex is Lucía's guardian too, so his entry still leads to the page it corrects
+    let page = &own_entry.1["printed"];
+    assert_eq!(page["document"]["id"], json!(h.doc), "{}", own_entry.1);
+    assert_eq!(page["location"], h.printed_at, "{}", own_entry.1);
+    let edited_at = &own_entry.1["corrections"][0]["recorded_at"];
+    assert!(edited_at.is_string(), "{}", own_entry.1);
+    assert_eq!(
+        own_entry.1["corrections"],
+        json!([{
+            "recorded_at": edited_at,
+            "reason": REASON,
+            "from": {"value": PRINTED, "unit": "mg/dL"},
+            "to": {"value": CORRECTED, "unit": "mg/dL"},
+        }]),
+        "{}",
+        own_entry.1
+    );
 
     // both guardians open Lucía's value at the same place on the same page
     let hers = results(a, "sam", "lucia").await?;
@@ -439,6 +457,18 @@ async fn provenance_follows_the_file_to_the_readers_of_its_new_profile() -> R {
     assert_eq!(unknown.0, StatusCode::NOT_FOUND);
     assert_eq!(a.get("alex", &format!("/documents/{}", h.doc)).await?, unknown);
     assert_eq!(file(a, "alex", h.doc).await?.0, StatusCode::NOT_FOUND);
-    assert_eq!(source(a, "alex", &h.corrected_src).await?, own_entry);
+    let (status, left) = source(a, "alex", &h.corrected_src).await?;
+    assert_eq!(status, StatusCode::OK, "{left}");
+    let mut bare = own_entry.1;
+    for key in ["printed", "corrections"] {
+        assert!(
+            bare.as_object_mut().and_then(|entry| entry.shift_remove(key)).is_some(),
+            "{key}"
+        );
+    }
+    assert_eq!(left, bare, "the entry changed in more than the way to the page");
+    for gone in [h.doc.to_string(), h.printed_src.clone(), REASON.to_string()] {
+        assert!(!left.to_string().contains(&gone), "{gone}: {left}");
+    }
     Ok(())
 }
