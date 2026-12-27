@@ -1,7 +1,9 @@
 // UI strings, German (de): every key of dict.en (langs.ts). Beta until a native speaker reviews it.
 import type { Table } from './langs.ts';
+import { cited_de } from './cited.ts';
 
 export const de: Table = {
+	...cited_de,
 	i2_recheck_unavailable: "Der gespeicherte FHIR-Inhalt reicht für eine erneute Prüfung nicht aus.",
 	i2_recheck_button: "Neue Prüfung",
 	i2_recheck_results: "Aktuelle Prüfungen",
@@ -637,6 +639,7 @@ export const de: Table = {
 	h1_src_status: "Status",
 	h1_src_doc: "Dokument",
 	h1_src_page: "Seite",
+	h1_src_printed: "Gedruckt auf",
 	h1_src_collected: "Entnahme",
 	h1_src_ref: "Importreferenz",
 	h1_src_noimg: "Seitenbild nicht verfügbar.",
@@ -2580,7 +2583,12 @@ export const de: Table = {
 	gen_prs_low_variant_match: "der Score fand weniger als 75 % seiner Varianten",
 	gen_prs_ancestry_outside_evaluation: "Abstammung außerhalb der Gruppen, in denen der Score validiert wurde",
 	gen_chip_note: "Unbestätigtes Chip-Ergebnis. Chip-Ergebnisse häufiger Varianten bestätigen sich meist, aber von sehr seltenen pathogenen Ergebnissen waren nur etwa {pct} % echt (UK Biobank, PMID 33589468).",
+	gen_hla_file_more: "Mehr aus der Genomdatei",
+	gen_hla_none: "Die Datei erklärt nicht, was dieses Ergebnis bedeutet.",
+	gen_hla_unread: "Dieser Marker wurde nicht gelesen: Die Zusammenfassung der Datei wird nicht angezeigt.",
 	gen_phase_note: "Die Datei nennt eine weitere pathogene oder wahrscheinlich pathogene Variante in diesem Gen. Ob beide auf derselben Kopie des Gens liegen oder auf verschiedenen, ist nicht bekannt.",
+	gen_src_summary: "Die Datei sagt",
+	gen_src_basis: "Grund für diese Sicherheit",
 	gen_lim_chip: "Chip: Seltene pathogene Ergebnisse sind unbestätigt (nur etwa 16 % der sehr seltenen Chip-Ergebnisse waren in der UK Biobank echt, PMID 33589468), und ein negatives Ergebnis ist keine Entwarnung.",
 	gen_stale_steps: "OwnGenome bestimmt diese Ergebnisse erneut mit bin/og recheck --sample <name> --rerun, das diese Schritte erneut ausführt:",
 	gen_grid_legend: "Bernsteinfarbener Rahmen: Das Ergebnis ändert die CPIC-Empfehlung.",

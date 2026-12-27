@@ -14,6 +14,7 @@
 	import { copyText } from '#lib/logic/inbox';
 	import { auditActionKey, auditActor, auditDetail, auditOut, auditResult, auditRows, auditWhat, budgetToken as pickBudget, chainLines, expiredTokens, liveConsents, liveTokens } from '#lib/logic/people';
 	import { app } from '#lib/state/app.svelte';
+	import CitedAnswer from './CitedAnswer.svelte';
 	import SessionReport from './SessionReport.svelte';
 	import CATALOGUE from './mcp-tools.json';
 
@@ -242,6 +243,7 @@
 			<!-- The open token form already says this; once is enough on one screen. -->
 			{#if !creating}<div class="note" style="margin-top:6px">{t('i2_cc_note')}</div>{/if}
 		</section>
+		<CitedAnswer />
 		<section class="card" style="padding:8px 6px 2px">
 			<h3 style="padding:0 8px">
 				{t('i2_audit')}

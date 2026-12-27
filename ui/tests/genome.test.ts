@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
-import { groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
+import { findingTexts, groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
@@ -320,4 +320,37 @@ test('an HLA row keeps a non-null stale warning from any grouped marker and stay
 	const allCurrent = groupHla([fresh, secondFresh]);
 	assert.equal(allCurrent.length, 1);
 	assert.equal(allCurrent[0].stale, null, 'an all-current group must stay unstale');
+});
+
+test('a finding shows the words of its file, and nothing where the file has none', () => {
+	const words = (text: string) => ({ text });
+	assert.deepEqual(findingTexts({ summary: words(' One copy. Uncertain. '), confidence_basis: 'one caller' }), [{ label: '', summary: 'One copy. Uncertain.', basis: 'one caller' }]);
+	assert.deepEqual(findingTexts({ summary: words('One copy.'), confidence_basis: null }), [{ label: '', summary: 'One copy.', basis: '' }]);
+	assert.deepEqual(findingTexts({ summary: null, confidence_basis: 'one caller' }), [{ label: '', summary: '', basis: 'one caller' }]);
+	for (const none of [{}, { summary: null, confidence_basis: null }, { summary: words(' '), confidence_basis: '' }]) assert.deepEqual(findingTexts(none), []);
+});
+
+test('a grouped HLA row keeps the words of every tested allele, and says shared words once', () => {
+	const hla = (id: string, marker: string, summary: string | null, basis: string | null) => ({
+		id,
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: 'ref',
+		value: { alleles: ['HLA-B*07:02'], marker, present: false },
+		summary: summary === null ? null : { text: summary },
+		confidence_basis: basis
+	});
+	const [row] = groupHla([
+		hla('f_1', 'HLA-B*58:01', 'not found', 'typed from reads'),
+		hla('f_2', 'HLA-B*57:01', 'not certain', 'typed from reads'),
+		hla('f_3', 'HLA-B*15:02', 'not found', 'typed from reads'),
+		hla('f_4', 'HLA-B*15:02', 'not found', 'typed from reads'),
+		hla('f_5', 'HLA-B*13:01', null, null)
+	]);
+	assert.deepEqual(findingTexts(row), [
+		{ label: 'B*58:01, B*15:02', summary: 'not found', basis: 'typed from reads' },
+		{ label: 'B*57:01', summary: 'not certain', basis: 'typed from reads' }
+	]);
+	assert.deepEqual(findingTexts(groupHla([hla('f_1', 'HLA-B*58:01', 'not found', null)])[0]), [{ label: '', summary: 'not found', basis: '' }]);
 });

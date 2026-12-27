@@ -31,6 +31,7 @@ use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::is_unread;
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
+use crate::sensitive::{is_carrier_gene, is_sensitive_gene};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
 
@@ -157,6 +158,15 @@ pub fn withheld_reason(row: &FindingRow, gate: &Gate) -> Option<&'static str> {
         return Some("sensitive");
     }
     None
+}
+
+/// Whether a call that names `gene` gets one fixed answer under `gate`, decided before anything on file is read:
+/// the gate may hide a finding because of this gene, and no answer may tell whether there is one. For a child
+/// that includes the carrier panel, but not the genes that guide the child's prescriptions.
+pub fn gene_is_closed(gene: &str, gate: &Gate) -> bool {
+    let g = gene.trim().to_uppercase();
+    (is_sensitive_gene(Some(&g)) && (gate.minor || !gate.sensitive))
+        || (gate.minor && is_carrier_gene(Some(&g)) && !is_guided_drug_gene(&g))
 }
 
 const FINDING_COLUMNS: &str = "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, \
@@ -1098,7 +1108,13 @@ pub async fn collect_findings(
             || (r.fact.0.get("hidden_by_default").is_some_and(truthy) && min_evidence != "E4")
     };
     let rows = visible_rows(&mut *conn, profile_id, known_at).await?;
-    for r in dedupe_with(rows, |r| {
+    let mut hidden_sources: HashMap<String, usize> = HashMap::new();
+    if q.hidden_as_absent {
+        for r in rows.iter().filter(|r| withheld_reason(r, gate).is_some()) {
+            *hidden_sources.entry(r.fact_id.clone()).or_default() += 1;
+        }
+    }
+    for mut r in dedupe_with(rows, |r| {
         ids.contains(&r.dataset_id) && withheld_reason(r, gate).is_none() && !below(r)
     }) {
         if !ids.contains(&r.dataset_id) {
@@ -1110,6 +1126,13 @@ pub async fn collect_findings(
             continue;
         }
         let why = withheld_reason(&r, gate);
+        if q.hidden_as_absent {
+            // a child's one copy may show only because of a second variant, and that one may be hidden
+            if why.is_some() || (gate.minor && r.unknown_phase) {
+                continue;
+            }
+            r.n_sources -= hidden_sources.get(&r.fact_id).copied().unwrap_or_default();
+        }
         // read before every filter: a call the filters or the gate hide is still a call. A row that was not
         // read is none, but a hidden one is not told apart: that would say something of a hidden result
         has_call |=
@@ -1173,9 +1196,10 @@ pub async fn collect_findings(
         .map(|c| not_assessed(c))
         .collect();
     if let Some(g) = &want_gene {
+        // the row of a panel is no answer on a gene, although "cpic" and "carrier" read as gene symbols
         result.coverage = newest_cov
             .iter()
-            .filter(|c| c.target.to_uppercase() == *g)
+            .filter(|c| c.scope != "panel" && c.target.to_uppercase() == *g)
             .map(|c| coverage_out(c))
             .collect();
         result.not_assessed.retain(|n| {
@@ -1200,6 +1224,8 @@ pub async fn collect_findings(
             let reason = match covering {
                 None => json!("not_in_coverage_map"),
                 Some(c) if c.state == "not_assessed" => not_assessed(c)["reason"].clone(),
+                // true with a hidden call and without one
+                Some(_) if q.hidden_as_absent => json!("no_visible_call"),
                 Some(_) => json!("no_call"),
             };
             result

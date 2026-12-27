@@ -1,7 +1,9 @@
 // UI strings, Portuguese (pt): every key of dict.en (langs.ts). Beta until a native speaker reviews it.
 import type { Table } from './langs.ts';
+import { cited_pt } from './cited.ts';
 
 export const pt: Table = {
+	...cited_pt,
 	i2_recheck_unavailable: "O conteúdo FHIR guardado não é suficiente para uma nova verificação.",
 	i2_recheck_button: "Nova verificação",
 	i2_recheck_results: "Verificações atuais",
@@ -637,6 +639,7 @@ export const pt: Table = {
 	h1_src_status: "Estado",
 	h1_src_doc: "Documento",
 	h1_src_page: "Página",
+	h1_src_printed: "Impresso em",
 	h1_src_collected: "Colheita",
 	h1_src_ref: "Referência de importação",
 	h1_src_noimg: "Imagem da página não disponível.",
@@ -2580,7 +2583,12 @@ export const pt: Table = {
 	gen_prs_low_variant_match: "a pontuação encontrou menos de 75 % das suas variantes",
 	gen_prs_ancestry_outside_evaluation: "ascendência fora dos grupos em que a pontuação foi validada",
 	gen_chip_note: "Resultado de chip sem confirmação. Nos chips, as variantes comuns costumam confirmar-se, mas das variantes patogénicas muito raras só cerca de {pct} % eram reais (UK Biobank, PMID 33589468).",
+	gen_hla_file_more: "Mais do ficheiro do genoma",
+	gen_hla_none: "O ficheiro não explica o que este resultado significa.",
+	gen_hla_unread: "Este marcador não foi lido: o resumo do ficheiro não é mostrado.",
 	gen_phase_note: "O ficheiro indica outra variante patogénica ou provavelmente patogénica neste gene. Não se sabe se ambas estão na mesma cópia do gene ou em cópias diferentes.",
+	gen_src_summary: "O ficheiro diz",
+	gen_src_basis: "Porquê esta confiança",
 	gen_lim_chip: "Chip: as variantes patogénicas raras não estão confirmadas (só cerca de 16 % das variantes muito raras dos chips eram reais no UK Biobank, PMID 33589468) e um resultado negativo não tranquiliza.",
 	gen_stale_steps: "O OwnGenome obtém de novo estes resultados com bin/og recheck --sample <name> --rerun, que volta a correr estes passos:",
 	gen_grid_legend: "Moldura âmbar: o resultado altera a recomendação do CPIC.",

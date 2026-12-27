@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-16";
+pub const CODE_VERSION: &str = "b-17";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -143,7 +143,9 @@ pub fn extract_model(pdf: PdfModel) -> Result<Extraction> {
     extract_with_templates(pdf, load_templates()?)
 }
 
-fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extraction> {
+/// `extract_model` with the caller's templates in place of the built-in ones: how a template is tried
+/// before it is added to `VENDOR_FILES`.
+pub fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<Extraction> {
     let head_lines: Vec<String> = pdf
         .pages
         .iter()

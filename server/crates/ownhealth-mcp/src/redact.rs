@@ -57,12 +57,11 @@ static DETECTORS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 #[allow(clippy::unwrap_used)] // literal pattern
 static ISO_DATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$").unwrap());
-/// An ISO date inside a longer string, a dated document handle, or a reference release.
+/// An ISO date inside a longer string, or a dated document handle.
 /// Check the patterns together at router startup, before accepting any requests.
 struct Patterns {
     date: Regex,
     document: Regex,
-    release: Regex,
     uuid_tail: Regex,
     uuid: Regex,
 }
@@ -71,7 +70,6 @@ static PATTERNS: LazyLock<Result<Patterns, regex::Error>> = LazyLock::new(|| {
     Ok(Patterns {
         date: Regex::new(r"[0-9]{4}-[0-9]{2}-[0-9]{2}|(?-u:\b[0-9]{8}\b)")?,
         document: Regex::new(r"\bdoc_[0-9]{4}-[0-9]{2}-[0-9]{2}_([0-9a-f]{8})\b")?,
-        release: Regex::new(r"^[vVbB]?[0-9]{1,8}(?:[.-][0-9]{1,8}){0,5}$")?,
         uuid_tail: Regex::new(r"^-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")?,
         uuid: Regex::new(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")?,
     })
@@ -82,9 +80,7 @@ pub(crate) fn check_patterns() -> Result<(), &'static regex::Error> {
 }
 
 fn is_release(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(|s| PATTERNS.as_ref().is_ok_and(|p| p.release.is_match(s)))
+    value.as_str().is_some_and(ownhealth_genome::forms::is_release)
 }
 
 #[allow(clippy::unwrap_used)] // literal pattern
@@ -354,7 +350,7 @@ const REFERENCE_KEYS: [&str; 6] = [
 /// The reference databases whose release `db_versions` may name. The object is copied from an
 /// imported genome dataset, so outside full mode only these keys, each with a release-shaped value,
 /// pass untouched; any other entry is dropped.
-const KNOWN_DB_VERSIONS: [&str; 19] = [
+pub(crate) const KNOWN_DB_VERSIONS: [&str; 19] = [
     "acmg_sf",
     "alphamissense",
     "cadd",
