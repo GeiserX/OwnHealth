@@ -1425,3 +1425,34 @@ async fn a_reconnect_ends_the_sync_gap_episode() -> R {
     assert_eq!(gap_state(&s, dismissed).await?, ("dismissed".into(), None, true));
     Ok(())
 }
+
+/// The choice about the claim prompts is the person's, not the grant's: a reconnect keeps it, on or off,
+/// and invents none where nobody chose.
+#[tokio::test]
+async fn a_reconnect_keeps_the_choice_about_claim_prompts() -> R {
+    let s = setup().await?;
+    let (id, _) = s.connect(None, t0()).await?;
+    let config = || async {
+        sqlx::query_scalar::<_, Value>("select config from source where id = $1")
+            .bind(id)
+            .fetch_one(&s.db.pool)
+            .await
+    };
+    let first = config().await?;
+    s.connect(Some(id), t0() + Duration::hours(1)).await?;
+    assert_eq!(config().await?, first);
+    for (hours, on) in [(2, true), (3, false)] {
+        sqlx::query(
+            "update source set config = config || jsonb_build_object('claim_prompts', $2::boolean) where id = $1",
+        )
+        .bind(id)
+        .bind(on)
+        .execute(&s.db.pool)
+        .await?;
+        s.connect(Some(id), t0() + Duration::hours(hours)).await?;
+        let mut kept = first.clone();
+        kept["claim_prompts"] = serde_json::json!(on);
+        assert_eq!(config().await?, kept);
+    }
+    Ok(())
+}

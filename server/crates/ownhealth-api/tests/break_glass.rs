@@ -1052,6 +1052,10 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
         assert!(!clinical.is_empty());
         (sections.clone(), clinical.to_vec())
     };
+    let note = json!({"kind": "visit_prep", "body": "Synthetic question?"});
+    let note = b.alex.post("/api/profiles/alex/notes", &note).await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let note = note.json["id"].as_str().unwrap_or_default().to_string();
     let own = sam.post("/api/profiles/alex/export", &json!({"fmt": "ips"})).await?;
     assert_eq!(own.status, 200, "{:?}", own.json);
     b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs", "read:records"]))
@@ -1064,6 +1068,13 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
     let pdf = sam.post("/api/profiles/alex/summary.pdf", &json!({})).await?;
     assert_eq!(pdf.status, 200, "{:?}", pdf.json);
     assert!(pdf.bytes.starts_with(b"%PDF"));
+    let print = pdf.header("x-ownhealth-summary");
+    let r = sam.get(&format!("/api/profiles/alex/summary/{print}/check")).await?;
+    assert_eq!(
+        (r.status.as_u16(), &r.json),
+        (200, &json!({"may_be_outdated": false})),
+        "his own grant is enough"
+    );
     // the next-draw PDF and a gap letter print labs and records his own grant lacks; the plan on
     // screen still reads through the request
     let r = sam.get("/api/profiles/alex/next-draw.pdf").await?;
@@ -1072,6 +1083,16 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
     assert_eq!(r.status, 200, "{:?}", r.json);
     let r = sam.get("/api/profiles/alex/gaps/any/letter.pdf").await?;
     assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    // the questions sheet has no reader through the request either, though the note itself opens
+    let r = sam.get(&format!("/api/profiles/alex/notes/{note}")).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let r = sam.get("/api/profiles/alex/visit-questions").await?;
+    assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    for path in ["visit-questions/preview", "visit-questions.pdf"] {
+        let body = json!({"ids": [format!("note:{note}:1")]});
+        let r = sam.post(&format!("/api/profiles/alex/{path}"), &body).await?;
+        assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    }
 
     // Carmen reaches the profile only through her request: no summary PDF either
     b.name(b.carmen_id, json!({})).await?;
@@ -1082,6 +1103,8 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
     b.settle_at(opens).await?;
     assert!(b.reads(&mut carmen).await?);
     let r = carmen.post("/api/profiles/alex/summary.pdf", &json!({})).await?;
+    assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    let r = carmen.get("/api/profiles/alex/summary/0/check").await?;
     assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
     Ok(())
 }

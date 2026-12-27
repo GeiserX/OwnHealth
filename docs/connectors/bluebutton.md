@@ -18,6 +18,35 @@ self-serve. Production needs CMS's review.
   ExplanationOfBenefit are kept as FHIR in one sealed collection and go to the grouped import review,
   where the person accepts or rejects them (`server/crates/ownhealth-ingest-structured/src/bluebutton.rs`).
   The connector never writes to CMS.
+- **Missing visit reports (optional).** A claim shows that a visit took place. A switch on the
+  connection's card lists each visit that has a claim but no visit or report on file, on the Due list
+  and among the document gaps. It is off until a person who manages the profile turns it on.
+
+## Visits that only a claim shows
+
+The rule is in `server/crates/ownhealth-rules/src/claims.rs`. It stores nothing and creates no record.
+A prompt shows a day, the provider's name when the claim has one, and a link to the right to ask for a
+copy. It never shows a diagnosis, a procedure or an amount.
+
+- **What counts.** Active, processed institutional, professional, dental and vision claims. Pharmacy
+  and equipment claims are not visits, and neither is a claim that only an independent laboratory
+  billed. Denied, cancelled, replaced and reversed claims give no prompt.
+- **One visit, one prompt.** Claims for one service are joined. All visits that start on one day share
+  one prompt, so a new pull keeps a decision to snooze or dismiss it.
+- **What clears it.** A visit on those days, or a document dated from then to 30 days later. Providers
+  are compared when both sides name one. The prompt waits until those 30 days are over. A claim has the
+  local day, and a record has an instant with no time zone. So a record counts on each day that the
+  instant can have between UTC-12 and UTC+14.
+- **Which pull counts.** The newest one that holds the whole answer of the claim search. When that
+  search fails, the pull before it still counts. An answer without claims clears the prompts. A pull
+  made before this version has no such mark, so the prompts start with the next pull.
+- **Who sees it.** Only a reader who may open the file of the pull, which needs `read:records` and
+  `read:sensitive`. Other readers get the same answer as without the switch. The dashboard, the
+  calendar feed, the summary and the MCP tools do not show these prompts.
+- **What it costs.** The claims exist only in the sealed file, so each read of the Due list or the gaps
+  decrypts and reads the newest pull again. The server reads one such file at a time and holds no
+  database connection meanwhile. So one large file delays the document gaps and the Due list of the
+  others who turned the prompts on. A profile with the switch off costs an access check and one query.
 
 ## The vendor's terms
 

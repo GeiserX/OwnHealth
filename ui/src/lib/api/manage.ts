@@ -122,9 +122,14 @@ export const exportProfile = (slug: string) => requestBlob('POST', `${p(slug)}/e
 /** The views of the printed doctor summary (data/summary/specialties.yaml), in their order; `ips` is the IPS export's printed twin. */
 export const SUMMARY_SPECIALTIES = ['gp', 'cardiology', 'endocrinology', 'hematology', 'ips'] as const;
 export type SummarySpecialty = (typeof SUMMARY_SPECIALTIES)[number];
-/** The printed doctor summary (two A4 pages, a PDF). Needs a fresh step-up. */
-export const printSummary = (slug: string, body: { lang: Lang; specialty: SummarySpecialty; include_sensitive: boolean }) =>
-	requestBlob('POST', `${p(slug)}/summary.pdf`, body, `ownhealth-summary-${slug}.pdf`);
+/** The printed doctor summary (two A4 pages, a PDF). Needs a fresh step-up. `print` is its reference for `checkSummary`. */
+export async function printSummary(slug: string, body: { lang: Lang; specialty: SummarySpecialty; include_sensitive: boolean }) {
+	const { blob, filename, headers } = await requestBlob('POST', `${p(slug)}/summary.pdf`, body, `ownhealth-summary-${slug}.pdf`);
+	return { blob, filename, print: headers.get('x-ownhealth-summary') };
+}
+/** Whether a value on a summary this person made was corrected or withdrawn since. New records do not count. No step-up. */
+export const checkSummary = (slug: string, print: string) =>
+	get<{ may_be_outdated: boolean }>(`${p(slug)}/summary/${encodeURIComponent(print)}/check`);
 /** The International Patient Summary as a FHIR document Bundle (JSON), in the sheet's language. Needs a fresh step-up. */
 export const exportIps = (slug: string, lang: Lang) => requestBlob('POST', `${p(slug)}/export`, { fmt: 'ips', lang }, `ownhealth-ips-${slug}.json`);
 export const setLocks = (profile: string, locks: Scope[]) => put<{ ok: true }>(`${p(profile)}/locks`, { locks });

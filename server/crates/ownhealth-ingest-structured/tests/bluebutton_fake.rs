@@ -63,6 +63,8 @@ enum Eob {
     ErrorOnly,
     /// 50 claims with a next link, then a page that holds only an error OperationOutcome.
     LaterError,
+    /// One page with no claims.
+    Empty,
 }
 
 /// How the fake CMS behaves. Tests change it between calls.
@@ -582,6 +584,34 @@ async fn v3_is_registered_to_pull_medicare_claims() -> common::R {
     assert!(setup.ctx.blobs.is_sealed(owner, sha)?);
     let stored: Value = serde_json::from_slice(&setup.ctx.blobs.get_bytes(owner, sha)?)?;
     assert_eq!(stored["entry"].as_array().expect("stored bundle entries").len(), 53);
+    Ok(())
+}
+
+/// The arrival says whether its file holds the whole claims answer, which its bytes cannot tell: an
+/// answer without claims and a search that failed leave the same bundle.
+#[tokio::test]
+async fn only_a_pull_with_the_whole_claims_answer_is_marked() -> common::R {
+    let setup = setup(Mode::default()).await?;
+    let whole = Some(ownhealth_core::documents::CLAIMS_ANSWERED.to_string());
+    for (what, eob, pages, mark) in [
+        ("every page", Eob::Full, 200, &whole),
+        ("no claims", Eob::Empty, 200, &whole),
+        ("our own limit of pages", Eob::Full, 1, &whole),
+        ("a refused search", Eob::Fails(500), 200, &None),
+        ("a page that is no answer", Eob::ErrorOnly, 200, &None),
+        ("a later page that is no answer", Eob::LaterError, 200, &None),
+    ] {
+        setup.fake.mode().eob = eob;
+        pull(&setup, pages).await?;
+        let (mark_of_arrival, document): (Option<String>, Uuid) = sqlx::query_as(
+            "select source_ref, document_id from document_source where source_id = $1 \
+             order by received_at desc limit 1",
+        )
+        .bind(setup.source_id)
+        .fetch_one(&setup.ctx.pool)
+        .await?;
+        assert_eq!(&mark_of_arrival, mark, "{what}: {document}");
+    }
     Ok(())
 }
 

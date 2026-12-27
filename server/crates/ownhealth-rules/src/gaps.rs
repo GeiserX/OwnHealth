@@ -8,7 +8,7 @@
 //!         from, to, days}                   (records_hole)
 //! ```
 //!
-//! Two rules:
+//! Two rules make the document:
 //! - `visit_without_report`: a visit with a provider and no document on file from that provider,
 //!   dated from the visit day to `window_days` after it, once that window has passed. Key
 //!   `visit:<day>:<hash of the provider>`.
@@ -22,6 +22,10 @@
 //! list, or a deceased person's record, gets no letter. Each gap is also a reminder: `due_items` gives
 //! the prevention document its items `gap:<key>` (kind `document_request`), so a person can snooze,
 //! mark done or dismiss it on the Due list.
+//!
+//! A third rule, `claim_without_report`, has its row and its words in the same file, but its items
+//! are not in this document: they depend on the caller, who has to turn them on and to be allowed to
+//! open the claims (`crate::claims`). A reader adds them with [`add`] after the hash.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -43,7 +47,7 @@ use crate::pack::{int, text};
 use crate::prevention::words;
 
 pub const SCHEMA: &str = "ownhealth.gaps/v1";
-pub const RULES: [&str; 2] = ["visit_without_report", "records_hole"];
+pub const RULES: [&str; 3] = ["visit_without_report", "records_hole", crate::claims::RULE];
 /// The letter languages: the registry (`ownhealth_core::langs`).
 pub use ownhealth_core::langs::LANGS;
 /// The prefix of a gap's key on the Due list.
@@ -122,7 +126,8 @@ pub fn build(bytes: &[u8]) -> std::result::Result<Gaps, CitedError> {
         rows.push((id.to_string(), source, row.get("cite").map(text).unwrap_or_default()));
         match id {
             "visit_without_report" => window_days = int(row.get("window_days")),
-            _ => min_days = int(row.get("min_days")),
+            "records_hole" => min_days = int(row.get("min_days")),
+            _ => {}
         }
         for t in ["title", "due_title", "why"] {
             if f.doc["templates"][t].get(id).is_none() {
@@ -214,7 +219,7 @@ impl Gaps {
         self.letters.iter().find(|l| l.id == id)
     }
 
-    fn row(&self, id: &str) -> (&str, &str) {
+    pub(crate) fn row(&self, id: &str) -> (&str, &str) {
         self.rows
             .iter()
             .find(|(r, _, _)| r == id)
@@ -365,6 +370,26 @@ fn drop_nulls(v: Value) -> Value {
     }
 }
 
+/// Newest first: the gap a provider can still answer for comes first.
+fn newest_first(items: &mut [Value]) {
+    items.sort_by(|x, y| {
+        let day = |v: &Value| v.get("date").or_else(|| v.get("to")).map(text).unwrap_or_default();
+        day(y).cmp(&day(x)).then_with(|| text(&x["key"]).cmp(&text(&y["key"])))
+    });
+}
+
+/// Put one caller's own items (`crate::claims::items`) among the document's. `gaps_hash` stays the
+/// document's, the same for every caller.
+pub fn add(mut doc: Value, own: Vec<Value>) -> Value {
+    if !own.is_empty()
+        && let Some(items) = doc["items"].as_array_mut()
+    {
+        items.extend(own);
+        newest_first(items);
+    }
+    doc
+}
+
 /// The document of one profile on one day.
 pub async fn document(conn: &mut PgConnection, profile: &Profile, as_of: NaiveDate) -> Result<Value> {
     let g = load()?;
@@ -424,11 +449,7 @@ pub async fn document(conn: &mut PgConnection, profile: &Profile, as_of: NaiveDa
             "labs": if a.lab || b.lab { json!(true) } else { Value::Null },
         })));
     }
-    // newest first: the gap a provider can still answer for comes first
-    items.sort_by(|x, y| {
-        let day = |v: &Value| v.get("date").or_else(|| v.get("to")).map(text).unwrap_or_default();
-        day(y).cmp(&day(x)).then_with(|| text(&x["key"]).cmp(&text(&y["key"])))
-    });
+    newest_first(&mut items);
     let mut doc = drop_nulls(json!({
         "schema": SCHEMA,
         "profile": profile.slug,
@@ -498,7 +519,7 @@ pub fn needs(item: &Value, scopes: &Scopes) -> Vec<&'static str> {
 fn params(item: &Value, g: &Gaps) -> Vec<(&'static str, String)> {
     let f = |k: &str| item.get(k).map(text).unwrap_or_default();
     let days = match item["rule"].as_str() {
-        Some("visit_without_report") => g.window_days.to_string(),
+        Some("visit_without_report" | crate::claims::RULE) => g.window_days.to_string(),
         _ => f("days"),
     };
     vec![

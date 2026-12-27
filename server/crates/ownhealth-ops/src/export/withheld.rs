@@ -257,6 +257,17 @@ impl Withheld {
             sources.extend(src);
         }
         out.hide_sources(&mut *conn, sources).await?;
+        // a decision about a claim gap names the day of a claim, whose file needs read:sensitive
+        if !reach.sensitive_records {
+            let decisions: Vec<Uuid> = sqlx::query_scalar(
+                "select id from prevention_decision where profile_id = $1 and starts_with(item_key, $2)",
+            )
+            .bind(profile)
+            .bind(ownhealth_rules::claims::DUE_PREFIX)
+            .fetch_all(&mut *conn)
+            .await?;
+            out.rows.extend(decisions.iter().map(Uuid::to_string));
+        }
         for id in &out.rows {
             hidden.hide(id.clone());
         }

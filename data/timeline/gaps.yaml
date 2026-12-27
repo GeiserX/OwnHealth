@@ -17,6 +17,12 @@ rows:
     min_days: 365
     source: GDPR Art. 15
     cite: https://eur-lex.europa.eu/eli/reg/2016/679/oj#art_15
+  # An insurance claim shows a visit, and neither a visit on those days nor a document from then to
+  # window_days of the first rule after them is on file. Only for a person who turned it on
+  # (server/crates/ownhealth-rules/src/claims.rs). The claims come from a payer in the United States.
+  - id: claim_without_report
+    source: 45 CFR 164.524
+    cite: https://www.ecfr.gov/current/title-45/section-164.524
 
 templates:
   title:
@@ -36,6 +42,14 @@ templates:
       ca: "Sense registres entre {from} i {to}"
       it: "Nessuna registrazione tra il {from} e il {to}"
       pt: "Sem registos entre {from} e {to}"
+    claim_without_report:
+      en: "Insurance claim for a visit on {date}, no report on file"
+      es: "Reclamación al seguro por una visita del {date}, sin informe archivado"
+      de: "Versicherungsabrechnung für einen Besuch am {date}, kein Bericht vorhanden"
+      fr: "Demande de remboursement pour une consultation du {date}, sans compte rendu dans le dossier"
+      ca: "Reclamació a l'assegurança per una visita del {date}, sense informe arxivat"
+      it: "Richiesta di rimborso per una visita del {date}, nessun referto in archivio"
+      pt: "Pedido ao seguro por uma consulta de {date}, sem relatório arquivado"
   # The Due list shows the gap without the provider's name: its document holds dates and ids only.
   due_title:
     visit_without_report:
@@ -54,6 +68,14 @@ templates:
       ca: "Tens informes del {from} al {to}?"
       it: "Hai referti dal {from} al {to}?"
       pt: "Tem relatórios de {from} a {to}?"
+    claim_without_report:
+      en: "Report of the visit on {date} (insurance claim)"
+      es: "Informe de la visita del {date} (reclamación al seguro)"
+      de: "Bericht über den Besuch am {date} (Versicherungsabrechnung)"
+      fr: "Compte rendu de la consultation du {date} (demande de remboursement)"
+      ca: "Informe de la visita del {date} (reclamació a l'assegurança)"
+      it: "Referto della visita del {date} (richiesta di rimborso)"
+      pt: "Relatório da consulta de {date} (pedido ao seguro)"
   why:
     visit_without_report:
       en: "No document from the visit's provider is on file in the {days} days after it. The provider keeps a copy that can be requested."
@@ -71,6 +93,14 @@ templates:
       ca: "{days} dies sense res datat a l'historial. Els informes d'aquella època poden ser en un altre lloc."
       it: "{days} giorni senza nulla di datato nella cartella. I referti di quel periodo potrebbero trovarsi altrove."
       pt: "{days} dias sem nada datado no processo. Os relatórios dessa época podem estar noutro sítio."
+    claim_without_report:
+      en: "The claim only shows that a service was billed. No visit from that day and no report from the {days} days after it is on file. The provider may hold a report that can be requested."
+      es: "La reclamación solo muestra que se facturó un servicio. No hay ninguna visita de ese día ni ningún informe de los {days} días siguientes. El centro puede tener un informe que se puede solicitar."
+      de: "Die Abrechnung zeigt nur, dass eine Leistung berechnet wurde. Es liegt kein Besuch von diesem Tag und kein Bericht aus den {days} Tagen danach vor. Die Einrichtung hat vielleicht einen Bericht, der sich anfordern lässt."
+      fr: "La demande montre seulement qu'un service a été facturé. Aucune consultation de ce jour ni aucun compte rendu des {days} jours suivants n'est enregistré. L'établissement a peut-être un compte rendu qui peut être demandé."
+      ca: "La reclamació només mostra que es va facturar un servei. No hi ha cap visita d'aquell dia ni cap informe dels {days} dies següents. El centre pot tenir un informe que es pot sol·licitar."
+      it: "La richiesta mostra solo che una prestazione è stata fatturata. Nessuna visita di quel giorno e nessun referto dei {days} giorni successivi è in archivio. La struttura potrebbe avere un referto che si può richiedere."
+      pt: "O pedido mostra apenas que um serviço foi faturado. Não há nenhuma consulta desse dia nem nenhum relatório dos {days} dias seguintes. O prestador pode ter um relatório que pode ser pedido."
 
 # The access-request letter, by the profile's country. A country in no list gets the gap with no
 # letter, and so does a deceased person's record (the right of access is the living person's own).

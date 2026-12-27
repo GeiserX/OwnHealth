@@ -638,6 +638,10 @@ pub struct ManagedHealth {
     /// search did not answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_count: Option<i32>,
+    /// Whether a Blue Button connection lists the visits that only a claim shows as document gaps
+    /// (`config.claim_prompts`, off until a person turns it on); absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_prompts: Option<bool>,
 }
 
 pub async fn source_health(conn: &mut PgConnection, household_id: Uuid) -> Result<Vec<SourceHealth>> {
@@ -658,7 +662,8 @@ pub async fn source_health(conn: &mut PgConnection, household_id: Uuid) -> Resul
            and g.profile_id is not distinct from s.profile_id) as open_gaps, \
          s.config -> 'endpoints' ->> 'issuer' as server, \
          case when s.kind = 'bluebutton' and r.status is distinct from 'error' \
-           then (s.cursor->>'claim_count')::int4 end as claim_count \
+           then (s.cursor->>'claim_count')::int4 end as claim_count, \
+         case when s.kind = 'bluebutton' then s.config @> '{\"claim_prompts\":true}'::jsonb end as claim_prompts \
          from source s left join lateral (select status, errors, error from source_run \
            where source_id = s.id and oauth_grant_id is not distinct from s.oauth_grant_id \
            and finished_at is not null order by started_at desc, id desc limit 1) r on true \

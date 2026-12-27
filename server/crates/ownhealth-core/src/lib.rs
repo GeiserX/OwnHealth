@@ -64,6 +64,7 @@ pub mod sources;
 pub mod testing;
 pub mod text;
 pub mod titre;
+pub mod visit_questions;
 pub mod zip_directory;
 
 pub use error::{Error, Result};
