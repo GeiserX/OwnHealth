@@ -115,6 +115,7 @@ nav = [
   { "How it works" = [
     { "Architecture and data model" = "design/architecture.md" },
     { "Ingestion and normalization" = "design/ingestion.md" },
+    { "Test plan: deciding rows as a group" = "design/review-grouping-test.md" },
     { "Connectors: where the data comes from" = "design/connectors.md" },
     { "MCP server design" = "design/mcp.md" },
     { "MCP v2 design" = "design/mcp-v2.md" },
