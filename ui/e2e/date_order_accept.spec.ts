@@ -488,7 +488,7 @@ for (const [lang, accept, why] of [
 			route.fulfill({ status: 409, json: { detail: { code: 'corrected_by_person', message: 'Raw server words.' } } }));
 		await page.goto(`/import-review?profile=alex&lang=${lang}&doc=${docId}`);
 		const row = page.locator(`[data-row="${itemId}"]`);
-		await row.getByRole('button', { name: accept, exact: true }).click();
+		await row.getByRole('button', { name: `${accept} Synthetic glucose` }).click();
 		await expect(page.getByText(why)).toBeVisible();
 		await expect(row).toBeVisible();
 	});
