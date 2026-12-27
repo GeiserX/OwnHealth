@@ -7,23 +7,23 @@
 	import { goto } from '$app/navigation';
 	import { onDestroy, tick, untrack } from 'svelte';
 	import {
-		acceptReview,
+		acceptReview as sendAccept,
 		getImportReview,
 		getMe,
 		getReviewItem,
 		getSource,
 		addAlias,
-		bulkAccept,
-		dismissReview,
+		bulkAccept as sendBulk,
+		dismissReview as sendDismiss,
 		documentFileUrl,
 		getDocument,
 		listDocuments,
 		listInboxes,
 		listJobs,
 		listReview,
-		rejectReview,
-		retractDocument,
-		setDateOrder
+		rejectReview as sendReject,
+		retractDocument as sendRetract,
+		setDateOrder as sendDateOrder
 	} from '#lib/api';
 	import type { DocumentDetail, DocumentSummary, JobInfo, McpChangeReview, ReviewItem, SourceDetail } from '#lib/api/types';
 	import type { InboxSource } from '#lib/api/inbox';
@@ -34,8 +34,10 @@
 	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clearsSchedule, clinvarFailing, heldFutureVisit, heldVisitDetail, heldWithoutStatus, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
-	import { settleDecision } from '#lib/logic/review_reload';
+	import { reviewTotal, settleDecision } from '#lib/logic/review_reload';
+	import type { Draft } from '#lib/logic/draft';
 	import { amendedAsks, amendedValue, earlierFields } from '#lib/logic/amended_report';
+	import { acceptConfirmed, decisionGroups, OPEN_LIMIT, type ConfirmedUnit, type GroupResult } from '#lib/logic/decision_groups';
 	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate, shownDay } from '#lib/logic/date_order';
 	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
@@ -46,7 +48,9 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import PageView, { type Box } from '#lib/components/pages2/PageView.svelte';
+	import GroupedDecisions from '#lib/components/pages2/GroupedDecisions.svelte';
 	import ReviewRow from '#lib/components/pages2/ReviewRow.svelte';
+	import DraftRecovery from '#lib/components/pages2/DraftRecovery.svelte';
 	import UploadPanel from '#lib/components/pages2/UploadPanel.svelte';
 	import ArchiveReview from '#lib/components/pages2/ArchiveReview.svelte';
 	import ShcPanel from '#lib/components/pages2/ShcPanel.svelte';
@@ -66,6 +70,7 @@
 	import { day, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { drafts } from '#lib/state/draft.svelte';
 
 	const THRESHOLD = 0.95;
 	const transferFormats: Readonly<Record<string, string>> = {
@@ -73,10 +78,16 @@
 	};
 	const prof = $derived(currentProfile());
 	// sources is null when the inbox list failed for another reason than "not yours to manage".
-	const queue = new Loader<{ slug: string; items: ReviewItem[]; linked: ReviewItem | null; linkGone: boolean; linkError: unknown; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
+	const queue = new Loader<{ slug: string; read: number; items: ReviewItem[]; linked: ReviewItem | null; linkGone: boolean; linkError: unknown; openByKind?: Record<string, number>; docs: DocumentSummary[]; fhirDoc: DocumentSummary | null; jobs: JobInfo[]; sources: InboxSource[] | null }>();
 	// "Not a duplicate? reject" waits for a second click: it retracts this document.
 	let confirmDup = $state(false);
-	const doc = new Loader<DocumentDetail>();
+	// The list and the document both count the open items of the document. `read` says which of them was asked for last.
+	let reads = 0;
+	const doc = new Loader<DocumentDetail & { read: number }>();
+	async function readDoc(id: string) {
+		const read = ++reads;
+		return { ...(await getDocument(id)), read };
+	}
 	const documentProfile = $derived(app.me?.profiles.find((profile) => profile.id === doc.data?.profile_id));
 	const canReviewArchive = $derived(
 		documentProfile && ['owner', 'guardian', 'caregiver'].includes(documentProfile.role)
@@ -148,6 +159,7 @@
 		if (!slug) return Promise.resolve();
 		inspectingTransfer = null;
 		const linkedId = itemParam;
+		const read = ++reads;
 		return queue.run(async () => {
 			const [r, d, f, j, s, linked] = await Promise.all([
 				listReview({ status: 'open', profile: slug }),
@@ -163,7 +175,7 @@
 			]);
 			// any open item a link names (an agent's proposal, a record change, an import row) opens here;
 			// a settled or unavailable one says so instead of showing an unrelated queue
-			return { slug, items: r.items, ...linked, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
+			return { slug, read, items: r.items, ...linked, openByKind: r.open_by_kind, docs: d.items, fhirDoc: f, jobs: j.jobs, sources: s.items };
 		}, `${slug}:${linkedId ?? ''}`);
 	}
 	$effect(() => {
@@ -235,9 +247,10 @@
 		const d = (queue.data?.docs ?? []).find((x) => x.id === docId);
 		return d ? [...docsWithRows, d] : docsWithRows;
 	});
-	// A link to a scan waiting for values opens its entry form once.
+	// A link to a scan waiting for values opens its entry form once, and again after another link.
 	let autoOpened: string | null = null;
 	$effect(() => {
+		if (autoOpened !== itemParam) autoOpened = null;
 		const it = items.find((i) => i.id === itemParam);
 		if (it?.kind === 'pending_document' && autoOpened !== it.id) {
 			autoOpened = it.id;
@@ -256,11 +269,11 @@
 		checked = {};
 		// a citation link on the same document with no page keeps the cited page, not page 1
 		pageNo = openingPage(page.url.searchParams.get('page'), untrack(() => citedAt));
-		doc.run(() => getDocument(id), id);
+		doc.run(() => readDoc(id), id);
 	});
 	function reloadDoc() {
 		const id = docId;
-		if (id) doc.run(() => getDocument(id), id);
+		if (id) doc.run(() => readDoc(id), id);
 	}
 	// The queue can arrive before the document flags. Archive rows always need a versioned preview.
 	const rows = $derived(items.filter((i) => i.kind === 'candidate_row' && i.document_id === docId && !i.payload.archive_pdf));
@@ -362,10 +375,14 @@
 	// An older document opened from a link may not be in the summaries the queue lists (the newest ones):
 	// its own detail carries the same count, and is read again after each decision (act).
 	const listed = (id: string | null) => !!id && (queue.data?.docs ?? []).some((x) => x.id === id);
-	const notLoaded = $derived.by(() => {
-		const d = (queue.data?.docs ?? []).find((x) => x.id === docId) ?? (doc.data && doc.data.id === docId ? doc.data : null);
-		return d ? Math.max(0, d.open_review - items.filter((i) => i.document_id === docId).length) : 0;
+	// Where both have a count, the one that was asked for last is the one to trust.
+	const openCount = $derived.by(() => {
+		const inList = (queue.data?.docs ?? []).find((x) => x.id === docId);
+		const own = doc.data?.id === docId ? doc.data : null;
+		return (own && own.read > (queue.data?.read ?? 0) ? own : (inList ?? own))?.open_review ?? null;
 	});
+	const loadedHere = $derived(items.filter((i) => i.document_id === docId).length);
+	const notLoaded = $derived(openCount == null ? 0 : Math.max(0, openCount - loadedHere));
 	// #453: the accept on the picked day; its count is the document's only when every open row is loaded.
 	const dayOffer = $derived(dayPick ? dayAccept(dayPick, notLoaded) : null);
 	// A reason every row of the document carries (the patient on the report is not this profile's) is said
@@ -394,45 +411,96 @@
 
 	// an answer can come after the person left this page, also when they are back on the same address by then
 	let left = false;
-	onDestroy(() => (left = true));
+	onDestroy(() => {
+		left = true;
+		// what a panel says is not true for ever: the next page looks again
+		drafts.leave();
+	});
 	// how often the address or the person changed: the way to another report and back ends on the same address
-	const place = $derived(`${page.url.href} ${prof?.slug}`);
+	const place = $derived(`${page.url.href} ${prof?.slug} ${app.me?.user.id}`);
 	let moves = 0;
 	$effect(() => {
 		void place;
 		moves++;
 	});
+	/** Gives whether the person stayed where they are now. */
+	function staying() {
+		const [from, since] = [place, moves];
+		return () => !left && moves === since && place === from;
+	}
+
+	// A decision on a row ends an interrupted one on it. What can change other rows has the panel look again, and so
+	// has a decision that failed: the row can be closed by an earlier request, or by this one without its answer.
+	const after = <A extends unknown[], R>(send: (...a: A) => Promise<R>, done: (r: R, a: A) => void) =>
+		async (...a: A): Promise<R> => {
+			let r: R;
+			try {
+				r = await send(...a);
+			} catch (e) {
+				drafts.recheck();
+				throw e;
+			}
+			done(r, a);
+			return r;
+		};
+	const acceptReview = after(sendAccept, (_, [{ id }]) => drafts.settle(id));
+	const rejectReview = after(sendReject, (_, [id]) => drafts.settle(id));
+	const dismissReview = after(sendDismiss, (_, [id]) => drafts.settle(id));
+	const setDateOrder = after(sendDateOrder, drafts.recheck);
+	const retractDocument = after(sendRetract, drafts.recheck);
+	const bulkAccept = after(sendBulk, ({ accepted }) => {
+		for (const id of accepted) drafts.settle(id);
+		drafts.recheck();
+	});
+
+	const rowOf: Record<string, ReviewRow | undefined> = $state({});
+	let going = 0;
+	/**
+	 * From the panel to the row, as it is now: its own form opens with the correction, and the person sends it there.
+	 * Only for the last draft asked for, while it is held, and when the row is still what the panel says.
+	 */
+	async function toRow(d: Draft) {
+		const here = staying();
+		const mine = ++going;
+		const counts = () => here() && mine === going;
+		await load();
+		if (!counts() || queue.error) return;
+		await tick();
+		const it = items.find((i) => i.id === d.id);
+		if (!(await drafts.stands(d, it ?? null)) || !counts()) return;
+		const report = (it ?? d.now ?? d.seen).document_id;
+		if (it && (!report || report === docId)) {
+			revealRow(document, it.id);
+			rowOf[it.id]?.correct(d.edits ?? {});
+		} else void goto(`?${report ? `doc=${report}&` : ''}item=${d.id}`);
+	}
 
 	// `inRow`: the caller shows the error next to its own control, so the failure is thrown back to it.
 	// `decided`: the item, when it can belong to another document than the open one.
-	async function act(fn: () => Promise<unknown>, inRow = false, decided: ReviewItem | null = null) {
+	// `here`: the page still shows what it showed when the decision began. A late refusal acts on nothing else.
+	async function act(fn: (here: () => boolean) => Promise<unknown>, inRow = false, decided: ReviewItem | null = null) {
 		const plan = focusPlan();
 		const at = docId;
-		const [from, since] = [place, moves];
-		const here = () => !left && moves === since && place === from;
+		const here = staying();
 		busy = true;
 		actionError = null;
 		notice = null;
 		try {
-			await fn();
+			await fn(here);
 		} catch (e) {
-			const itemChanged = e instanceof ApiError && e.code === 'review_item_changed';
 			// the document changed since the page read it: the question comes with its new flags
-			if (asksDateOrder(e)) {
+			if (here() && asksDateOrder(e)) {
 				askedFor = decided?.document_id ?? at;
 				if (!decided || askedFor === at) reloadDoc();
-				// somebody who went elsewhere meanwhile stays there
-				else if (here()) void goto(documentLink(decided));
-			} else if (itemChanged) reloadDoc(); // another answer: show it
-			// a row that is another one by now can leave the list, so the page says it, not the row; said only
-			// beside the report it is about: elsewhere the lists that load again show the row still waiting
-			if ((!inRow || itemChanged) && here()) actionError = {
+				else void goto(documentLink(decided));
+			} else if (here() && e instanceof ApiError && e.code === 'review_item_changed') reloadDoc(); // another answer: show it
+			if (inRow) throw e;
+			// said only beside the report it is about: elsewhere the lists that load again show the row still waiting
+			if (here()) actionError = {
 				text: errText(e),
 				raw: errRaw(e),
 				recovery: e instanceof ApiError && e.code === 'gadgetbridge_recovery_unverified'
 			};
-			// the row keeps its form, and what was typed there, for as long as it is in the list
-			if (inRow) throw e;
 		} finally {
 			busy = false;
 			refreshReviewTotal();
@@ -451,7 +519,7 @@
 				reloadDoc
 			}).then(async () => {
 				await tick();
-				refocus(plan);
+				if (!left) refocus(plan);
 			});
 		}
 	}
@@ -492,17 +560,69 @@
 	}
 	// The top bar and the sidebar show the household total; refresh it from /me after every decision.
 	// If that call fails the old number stays, and the queue's own load shows the error.
+	// An answer to an earlier question, or for an earlier sign-in, changes nothing.
 	function refreshReviewTotal() {
+		const at = app.me;
+		const newest = reviewTotal();
 		getMe()
 			.then((m) => {
-				if (app.me) app.me.review_open = m.review_open;
+				if (at && app.me === at && at.user.id === m.user.id && newest()) at.review_open = m.review_open;
 			})
 			.catch(() => undefined);
 	}
 	const acceptPicked = () =>
 		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const row of picked) await acceptReview(row, undefined, row.kind, shownDay(row.payload)); });
 	const acceptReady = () => (anyWaits(bulkRows) ? toDateQuestion() : docId && act(() => bulkAccept(docId, THRESHOLD)));
-	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
+	const rowAct = (fn: (here: () => boolean) => Promise<unknown>) => act(fn, true);
+	// Rows of one report that share a misread unit (logic/decision_groups.ts). While a unit is confirmed for them, the
+	// accepts that send no confirmed unit leave them alone.
+	let onHold = $state.raw<string[]>([]);
+	// The rows of the last group accept, until the queue is read again: what the page has of them is old, so no accept
+	// takes them. A failed read clears the queue, which ends this too.
+	let ran = $state.raw<{ ids: string[]; queue: unknown } | null>(null);
+	const stale = $derived(ran && ran.queue === queue.data ? ran.ids : []);
+	const noAccept = $derived([...onHold, ...stale]);
+	// What each group accept did, newest first. It is kept here and not in the list, so that a refresh, an empty queue
+	// or a failed reload leaves it on screen until the person closes it.
+	let groupResults = $state.raw<GroupResult[]>([]);
+	const shownResults = $derived(groupResults.filter((r) => r.reader === app.me?.user.id && r.profile === prof?.slug));
+	/** The pressed button goes away with its result, so the focus moves to the next result, or to the page. */
+	function closeResult(id: number) {
+		const next = shownResults[shownResults.findIndex((r) => r.id === id) + 1];
+		groupResults = groupResults.filter((r) => r.id !== id);
+		document.getElementById(next ? `grp-result-${next.id}` : 'main')?.focus({ preventScroll: !next });
+	}
+	let groupRuns = 0;
+	async function acceptGroup(list: ReviewItem[], reading: ConfirmedUnit, live: () => boolean) {
+		const reader = app.me?.user.id;
+		const profile = prof?.slug;
+		const at = docId;
+		if (!reader || !profile || !at) return;
+		const id = ++groupRuns;
+		const report = docName(at);
+		for (const r of list) checked[r.id] = false;
+		try {
+			await rowAct(async (here) => {
+				const outcomes = await acceptConfirmed(list, reading, {
+					open: async () => (await listReview({ status: 'open', profile, document_id: at, limit: OPEN_LIMIT })).items,
+					groups: (open) => decisionGroups(open, THRESHOLD, (row) => waiting.has(row)),
+					accept: acceptReview
+				}, live);
+				groupResults = [{ id, reader, profile, report, outcomes }, ...groupResults];
+				ran = { ids: list.map((r) => r.id), queue: queue.data };
+				if (live()) {
+					await tick();
+					document.getElementById(`grp-result-${id}`)?.focus();
+				}
+				// the page brings up the question about the date order when the server asks for it
+				const asks = outcomes.find((o) => asksDateOrder(o.error));
+				if (asks) throw asks.error;
+				if (here() && outcomes.some((o) => o.result === 'changed')) reloadDoc();
+			});
+		} catch {
+			// the row and its refusal are in the result
+		}
+	}
 	async function rejectDoc() {
 		const id = docId;
 		if (!id) return;
@@ -709,6 +829,10 @@
 			archiveAllowed={prof.archive_intake}
 			rowsOf={(id) => items.filter((i) => (i.kind === 'candidate_row' || i.kind === 'amended_report') && i.document_id === id).length}
 			failedOf={(id) => failedDocs.has(id)}
+			openOf={(id) => queue.data?.docs.find((d) => d.id === id)?.open_review}
+			entryOf={(id) => items.find((i) => i.kind === 'pending_document' && i.document_id === id)?.id}
+			waiting={docsWithRows.map((d) => ({ id: d.id, name: docLabel(d) }))}
+			current={docId}
 			ondone={(ids) => {
 				load();
 				refreshReviewTotal();
@@ -778,6 +902,33 @@
 	{#if actionError.recovery}<a href="/documents">{t('i2_docs_link')}</a>{/if}
 </div>{/if}
 {#if notice}<div class="p2ok" role="status" style="margin-bottom:8px;font-size:12px">{notice}</div>{/if}
+{#each drafts.shown as held (held.n)}
+	<DraftRecovery {held} {busy} ready={(report) => !report || report !== docId || orderKnown} onrow={toRow}
+		ondiscard={(d) => rowOf[d.id]?.withdraw(d.edits)} onlooked={() => { void load(); reloadDoc(); refreshReviewTotal(); }} />
+{/each}
+{#each shownResults as r (r.id)}
+	{@const accepted = r.outcomes.filter((o) => o.result === 'accepted').length}
+	{@const unsent = r.outcomes.filter((o) => o.result === 'unsent')}
+	{@const stayed = r.outcomes.filter((o) => o.result !== 'accepted' && o.result !== 'unsent')}
+	<div class="banner grpres" id="grp-result-{r.id}" role="status" tabindex="-1" data-testid="unit-group-result">
+		<div class="p2row">
+			<b>{tp('gd_grp_done', accepted)}</b>{#if r.report}<span class="dim">{r.report}</span>{/if}
+			<button class="btn sm" style="margin-left:auto" onclick={() => closeResult(r.id)}>{t('h1_close')}</button>
+		</div>
+		{#if stayed.length}
+			<div>{tp('gd_grp_stayed', stayed.length)}</div>
+			<ul>
+				{#each stayed as o (o.id)}
+					<li title={o.error ? errRaw(o.error) : undefined}><b>{o.name}</b>: {o.result === 'refused' ? errText(o.error) : t('gd_grp_was_' + o.result)}</li>
+				{/each}
+			</ul>
+		{/if}
+		{#if unsent.length}
+			<div>{tp('gd_grp_unsent', unsent.length)}</div>
+			<ul>{#each unsent as o (o.id)}<li><b>{o.name}</b></li>{/each}</ul>
+		{/if}
+	</div>
+{/each}
 {#if linkGone}<p class="note" role="status" data-testid="link-gone">{t('i2_link_gone')}</p>{/if}
 {#if linkError}<div data-testid="link-error"><NotReady error={linkError} onretry={load} /></div>{/if}
 
@@ -853,7 +1004,7 @@
 			<div class="archive-panel">
 				{#if dateOrder}<div class="card" style="padding:0">{@render dateQuestion(true)}</div>{/if}
 				{#key docId}
-					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} answers={orderAnswers} ready={orderKnown && !!queue.data} waits={(key) => waiting.has(key)} onask={dateOrder ? toDateQuestion : undefined} ondone={(refused) => { if (refused) askedFor = refused; load(); reloadDoc(); refreshReviewTotal(); }} />
+					<ArchiveReview id={docId} name={plain(doc.data.filename)} person={documentProfile?.display_name ?? ''} answers={orderAnswers} ready={orderKnown && !!queue.data} waits={(key) => waiting.has(key)} onask={dateOrder ? toDateQuestion : undefined} ondone={(refused) => { if (refused) askedFor = refused; drafts.recheck(); load(); reloadDoc(); refreshReviewTotal(); }} />
 				{/key}
 				{#if scanNote}
 					<div class="muted" style="font-size:11.5px" role="note">{t('i2_scanner_layer_' + scanNote)}</div>
@@ -869,14 +1020,15 @@
 				<span class="dim" style="font-size:12px;white-space:nowrap">{tf('i2_rows_need', { n: rows.length + amendedHere })}</span>
 				<span class="rowacts">
 					{#if paperlessUrl}<a class="btn sm" href={paperlessUrl} target="_blank" rel="noopener noreferrer">{t('fu_open_paperless')} ↗</a>{/if}
-					{#if picked.length}<button class="btn sm ok" onclick={acceptPicked} disabled={busy || !orderKnown}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
+					{#if picked.length}<button class="btn sm ok" onclick={acceptPicked} disabled={busy || drafts.busy || !orderKnown || picked.some((i) => noAccept.includes(i.id))}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
 					<!-- A document with nothing left to decide offers neither: there is nothing to accept or withdraw here. -->
 					{#if rows.length}
-						<button class="btn sm" onclick={acceptReady} disabled={busy || !bulkable || !orderKnown} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
+						<button class="btn sm" onclick={acceptReady} disabled={busy || drafts.busy || !bulkable || !orderKnown || noAccept.length > 0} title="{t('i2_bulk_d')} (≥ {fmtNum(THRESHOLD, 2)})">{tf('i2_bulk', { n: bulkable })}</button>
 						<button class="btn sm no" onclick={() => (rejectingDoc = !rejectingDoc)} aria-expanded={rejectingDoc}>{t('i2_reject_doc')}</button>
 					{/if}
 				</span>
 			</div>
+			{#if onHold.length}<div class="note" role="note" style="margin:6px 12px" data-testid="unit-group-hold">{t('gd_grp_hold')}</div>{/if}
 			{#if rejectingDoc && rows.length}
 				<div class="rejdoc">
 					<input autocomplete="off" class="p2in" bind:value={docReason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
@@ -935,7 +1087,7 @@
 							/>
 							<button
 								class="btn sm ok"
-								disabled={busy || !pickableDay(dayValue, todayUtc)}
+								disabled={busy || drafts.busy || noAccept.length > 0 || !pickableDay(dayValue, todayUtc)}
 								onclick={() => {
 									const day = dayValue;
 									const id = docId;
@@ -957,6 +1109,9 @@
 					<span style="font-size:12px"><b style="color:var(--watch)">{t('i2_reason_' + r)}</b> · <span class="muted">{t('i2_identity_hint')}</span></span>
 				</div>
 			{/each}
+			{#key `${app.me?.user.id}:${prof?.slug}:${docId}`}
+				<GroupedDecisions rows={items.filter((i) => i.document_id === docId)} threshold={THRESHOLD} dateWaits={(id) => waiting.has(id)} ready={orderKnown && openCount != null && loadedHere <= openCount} busy={busy || drafts.busy || stale.length > 0} {notLoaded} onhold={(ids) => (onHold = ids)} onaccept={acceptGroup} />
+			{/key}
 			<div class="xr h">
 				{#if tickable.length}
 					<input id="i2-select-all" type="checkbox" checked={allPicked} indeterminate={picked.length > 0 && !allPicked} onchange={(e) => pickAll(e.currentTarget.checked)} aria-label={t('i2_select_all')} title={t('i2_select_all')} />
@@ -966,22 +1121,23 @@
 			{#if tickable.length && notLoaded}<div class="note" role="note" style="margin:6px 12px">{tp('i2_sa_more', notLoaded, { n: fmtNum(notLoaded) })}</div>{/if}
 			{#each rows as it (it.id)}
 				<ReviewRow
+					bind:this={rowOf[it.id]}
 					item={it}
 					threshold={THRESHOLD}
 					selected={selected === it.id}
 					checked={!!checked[it.id]}
 					oncheck={(on) => (checked[it.id] = on)}
-					{busy}
+					busy={busy || drafts.busy || stale.includes(it.id)}
 					docName={docNameOf}
 					{docReasons}
 					ready={orderKnown || !rowDate(it.payload)}
+					onHold={onHold.includes(it.id)}
 					onask={dateOrder && waiting.has(it.id) ? toDateQuestion : undefined}
 					onselect={() => pick(it.id)}
-					onaccept={(edits) =>
+					onaccept={(edits, opened) =>
 						rowAct(async () => {
-							await acceptReview(it, edits, it.kind, shownDay(it.payload));
-							// the row leaves the list: say where its value went
-							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
+							// the row leaves the list: say where its value went, unless another profile is on screen now
+							if (await drafts.send(it, edits, opened)) notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
 						})}
 					onreject={(reason) => rowAct(() => rejectReview(it.id, reason))}
 					ondiscard={() => rowAct(() => dismissReview(it.id, 'untrusted text'))}
@@ -1163,9 +1319,9 @@
 								{#if it.document_id && amendedAsks(it.payload, here && orderKnown ? waiting.has(it.id) : null)}
 									{#if here}<button class="btn sm ok" onclick={toDateQuestion} disabled={busy || !orderKnown}>{t('i2_accept')}</button>{/if}
 								{:else}
-									<button class="btn sm ok" onclick={() => act(() => acceptReview(it, undefined, it.kind, shownDay(it.payload)), false, it)} disabled={busy || (!!it.document_id && here && !orderKnown)}>{t('i2_accept')}</button>
+									<button class="btn sm ok" onclick={() => act(() => drafts.send(it), false, it)} disabled={busy || drafts.busy || (!!it.document_id && here && !orderKnown)}>{t('i2_accept')}</button>
 								{/if}
-								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
+								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy || drafts.busy}>{t('i2_reject')}</button>
 							{:else if it.kind === 'source_gap'}
 								<a class="btn sm" href="/connections">{t('con_nav')}</a>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
@@ -1327,6 +1483,21 @@
 	.imp {
 		grid-template-columns: 430px minmax(0, 1fr);
 		align-items: start;
+	}
+	.grpres {
+		margin-bottom: 8px;
+		padding: 7px 10px;
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 6px;
+		font-size: 12px;
+		border-color: var(--line2);
+		background: var(--raised);
+	}
+	.grpres ul {
+		margin: 0;
+		padding-left: 18px;
 	}
 	.dochd {
 		display: flex;

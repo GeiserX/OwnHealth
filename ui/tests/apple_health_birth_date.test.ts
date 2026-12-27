@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { birthDateConfirmEdits, birthDateHold } from '../src/lib/logic/inbox.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const held = {
 	kind: 'document_identity',

@@ -123,6 +123,7 @@ const SOURCES: &[(&str, Source)] = &[
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
     ("search_suggestions", |_| Box::pin(async { dict_words("sg_") })),
+    ("trend_text", |_| Box::pin(async { dict_words("tt_") })),
     ("review_select_all_scope", |_| {
         Box::pin(async { dict_words("i2_sa_more") })
     }),
@@ -237,7 +238,7 @@ const SOURCES: &[(&str, Source)] = &[
 ];
 
 /// The UI string files the gate reads: dict.ts (en, es), one file per other registry language, and the
-/// files of single cards, which hold every language.
+/// files of single cards (en, es).
 const UI_TABLES: &[&str] = &[
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/dict.ts")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/de.ts")),

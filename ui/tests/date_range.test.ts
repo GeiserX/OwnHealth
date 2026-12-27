@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { RANGES, endBeforeStart, endMin, rangeError, rangeFields } from '../src/lib/logic/date_range.ts';
 import { recordBody, type Fields } from '../src/lib/logic/manual_entry.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 test('the forms list the same record kinds and fields as the server', () => {
 	const rust = readFileSync(new URL('../../server/crates/ownhealth-core/src/date_range.rs', import.meta.url), 'utf8');

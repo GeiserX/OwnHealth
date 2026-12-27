@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { DATE_PROBLEMS, bulkAcceptBody, dayAccept, datePick, pickableDay, utcDay } from '../src/lib/logic/date_problems.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const held = { reasons: ['date_invalid'], row_conf: 0.95 };
 const clean = { reasons: [], row_conf: 0.95 };

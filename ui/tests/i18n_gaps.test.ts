@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { pluralKey } from '../src/lib/logic/plural.ts';
 

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { recoveryFileName, recoveryFileText } from '../src/lib/logic/recovery.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 test('the recovery code file is named after the household, the person and the day, with one code per line', () => {
 	assert.equal(recoveryFileName('Rivera household', 'Luis', '2026-11-28'), 'ownhealth-recovery-codes-rivera-household-luis-2026-11-28.txt');

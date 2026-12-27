@@ -2,7 +2,7 @@
 // A refused card is an answer here, not an exception: the panel words each reason in es and en.
 import { ApiError } from './core';
 import type { Uuid } from './types';
-import { app } from '#lib/state/app.svelte';
+import { sessionGuard } from '#lib/state/app.svelte';
 
 /** One question: may OwnHealth fetch keys from this host, for these issuers? */
 export type ShcHost = { host: string; issuers: string[] };
@@ -44,6 +44,7 @@ export async function receiveCard(profile: string, source: ShcSource, approve: s
 	// the passcode goes in the body only, never in a URL
 	if (extra.passcode) form.set('passcode', extra.passcode);
 	for (const h of extra.held ?? []) form.append('held', `${h.sha} ${h.content_type}`);
+	const sessionEnded = sessionGuard();
 	const res = await fetch('/api/shc', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }, body: form });
 	const body = await res.json().catch(() => null);
 	const d = body?.detail;
@@ -52,7 +53,7 @@ export async function receiveCard(profile: string, source: ShcSource, approve: s
 		return { status: 'refused', kind, reason: String(d.reason), iss: d.iss ?? null, detail: d.detail ?? null, message: String(d.message ?? '') };
 	}
 	if (!res.ok) {
-		if (res.status === 401) app.unauthenticated = true;
+		if (res.status === 401) sessionEnded();
 		throw new ApiError(res.status, d?.code ?? 'http_' + res.status, d?.message ?? res.statusText, d?.allowed ?? []);
 	}
 	return body as ShcAnswer;

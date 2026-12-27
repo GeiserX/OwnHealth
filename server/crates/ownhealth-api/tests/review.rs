@@ -75,6 +75,37 @@ async fn test_accept_edits_cannot_move_a_fact_to_another_profile() -> R {
     Ok(())
 }
 
+/// A page that never saw the answer to an edit can send it again. An item is accepted only while it is open, so two
+/// requests side by side store one result, a later one with another value does not change it, and the item then
+/// names who decided it. The two requests need not overlap, so this says nothing about how they wait for each other.
+#[tokio::test]
+async fn an_edit_that_is_sent_again_is_stored_once() -> R {
+    let a = app().await?;
+    let id = item(&a, "alex", "candidate_row", None, json!({})).await?;
+    let path = format!("/review/{id}/accept");
+    let edit = Some(json!({"edits": {"value_num": "98"}}));
+    let (first, second) = tokio::try_join!(a.post("alex", &path, edit.clone()), a.post("alex", &path, edit))?;
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT], "{first:?} {second:?}");
+    let other = Some(json!({"edits": {"value_num": "97"}}));
+    let (s, v) = a.post("alex", &path, other).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["code"], "conflict");
+
+    let values: Vec<String> =
+        sqlx::query_scalar("select trim_scale(value_num)::text from observation where profile_id = $1")
+            .bind(a.family.profile("alex"))
+            .fetch_all(&a.rt.pool)
+            .await?;
+    assert_eq!(values, ["98"]);
+    let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "accepted");
+    assert_eq!(v["decided_by"], json!(a.family.user("alex")));
+    Ok(())
+}
+
 #[tokio::test]
 async fn cr287_ungranted_proposal_accept_returns_404_without_waiting_for_the_row() -> R {
     let a = app().await?;
@@ -262,6 +293,31 @@ async fn test_viewer_cannot_review_and_others_see_nothing() -> R {
     assert_eq!(v["detail"]["message"], "The role viewer cannot review on this profile.");
     let (s, _) = a.get("alex", &format!("/review/{}", Uuid::new_v4())).await?;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// An accept says what it accepts: a request with no body is no accept, and `{}` is one with no edits.
+#[tokio::test]
+async fn an_accept_with_no_body_is_refused_and_stores_nothing() -> R {
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let id = item(&a, "alex", "candidate_row", None, json!({})).await?;
+    let path = format!("/review/{id}/accept");
+    let stored = count(&a, "observation", alex).await?;
+
+    let (s, v) = a.post("alex", &path, None).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(
+        v,
+        json!({"detail": [{"type": "missing", "loc": ["body"], "msg": "Field required", "input": null}]})
+    );
+    assert_eq!(status_of(&a, id).await?, "open");
+    assert_eq!(count(&a, "observation", alex).await?, stored);
+
+    let (s, v) = a.post("alex", &path, Some(json!({}))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, id).await?, "accepted");
+    assert_eq!(count(&a, "observation", alex).await?, stored + 1);
     Ok(())
 }
 

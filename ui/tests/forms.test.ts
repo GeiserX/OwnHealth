@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fieldMessage, fillVars, messageText, type FieldFacts } from '../src/lib/logic/validation.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 
 const root = join(import.meta.dirname, '..', 'src');

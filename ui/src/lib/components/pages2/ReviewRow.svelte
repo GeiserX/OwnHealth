@@ -11,6 +11,7 @@
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { heldReasons, repeatsLabel, reviewChecks, rowGrounding } from '#lib/logic/inbox';
 	import { sameNumber, unitLabel } from '#lib/logic/format';
+	import { seenOf, type Seen } from '#lib/logic/draft';
 	import { untrack } from 'svelte';
 	import { dict } from '#lib/i18n/dict';
 	import { day } from './fmt';
@@ -32,6 +33,7 @@
 		docName = () => '',
 		docReasons = [],
 		ready = true,
+		onHold = false,
 		onask
 	}: {
 		item: ReviewItem;
@@ -42,7 +44,8 @@
 		threshold?: number;
 		onselect: () => void;
 		// Each returns its request: the row keeps its form open and shows the error here when it fails.
-		onaccept: (edits?: Record<string, unknown>) => Promise<unknown>;
+		// `opened`: the row as it was when its form opened.
+		onaccept: (edits?: Record<string, unknown>, opened?: Seen) => Promise<unknown>;
 		onreject: (reason: string) => Promise<unknown>;
 		ondiscard: () => Promise<unknown>;
 		onalias: (body: { alias_group: string; loinc: string | null }) => Promise<unknown>;
@@ -51,6 +54,8 @@
 		docReasons?: readonly string[];
 		/** False until the page knows whether the date of the row waits: it is not accepted or edited before. */
 		ready?: boolean;
+		/** A unit is confirmed for this row together with others: it is not accepted here, as that would leave the unit out. */
+		onHold?: boolean;
 		/** Set while the date of the row waits for the date order of its document: leads to the question. */
 		onask?: () => void;
 	} = $props();
@@ -91,10 +96,33 @@
 	const rowText = $derived(Object.values(pl.cells ?? {}).map((c) => c.text ?? '').join(' · '));
 
 	let mode = $state<'' | 'edit' | 'reject' | 'alias' | 'view'>('');
+	/** What the form starts with over the row's own values: a correction whose request broke off. */
+	let typed = $state.raw<Record<string, unknown>>({});
+	/** The row as the open form shows it, and whether the person typed in it. */
+	let opened: Seen | undefined;
+	let touched = false;
+	let root: HTMLElement | undefined = $state();
+	export function correct(edits: Record<string, unknown>) {
+		if (onask) return onask();
+		if (quarantined || !ready) return;
+		// a form that is open can hold newer text: it stays as it is
+		if (mode) return root?.querySelector<HTMLElement>('form input')?.focus();
+		err = null;
+		typed = edits;
+		opened = seenOf(item);
+		touched = false;
+		mode = 'edit';
+	}
+	/** The correction was discarded: a form that only holds it closes. */
+	export function withdraw(edits: Record<string, unknown> | undefined) {
+		if (mode === 'edit' && typed === edits && !touched && !sending) mode = '';
+	}
+	let sending = $state(false);
 	let rechecking = $state(false);
 	let currentChecks = $state<ReviewRecheck | null>(null);
 	const fhir = $derived(item.kind === 'candidate_row' && item.status === 'open' && (item.payload.src as { kind?: string } | undefined)?.kind === 'fhir_import');
 	async function recheck() {
+		if (sending) return;
 		rechecking = true;
 		currentChecks = null;
 		await run(async () => { currentChecks = await recheckReview(item.id); }, false);
@@ -115,18 +143,24 @@
 
 	// Run one decision; the form closes only when it went through, else the error shows in this row.
 	async function run(p: () => Promise<unknown>, close = true) {
+		// the second of two clicks comes before the button is disabled
+		if (sending) return;
 		err = null;
+		sending = true;
 		try {
 			await p();
 			if (close) mode = '';
 		} catch (e) {
-			// the page says this one, as the row can leave the list; the form stays open here
-			if (e instanceof ApiError && e.code === 'review_item_changed') return;
 			err = { text: e instanceof ApiError && e.code === 'recheck_unavailable' ? t('i2_recheck_unavailable') : errText(e), raw: errRaw(e), date: asksDateOrder(e) };
+		} finally {
+			sending = false;
 		}
 	}
 	function open(m: typeof mode) {
 		err = null;
+		typed = {};
+		opened = seenOf(item);
+		touched = false;
 		mode = mode === m ? '' : m;
 		if (m === 'alias') alias = { alias_group: String(obs.alias_group ?? ''), loinc: String(obs.loinc ?? '') };
 		reason = '';
@@ -150,7 +184,7 @@
 	const id = $derived(`rr-${item.id.slice(0, 8)}`);
 </script>
 
-<div class="xr {tone}" class:sel={selected} role="group" aria-labelledby="{id}-n" data-row={item.id}>
+<div class="xr {tone}" class:sel={selected} role="group" aria-labelledby="{id}-n" data-row={item.id} bind:this={root}>
 	<input type="checkbox" {checked} onchange={(e) => oncheck(e.currentTarget.checked)} aria-label="{t('i2_select')} {obs.printed_name}" disabled={quarantined} />
 	<div class="c-nm">
 		<button class="nm" id="{id}-n" onclick={onselect} aria-pressed={selected} title={t('i2_show_on_page')}>{obs.printed_name}</button>
@@ -173,10 +207,10 @@
 	<div class="acts" style="justify-content:flex-end">
 		{#if quarantined}
 			<button class="btn sm" onclick={() => open('view')} aria-expanded={mode === 'view'}>{t('i2_view')}</button>
-			<button class="btn sm no" onclick={() => run(ondiscard, false)} disabled={busy}>{t('i2_discard')}</button>
+			<button class="btn sm no" onclick={() => run(ondiscard, false)} disabled={busy || sending}>{t('i2_discard')}</button>
 		{:else}
 			{#if fhir}<button class="btn sm" onclick={recheck} disabled={busy || rechecking}>{t('i2_recheck_button')}</button>{/if}
-			<button class="btn sm ok" onclick={() => (onask ? onask() : run(() => onaccept(), false))} disabled={busy || !ready} aria-label="{t('i2_accept')} {obs.printed_name}" title={t('i2_accept')}>✓</button>
+			<button class="btn sm ok" onclick={() => (onask ? onask() : run(() => onaccept(), false))} disabled={busy || sending || !ready || onHold} aria-label="{t('i2_accept')} {obs.printed_name}" title={t('i2_accept')}>✓</button>
 			<button class="btn sm" onclick={() => (onask && mode !== 'edit' ? onask() : open('edit'))} disabled={!ready && mode !== 'edit'} aria-expanded={mode === 'edit'}>{t('i2_edit')}</button>
 			<button class="btn sm no" onclick={() => open('reject')} aria-expanded={mode === 'reject'} aria-label="{t('i2_reject')} {obs.printed_name}" title={t('i2_reject')}>✕</button>
 		{/if}
@@ -218,23 +252,26 @@
 	{:else if mode === 'reject'}
 		<form use:appForm class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onreject(reason.trim())); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
 			<input autocomplete="off" class="p2in" style="flex:1" bind:value={reason} required placeholder={t('i2_reject_reason')} aria-label={t('i2_reject_reason')} />
-			<button class="btn sm no" type="submit" disabled={busy}>{t('i2_reject')}</button>
+			<button class="btn sm no" type="submit" disabled={busy || sending}>{t('i2_reject')}</button>
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
 	{:else if mode === 'edit'}
-		<div class="why">
-			<ReviewRowEditor {obs} {busy} onsave={(edits) => run(() => onaccept(Object.keys(edits).length ? edits : undefined))}
-				oncancel={() => (mode = '')} />
+		<div class="why" oninput={() => (touched = true)}>
+			{#key typed}
+				<ReviewRowEditor {obs} busy={busy || sending || onHold} start={typed} locked={sending} onsave={(edits) => run(() => onaccept(Object.keys(edits).length ? edits : undefined, opened))}
+					oncancel={() => (mode = '')} />
+			{/key}
 		</div>
 	{:else if mode === 'alias'}
 		<form use:appForm class="why p2row" onsubmit={(e) => { e.preventDefault(); run(() => onalias({ alias_group: alias.alias_group.trim(), loinc: alias.loinc.trim() || null })); }} use:focusOnOpen={{ oncancel: () => (mode = '') }}>
 			<span class="dim">“{obs.printed_name}” →</span>
 			<label class="rf" title={t('i2_group_key_d')}>{t('i2_group_key')}<input autocomplete="off" class="p2in mono" style="width:130px" bind:value={alias.alias_group} required /></label>
 			<label class="rf">{t('i2_loinc_code')}<input autocomplete="off" class="p2in mono" style="width:90px" bind:value={alias.loinc} /></label>
-			<button class="btn sm" type="submit" disabled={busy}>{t('i2_add_alias')}</button>
+			<button class="btn sm" type="submit" disabled={busy || sending}>{t('i2_add_alias')}</button>
 			<button class="btn sm" type="button" onclick={() => (mode = '')}>{t('i2_cancel')}</button>
 		</form>
 	{/if}
+	{#if onHold}<div class="why dim">{t('gd_grp_hold')}</div>{/if}
 	{#if err}<div class="why p2err" role="alert" title={err.raw}>{err.text}</div>{/if}
 </div>
 

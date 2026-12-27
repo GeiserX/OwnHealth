@@ -764,7 +764,7 @@ test('a lab value corrected from its table keeps its draw time, and a reason of 
 	expect(sql(`select effective_precision || ' ' || to_char(effective_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI') from observation where supersedes = '${first.id}'`)).toBe('exact 2025-03-04T07:00');
 
 	// the row is withdrawn once the table shows the new version: before the reload it is still the one replaced
-	await expect(page.locator('tr', { hasText: '2025-03-04' }).locator('td').nth(1)).toContainText('95');
+	await expect(page.locator('tr', { hasText: '2025-03-04' }).locator('td').nth(0)).toContainText('95');
 	await page.locator('tr', { hasText: '2025-03-04' }).getByRole('button', { name: 'Retirar' }).click();
 	await form.getByRole('textbox', { name: 'Motivo del cambio' }).fill('   ');
 	await form.getByRole('button', { name: 'Retirar' }).click();
@@ -803,7 +803,7 @@ test('a lab value changed elsewhere while its form is open is not saved over, an
 	await expect(changed).toBeVisible();
 	await expect(form).toHaveCount(0);
 	await expect(row).toHaveCount(1);
-	await expect(row.locator('td').nth(1)).toContainText('113');
+	await expect(row.locator('td').nth(0)).toContainText('113');
 
 	await row.getByRole('button', { name: 'Retirar' }).click();
 	await expect(changed).toHaveCount(0);
@@ -813,7 +813,7 @@ test('a lab value changed elsewhere while its form is open is not saved over, an
 	await expect(changed).toBeVisible();
 	await expect(form).toHaveCount(0);
 	await expect(row).toHaveCount(1);
-	await expect(row.locator('td').nth(1)).toContainText('114');
+	await expect(row.locator('td').nth(0)).toContainText('114');
 });
 
 test('a unit-only lab correction keeps the numeric result and comparator from a grouped report', async ({ page }) => {
@@ -884,7 +884,7 @@ test.describe('lab saves in flight', () => {
 		release();
 		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
 		// the first correction is in the table, and the editor of the second is still open with 103
-		await expect(page.locator('tr', { hasText: '2025-05-01' }).locator('td').nth(1)).toContainText('100');
+		await expect(page.locator('tr', { hasText: '2025-05-01' }).locator('td').nth(0)).toContainText('100');
 		await expect(form.getByLabel('Valor')).toHaveValue('103');
 
 		await page.getByRole('button', { name: 'Alex Rivera', exact: true }).click();
@@ -915,7 +915,7 @@ test.describe('lab saves in flight', () => {
 		await type('108');
 		await form.getByRole('button', { name: 'Guardar como versión nueva' }).click();
 		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
-		await expect(row.locator('td').nth(1)).toContainText('108');
+		await expect(row.locator('td').nth(0)).toContainText('108');
 		const refused = page.waitForResponse((r) => r.url().includes('/lucia/manual-observations') && r.status() === 409);
 		// the refusal still loads the values again
 		const reloaded = page.waitForResponse('**/api/profiles/lucia/trend?*');
@@ -924,7 +924,7 @@ test.describe('lab saves in flight', () => {
 		await (await reloaded).finished();
 		await expect(page.getByRole('status').filter({ hasText: 'Corregido.' })).toBeVisible();
 		await expect(page.getByRole('status').filter({ hasText: 'mientras tanto' })).toHaveCount(0);
-		await expect(row.locator('td').nth(1)).toContainText('108');
+		await expect(row.locator('td').nth(0)).toContainText('108');
 	});
 
 	test('a correction answered after switching profiles keeps its confirmation on the original profile', async ({ page }) => {
@@ -1128,7 +1128,7 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await rfRow.getByRole('link').click();
 	await expect(page.locator('.kv .big')).toHaveText('<10');
 	await expect(page.locator('table tbody tr').first()).toContainText('≤ 14');
-	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('En rango');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(5)).toHaveText('En rango');
 	const changeCard = page.locator('.card', { has: page.getByRole('heading', { name: '¿Es real el último cambio?' }) });
 	await expect(changeCard).toBeVisible();
 	await expect(changeCard.getByText('Cambio', { exact: true })).toHaveCount(0);
@@ -1139,7 +1139,7 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await expect(page.locator('.kv .big')).toHaveText('Negativo');
 	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
 	await expect(page.locator('table tbody tr').first()).toContainText('Negativo');
-	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('En rango (marca del laboratorio)');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(5)).toHaveText('En rango (marca del laboratorio)');
 
 	// Open trend view for titre "1/160" -> shows 1/160, range <1/80, the abnormal lab flag in words, NO numeric svg chart
 	await page.locator('a.btn[href="/biomarkers"]').click();
@@ -1147,7 +1147,7 @@ test('manual observation accepts comparator with range, qualitative text, and ti
 	await expect(page.locator('.kv .big')).toHaveText('1/160');
 	await expect(page.locator('main svg[role="group"]')).toHaveCount(0);
 	await expect(page.locator('table tbody tr').first()).toContainText('<1/80');
-	await expect(page.locator('table tbody tr').first().locator('td').nth(6)).toHaveText('Anormal (marca del laboratorio)');
+	await expect(page.locator('table tbody tr').first().locator('td').nth(5)).toHaveText('Anormal (marca del laboratorio)');
 });
 
 test('the comparator controls follow a labelled titre', async ({ page }) => {

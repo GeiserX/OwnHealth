@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { asksDateOrder, dateOrderChoice, dateWaits, rowDate, shownDay, type RowDate } from '../src/lib/logic/date_order.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const flag = {
 	printed: { birth: '05/05/1979', collected: '11/03/2025 08:15', reported: null },

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { IMPORT_POLL, focusOrder, imagingLines, uploadRefusal } from '../src/lib/logic/imaging.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 test('a finished import names what it put on the record and leaves out the zero counts', () => {
 	const result = { files: 9, studies: 3, imported: 1, already: 1, in_review: 1, refused: 0, damaged: 2, instances: 6 };

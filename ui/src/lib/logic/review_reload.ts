@@ -1,4 +1,24 @@
 /**
+ * For answers that can arrive in another order than they were asked: call it for each request, and what it gives
+ * when the answer is there. That is false for an answer older than one already taken.
+ */
+export function newestAnswer(): () => () => boolean {
+	let asked = 0;
+	let taken = 0;
+	return () => {
+		const n = ++asked;
+		return () => {
+			if (n < taken) return false;
+			taken = n;
+			return true;
+		};
+	};
+}
+
+/** The household total of the top bar. One order for the whole session: an answer can outlive the page that asked. */
+export const reviewTotal = newestAnswer();
+
+/**
  * After a decision on /import-review: the queue is read again, and the open document's detail is read
  * again when its count cannot come from that queue. A card document, or a detail still loading (it may
  * predate the decision), is read again at once. A document missing from the listed summaries is judged

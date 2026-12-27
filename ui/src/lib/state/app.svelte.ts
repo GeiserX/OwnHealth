@@ -12,6 +12,19 @@ export const app = $state<{
 	unauthenticated: boolean;
 }>({ me: null, profile: browser ? saved.getItem('oh.profile') : null, loading: true, error: null, unauthenticated: false });
 
+let signIns = 0;
+/** A sign-in was completed: a 401 to a request from before it says nothing about the session now. */
+export function newSession(): void {
+	signIns++;
+}
+/** Call it before a request, and what it gives when the answer is a 401: the sign-in screen shows. */
+export function sessionGuard(): () => void {
+	const at = signIns;
+	return () => {
+		if (at === signIns) app.unauthenticated = true;
+	};
+}
+
 export function setProfile(slug: string): void {
 	app.profile = slug;
 	if (browser) saved.setItem('oh.profile', slug);
