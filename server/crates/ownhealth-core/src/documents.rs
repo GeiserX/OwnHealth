@@ -804,6 +804,10 @@ pub const CHANNELS: [&str; 22] = [
     "imaging",
 ];
 
+/// The `source_ref` of a Blue Button arrival whose file holds the whole answer of the claim search. It
+/// belongs to the arrival: the same bytes can come from a pull whose claim search failed.
+pub const CLAIMS_ANSWERED: &str = "claims";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewDocument<'a> {
     pub household_id: Uuid,

@@ -6,7 +6,8 @@
 	// marked done or dismissed: a gap decided there is listed dimmed under the open ones, with what was
 	// decided, and only open gaps count. The server's own day is the day of the list, as for the letter,
 	// so a gap listed here always has its letter. `stamp` changes when the timeline reloads, so a new
-	// record refreshes the card.
+	// record refreshes the card. A visit that only an insurance claim shows has no letter: its title leaves
+	// the provider out, because a claim may name none.
 	import { gapLetterUrl, getGaps } from '#lib/api';
 	import type { GapItem, Gaps } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -50,6 +51,7 @@
 				<div class="w">
 					<div>{g.title}</div>
 					<div class="meta">
+						{#if g.rule === 'claim_without_report' && g.provider}<span>{g.provider}</span>{/if}
 						<span>{g.why}</span>
 						{#if g.rule === 'visit_without_report'}
 							{#if g.letter}

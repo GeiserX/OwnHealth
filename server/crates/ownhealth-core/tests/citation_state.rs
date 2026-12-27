@@ -5,11 +5,11 @@ mod common;
 use std::collections::HashMap;
 
 use common::*;
-use ownhealth_core::citation_state::{SourceState, source_states};
+use ownhealth_core::citation_state::{MovedRecord, SourceState, moved_records, source_states};
 use ownhealth_core::observations::{
     CommitOptions, Committed, commit_observation, retract_observation, supersede_observation,
 };
-use ownhealth_core::provenance::create_src;
+use ownhealth_core::provenance::{SrcRef, create_src};
 use ownhealth_core::testing::TestDb;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -100,5 +100,55 @@ async fn a_chain_of_corrections_ends_at_the_version_in_use() -> R {
     assert_eq!(states[&first.src_id], newest);
     assert_eq!(states[&second.src_id], newest);
     assert_eq!(states[&third.src_id], SourceState::Withdrawn { by: vec![] });
+    Ok(())
+}
+
+/// Two records share a source and one was corrected. The withdrawal of the other leaves the state of
+/// the source as it was, and shows in its records.
+#[tokio::test]
+async fn the_records_behind_one_source_are_told_one_by_one() -> R {
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let p = f.profile("alex");
+    let src = create_src(&mut c, &manual_src()).await?;
+    let mut ids = Vec::new();
+    for (value, name, loinc) in [("95", "glucose", "2345-7"), ("140", "sodium", "2951-2")] {
+        let row = obs_with(p, value, name, loinc, "2026-09-14");
+        let made = commit_observation(&mut c, &row, &SrcRef::Id(src.clone()), CommitOptions::new("person")).await?;
+        ids.push(made.id);
+    }
+    let other = add(&mut c, p, "101").await?;
+    let asked = [src.as_str(), &other.src_id];
+    assert!(moved_records(&mut c, &asked).await?.is_empty());
+
+    let newer = correct(&mut c, p, ids[0], "96").await?;
+    let one = MovedRecord {
+        table: "observation".into(),
+        id: ids[0].to_string(),
+        withdrawn: false,
+        newest: Some(newer.src_id.clone()),
+        newest_row: Some(newer.id.to_string()),
+    };
+    assert_eq!(
+        moved_records(&mut c, &asked).await?,
+        HashMap::from([(src.clone(), vec![one.clone()])])
+    );
+    let before = source_states(&mut c, &asked).await?;
+    assert_eq!(before[&src], corrected(&newer.src_id));
+
+    retract_observation(&mut c, ids[1], "entered in error").await?;
+    assert_eq!(source_states(&mut c, &asked).await?, before, "one state cannot tell");
+    let two = MovedRecord {
+        table: "observation".into(),
+        id: ids[1].to_string(),
+        withdrawn: true,
+        newest: None,
+        newest_row: None,
+    };
+    let after = moved_records(&mut c, &asked).await?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[&src].len(), 2);
+    assert!(after[&src].contains(&one) && after[&src].contains(&two));
     Ok(())
 }

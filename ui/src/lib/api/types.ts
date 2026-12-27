@@ -1055,13 +1055,14 @@ export interface Calculators {
 // v0.3 document gaps (GET /profiles/{p}/gaps): ownhealth.gaps/v1 in one language, trimmed to the caller's scopes.
 export interface GapItem {
 	key: string;
-	rule: 'visit_without_report' | 'records_hole';
+	rule: 'visit_without_report' | 'records_hole' | 'claim_without_report';
 	source: string;
 	cite: string;
 	src: string[];
 	documents?: Uuid[];
 	labs?: boolean;
-	/** visit_without_report: the visit day, its provider and the letter of the profile's country, if any */
+	/** visit_without_report: the visit day, its provider and the letter of the profile's country, if any;
+	 * claim_without_report: the first day of the claim and its provider, when the claim names one */
 	date?: IsoDate;
 	provider?: string;
 	letter?: string;

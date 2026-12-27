@@ -8,7 +8,9 @@
 //!
 //! The first answers the ownhealth.gaps/v1 document with the words in `lang`; a hole whose edge is a
 //! lab value also needs read:labs (what the scopes leave out is counted in `withheld`). A gap the
-//! person snoozed, dismissed or marked done on the Due list is in `hidden` with its `decision`. The second
+//! person snoozed, dismissed or marked done on the Due list is in `hidden` with its `decision`. A visit
+//! that only an insurance claim shows (`claim_without_report`, routes::claim_gaps) is listed when the
+//! person turned that on and the caller may open the claims; `gaps_hash` never covers it. The second
 //! prints the access-request letter of a visit gap open today, for a profile whose country has one
 //! (Spain: GDPR Art. 15 and Ley 41/2002 art. 18; the other EU and EEA countries: GDPR Art. 15). It
 //! takes the language and nothing else: the identity number and the address print as blank lines,
@@ -51,13 +53,15 @@ async fn get_gaps(
     let as_of = parse_date(&q, &mut check);
     let lang = lang_of(&q, &mut check);
     check.done()?;
+    let claims = super::claim_gaps::read(&rt, &c, &p, "read:records", None).await?;
     let mut tx = rt.pool.begin().await?;
     let perm = Caller(c.clone())
         .require(&mut tx, &p, Some("read:records"), None)
         .await?;
     let as_of = as_of.unwrap_or_else(today_utc);
     let doc = gaps::document(&mut tx, &perm.profile, as_of).await?;
-    let doc = gaps::with_decisions(&mut tx, doc, perm.profile.id, as_of).await?;
+    let own = claims.items(&mut tx, &perm, as_of).await?;
+    let doc = gaps::with_decisions(&mut tx, gaps::add(doc, own), perm.profile.id, as_of).await?;
     let mut e = event(&c, perm.profile.id, "GET /api/profiles/{p}/gaps");
     e.resource_type = Some("gaps".into());
     e.resource_ids = Some(vec![doc["gaps_hash"].as_str().unwrap_or_default().to_string()]);

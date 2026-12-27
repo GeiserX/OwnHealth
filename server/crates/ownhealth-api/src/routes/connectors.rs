@@ -8,6 +8,7 @@
 //! | `GET /connectors/callback?state=&code=` | where the vendor sends the browser back: 302 to `/connections?connected=<id>` or `/connections?connector_error=<code>`; a connect or reconnect of a polled kind queues its first pull |
 //! | `POST /connectors/{id}/reconnect` | `{authorize_url}` for a new grant on the same source. Clears the reconsent flag on return. 409 `connector_client_deleted` after the client is deleted |
 //! | `POST /connectors/{id}/hide` | Hide a switched-off source whose client was deleted. Returns `{id}` and keeps the import history. 409 `connection_not_orphaned` while the source is enabled or still has a client |
+//! | `PUT /connectors/{id}/claim-prompts` | `{on}`: on a Blue Button connection, list the visits that only a claim shows among the document gaps (`rules::claims`), or stop. Off until a person turns it on. Returns `{id, claim_prompts}`. 404 for a connection of another kind |
 //! | `DELETE /connectors/{id}` | revoke at the vendor when it offers it, then delete the tokens and the cursor: `{id, revocation, revoke_page}`; `revoke_page` is the vendor's own page when the revocation failed or is not offered, and always for Blue Button |
 //! | `GET /connectors/profiles` | the add wizard's vendors (`data/connectors/connectors.yaml`) and this instance's redirect URI: `{redirect_uri, vendors}` |
 //! | `GET /connectors/clients` | the household's registered vendor clients, never a secret: `{clients}` |
@@ -32,7 +33,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Router};
 use chrono::{DateTime, Utc};
 use ownhealth_auth::household::{can_manage, require_manage};
@@ -74,6 +75,7 @@ pub fn router() -> Router<Runtime> {
         .route("/connectors/callback", get(callback))
         .route("/connectors/{id}/reconnect", post(reconnect))
         .route("/connectors/{id}/hide", post(hide_connection))
+        .route("/connectors/{id}/claim-prompts", put(set_claim_prompts))
         .route("/connectors/{id}", delete(disconnect))
         .route("/connectors/profiles", get(vendor_profiles))
         .route("/connectors/clients", get(list_clients).post(save_client))
@@ -594,6 +596,46 @@ async fn hide_connection(State(rt): State<Runtime>, SessionCaller(p): SessionCal
     audit(&mut tx, &p, "connector.hide", c.profile_id, c.id, None, false).await?;
     tx.commit().await?;
     ok(json!({"id": c.id}))
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimPromptsIn {
+    on: bool,
+}
+
+/// Turn the prompts for visits that only a claim shows on or off, on one Blue Button connection.
+async fn set_claim_prompts(
+    State(rt): State<Runtime>,
+    SessionCaller(p): SessionCaller,
+    Path(id): Path<String>,
+    Body(b): Body<ClaimPromptsIn>,
+) -> R {
+    let mut tx = rt.pool.begin().await?;
+    let (_, c) = managed(&mut tx, &p, &id).await?;
+    let set = sqlx::query(
+        "update source set config = config || jsonb_build_object('claim_prompts', $3::boolean) \
+         where id = $1 and profile_id = $2 and kind = 'bluebutton'",
+    )
+    .bind(c.id)
+    .bind(c.profile_id)
+    .bind(b.on)
+    .execute(&mut *tx)
+    .await?;
+    if set.rows_affected() == 0 {
+        return Err(Error::NotFound("Unknown connection.".into()).into());
+    }
+    audit(
+        &mut tx,
+        &p,
+        "connector.claim_prompts",
+        c.profile_id,
+        c.id,
+        Some(format!("on={}", b.on)),
+        false,
+    )
+    .await?;
+    tx.commit().await?;
+    ok(json!({"id": c.id, "claim_prompts": b.on}))
 }
 
 /// Before a profile delete: revoke each of the profile's connections at its vendor, best effort and

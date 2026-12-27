@@ -417,6 +417,14 @@ template(data, "group", group, lang).unwrap_or(group).to_string()
 ("group", Value::String(g)) => group_name(data, g, lang),
 let g = i["group"].as_str().unwrap_or_default().to_string();
 
+== ownhealth-rules/src/claims.rs
+-- compares a claim's names with the visits and documents this reader may open; none of them is shown
+.map(|m| &m["provider"]),
+"select {}, nullif(trim(e.provider_name), '') \
+"select d.id, {}, nullif(trim(d.provider_name), '') from document d \
+-- the name inside a claims file; claims::pulls returns only the files this reader may open
+m.insert("provider".into(), json!(p));
+
 == ownhealth-rules/src/drugs.rs
 -- lab keys of the rule pack, never an unmapped name@lab group
 let group = item.get("lab").map(text).unwrap_or_default();

@@ -12,6 +12,7 @@
 //! - `summary_pdf::render`: the printed doctor summary, two A4 pages through `pdfwrite`.
 //! - `letter_pdf::render`: the access-request letter for one document gap, one A4 page.
 //! - `next_draw_pdf::render`: the printed next-draw request, through `pdfwrite`.
+//! - `visit_questions_pdf::render`: the questions a person picked for a visit, through `pdfwrite`.
 //! - `ips::build`: the International Patient Summary, a FHIR document Bundle of the summary's `ips` view.
 //! - `shl`: a SMART Health Link's payload and its sealed IPS file (the routes are ownhealth-api's).
 //! - the demo hook `base` (order 0), the port of `demo/base.py`.
@@ -27,6 +28,7 @@ pub mod partition;
 pub mod seal;
 pub mod shl;
 pub mod summary_pdf;
+pub mod visit_questions_pdf;
 
 pub use backup::{
     MANIFEST_SCHEMA, audit_status, audit_status_checks, audit_status_shared, backup, restore, restore_with,

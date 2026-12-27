@@ -454,3 +454,13 @@ test('only the latest review total lands when reads overlap, also from a screen 
 	);
 	assert.deepEqual(got, [8], 'a failed read changed the total');
 });
+
+test('the claim prompts are a labelled checkbox on an enabled Blue Button card, in every language', () => {
+	const page = read('../src/routes/connections/+page.svelte');
+	assert.match(page, /\{#if r\.enabled && r\.claim_prompts != null\}/);
+	assert.match(page, /<label><input type="checkbox" checked=\{r\.claim_prompts\}[^>]* aria-describedby="con-cp-\{r\.id\}"/);
+	assert.match(page, /id="con-cp-\{r\.id\}">\{t\('con_claim_prompts_d'\)\}/);
+	// a refused change puts the box back to what the server holds
+	assert.match(page, /box\.checked = !!r\.claim_prompts;/);
+	for (const { code, table } of LANGS) for (const k of ['con_claim_prompts', 'con_claim_prompts_d'] as const) assert.ok(table[k]?.trim(), `${code} ${k}`);
+});

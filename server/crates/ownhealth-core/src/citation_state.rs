@@ -19,7 +19,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::provenance::{SUPERSEDABLE_FACT_TABLES, resolve_sources};
+use crate::provenance::{ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_sources};
 
 /// The state of the record behind one source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,10 +36,28 @@ pub enum SourceState {
     Withdrawn { by: Vec<String> },
 }
 
+/// One record behind a source that was corrected or withdrawn: what [`moved_records`] tells and
+/// [`SourceState`] folds into one answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedRecord {
+    /// The table and the row of the version that carries the source.
+    pub table: String,
+    pub id: String,
+    /// Withdrawn, or else corrected.
+    pub withdrawn: bool,
+    /// The source of the newest version. None when the version that carries the source was itself
+    /// withdrawn, and when the newest version has no source of its own.
+    pub newest: Option<String>,
+    /// The row of the newest version. Two versions can share a source, so only this tells them apart.
+    /// None when no newer version is on file.
+    pub newest_row: Option<String>,
+}
+
 /// The newest version of one record that left the current view.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 struct Newest {
     root: Uuid,
+    id: Uuid,
     src_id: Option<String>,
     status: String,
 }
@@ -48,8 +66,45 @@ struct Newest {
 ///
 /// The number of queries depends on the number of record tables, never on the number of ids.
 pub async fn source_states(conn: &mut PgConnection, src_ids: &[&str]) -> Result<HashMap<String, SourceState>> {
+    let (sources, newest) = with_newest(conn, src_ids).await?;
+    Ok(sources
+        .into_iter()
+        .map(|(id, source)| {
+            let state = state_of(&id, &source.facts, &newest);
+            (id, state)
+        })
+        .collect())
+}
+
+/// The records behind each source of `src_ids` that were corrected or withdrawn, one by one. A source
+/// with none is missing from the answer.
+///
+/// [`source_states`] gives one state for a source with several records, so a second change can leave
+/// that state as it was. A caller that compares two moments needs the records. A newer version that
+/// keeps the source is listed here too: the source opens the value in use, yet that value is another
+/// one than before. As there, nothing is decided about access: a record whose `newest` is behind a gate
+/// is hidden as a whole.
+pub async fn moved_records(conn: &mut PgConnection, src_ids: &[&str]) -> Result<HashMap<String, Vec<MovedRecord>>> {
+    let (sources, newest) = with_newest(conn, src_ids).await?;
+    Ok(sources
+        .into_iter()
+        .map(|(id, source)| {
+            let moved = moved_of(&source.facts, &newest);
+            (id, moved)
+        })
+        .filter(|(_, moved)| !moved.is_empty())
+        .collect())
+}
+
+type NewestVersions = HashMap<(&'static str, Uuid), Newest>;
+
+/// The known sources of `src_ids`, and the newest version of each replaced record behind them.
+async fn with_newest(
+    conn: &mut PgConnection,
+    src_ids: &[&str],
+) -> Result<(HashMap<String, ResolvedSrc>, NewestVersions)> {
     let sources = resolve_sources(&mut *conn, src_ids).await?;
-    let mut newest: HashMap<(&'static str, Uuid), Newest> = HashMap::new();
+    let mut newest = NewestVersions::new();
     for table in SUPERSEDABLE_FACT_TABLES {
         let roots: BTreeSet<Uuid> = sources
             .values()
@@ -64,13 +119,7 @@ pub async fn source_states(conn: &mut PgConnection, src_ids: &[&str]) -> Result<
             newest.insert((table, row.root), row);
         }
     }
-    Ok(sources
-        .into_iter()
-        .map(|(id, source)| {
-            let state = state_of(&id, &source.facts, &newest);
-            (id, state)
-        })
-        .collect())
+    Ok((sources, newest))
 }
 
 /// The last version after each of `roots`, for the roots that have one. A version that still waits
@@ -85,27 +134,46 @@ async fn newest_versions(conn: &mut PgConnection, table: &'static str, roots: Ve
            select chain.root, next.id, next.profile_id, next.src_id, next.status, chain.step + 1
            from chain join {table} next on next.supersedes = chain.id and next.profile_id = chain.profile_id
            where next.status <> 'provisional')
-         select distinct on (root) root, src_id, status from chain order by root, step desc, id"
+         select distinct on (root) root, id, src_id, status from chain order by root, step desc, id"
     );
     Ok(sqlx::query_as(AssertSqlSafe(sql)).bind(roots).fetch_all(conn).await?)
 }
 
 /// One source can stand behind several records. A correction of any of them counts first, then a
 /// withdrawal, because the reader has to look again in both cases.
-///
-/// A comment saved with a value shares the source of the value and has its own versions. An edit of
-/// the comment is no change of the value, so a note counts only when nothing else has the source.
-fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &HashMap<(&'static str, Uuid), Newest>) -> SourceState {
+fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &NewestVersions) -> SourceState {
     if facts.is_empty() {
         return SourceState::NoRecord;
     }
+    let (withdrawn, corrected): (Vec<_>, Vec<_>) = moved_of(facts, newest)
+        .into_iter()
+        // the same source stands behind the version in use, so it opens the right value
+        .filter(|m| m.withdrawn || m.newest.as_deref() != Some(src_id))
+        .partition(|m| m.withdrawn);
+    let by = |moved: Vec<MovedRecord>| -> Vec<String> {
+        let ids: BTreeSet<String> = moved.into_iter().filter_map(|m| m.newest).collect();
+        ids.into_iter().collect()
+    };
+    if !corrected.is_empty() {
+        SourceState::Corrected { by: by(corrected) }
+    } else if !withdrawn.is_empty() {
+        SourceState::Withdrawn { by: by(withdrawn) }
+    } else {
+        SourceState::Unchanged
+    }
+}
+
+/// The records among `facts` that were corrected or withdrawn.
+///
+/// A comment saved with a value shares the source of the value and has its own versions. An edit of
+/// the comment is no change of the value, so a note counts only when nothing else has the source.
+fn moved_of(facts: &[Map<String, Value>], newest: &NewestVersions) -> Vec<MovedRecord> {
     let is_note = |fact: &&Map<String, Value>| text(fact, "table") == Some("note");
     let only_notes = facts.iter().all(|fact| is_note(&fact));
-    let (mut by, mut withdrawn_by) = (BTreeSet::new(), BTreeSet::new());
-    let (mut corrected, mut withdrawn) = (false, false);
+    let mut out = Vec::new();
     for fact in facts.iter().filter(|fact| only_notes || !is_note(fact)) {
-        match text(fact, "status") {
-            Some("retracted") => withdrawn = true,
+        let (withdrawn, next) = match text(fact, "status") {
+            Some("retracted") => (true, None),
             Some("superseded") => {
                 let next = fact_id(fact).and_then(|id| {
                     let table = SUPERSEDABLE_FACT_TABLES
@@ -113,35 +181,21 @@ fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &HashMap<(&'stat
                         .find(|t| text(fact, "table") == Some(*t))?;
                     newest.get(&(table, id))
                 });
-                match next {
-                    // without a source of its own no gate can decide on it, so only the correction counts
-                    Some(n) if n.status == "retracted" && n.src_id.is_some() => {
-                        withdrawn = true;
-                        withdrawn_by.extend(n.src_id.clone());
-                    }
-                    // the same source stands behind the version in use, so it opens the right value
-                    Some(n) if n.src_id.as_deref() == Some(src_id) => {}
-                    Some(n) => {
-                        corrected = true;
-                        by.extend(n.src_id.clone());
-                    }
-                    None => corrected = true,
-                }
+                // without a source of its own no gate can decide on it, so only the correction counts
+                let withdrawn = next.is_some_and(|n| n.status == "retracted" && n.src_id.is_some());
+                (withdrawn, next)
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        out.push(MovedRecord {
+            table: text(fact, "table").unwrap_or_default().into(),
+            id: text(fact, "id").unwrap_or_default().into(),
+            withdrawn,
+            newest: next.and_then(|n| n.src_id.clone()),
+            newest_row: next.map(|n| n.id.to_string()),
+        });
     }
-    if corrected {
-        SourceState::Corrected {
-            by: by.into_iter().collect(),
-        }
-    } else if withdrawn {
-        SourceState::Withdrawn {
-            by: withdrawn_by.into_iter().collect(),
-        }
-    } else {
-        SourceState::Unchanged
-    }
+    out
 }
 
 fn text<'a>(fact: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -170,9 +224,15 @@ mod tests {
         fact
     }
 
+    /// The row of the version after `root`.
+    fn newer(root: Uuid) -> Uuid {
+        Uuid::from_u128(root.as_u128() + 100)
+    }
+
     fn after(root: Uuid, src_id: Option<&str>, status: &str) -> ((&'static str, Uuid), Newest) {
         let newest = Newest {
             root,
+            id: newer(root),
             src_id: src_id.map(String::from),
             status: status.into(),
         };
@@ -240,6 +300,54 @@ mod tests {
         assert_eq!(state_of("src_a", &facts[4..], &newest), SourceState::Unchanged);
     }
 
+    /// The one state of a source stays as it was when a second record behind it changes; the list of
+    /// records does not.
+    #[test]
+    fn a_second_change_behind_one_source_shows_in_the_records() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let newest = HashMap::from([after(a, Some("src_b"), "current")]);
+        let moved = |id: Uuid, withdrawn, by: Option<&str>| MovedRecord {
+            table: "observation".into(),
+            id: id.to_string(),
+            withdrawn,
+            newest: by.map(String::from),
+            newest_row: by.map(|_| newer(id).to_string()),
+        };
+        for (first, was) in [
+            (fact(a, "superseded"), moved(a, false, Some("src_b"))),
+            (fact(a, "retracted"), moved(a, true, None)),
+        ] {
+            let before = [first.clone(), fact(b, "current")];
+            let after = [first, fact(b, "retracted")];
+            assert_eq!(state_of("src_a", &before, &newest), state_of("src_a", &after, &newest));
+            assert_eq!(moved_of(&before, &newest), std::slice::from_ref(&was));
+            assert_eq!(moved_of(&after, &newest), [was, moved(b, true, None)]);
+        }
+        assert!(moved_of(&[fact(b, "current")], &newest).is_empty());
+    }
+
+    /// The source opens the version in use, so its state is "unchanged", and the records still name
+    /// that version by its row.
+    #[test]
+    fn a_newer_version_with_the_same_source_shows_in_the_records_alone() {
+        let id = Uuid::from_u128(1);
+        let old = [fact(id, "superseded")];
+        let (key, first) = after(id, Some("src_a"), "current");
+        let second = Newest {
+            id: Uuid::from_u128(201),
+            ..first.clone()
+        };
+        for version in [first, second] {
+            let row = version.id.to_string();
+            let newest = HashMap::from([(key, version)]);
+            assert_eq!(state_of("src_a", &old, &newest), SourceState::Unchanged, "{row}");
+            let moved = moved_of(&old, &newest);
+            assert_eq!(moved.len(), 1, "{row}");
+            assert_eq!(moved[0].newest_row.as_deref(), Some(row.as_str()));
+            assert_eq!((moved[0].newest.as_deref(), moved[0].withdrawn), (Some("src_a"), false));
+        }
+    }
+
     #[test]
     fn an_edited_comment_is_no_change_of_its_value() {
         let (value, comment) = (Uuid::from_u128(1), Uuid::from_u128(2));
@@ -248,6 +356,7 @@ mod tests {
                 ("note", comment),
                 Newest {
                     root: comment,
+                    id: newer(comment),
                     src_id: Some("src_comment".into()),
                     status: "current".into(),
                 },
@@ -257,6 +366,7 @@ mod tests {
         for status in ["superseded", "retracted"] {
             let facts = [fact(value, "current"), fact_in("note", comment, status)];
             assert_eq!(state_of("src_a", &facts, &newest), SourceState::Unchanged, "{status}");
+            assert!(moved_of(&facts, &newest).is_empty(), "{status}");
         }
         // controls: the value itself, and a source that only a note has
         let both = [fact(value, "superseded"), fact_in("note", comment, "superseded")];

@@ -14,6 +14,7 @@
 
 pub mod calc;
 pub mod cited;
+pub mod claims;
 pub mod drugs;
 pub mod engine;
 pub mod family;

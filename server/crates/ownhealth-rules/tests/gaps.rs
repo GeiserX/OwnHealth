@@ -18,7 +18,9 @@ fn the_shipped_file_loads_with_a_cite_for_every_row_and_law() -> R {
     assert_eq!(g.rows.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), RULES);
     for (id, _, cite) in &g.rows {
         assert!(
-            cite.starts_with("https://eur-lex.europa.eu/") || cite.starts_with("https://www.boe.es/"),
+            cite.starts_with("https://eur-lex.europa.eu/")
+                || cite.starts_with("https://www.boe.es/")
+                || cite.starts_with("https://www.ecfr.gov/"),
             "{id}"
         );
     }

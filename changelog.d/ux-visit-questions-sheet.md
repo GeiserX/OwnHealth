@@ -1,0 +1,3 @@
+### Added
+
+- **The questions you wrote for a visit print on their own sheet.** Care plans has a new page that lists every line of the preparation text of your appointments and of your visit preparation notes, for one appointment or for all of them. List marks such as `-`, `1.` or `[ ]` are left out, and a heading line is not a question. You tick the questions to bring, choose the language of the sheet, see the sheet as it will print, and make the PDF. Each ticked question prints once and in full, over as many pages as it needs. A character the sheet cannot print shows as `?` in the preview too. Making the PDF asks you to confirm it is you, as the doctor summary does. The doctor summary has not changed.

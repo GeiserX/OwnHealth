@@ -42,6 +42,7 @@ const SOURCES: &[(&str, Source)] = &[
     ("dashboard", |s| Box::pin(dashboards(s))),
     ("check_drug", |s| Box::pin(drug_checks(s))),
     ("summary", |s| Box::pin(summaries(s))),
+    ("summary_stale", |_| Box::pin(async { dict_words("sum_stale") })),
     ("timeline", |_| {
         Box::pin(async {
             let mut words = dict_words("tl_end_unknown")?;
@@ -136,6 +137,14 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async {
             let mut words = dict_words("cp_")?;
             words.push(ownhealth_api::routes::care_plans::phrases());
+            Ok(words)
+        })
+    }),
+    ("visit_questions", |_| {
+        Box::pin(async {
+            let mut words = dict_words("vq_")?;
+            words.push(ownhealth_api::routes::visit_questions::phrases());
+            words.push(ownhealth_ops::visit_questions_pdf::phrases());
             Ok(words)
         })
     }),
@@ -514,6 +523,8 @@ async fn gaps(s: &Seeded) -> anyhow::Result<Vec<Value>> {
          "provider": "Hospital Norte", "src": ["src_example"]},
         {"key": "hole:2016-05-10:2021-11-09", "rule": "records_hole", "from": "2016-05-10", "to": "2021-11-09",
          "days": 2009, "src": ["src_example"]},
+        {"key": "claim:2025-11-10", "rule": "claim_without_report", "date": "2025-11-10",
+         "provider": "Hospital Norte", "src": []},
     ]});
     for lang in LANGS {
         out.push(render(&each, lang, &all_scopes())?);

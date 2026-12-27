@@ -225,7 +225,7 @@ export function dueColor(s: string): 'out' | 'watch' | 'ok' | 'nodata' | 'stale'
 export const dateParts = (s: string): string[] => s.split(/(\d{4}-\d{2}-\d{2})/);
 
 /** The dict key of a document gap's one-line note on the dashboard card (its full why is on Due). */
-export const gapShortKey = (key: string): 'gap_short_visit' | 'gap_short_hole' => (key.startsWith('gap:visit:') ? 'gap_short_visit' : 'gap_short_hole');
+export const gapShortKey = (key: string): 'gap_short_visit' | 'gap_short_hole' => (key.startsWith('gap:hole:') ? 'gap_short_hole' : 'gap_short_visit');
 
 /**
  * A row of the Due card; `color` is a key of colors.ts C and `word` the dict key of its status.

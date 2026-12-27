@@ -1190,6 +1190,51 @@ pub async fn from_evaluation(conn: &mut PgConnection, ev: &Evaluation, body: &Va
     document(conn, &ev.profile, ev.as_of, body, pack).await
 }
 
+/// The order of the Due list: by status, then by due day.
+fn most_urgent_first(items: &mut [Value]) {
+    let rank = |v: &Value| {
+        let s = v.get("status").and_then(Value::as_str).unwrap_or_default();
+        STATUSES.iter().position(|x| *x == s).unwrap_or(STATUSES.len())
+    };
+    let due_of = |v: &Value| {
+        v.get("due")
+            .and_then(Value::as_str)
+            .map_or_else(|| "9999".to_string(), str::to_string)
+    };
+    items.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| due_of(a).cmp(&due_of(b)))
+            .then_with(|| text(&a["key"]).cmp(&text(&b["key"])))
+    });
+}
+
+/// Put one caller's own claim gaps (`crate::claims::items`) on the Due list, each shown or hidden by
+/// the person's decision on it. `prevention_hash` stays the document's, the same for every caller.
+pub async fn add_claims(
+    conn: &mut PgConnection,
+    mut doc: Value,
+    profile_id: uuid::Uuid,
+    claims: Vec<Value>,
+    as_of: NaiveDate,
+) -> Result<Value> {
+    if claims.is_empty() {
+        return Ok(doc);
+    }
+    let own = crate::gaps::due_items(&json!({"items": claims}));
+    let (shown, hidden) = decided(conn, profile_id, own, "", as_of).await?;
+    for (list, own) in [("items", shown), ("hidden", hidden)] {
+        if own.is_empty() {
+            continue;
+        }
+        let mut all = doc[list].as_array().cloned().unwrap_or_default();
+        all.extend(own);
+        most_urgent_first(&mut all);
+        doc[list] = json!(all);
+    }
+    Ok(doc)
+}
+
 /// The document of one profile on one day, given its state body (for the pack's lab gaps).
 pub async fn document(
     conn: &mut PgConnection,
@@ -1287,21 +1332,7 @@ pub async fn document(
     // the record's document gaps are reminders too (`gap:<key>`)
     let gaps = crate::gaps::document(&mut *conn, profile, as_of).await?;
     items.extend(crate::gaps::due_items(&gaps));
-    let rank = |v: &Value| {
-        let s = v.get("status").and_then(Value::as_str).unwrap_or_default();
-        STATUSES.iter().position(|x| *x == s).unwrap_or(STATUSES.len())
-    };
-    let due_of = |v: &Value| {
-        v.get("due")
-            .and_then(Value::as_str)
-            .map_or_else(|| "9999".to_string(), str::to_string)
-    };
-    items.sort_by(|a, b| {
-        rank(a)
-            .cmp(&rank(b))
-            .then_with(|| due_of(a).cmp(&due_of(b)))
-            .then_with(|| text(&a["key"]).cmp(&text(&b["key"])))
-    });
+    most_urgent_first(&mut items);
     let reason = match (country, rules) {
         (None, _) => Some("no_country"),
         (Some(_), None) => Some("country_not_covered"),

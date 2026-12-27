@@ -10,6 +10,7 @@ pub mod brands;
 pub mod break_glass;
 pub mod calculators;
 pub mod care_plans;
+pub mod claim_gaps;
 pub mod connectors;
 pub mod core;
 pub mod cycle;
@@ -46,8 +47,10 @@ pub mod shl;
 pub mod source_printed;
 pub mod status;
 pub mod summary;
+mod summary_check;
 pub mod timeline;
 pub mod tokens;
+pub mod visit_questions;
 pub mod wearables;
 
 /// In module-name order, as Python's `discover_routers`.
@@ -96,7 +99,9 @@ pub fn all() -> Router<Runtime> {
         .merge(source_printed::router())
         .merge(status::router())
         .merge(summary::router())
+        .merge(summary_check::router())
         .merge(timeline::router())
         .merge(tokens::router())
+        .merge(visit_questions::router())
         .merge(wearables::router())
 }

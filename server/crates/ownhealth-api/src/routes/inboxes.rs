@@ -25,7 +25,8 @@
 //! `reconsent_needed_at`, `grant_expires_at`, `access_expires_at`, `server`, the open sync-gap
 //! alerts filed on the source's profile (`open_gaps`), and for Blue Button the distinct Medicare
 //! claims the latest pull read (`claim_count`, absent when that pull failed or its claim search did
-//! not answer): a viewer is sent no more than before v1.0. A source token gets none of them and no
+//! not answer) and whether visits that only a claim shows are listed as gaps (`claim_prompts`): a
+//! viewer is sent no more than before v1.0. A source token gets none of them and no
 //! `can_manage`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -950,6 +951,7 @@ mod tests {
                 open_gaps: 0,
                 server: Some("https://fhir.labnorte.example/r4".into()),
                 claim_count: (kind == "bluebutton").then_some(42),
+                claim_prompts: (kind == "bluebutton").then_some(false),
             },
         }
     }
@@ -1000,7 +1002,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_count_is_visible_to_the_connection_manager() {
+    fn claim_count_and_claim_prompts_are_visible_to_the_connection_manager() {
         for manager in [Some(true), Some(false), None] {
             let rows = [(row("bluebutton"), manager)];
             let (json, _) = out(&rows);
@@ -1008,6 +1010,10 @@ mod tests {
             assert_eq!(
                 value.get("claim_count").and_then(Value::as_i64),
                 (manager == Some(true)).then_some(42)
+            );
+            assert_eq!(
+                value.get("claim_prompts").and_then(Value::as_bool),
+                (manager == Some(true)).then_some(false)
             );
         }
     }

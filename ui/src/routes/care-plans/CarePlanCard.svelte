@@ -118,7 +118,10 @@
 				{/if}
 			</dl>
 			{#if isAppointment && row.status === 'current'}
-				<div class="p2row"><a class="btn sm" href={'/notes?appointment=' + row.id}>{t('cp_visit_prep')}</a></div>
+				<div class="p2row">
+					<a class="btn sm" href={'/notes?appointment=' + row.id}>{t('cp_visit_prep')}</a>
+					<a class="btn sm" href={'/care-plans/questions?appointment=' + row.id}>{t('vq_open')}</a>
+				</div>
 			{/if}
 			{#if writable && row.status === 'current' && (editSensitive || row.sensitivity.length === 0)}
 				<div class="p2row">

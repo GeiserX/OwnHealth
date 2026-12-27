@@ -47,6 +47,8 @@ export interface ConnectionRow {
 	server?: string | null;
 	/** Distinct Medicare claims received in the latest claim pull. */
 	claim_count?: number;
+	/** Whether visits that only a claim shows are listed as gaps; Blue Button only, off until turned on. */
+	claim_prompts?: boolean;
 }
 
 export type ConnectionState = 'reconsent' | 'expired' | 'grant_soon' | 'off' | 'out' | 'partial' | 'stale' | 'nodata' | 'gap' | 'ok';

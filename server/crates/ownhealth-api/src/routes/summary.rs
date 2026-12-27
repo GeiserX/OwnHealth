@@ -7,7 +7,8 @@
 //! Needs step-up and `read:summary` on the profile, so a caregiver can print it; what each part
 //! shows follows the caller's scopes (a part left out is named on the sheet). Sensitive genome
 //! findings print only when ticked and the caller's UI gate is open, never for a minor. One audit
-//! row (`via = export`) names the state hash and every src id printed.
+//! row (`via = export`) names the state hash and every src id printed. The answer's header
+//! `x-ownhealth-summary` refers to that row, for the check in `summary_check.rs`.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -24,6 +25,7 @@ use serde_json::json;
 
 use super::auth::{Body, Check, Meta, R, StepUpCaller};
 use super::status::event;
+use super::summary_check;
 use crate::extract::Caller;
 
 #[derive(Debug, Deserialize)]
@@ -91,17 +93,20 @@ async fn summary_pdf(
         as_of,
     };
     let (model, state) = summary::read_for(&mut tx, Some(&p), perm.profile.id, &perm.scopes, &opts).await?;
+    // what was already corrected behind a cited source, from the same snapshot as the sheet
+    let cited = ownhealth_mcp::envelope::collect_src_ids(&model);
+    let moved = summary_check::moved(&mut tx, &p, &perm, &gate, &cited).await?;
     ownhealth_rules::commit_read(tx, perm.profile.id, &state).await?;
     let mut sheet = ownhealth_ops::summary_pdf::render(&model);
     // the ids the paper shows, not those of rows cut to fit two pages
     let srcs = std::mem::take(&mut sheet.printed);
-    let mut e = event(&p, perm.profile.id, "POST /api/profiles/{p}/summary.pdf");
+    let mut e = event(&p, perm.profile.id, summary_check::PRINT);
     e.via = "export".into();
     e.action = "export".into();
     e.resource_type = Some("summary".into());
     e.resource_ids = Some(vec![model["state_hash"].as_str().unwrap_or_default().to_string()]);
     e.rows_out = Some(i32::try_from(srcs.len()).unwrap_or(i32::MAX));
-    e.src_ids = Some(srcs);
+    e.src_ids = Some(srcs.clone());
     e.bytes_out = Some(i32::try_from(sheet.pdf.len()).unwrap_or(i32::MAX));
     e.args_summary = Some(format!(
         "specialty={};lang={};sensitive={};pages={};cut={}",
@@ -120,7 +125,7 @@ async fn summary_pdf(
     // the audit row commits before a byte goes out, in a READ COMMITTED transaction of its own (the
     // audit chain links a row only from one), stamped with the start of the read
     let mut tx = rt.pool.begin().await?;
-    write_audit_at(&mut tx, &e, Some(read_at)).await?;
+    let audit_id = write_audit_at(&mut tx, &e, Some(read_at)).await?;
     tx.commit().await?;
     let filename = format!(
         "ownhealth-summary-{}-{}-{}-{}.pdf",
@@ -133,6 +138,9 @@ async fn summary_pdf(
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&summary_check::reference(audit_id, &srcs, &moved)) {
+        h.insert(summary_check::HEADER, v);
+    }
     if let Ok(v) = HeaderValue::from_str(&format!("inline; filename=\"{filename}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }

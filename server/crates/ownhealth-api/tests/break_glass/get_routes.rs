@@ -102,11 +102,13 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/shl",
     "/profiles/{p}/shl/{id}/access",
     "/profiles/{p}/status",
+    "/profiles/{p}/summary/{print}/check",
     "/profiles/{p}/supplement-plans",
     "/profiles/{p}/supplement-plans/{plan_id}",
     "/profiles/{p}/timeline",
     "/profiles/{p}/trend",
     "/profiles/{p}/vendor-scores",
+    "/profiles/{p}/visit-questions",
     "/profiles/{p}/wearables/derived",
     "/profiles/{p}/wearables/derived/{id}",
     "/profiles/{p}/wearables/summary",
@@ -411,6 +413,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
                 },
             )
             .replace("{token_id}", &unavailable)
+            .replace("{print}", "0")
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");
         let query = match route {

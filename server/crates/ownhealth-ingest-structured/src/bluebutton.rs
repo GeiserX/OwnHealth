@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::arrive::store_bytes;
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::connector_oauth::{self as oauth, OAuthError, SourceHttp};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{CLAIMS_ANSWERED, NewDocument, create_document};
 use ownhealth_core::jobs::{JobContext, JobError};
 use ownhealth_core::lock_set::RowMode;
 use ownhealth_core::net::{Egress, NetError};
@@ -222,6 +222,8 @@ struct Results {
     problems: Vec<(Issue, usize)>,
     skipped: BTreeMap<String, i64>,
     answered: bool,
+    /// The last page answered and named no next one.
+    ended: bool,
 }
 
 impl Results {
@@ -231,6 +233,17 @@ impl Results {
         } else {
             self.problems.push((issue, 1));
         }
+    }
+
+    /// Whether these are all the results this connector can read: up to the last page, or to one of its
+    /// own limits, which the next run meets too. A search that failed on the way holds only some.
+    fn whole(&self) -> bool {
+        self.ended
+            || self.answered
+                && self
+                    .problems
+                    .iter()
+                    .any(|(issue, _)| matches!(issue, Issue::RunTooLarge | Issue::TooManyPages(_)))
     }
 
     fn skip(&mut self, code: &str) {
@@ -369,15 +382,15 @@ impl Reader<'_> {
             // that leaves no count. A clean or note-only page answers (zero stays zero), and a failing
             // page after an answered one keeps the count of the pages before it.
             let matches = entries.iter().filter(|entry| !outcome(entry)).count();
-            if matches > 0 || !entries.iter().any(|entry| outcome(entry) && !note(entry)) {
-                got.answered = true;
-            }
+            let answers = matches > 0 || !entries.iter().any(|entry| outcome(entry) && !note(entry));
+            got.answered |= answers;
             for entry in entries.iter().filter(|entry| !note(entry)) {
                 got.add(kind, entry, self.base, self.patient);
             }
             // Trust the presence of a next relation only. CMS can report the size of this page
             // as total. Build every offset URL ourselves and never contact a URL from the bundle.
             if !next {
+                got.ended = answers;
                 return Ok(got);
             }
             // a page of outcomes alone cannot move the offset, so the search stops there
@@ -507,7 +520,9 @@ pub async fn pull(
 
     let mut outcome = RunOutcome::default();
     let mut entries = Vec::new();
+    let mut claims_whole = false;
     for (kind, got) in resources {
+        claims_whole |= kind == Resource::Claim && got.whole();
         outcome
             .problems
             .extend(got.problems.into_iter().map(|(p, times)| p.problem(kind, times)));
@@ -582,6 +597,7 @@ pub async fn pull(
         &NewDocument {
             filename: Some(&filename),
             channel: KIND,
+            source_ref: claims_whole.then_some(CLAIMS_ANSWERED),
             source_id: Some(source.id),
             ..NewDocument::upload(source.household_id, Some(profile), &sha, FHIR_JSON, size as i64)
         },

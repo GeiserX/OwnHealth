@@ -1047,8 +1047,11 @@ pub async fn save_connection(
         ),
         (None, _) => None,
     };
+    // a new grant is for the same person, so their choice about the claim prompts stays
     sqlx::query(
-        "update source set config = $2, secret_id = $3, enabled = true, reconsent_needed_at = null, \
+        "update source set config = $2 || case when config ? 'claim_prompts' \
+           then jsonb_build_object('claim_prompts', config -> 'claim_prompts') else '{}'::jsonb end, \
+         secret_id = $3, enabled = true, reconsent_needed_at = null, \
          access_expires_at = $4, grant_expires_at = $5, oauth_grant_id = $6, oauth_access_token = $7, \
          last_error_at = null, last_error = null, consecutive_failures = 0, \
          cursor = case when kind = 'bluebutton' then null else cursor end where id = $1",

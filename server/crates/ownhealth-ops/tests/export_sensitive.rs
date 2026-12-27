@@ -297,6 +297,34 @@ async fn a_guardian_without_read_sensitive_exports_no_pregnancy_and_no_hint_of_o
     Ok(())
 }
 
+/// A decision about a claim gap holds the day of a claim, and the claims need read:sensitive.
+#[tokio::test]
+async fn a_decision_about_a_claim_gap_stays_out_of_an_export_without_read_sensitive() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let decide = "insert into prevention_decision (profile_id, item_key, kind, reason) values ($1, $2, 'dismiss', $3)";
+    // the control: another gap's decision is in both archives
+    sqlx::query(decide)
+        .bind(e.pid)
+        .bind("gap:visit:2025-10-02:00000000")
+        .bind("Synthetic open reason")
+        .execute(&e.db.pool)
+        .await?;
+    let before = e.archive(guardian).await?;
+    assert!(text(&before).contains("Synthetic open reason"));
+    sqlx::query(decide)
+        .bind(e.pid)
+        .bind("gap:claim:2025-11-10")
+        .bind("Synthetic claim reason")
+        .execute(&e.db.pool)
+        .await?;
+    let after = e.archive(guardian).await?;
+    assert_eq!(difference(&before, &after), Vec::<String>::new(), "the claim shows");
+    let reads = e.guardian(&[&PLAIN[..], &["read:sensitive"]].concat()).await?;
+    assert_eq!(e.archive(reads).await?["ownhealth/prevention_decision.ndjson"].len(), 2);
+    Ok(())
+}
+
 /// Every record type with a privacy label: the archive with sensitive rows equals the one without.
 #[tokio::test]
 async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_of_one() -> R {

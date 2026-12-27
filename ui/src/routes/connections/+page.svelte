@@ -9,7 +9,7 @@
 	import { page } from '$app/state';
 	import { ApiError } from '#lib/api/core';
 	import { getMe } from '#lib/api';
-	import { disconnectConnector, hideConnection, listSourceHealth, reconnectConnector, type DisconnectOut } from '#lib/api/connections';
+	import { disconnectConnector, hideConnection, listSourceHealth, reconnectConnector, setClaimPrompts, type DisconnectOut } from '#lib/api/connections';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -167,6 +167,23 @@
 		(document.getElementById('con-' + r.id) ?? document.getElementById('con-orphan'))?.focus();
 	}
 
+	async function claimPrompts(r: ConnectionRow, box: HTMLInputElement) {
+		busy = r.id;
+		card = null;
+		try {
+			r.claim_prompts = (await setClaimPrompts(r.id, box.checked)).claim_prompts;
+		} catch (e) {
+			// the box shows what the server holds
+			box.checked = !!r.claim_prompts;
+			card = { id: r.id, label: r.label, error: failure(e) };
+		} finally {
+			busy = null;
+		}
+		// the box was disabled while the change was saved, which drops the keyboard focus
+		await tick();
+		box.focus();
+	}
+
 	async function hide(r: ConnectionRow) {
 		busy = r.id;
 		card = null;
@@ -314,6 +331,12 @@
 				{#if r.open_gaps}
 					<div class="note gaps" role="status">{tp('con_gaps', r.open_gaps)} <a href="/import-review" onclick={() => reviewOf(r)}>{t('con_gaps_go')} →</a></div>
 				{/if}
+				{#if r.enabled && r.claim_prompts != null}
+					<div class="prompts">
+						<label><input type="checkbox" checked={r.claim_prompts} disabled={busy != null} aria-describedby="con-cp-{r.id}" onchange={(e) => claimPrompts(r, e.currentTarget)} /> {t('con_claim_prompts')}</label>
+						<div class="dim" id="con-cp-{r.id}">{t('con_claim_prompts_d')}</div>
+					</div>
+				{/if}
 				{#if canReconnect(r) || (r.enabled && OAUTH_KINDS.includes(r.kind))}
 					<div class="acts">
 						{#if canReconnect(r)}
@@ -397,6 +420,9 @@
 	}
 	.facts dd.stale {
 		color: var(--stale);
+	}
+	.prompts {
+		font-size: 12px;
 	}
 	.srv {
 		font-size: 11px;

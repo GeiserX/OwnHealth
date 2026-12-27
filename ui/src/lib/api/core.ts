@@ -74,9 +74,9 @@ export async function request<T>(method: string, path: string, opts: { query?: Q
 }
 
 /** A file download (the export zip). Errors map like request(), so step_up_required still reaches withStepUp. */
-export async function requestBlob(method: string, path: string, body: unknown, fallbackName: string): Promise<{ blob: Blob; filename: string }> {
+export async function requestBlob(method: string, path: string, body: unknown, fallbackName: string): Promise<{ blob: Blob; filename: string; headers: Headers }> {
 	const res = await send(method, path, { body, accept: 'application/zip, application/octet-stream' });
-	return { blob: await res.blob(), filename: filenameFromDisposition(res.headers.get('content-disposition'), fallbackName) };
+	return { blob: await res.blob(), filename: filenameFromDisposition(res.headers.get('content-disposition'), fallbackName), headers: res.headers };
 }
 
 export const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query });
