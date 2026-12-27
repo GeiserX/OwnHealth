@@ -2,7 +2,7 @@
 //! Both need read:genome. Sensitive findings need the profile's agents switch plus read:genome and
 //! read:sensitive; the minor rule withholds adult-onset, sensitive and carrier findings for a minor.
 //! Withheld findings are counted, never described. A call that names a gene does not even count them: its answer
-//! is the same whether or not a hidden finding exists.
+//! does not say whether a hidden finding exists.
 
 use std::sync::LazyLock;
 
@@ -24,7 +24,7 @@ const GENE_LIMITATION: &str = "no_findings means only that no finding this token
 never a negative result. data.coverage says how well the newest file read the gene: partial, not_assessed \
 and unknown all leave open what is there.";
 /// Said beside every answer on one gene to a reader who may not see every finding, whether or not one is hidden.
-const HIDDEN_LIMITATION: &str = "This answer is the same whether or not something is hidden: a finding on this \
+const HIDDEN_LIMITATION: &str = "This answer does not say whether something is hidden: a finding on this \
 gene that this token may not see could exist. withheld says not_told instead of a count.";
 /// Said beside the fixed answer on a gene whose findings the gate may hide because of the gene.
 const CLOSED_LIMITATION: &str = "The findings and the coverage of this gene are withheld from this token, and \
@@ -359,8 +359,8 @@ repeat a category as a result. E4 and traits are left out unless \
 asked for. not_assessed lists what the source could not test: not assessed is unknown, not negative. \
 no_findings means only that no visible finding matches the query, never a negative result. With gene, \
 coverage gives that gene's state (assessed, partial, not_assessed, unknown or withheld), with the reason and \
-fraction_callable when the file has them. For a token that may not see every finding, an answer on a gene is \
-the same whether or not a hidden finding exists, and withheld says not_told: never conclude from it that the \
+fraction_callable when the file has them. For a token that may not see every finding, an answer on a gene does \
+not say whether a hidden finding exists, and withheld says not_told: never conclude from it that the \
 gene has nothing. Without gene, withheld.sensitive counts findings behind the profile's opt-in; their content is never shown. \
 A PGx or HLA call carries stale: null when no newer release is known (also when its versions are unreadable), else since when, the newer releases (by) and the \
 OwnGenome rerun_steps that make the call again. A PRS carries prs.status; not_interpretable means \
