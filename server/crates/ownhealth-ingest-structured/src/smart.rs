@@ -1126,6 +1126,7 @@ pub async fn pull_with(
     let got = fhir::import_pull_with_identity(&mut tx, &ctx.blobs, source.id, doc.id, Some("matched")).await?;
     tx.commit().await?;
     g.skip("context", got.context);
+    g.skipped.extend(got.left_out());
     let n = |x: i64| i32::try_from(x).unwrap_or(i32::MAX);
     Ok(RunOutcome {
         seen: n(got.new + got.duplicate),

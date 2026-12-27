@@ -303,6 +303,14 @@ impl Permission {
             })
     }
 
+    /// Whether this person's own grant reads the sensitive results of every observation category.
+    pub fn reads_every_result(&self) -> bool {
+        let own = self.own_only();
+        crate::observations::CATEGORIES
+            .iter()
+            .all(|category| own.may_read_sensitive(crate::observations::category_scope(category)))
+    }
+
     /// The profile's switch for sensitive genome data where this caller reads: the agents' switch for a
     /// token, the app's switch for a person.
     pub fn genome_switch(&self) -> bool {

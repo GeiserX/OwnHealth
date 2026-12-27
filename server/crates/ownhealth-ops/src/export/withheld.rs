@@ -13,6 +13,7 @@ use std::ops::Range;
 use futures::TryStreamExt;
 use ownhealth_core::cycle_reach::ProfileIds;
 use ownhealth_core::health_log::kinds::KINDS;
+use ownhealth_core::ingest::without_panel_parts;
 use ownhealth_core::notes::LEGACY_NOTE_KINDS;
 use ownhealth_core::observations::{CATEGORIES, category_scope};
 use ownhealth_core::review::MCP_CHANGE_KIND;
@@ -609,6 +610,12 @@ impl Withheld {
             }
             "state_snapshot" | "audit_event" => {}
             _ => {
+                if table == "document"
+                    && !CATEGORIES.iter().all(|category| reach.reads_sensitive_result(category))
+                    && let Some(import) = row.pointer_mut("/flags/import")
+                {
+                    without_panel_parts(import);
+                }
                 if let Some(fields) = row.as_object_mut() {
                     self.clear_links(fields);
                 }

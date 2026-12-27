@@ -1,13 +1,18 @@
 //! Identity and version resolution for FHIR imports and review decisions.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, types::Json};
 use uuid::Uuid;
 
 use crate::access::{Principal, lock_own_permission};
+use crate::documents::{MOVED_WITH_DOCUMENT, RETRACTED_WITH_DOCUMENT};
 use crate::error::{Error, Result};
+use crate::lock_set::MAX_LOCK_ATTEMPTS;
 use crate::review::ReviewItem;
+use crate::review_locks::SOURCE_CHANGED;
 
 pub struct ResourceIdentity<'a> {
     pub table: &'static str,
@@ -22,6 +27,60 @@ fn reference_pattern(tail: &str) -> String {
         "%/{}",
         tail.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
     )
+}
+
+/// The name a resource is stored under: the last part of its reference, without the `#component1` of a
+/// panel's row. A reference that ends with a tail always has the name of that tail.
+pub fn name_of(reference: &str) -> &str {
+    let last = reference.rsplit('/').next().unwrap_or(reference);
+    last.split('#').next().unwrap_or(last)
+}
+
+/// The imports stored under one name, in any profile, and the open review items of one profile. They only
+/// narrow a lookup: its own conditions still decide what counts.
+#[derive(Default)]
+pub struct StoredUnder {
+    sources: Vec<String>,
+    items: Vec<String>,
+}
+
+/// What is stored under each of `names`, read once for a whole file. No reference has an index, so a lookup
+/// without this reads every import of the database. The answer holds until the import writes under the name.
+/// A name that the database cannot hold is left out.
+pub async fn stored_under(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    names: Vec<String>,
+) -> Result<HashMap<String, StoredUnder>> {
+    let mut found: HashMap<String, StoredUnder> = names
+        .into_iter()
+        .filter(|name| !name.contains('\0'))
+        .map(|name| (name, StoredUnder::default()))
+        .collect();
+    let names: Vec<String> = found.keys().cloned().collect();
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "with want as (select unnest($1::text[]) as name)
+         select want.name, s.id, false from want
+         join src s on split_part(split_part(s.import_ref, '/', -1), '#', 1) = want.name
+         where s.kind = 'fhir_import'
+         union all
+         select want.name, ri.id::text, true from want join review_item ri
+             on split_part(split_part(ri.payload->'src'->>'import_ref', '/', -1), '#', 1) = want.name
+         where ri.profile_id = $2 and ri.status = 'open' and ri.kind in ('candidate_row', 'fhir_unmapped')",
+    )
+    .bind(names)
+    .bind(profile_id)
+    .fetch_all(conn)
+    .await?;
+    for (name, id, item) in rows {
+        let under = found.entry(name).or_default();
+        if item {
+            under.items.push(id);
+        } else {
+            under.sources.push(id);
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,24 +161,34 @@ impl ImportSource {
         }
     }
 
-    fn same_issuer(&self, stored: &StoredSource) -> bool {
-        let same_document = stored.document_id == Some(self.document_id);
-        let patient = self
-            .issuer
+    fn patient(&self) -> Option<&str> {
+        self.issuer
             .as_ref()
-            .map_or(self.legacy_issuer.as_deref(), |i| i.patient.as_deref());
+            .map_or(self.legacy_issuer.as_deref(), |i| i.patient.as_deref())
+    }
+
+    fn stored_patient<'a>(&self, stored: &'a StoredSource) -> Option<&'a str> {
         if self.signer().is_none() {
-            return same_document || patient.is_some_and(|p| stored.legacy_issuer.as_deref() == Some(p));
+            return stored.legacy_issuer.as_deref();
         }
         // A verified replay can recover a legacy card's own patient key. It applies to that
         // card's hash, while unsigned imports and legacy decisions keep the document flag.
-        let stored_patient = stored
+        stored
             .issuer
             .as_ref()
             .filter(|i| stored.bundle_key.is_some() || i.signer.as_deref() == self.signer())
-            .map_or(stored.legacy_issuer.as_deref(), |i| i.patient.as_deref());
-        same_document && self.bundle_key == stored.issuer_bundle_key
-            || patient.is_some_and(|p| stored_patient == Some(p))
+            .map_or(stored.legacy_issuer.as_deref(), |i| i.patient.as_deref())
+    }
+
+    fn same_issuer(&self, stored: &StoredSource) -> bool {
+        stored.document_id == Some(self.document_id)
+            && (self.signer().is_none() || self.bundle_key == stored.issuer_bundle_key)
+            || self.patient().is_some_and(|p| self.stored_patient(stored) == Some(p))
+    }
+
+    /// Whether both issuers are known and differ. A file that left no longer says who issued it.
+    fn other_issuer(&self, stored: &StoredSource) -> bool {
+        !self.same_issuer(stored) && self.patient().is_some() && self.stored_patient(stored).is_some()
     }
 
     fn matches_reference(&self, stored: &StoredSource, tail: &str, resource: &Value) -> bool {
@@ -155,13 +224,22 @@ impl ImportSource {
         tail: &str,
         resource: &Value,
         reviewed: bool,
+        under: Option<&StoredUnder>,
     ) -> Result<bool> {
+        if under.is_some_and(|under| under.items.is_empty()) {
+            return Ok(false);
+        }
         #[derive(sqlx::FromRow)]
         struct Pending {
             #[sqlx(flatten)]
             source: StoredSource,
             resource: Option<Value>,
         }
+        let among = if under.is_some() {
+            "and ri.id = any($5::uuid[])"
+        } else {
+            ""
+        };
         let sql = format!(
             "select {SOURCE_COLUMNS}, upstream.fhir as resource
              from review_item ri left join document d on d.id = ri.document_id
@@ -172,15 +250,17 @@ impl ImportSource {
              {SOURCE_ISSUER_JOINS}
              where ri.profile_id = $1 and ri.status = 'open'
                 and ri.kind in ('candidate_row', 'fhir_unmapped') and s.import_ref like $2
-                and (not $3 or ri.document_id = $4)"
+                and (not $3 or ri.document_id = $4) {among}"
         );
-        let pending: Vec<Pending> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        let mut query = sqlx::query_as::<_, Pending>(AssertSqlSafe(sql.as_str()))
             .bind(profile_id)
             .bind(reference_pattern(tail))
             .bind(reviewed)
-            .bind(self.document_id)
-            .fetch_all(conn)
-            .await?;
+            .bind(self.document_id);
+        if let Some(under) = under {
+            query = query.bind(&under.items);
+        }
+        let pending = query.fetch_all(conn).await?;
         Ok(pending.iter().any(|item| {
             let source = &item.source;
             self.matches_reference(source, tail, resource)
@@ -262,25 +342,112 @@ pub fn observation_tail<'a>(
     Some(format!("Observation/{last}").into())
 }
 
+/// SQL for whether the reason in `column` says that the file left, not that a person decided about
+/// this row or item. A retraction gives its rows the reason typed for the file after a fixed start, and
+/// its review items the fixed part alone.
+fn left_with_file(column: &str) -> String {
+    let retracted = RETRACTED_WITH_DOCUMENT.trim_end_matches([':', ' ']);
+    format!(
+        "(coalesce({column}, '') in ('{MOVED_WITH_DOCUMENT}', '{retracted}')
+          or starts_with(coalesce({column}, ''), '{RETRACTED_WITH_DOCUMENT}'))"
+    )
+}
+
+/// The live row of each imported row of `table` with this reference, and the import it comes from. A
+/// correction keeps its own source, so the walk goes forward from the matching imports through the
+/// corrections made on them; it starts from the matches, not from every row of the profile. A later
+/// import of the chain is a match of its own and ends the walk. `among` narrows the imports to start from.
+fn corrected_upstream(table: &str, among: &str) -> String {
+    let columns = match table {
+        // an observation exports a resource built from the row; the one its source sent is kept as
+        // `source_fhir` (rows stored before migration 1804 export what arrived)
+        "observation" => "coalesce(o.source_fhir, o.fhir) as fhir",
+        "medication_statement" => "o.fhir, o.name, o.code",
+        _ => "o.fhir",
+    };
+    // a relative linked to a shared one is no local version of the import: its files go to the shared one
+    let local = |alias: &str| {
+        if table == crate::family::TABLE {
+            format!(" and {alias}.ancestor_id is null")
+        } else {
+            String::new()
+        }
+    };
+    let (origin_local, next_local) = (local("o"), local("n"));
+    format!(
+        "join (
+    with recursive version(origin, id, status) as (
+        select o.id, o.id, o.status from src origin_src join {table} o on o.src_id = origin_src.id
+        where origin_src.kind = 'fhir_import' and origin_src.import_ref like $2 and o.profile_id = $1{origin_local}
+          {among}
+        union all
+        select v.origin, n.id, n.status from version v join {table} n on n.supersedes = v.id
+        join src own on own.id = n.src_id
+        where v.status = 'superseded' and own.kind <> 'fhir_import' and n.profile_id = $1{next_local}
+    )
+    select v.id as live_id, o.id, o.src_id, {columns}
+    from version v join {table} o on o.id = v.origin
+ ) upstream on upstream.live_id = f.id"
+    )
+}
+
+/// Whether a person already declined to replace the result `current` with exactly this `resource`. An
+/// item that closed because its file left was not answered, and one from a file whose patient did not
+/// match may have been declined for that alone.
+pub async fn declined_update(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    current: Uuid,
+    resource: &Value,
+) -> Result<bool> {
+    let closed_with_file = left_with_file("decision_reason");
+    let sql = format!(
+        "select exists (select 1 from review_item where profile_id = $1 and kind = 'candidate_row'
+            and status in ('dismissed', 'rejected') and payload->>'supersedes' = $2
+            and payload->'observation'->'fhir' = $3 and not {closed_with_file}
+            and not reasons && array['identity_mismatch', 'identity_missing'])"
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(current.to_string())
+        .bind(resource)
+        .fetch_one(conn)
+        .await?)
+}
+
 #[derive(sqlx::FromRow)]
 pub struct ResourceVersion {
     pub id: Uuid,
     pub same_json: bool,
     #[sqlx(skip)]
     pub same_issuer: bool,
+    /// Known to come from another issuer. Neither this nor `same_issuer` when one of the two is not known.
+    #[sqlx(skip)]
+    pub other_issuer: bool,
     #[sqlx(flatten)]
     source: StoredSource,
     sensitive: bool,
     category: Option<String>,
+    /// A result a person withdrew: no longer shown, and still known, so a new copy never restores it.
+    withdrawn: bool,
+    /// A person withdrew this result, or corrected this row, since it was imported. Always false for a visit
+    /// and a health log entry.
+    pub decided: bool,
 }
 
+/// The stored versions an incoming resource is compared with, live ones before withdrawn ones. `under` is
+/// what [`stored_under`] found for its name; None looks through every import.
 pub async fn resource_versions(
     conn: &mut PgConnection,
     profile_id: Uuid,
     incoming: &ImportSource,
     identity: &ResourceIdentity<'_>,
     lock: bool,
+    under: Option<&StoredUnder>,
 ) -> Result<Vec<ResourceVersion>> {
+    if under.is_some_and(|under| under.sources.is_empty()) {
+        return Ok(Vec::new());
+    }
     let table = identity.table;
     let category = if table == "observation" {
         "f.category"
@@ -296,8 +463,8 @@ pub async fn resource_versions(
     let same_medicine = if identity.medicine.is_some() && table == "dose_event" {
         " and coalesce(received.data->>'medicine', upstream.medicine) = $4 and $5::text is null"
     } else if identity.medicine.is_some() {
-        " and coalesce(received.data->>'name', f.name) = $4
-          and (case when received.data->>'name' is not null then received.data->>'code' else f.code end)
+        " and coalesce(received.data->>'name', upstream.name) = $4
+          and (case when received.data->>'name' is not null then received.data->>'code' else upstream.code end)
               is not distinct from $5"
     } else {
         ""
@@ -309,6 +476,13 @@ pub async fn resource_versions(
     } else {
         ""
     };
+    // the last parameter, after the two of a medicine
+    let among = |alias: &str| match (under, &identity.medicine) {
+        (None, _) => String::new(),
+        (Some(_), None) => format!("and {alias}.id = any($4)"),
+        (Some(_), Some(_)) => format!("and {alias}.id = any($6)"),
+    };
+    let known_source = among("s");
     // A manual visit or health log edit keeps its own source. The nearest imported ancestor supplies the
     // upstream identity and received content, while the current row remains the correction target.
     let upstream = if table == "encounter" || log.is_some() {
@@ -328,25 +502,38 @@ pub async fn resource_versions(
             where proof.kind = 'fhir_import'
          ) upstream on true"
         )
-    } else if table == "observation" {
-        // an observation exports a resource built from the row; the one its source sent is kept as
-        // `source_fhir` (rows stored before migration 1804 export what arrived)
-        "cross join lateral (select f.id, f.src_id, coalesce(f.source_fhir, f.fhir) as fhir) upstream".to_string()
     } else {
-        "cross join lateral (select f.id, f.src_id, f.fhir) upstream".to_string()
+        corrected_upstream(table, &among("origin_src"))
     };
     let labels = log.map_or_else(|| "f.sensitivity".into(), |spec| spec.sensitivity_sql("f"));
-    let statuses = if log.is_some() {
-        "'current', 'provisional', 'retracted'"
+    let (known, withdrawn, decided) = if log.is_some() {
+        (
+            "f.status in ('current', 'provisional', 'retracted')".to_string(),
+            "false",
+            "false",
+        )
+    } else if table == "observation" {
+        let gone = left_with_file("f.status_reason");
+        (
+            format!("(f.status in ('current', 'provisional') or f.status = 'retracted' and not {gone})"),
+            "f.status = 'retracted'",
+            "f.status = 'retracted' or upstream.id <> f.id",
+        )
     } else {
-        "'current', 'provisional'"
+        let decided = if table == "encounter" {
+            "false"
+        } else {
+            "upstream.id <> f.id"
+        };
+        ("f.status in ('current', 'provisional')".to_string(), "false", decided)
     };
     // An accepted review item keeps the received version even if approval rewrote the FHIR.
     let sql = format!(
         "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), upstream.fhir) = $3
                   {same_medicine}, false) as same_json,
          {SOURCE_COLUMNS},
-         cardinality({labels}) > 0 as sensitive, {category} as category
+         cardinality({labels}) > 0 as sensitive, {category} as category, {withdrawn} as withdrawn,
+         {decided} as decided
          from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
          {SOURCE_ISSUER_JOINS}
          left join lateral (
@@ -357,9 +544,9 @@ pub async fn resource_versions(
               and r.payload->'src'->>'import_ref' = s.import_ref and upstream.id = any(r.result_ids)
             limit 1
          ) received on true
-         where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ({statuses})
-            and s.import_ref like $2{shared_fence}
-         order by f.recorded_at desc, f.id{row_lock}"
+         where f.profile_id = $1 and s.kind = 'fhir_import' and {known}
+            and s.import_ref like $2{shared_fence} {known_source}
+         order by withdrawn, f.recorded_at desc, f.id{row_lock}"
     );
     let mut query = sqlx::query_as::<_, ResourceVersion>(AssertSqlSafe(sql.as_str()))
         .bind(profile_id)
@@ -368,6 +555,9 @@ pub async fn resource_versions(
     if let Some((name, code)) = identity.medicine {
         query = query.bind(name).bind(code);
     }
+    if let Some(under) = under {
+        query = query.bind(&under.sources);
+    }
     let mut candidates = query.fetch_all(conn).await?;
     candidates.retain_mut(|candidate| {
         let stored = &candidate.source;
@@ -375,6 +565,7 @@ pub async fn resource_versions(
             return false;
         }
         candidate.same_issuer = incoming.same_issuer(stored);
+        candidate.other_issuer = incoming.other_issuer(stored);
         true
     });
     Ok(candidates)
@@ -456,8 +647,34 @@ pub(crate) async fn reviewed_candidates(conn: &mut PgConnection, item: &ReviewIt
     let Some(incoming) = reviewed_source(&mut *conn, item, &identity).await? else {
         return Ok(Vec::new());
     };
-    let versions = resource_versions(conn, profile_id, &incoming, &identity, false).await?;
+    let versions = resource_versions(conn, profile_id, &incoming, &identity, false, None).await?;
     Ok(versions.into_iter().filter(|v| v.same_issuer).map(|v| v.id).collect())
+}
+
+/// [`resource_versions`] with every row locked, so none of them changes until the transaction ends. A read
+/// that waits for a correction drops the corrected row and cannot see the new one, which was stored after
+/// the statement began. So the rows are read again without a lock, and must be the ones held. Two locked
+/// reads would not do: both miss a result that is corrected again while the second one waits.
+/// The caller holds the profile version lock, so no import or approval adds a row meanwhile.
+async fn held_versions(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    incoming: &ImportSource,
+    identity: &ResourceIdentity<'_>,
+) -> Result<Vec<ResourceVersion>> {
+    let rows = |versions: &[ResourceVersion]| {
+        let mut rows: Vec<(Uuid, bool)> = versions.iter().map(|v| (v.id, v.withdrawn)).collect();
+        rows.sort_unstable();
+        rows
+    };
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        let held = resource_versions(&mut *conn, profile_id, incoming, identity, true, None).await?;
+        let stored = resource_versions(&mut *conn, profile_id, incoming, identity, false, None).await?;
+        if rows(&held) == rows(&stored) {
+            return Ok(held);
+        }
+    }
+    Err(Error::Lifecycle(SOURCE_CHANGED.into()))
 }
 
 /// Resolve identity only at review time and only against versions the reviewer can read.
@@ -479,11 +696,12 @@ pub async fn reviewed_version(
         return Ok(Version::New);
     };
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
-    let candidates = resource_versions(conn, profile_id, &incoming, identity, true).await?;
+    let candidates = held_versions(conn, profile_id, &incoming, identity).await?;
     let mut exact = Vec::new();
     let mut reexports = Vec::new();
     for candidate in candidates {
-        if !candidate.same_issuer {
+        // A person approves this item, so it may store a result again that was withdrawn before.
+        if !candidate.same_issuer || candidate.withdrawn {
             continue;
         }
         let scope = candidate

@@ -35,7 +35,7 @@
 	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
 	import { settleDecision } from '#lib/logic/review_reload';
-	import { amendedAsks, amendedValue } from '#lib/logic/amended_report';
+	import { amendedAsks, amendedValue, earlierFields } from '#lib/logic/amended_report';
 	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate, shownDay } from '#lib/logic/date_order';
 	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
@@ -500,7 +500,7 @@
 			.catch(() => undefined);
 	}
 	const acceptPicked = () =>
-		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const { id, kind, payload } of picked) await acceptReview(id, undefined, kind, shownDay(payload)); });
+		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const row of picked) await acceptReview(row, undefined, row.kind, shownDay(row.payload)); });
 	const acceptReady = () => (anyWaits(bulkRows) ? toDateQuestion() : docId && act(() => bulkAccept(docId, THRESHOLD)));
 	const rowAct = (fn: () => Promise<unknown>) => act(fn, true);
 	async function rejectDoc() {
@@ -687,7 +687,7 @@
 	{#each docProposals as p (p.item.id)}
 		<div class="prop" data-row={p.item.id} tabindex="-1">
 			<div style="font-size:12px"><span class="chip" style="color:var(--accent);border-color:rgba(60,186,221,.5)">{t('i2_agent_chip')}</span> ◆ {otherTitle(p.item)}</div>
-			<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item.id, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
+			<ProposalRows rows={p.rows} {busy} onaccept={(edits) => act(() => acceptReview(p.item, edits))} onreject={() => act(() => rejectReview(p.item.id, 'rejected in review'))} />
 			<AgentContext item={p.item} docName={docNameOf} />
 		</div>
 	{/each}
@@ -979,7 +979,7 @@
 					onselect={() => pick(it.id)}
 					onaccept={(edits) =>
 						rowAct(async () => {
-							await acceptReview(it.id, edits, it.kind, shownDay(it.payload));
+							await acceptReview(it, edits, it.kind, shownDay(it.payload));
 							// the row leaves the list: say where its value went
 							notice = tf('i2_row_saved', { name: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? '') });
 						})}
@@ -1044,7 +1044,7 @@
 								{#if isFamilyKind(it.kind)}<SharedRelative item={it} {busy} onact={(fn) => act(fn)} />{/if}
 								{#if syncGapMessage(it, i18n.lang)}<div style="font-size:11.5px">{syncGapMessage(it, i18n.lang)}</div>{/if}
 								{#if prows}
-									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it.id, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
+									<ProposalRows rows={prows} {busy} documentId={it.document_id} onaccept={(edits) => act(() => acceptReview(it, edits))} onreject={() => act(() => rejectReview(it.id, 'rejected in review'))} />
 								{:else if isTransfer}
 									{#if transferFile}
 										<p style="overflow-wrap:anywhere">{plain(transferFile.filename)}{transferFormat ? ` · ${transferFormat}` : ''} · {fileSize(transferFile.bytes)}</p>
@@ -1072,6 +1072,14 @@
 											{#if amended.corrected}<span class="dim">{t('i2_mc_corrected')}</span>{/if}
 											<span>{amended.after || '—'}{amended.day ? ` · ${day(amended.day)}` : ''}</span>
 										</dd>
+										<!-- what else the accept replaces: only the fields that differ -->
+										{#each earlierFields(it, fmtNum) as field (field.key)}
+											<dt>{t(field.key)}</dt>
+											<dd>
+												<span class="dim">{t('i2_mc_before')} · {field.before || t(field.absent)}</span>
+												<span>{field.after || t(field.absent)}</span>
+											</dd>
+										{/each}
 									</dl>
 								{:else if change}
 									{@const logKind = kindUi(change.draft.record_kind)}
@@ -1130,12 +1138,12 @@
 							{:else if isTransfer}
 								<button class="btn sm" onclick={() => inspectTransfer(it.id)} aria-expanded={!!transferFile} disabled={busy || (inspectingTransfer === it.id && transfer.loading)}>{t('i2_transfer_details')}</button>
 								{#if transferFile}
-									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
+									<button class="btn sm ok" onclick={() => act(() => acceptReview(it))} disabled={busy}>{t('i2_accept')}</button>
 								{/if}
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if heldFutureVisit(it)}
 								<!-- a visit that took place cannot start on a future day: it can be kept as planned -->
-								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, { visit_status: 'planned' }))} disabled={busy}>{t('i2_visit_planned')}</button>
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it, { visit_status: 'planned' }))} disabled={busy}>{t('i2_visit_planned')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if heldWithoutStatus(it)}
 								<!-- the source did not say whether the visit took place: it is kept once a person says so -->
@@ -1143,10 +1151,10 @@
 									<option value="" disabled>{t('i2_visit_status_pick')}</option>
 									{#each visitStatuses as [value, label] (value)}<option {value}>{t(label)}</option>{/each}
 								</select>
-								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, { visit_status: pickedStatus[it.id] }))} disabled={busy || !pickedStatus[it.id]}>{t('i2_accept')}</button>
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it, { visit_status: pickedStatus[it.id] }))} disabled={busy || !pickedStatus[it.id]}>{t('i2_accept')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if (it.kind === 'agent_proposal' && !prows) || it.kind === 'fhir_unmapped' || !!change}
-								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if amended}
 								<!-- a changed value waits for the date order of its report; rejected, it can be reopened -->
@@ -1155,7 +1163,7 @@
 								{#if it.document_id && amendedAsks(it.payload, here && orderKnown ? waiting.has(it.id) : null)}
 									{#if here}<button class="btn sm ok" onclick={toDateQuestion} disabled={busy || !orderKnown}>{t('i2_accept')}</button>{/if}
 								{:else}
-									<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, undefined, it.kind, shownDay(it.payload)), false, it)} disabled={busy || (!!it.document_id && here && !orderKnown)}>{t('i2_accept')}</button>
+									<button class="btn sm ok" onclick={() => act(() => acceptReview(it, undefined, it.kind, shownDay(it.payload)), false, it)} disabled={busy || (!!it.document_id && here && !orderKnown)}>{t('i2_accept')}</button>
 								{/if}
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy}>{t('i2_reject')}</button>
 							{:else if it.kind === 'source_gap'}
@@ -1164,15 +1172,15 @@
 							{:else if isFamilyKind(it.kind)}
 								<!-- the item's own controls sit with its fields -->
 							{:else if it.kind === 'family_proposal'}
-								<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>
+								<button class="btn sm ok" onclick={() => act(() => acceptReview(it))} disabled={busy}>{t('i2_accept')}</button>
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
 							{:else if hold}
 								<!-- an Apple Health export one day off the profile's birth date: kept and imported, or discarded; two or more days off: only discarded -->
-								{#if hold.confirmable}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id, birthDateConfirmEdits(it)))} disabled={busy}>{t('i2_bd_yes')}</button>{/if}
+								{#if hold.confirmable}<button class="btn sm ok" onclick={() => act(() => acceptReview(it, birthDateConfirmEdits(it)))} disabled={busy}>{t('i2_bd_yes')}</button>{/if}
 								<button class="btn sm no" onclick={() => (confirmDiscard = it.id)} aria-expanded={confirmDiscard === it.id} disabled={busy}>{t('i2_bd_discard')}</button>
 							{:else if it.kind === 'imaging_study'}
 								<!-- a patient who is not the profile's, or one of several on the disc, can still be added; a UID that another record or patient holds cannot -->
-								{#if imagingAcceptable(it)}<button class="btn sm ok" onclick={() => act(() => acceptReview(it.id))} disabled={busy}>{t('i2_accept')}</button>{/if}
+								{#if imagingAcceptable(it)}<button class="btn sm ok" onclick={() => act(() => acceptReview(it))} disabled={busy}>{t('i2_accept')}</button>{/if}
 								<button class="btn sm" onclick={() => act(() => dismissReview(it.id))} disabled={busy}>{t('i2_dismiss')}</button>
 							{:else if rdiff}
 								<button class="btn sm" onclick={() => (openDiff = openDiff === it.id ? null : it.id)} aria-expanded={openDiff === it.id}>{t(openDiff === it.id ? 'i2_rd_hide' : 'i2_rd_open')}</button>

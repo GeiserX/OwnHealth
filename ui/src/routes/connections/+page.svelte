@@ -11,6 +11,7 @@
 	import { getMe } from '#lib/api';
 	import { disconnectConnector, hideConnection, listSourceHealth, reconnectConnector, type DisconnectOut } from '#lib/api/connections';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
+	import LeftOut from '#lib/components/LeftOut.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
@@ -287,7 +288,7 @@
 					<dt>{t('fu_last_ok')}</dt>
 					<dd class:stale={s === 'stale'}><span class="num nw">{r.last_success_at ? ago(r.last_success_at) : t('i2_never')}</span></dd>
 					<dt>{t('fu_last_run')}</dt>
-					<dd><span class="num nw">{r.last_run_at ? ago(r.last_run_at) : t('i2_never')}</span></dd>
+					<dd><span class="num nw">{r.last_run_at ? ago(r.last_run_at) : t('i2_never')}</span><LeftOut reasons={r.last_run_left_out} /></dd>
 					{#if r.kind === 'bluebutton' && r.claim_count != null}
 						<dt>{t('con_medicare_claims')}</dt>
 						<dd><span class="num">{new Intl.NumberFormat(intlLocale(i18n.lang)).format(r.claim_count)}</span></dd>

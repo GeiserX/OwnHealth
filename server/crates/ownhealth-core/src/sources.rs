@@ -638,6 +638,11 @@ pub struct ManagedHealth {
     /// search did not answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_count: Option<i32>,
+    /// The parts of a panel the newest finished run could not bring, by reason
+    /// (`skip:component_*`); absent when there are none. `routes::inboxes` sends it to a manager whose
+    /// own grant reads every result of the source's profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run_left_out: Option<Value>,
 }
 
 pub async fn source_health(conn: &mut PgConnection, household_id: Uuid) -> Result<Vec<SourceHealth>> {
@@ -658,8 +663,10 @@ pub async fn source_health(conn: &mut PgConnection, household_id: Uuid) -> Resul
            and g.profile_id is not distinct from s.profile_id) as open_gaps, \
          s.config -> 'endpoints' ->> 'issuer' as server, \
          case when s.kind = 'bluebutton' and r.status is distinct from 'error' \
-           then (s.cursor->>'claim_count')::int4 end as claim_count \
-         from source s left join lateral (select status, errors, error from source_run \
+           then (s.cursor->>'claim_count')::int4 end as claim_count, \
+         (select jsonb_object_agg(k.key, k.value) from jsonb_each(r.skipped) k \
+           where starts_with(k.key, 'skip:component_')) as last_run_left_out \
+         from source s left join lateral (select status, errors, error, skipped from source_run \
            where source_id = s.id and oauth_grant_id is not distinct from s.oauth_grant_id \
            and finished_at is not null order by started_at desc, id desc limit 1) r on true \
          where s.household_id = $1 order by s.kind, s.label",

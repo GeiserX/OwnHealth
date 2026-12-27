@@ -41,6 +41,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{
     document_is_sensitive, hides_existence, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
 };
+use ownhealth_core::ingest::without_panel_parts;
 use ownhealth_core::lock_set::RowMode;
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
 use ownhealth_core::{Error, Runtime};
@@ -137,7 +138,8 @@ fn unknown(message: &str) -> ApiError {
 /// counts, sensors and import summary) reach only a caller who may read wearables: [`scope_for`] lets
 /// no one else list or open it. The [`SENSITIVE_FLAGS`] and the Apple Health record types an export
 /// held but OwnHealth did not import (sexual activity, menstrual flow: `apple_health.not_imported`)
-/// reach only a reader with read:sensitive. `hide_card_rows` ([`card_rows_hidden`]) leaves out the
+/// reach only a reader with read:sensitive. The parts of a panel an import left out are in its summary for
+/// a reader whose own grant reads every result. `hide_card_rows` ([`card_rows_hidden`]) leaves out the
 /// SMART Health Card rows and sets [`SHC_WITHHELD`]. `open_review` counts the items the review list shows the reader
 /// (`review::shown_per_document`).
 fn summary(
@@ -150,6 +152,7 @@ fn summary(
     let cgm = row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let scope = scope_for(row.get("doc_type").and_then(Value::as_str), cgm);
     let sensitive = perm.may_read_sensitive(scope);
+    let every_result = perm.reads_every_result();
     let mut flags: Map<String, Value> = row
         .get("flags")
         .and_then(Value::as_object)
@@ -165,6 +168,9 @@ fn summary(
                         && let Some(apple) = v.as_object_mut()
                     {
                         apple.shift_remove("not_imported");
+                    }
+                    if !every_result && k == "import" {
+                        without_panel_parts(&mut v);
                     }
                     (k.clone(), v)
                 })

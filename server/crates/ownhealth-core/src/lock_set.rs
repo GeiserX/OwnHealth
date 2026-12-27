@@ -105,8 +105,9 @@
 //! takes the documents its new version names before that row too
 //! (`review_locks::lock_correction_documents`): a move of one holds it and waits for the row. An accept
 //! that replaces a result takes them with its item (`review_locks::lock_review_item`), and after that only
-//! without waiting (`review_locks::hold_replaced_result`). A re-derivation takes those of every result it
-//! reads, after their profiles (`review_locks::lock_rederived_documents`).
+//! without waiting (`review_locks::hold_replaced_result`, `review_locks::hold_newest_version`). A
+//! re-derivation takes those of every result it reads, after their profiles
+//! (`review_locks::lock_rederived_documents`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -2,9 +2,10 @@
 	// Health at a glance (mockup screen #dashboard). Everything shown comes from GET /profiles/{p}/dashboard
 	// (lane E): status words, markers, sparklines, changes, due items. The page never computes a status.
 	import { untrack } from 'svelte';
-	import { getDashboard, getStatus, listReview } from '#lib/api';
-	import type { Dashboard, ReviewItem, Status, SystemCard } from '#lib/api/types';
+	import { getDashboard, getStatus, listDocuments, listJobs, listReview } from '#lib/api';
+	import type { Dashboard, DocumentSummary, JobInfo, ReviewItem, Status, SystemCard } from '#lib/api/types';
 	import { C } from '#lib/components/colors';
+	import FirstRunCard from '#lib/components/FirstRun.svelte';
 	import HouseholdRow from '#lib/components/HouseholdRow.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
@@ -17,8 +18,19 @@
 	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { dateParts, dueCard, dueCardView, dueScreenOpen, gapShortKey, lockedScopes, partialScopes } from '#lib/logic/due';
+	import { firstRun, hiddenMark, isRunning, markKey, needsImports, nextMark, readMark, type FirstRunAnswers, type Mark } from '#lib/logic/first_run';
 	import { memberCounts, showHousehold, type DashboardCounts, type MemberCounts, type StatusCounts } from '#lib/logic/household';
+	import { poller } from '#lib/logic/poll';
+	import { accessKey, sharedCalls } from '#lib/logic/share';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { saved } from '#lib/storage';
+
+	// The household row and the page itself both read the dashboard of the profile on screen: one request
+	// serves both while it runs. A profile switch, a new answer of GET /me or a reload asks again.
+	const shareDashboard = sharedCalls<Dashboard>();
+	let reloads = 0;
+	const dashboardOf = (slug: string, lang: string) =>
+		untrack(() => shareDashboard([app.me, currentProfile()?.slug, reloads], `${slug}|${lang}`, () => getDashboard(slug, lang)));
 
 	// Household overview: one row per profile the person can see (GET /me lists only those), counted
 	// from each profile's own status and dashboard, which answer within the person's grant.
@@ -26,14 +38,18 @@
 	let hhRows = $state<Record<string, { counts: MemberCounts | null; error: unknown }>>({});
 	let hhRun = 0;
 	function loadMember(slug: string, run: number, lang: string) {
-		Promise.all([getStatus(slug), getDashboard(slug, lang)]).then(
+		Promise.all([getStatus(slug), dashboardOf(slug, lang)]).then(
 			([s, d]) => run === hhRun && (hhRows[slug] = { counts: memberCounts(s as StatusCounts, d as DashboardCounts), error: null }),
 			(e) => run === hhRun && (hhRows[slug] = { counts: null, error: e })
 		);
 	}
 	function loadHousehold() {
 		const list = members;
-		if (!showHousehold(list)) return;
+		if (!showHousehold(list)) {
+			hhRun++; // an answer still on its way has no row to fill
+			hhRows = {};
+			return;
+		}
 		// the counts do not depend on the language, so a language switch does not fetch them again
 		const lang = untrack(() => i18n.lang);
 		const run = ++hhRun;
@@ -42,6 +58,7 @@
 	}
 	/** A retry reloads that member's row only; the others keep what they show. */
 	function retryMember(slug: string) {
+		reloads++;
 		delete hhRows[slug];
 		loadMember(slug, hhRun, i18n.lang);
 	}
@@ -50,17 +67,33 @@
 	// The rule pack ships inside the package. The link names only the system's pack file, never the rule that fired.
 	const RULES_URL = 'https://github.com/GeiserX/OwnHealth/blob/main/data/rules/pack/';
 	const dash = new Loader<Dashboard>();
-	const queue = new Loader<{ items: ReviewItem[]; open: number }>();
+	const queue = new Loader<{ items: ReviewItem[]; open: number; open_by_kind?: Record<string, number> }>();
 	const profile = $derived(currentProfile());
+
+	// The access the two answers above were asked for: until load() has run for a new profile, they are the
+	// earlier profile's and the first steps wait.
+	let loadedFor = $state('');
+	const access = $derived(profile ? accessKey(app.me?.user.id ?? '', profile) : '');
 
 	function load() {
 		const slug = profile?.slug;
 		const lang = i18n.lang;
-		if (!slug) return;
-		dash.run(() => getDashboard(slug, lang), slug);
-		queue.run(() => listReview({ status: 'open', profile: slug }), slug);
+		const key = access;
+		if (!slug) {
+			dash.clear();
+			queue.clear();
+			return;
+		}
+		loadedFor = key;
+		dash.run(() => dashboardOf(slug, lang), key);
+		queue.run(() => listReview({ status: 'open', profile: slug }), key);
 	}
 	$effect(load);
+	/** Asked for by a click, or after an import ended: always new requests, never one that already runs. */
+	function reload() {
+		reloads++;
+		load();
+	}
 
 	const reviewOpen = $derived(queue.data?.open ?? dash.data?.review_open ?? 0);
 	// "rows from 3 documents, 1 proposed by an agent", counted from the open queue itself. Each part has its
@@ -72,10 +105,76 @@
 		const line = `${tp('h1_q_rows', reviewOpen)} ${docs ? tp('h1_q_docs', docs) : t('h1_q_nodoc')}`;
 		return agent ? `${line}, ${tp('h1_q_agent', agent)}` : line;
 	});
-	// The top bar counts the whole household; this card counts the profile on screen. Say so when they differ.
+	// The top bar counts the whole household; this card counts the profile on screen. Say so when it is more:
+	// the two numbers come from two requests, and the household's can be the older one.
 	const household = $derived(app.me?.review_open ?? null);
-	// A new household: nothing measured on any card and nothing waiting. One hint says where data comes in.
-	const blank = $derived(!!dash.data && !reviewOpen && dash.data.systems.every((s) => s.status === 'nodata' && !s.markers.length && !s.withheld));
+
+	// ---- the first steps of a new record (logic/first_run.ts) ----
+	const canAdd = $derived(!!profile && profile.role !== 'viewer' && !profile.break_glass);
+	// The import jobs and the documents, asked for only while nothing on the page decides the step.
+	const imports = new Loader<{ jobs: JobInfo[] | null; docs: DocumentSummary[] | null }>();
+	const answers = $derived.by((): FirstRunAnswers | null => {
+		if (!profile || loadedFor !== access || !dash.data || (!queue.data && !queue.error)) return null;
+		return { profileId: profile.id, canAdd, dash: dash.data, queue: queue.data };
+	});
+	// The person's choice per profile, kept in this browser as the language is.
+	const choiceKey = $derived(app.me && profile ? markKey(app.me.user.id, profile.id) : '');
+	let choices = $state<Record<string, Mark>>({});
+	const choice = $derived<Mark>(choiceKey ? (choices[choiceKey] ?? readMark(saved.getItem(choiceKey))) : null);
+	function choose(m: Mark) {
+		if (!choiceKey || !m) return;
+		choices[choiceKey] = m;
+		saved.setItem(choiceKey, m);
+	}
+	const askImports = $derived(!!answers && choice !== 'off' && needsImports(answers));
+	$effect(() => {
+		const slug = profile?.slug;
+		void dash.data; // a new dashboard is a new look at the record
+		if (!slug || !askImports) return untrack(() => imports.clear());
+		imports.run(async () => {
+			const [jobs, docs] = await Promise.all([
+				listJobs().then((r) => r.jobs, () => null),
+				listDocuments(slug).then((r) => r.items, () => null)
+			]);
+			return { jobs, docs };
+		}, access);
+	});
+	const first = $derived(answers && firstRun({ ...answers, ...(askImports && imports.data ? imports.data : {}) }));
+	const shownChoice = $derived(nextMark(choice, first));
+	// saved only from settled answers, never from a mix of an old and a new one
+	$effect(() => {
+		if (!dash.loading && !queue.loading && !imports.loading && shownChoice !== choice) choose(shownChoice);
+	});
+	// A file being read: ask about its job until it ends, then read the page again. When the asking itself
+	// keeps failing it stops, and only a click on Retry starts it again.
+	const POLL_MS = 5000;
+	const running = $derived(first?.step === 'processing' && shownChoice === 'on' ? first.running.join(',') : '');
+	let pollFailed = $state<{ jobs: string; error: unknown } | null>(null);
+	const pollError = $derived(pollFailed?.jobs === running ? pollFailed.error : null);
+	$effect(() => {
+		void imports.data; // a new list that still names the same jobs asks again
+		// a profile with nothing under way: the next import, also the same one again, starts without the old error
+		if (!running) pollFailed = null;
+		if (!running || pollError) return;
+		const asked = running;
+		const ids = asked.split(',').map(Number);
+		const jobs = poller({ tick: async () => !(await listJobs(ids)).jobs.some(isRunning), ondone: reload, onfail: (error) => (pollFailed = { jobs: asked, error }), every: POLL_MS });
+		// the list just said that they run: the first question waits one interval too
+		const wait = setTimeout(jobs.start, POLL_MS);
+		return () => {
+			clearTimeout(wait);
+			jobs.stop();
+		};
+	});
+	function retryPoll() {
+		pollFailed = null;
+		reload();
+	}
+	function hideFirstRun() {
+		// the card goes away with the button in it: the keyboard stays on the page
+		document.getElementById('main')?.focus({ preventScroll: true });
+		if (first) choose(hiddenMark(first));
+	}
 	// One source chip on the right when every medication comes from the same record, as in the mockup.
 	const medSrc = $derived.by(() => {
 		const meds = dash.data?.medications ?? [];
@@ -155,25 +254,12 @@
 {:else if dash.loading && !dash.data}
 	<div class="card"><div class="empty">{t('loading')}</div></div>
 {:else if dash.error}
-	<div class="card"><NotReady error={dash.error} onretry={load} /></div>
+	<div class="card"><NotReady error={dash.error} onretry={reload} /></div>
 	<div class="card" style="margin-top:12px"><div class="empty">{t('h1_nodash')}</div></div>
 {:else if dash.data}
 	{@const d = dash.data}
-	{#if blank}
-		<!-- A new profile: the ways data comes in, as buttons, above the empty cards. A viewer adds nothing. -->
-		<section class="card start" aria-labelledby="start-t">
-			<h2 id="start-t">{t('h1_start_t')}</h2>
-			<p class="muted">{t('h1_go_d')}</p>
-			{#if profile.role !== 'viewer'}
-				<div class="go">
-					<a class="btn pri" href="/import-review">{t('h1_go_upload')}</a>
-					<a class="btn" href="/biomarkers?add=1">{t('h1_go_manual')}</a>
-					<a class="btn" href="/inbox">{t('h1_go_inbox')}</a>
-					<a class="btn" href="/genome">{t('h1_go_genome')}</a>
-					{#if profile.can_manage}<a class="btn" href="/family">{t('h1_go_family')}</a>{/if}
-				</div>
-			{/if}
-		</section>
+	{#if first && shownChoice === 'on'}
+		<FirstRunCard run={first} {canAdd} canManage={profile.can_manage} {pollError} onretry={retryPoll} onhide={hideFirstRun} onsource={(src) => { hideFirstRun(); openSource(src); }} />
 	{/if}
 	<div class="meds">
 		<b style="font-size:12px;color:var(--muted);white-space:nowrap">{t('meds')}</b>
@@ -238,7 +324,7 @@
 					<div class="big num">{reviewOpen}</div>
 					<div class="muted" style="font-size:12px">
 						{reviewOpen ? queueLine : t('h1_needs_none')}
-						{#if household != null && household !== reviewOpen}<div class="dim">{tf('h1_needs_of', { n: reviewOpen, total: household })}</div>{/if}
+						{#if household != null && household > reviewOpen}<div class="dim">{tf('h1_needs_of', { n: reviewOpen, total: household })}</div>{/if}
 					</div>
 					<a class="btn sm" style="margin-left:auto" href="/import-review">{t('open')}</a>
 				</div>
@@ -324,25 +410,6 @@
 <SourcePanel />
 
 <style>
-	.start {
-		margin-bottom: 12px;
-		padding: 16px 18px;
-		border-color: rgba(60, 186, 221, 0.45);
-	}
-	.start h2 {
-		margin: 0;
-		font-size: 15px;
-		font-weight: 620;
-	}
-	.start p {
-		margin: 4px 0 12px;
-		font-size: 12.5px;
-	}
-	.go {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 8px;
-	}
 	.hh {
 		margin-bottom: 12px;
 	}

@@ -647,6 +647,126 @@ async fn a_run_where_every_item_failed_is_not_a_successful_sync() -> R {
     Ok(())
 }
 
+/// The health row carries the panel parts the last run left out, and none of its other skips.
+#[tokio::test]
+async fn a_health_row_names_the_panel_parts_the_last_run_left_out() -> R {
+    let env = Env::new(true).await?;
+    let mut c = env.pool().acquire().await?;
+    let id = source(
+        &mut c,
+        env.fam().household_id,
+        Some(env.profile("alex")),
+        "smart",
+        "Hospital LabNorte",
+        Some(86_400),
+    )
+    .await?;
+    let parts = serde_json::json!({"skip:component_absent": 2, "skip:component_valueSampledData": 1});
+    let mut skipped: std::collections::BTreeMap<String, i64> = serde_json::from_value(parts.clone())?;
+    skipped.insert("context".into(), 1);
+    drop(c);
+    let mut alex = env.as_user(env.user("alex")).await?;
+    for (skipped, shown) in [(skipped, parts), ([("context".into(), 1)].into(), Value::Null)] {
+        let mut c = env.pool().acquire().await?;
+        let run = sources::begin_run(&mut c, id, "poll", None).await?;
+        let outcome = RunOutcome {
+            skipped,
+            ..RunOutcome::default()
+        };
+        sources::finish_run(&mut c, run, Ok(&outcome)).await?;
+        drop(c);
+        let r = alex.get("/api/inboxes/health").await?;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+        assert_eq!(row(&r.json, id)["last_run_left_out"], shown);
+    }
+    Ok(())
+}
+
+/// What a run left out of a panel goes to a manager whose own grant reads every result of the source's
+/// profile. For any other manager the row is the same whether the run left something out or not.
+#[tokio::test]
+async fn left_out_parts_go_to_a_manager_who_reads_every_result() -> R {
+    const ALL: [&str; 5] = [
+        "read:records",
+        "read:labs",
+        "read:vitals",
+        "read:wearables",
+        "read:sensitive",
+    ];
+    let env = Env::new(true).await?;
+    let (sam, lucia) = (env.user("sam"), env.profile("lucia"));
+    for kind in ["smart", "bluebutton"] {
+        let mut c = env.pool().acquire().await?;
+        let id = source(
+            &mut c,
+            env.fam().household_id,
+            Some(lucia),
+            kind,
+            "Hospital LabNorte",
+            None,
+        )
+        .await?;
+        let shared = source(&mut c, env.fam().household_id, None, kind, "Household", None).await?;
+        drop(c);
+        // every category, then each of them missing in turn (none is needed to manage the source)
+        for missing in std::iter::once(None).chain(ALL.into_iter().skip(1).map(Some)) {
+            let categories: Vec<&str> = ALL.into_iter().filter(|scope| Some(*scope) != missing).collect();
+            sqlx::query(
+                "update profile_grant set role = 'guardian', categories = $3 where user_id = $1 and profile_id = $2",
+            )
+            .bind(sam)
+            .bind(lucia)
+            .bind(&categories)
+            .execute(env.pool())
+            .await?;
+            let mut client = env.as_user(sam).await?;
+            let mut seen = Vec::new();
+            for left_out in [None, Some(("skip:component_absent".to_string(), 2))] {
+                let mut c = env.pool().acquire().await?;
+                for source in [id, shared] {
+                    let run = sources::begin_run(&mut c, source, "poll", None).await?;
+                    let outcome = RunOutcome {
+                        skipped: left_out.clone().into_iter().collect(),
+                        ..RunOutcome::default()
+                    };
+                    sources::finish_run(&mut c, run, Ok(&outcome)).await?;
+                }
+                drop(c);
+                let list = client.get("/api/inboxes/health").await?;
+                assert_eq!(list.status, StatusCode::OK, "{:?}", list.json);
+                assert_eq!(row(&list.json, shared)["can_manage"], true, "{kind}");
+                assert!(row(&list.json, shared).get("last_run_left_out").is_none(), "{kind}");
+                let one = client.get(&format!("/api/inboxes/{id}/health")).await?;
+                assert_eq!(
+                    one.json,
+                    *row(&list.json, id),
+                    "{kind}: the list and the single row differ"
+                );
+                let mut answer = one.json;
+                assert_eq!(answer["can_manage"], true, "{kind}");
+                for time in ["last_run_at", "last_success_at"] {
+                    answer[time] = Value::Null;
+                }
+                seen.push(answer);
+                // a connection has no page of runs
+                let runs = client.get(&format!("/api/inboxes/{id}/runs")).await?;
+                assert_eq!(runs.status, StatusCode::NOT_FOUND, "{kind}: {:?}", runs.json);
+            }
+            if missing.is_none() {
+                assert_eq!(
+                    seen[1]["last_run_left_out"],
+                    serde_json::json!({"skip:component_absent": 2}),
+                    "{kind}"
+                );
+                assert!(seen[0].get("last_run_left_out").is_none(), "{kind}");
+            } else {
+                assert_eq!(seen[0], seen[1], "{kind} without {missing:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `read` rows `tool` wrote for `actor` (None: no actor), as (profile, source ids), sorted.
 async fn health_reads(env: &Env, tool: &str, actor: Option<Uuid>) -> anyhow::Result<Vec<(Option<Uuid>, Vec<String>)>> {
     let mut rows: Vec<(Option<Uuid>, Vec<String>)> = sqlx::query_as(

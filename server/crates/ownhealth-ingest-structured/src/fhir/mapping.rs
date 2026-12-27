@@ -537,7 +537,50 @@ struct ValueFields {
     checks: Vec<Check>,
 }
 
-/// Value fields of an Observation or one of its components; None when there is no value.
+/// A Quantity's number as sent, with its comparator, and the unit shown beside it. None without a
+/// value that [`value`] reads as a number.
+fn quantity_text(q: Option<&Value>) -> Option<(String, Option<String>)> {
+    let number = q?.get("value").filter(|v| py::dec(Some(v)).is_some())?;
+    let comparator = get_truthy(q, "comparator").map(text_of).unwrap_or_default();
+    let unit = get_truthy(q, "unit")
+        .or_else(|| get_truthy(q, "code"))
+        .map(text_of)
+        .filter(|u| u != "1" && !is_absent_unit(Some(u)));
+    Some((format!("{comparator}{}", py::num_text(Some(number))), unit))
+}
+
+/// A number with its unit, or `?` for an end the source did not send.
+fn end_text(end: Option<(String, Option<String>)>) -> String {
+    match end {
+        Some((number, Some(unit))) => format!("{number} {unit}"),
+        Some((number, None)) => number,
+        None => "?".into(),
+    }
+}
+
+/// A Ratio as text: `1:160`, or `30 mg : 1 g` when an end has a unit. None without a number.
+fn ratio_text(ratio: &Value) -> Option<String> {
+    let ends = ["numerator", "denominator"].map(|end| quantity_text(ratio.get(end)));
+    if ends.iter().all(Option::is_none) {
+        return None;
+    }
+    let units = ends.iter().flatten().any(|(_, unit)| unit.is_some());
+    Some(ends.map(end_text).join(if units { " : " } else { ":" }))
+}
+
+/// A Range as text: `5 - 10 mg/L`, with each end's own unit when they differ. FHIR reads a missing
+/// end as not known, so it stays `?` and never becomes a limit. None without a number.
+fn range_text(range: &Value) -> Option<String> {
+    match (quantity_text(range.get("low")), quantity_text(range.get("high"))) {
+        (None, None) => None,
+        (Some((low, low_unit)), Some((high, unit))) if low_unit == unit => {
+            Some(format!("{low} - {}", end_text(Some((high, unit)))))
+        }
+        (low, high) => Some(format!("{} - {}", end_text(low), end_text(high))),
+    }
+}
+
+/// Value fields of an Observation or one of its components; None when there is no value it reads.
 fn value(src: &Value) -> Option<ValueFields> {
     if let Some(q) = src.get("valueQuantity").filter(|q| !q.is_null())
         && q.get("value").is_some_and(|v| !v.is_null())
@@ -581,6 +624,25 @@ fn value(src: &Value) -> Option<ValueFields> {
         return Some(ValueFields {
             value_code: Some(code.unwrap_or_else(|| txt.clone())),
             printed_value: txt,
+            ..Default::default()
+        });
+    }
+    // A ratio or a range is not one number: it stays text, and a range always waits for a person.
+    if let Some(text) = src.get("valueRatio").and_then(ratio_text) {
+        return Some(ValueFields {
+            printed_value: text.clone(),
+            value_text: Some(text),
+            ..Default::default()
+        });
+    }
+    if let Some(text) = src.get("valueRange").and_then(range_text) {
+        return Some(ValueFields {
+            printed_value: text.clone(),
+            value_text: Some(text),
+            checks: vec![Check {
+                detail: Some("the source sent a range, not one value".into()),
+                ..Check::fail("value_is_range", "value_is_range")
+            }],
             ..Default::default()
         });
     }
@@ -873,6 +935,35 @@ pub fn observation_category(r: &Value) -> &'static str {
         .unwrap_or("laboratory")
 }
 
+const PANEL_GROUPING: &str = "panel_grouping";
+
+/// Value types [`value`] does not read.
+const UNREAD_VALUES: [&str; 4] = ["valueSampledData", "valuePeriod", "valueAttachment", "valueReference"];
+
+/// Why each component that gave no row in `mapped`, the reading of the Observation `r`, gave none,
+/// one reason per component. Empty when the whole resource has one outcome (a review item, or
+/// skipped for its status), which covers its components.
+pub fn unread_components(r: &Value, mapped: &Mapped) -> Vec<String> {
+    match mapped {
+        Mapped::Observations(_) => {}
+        Mapped::Skip(why) if why == PANEL_GROUPING => {}
+        _ => return Vec::new(),
+    }
+    list(Some(r), "component")
+        .iter()
+        .filter(|c| value(c).is_none())
+        .map(|c| {
+            if let Some(key) = UNREAD_VALUES.iter().find(|key| truthy(c.get(**key))) {
+                format!("component_{key}")
+            } else if truthy(c.get("dataAbsentReason")) {
+                "component_absent".into()
+            } else {
+                "component_no_value".into()
+            }
+        })
+        .collect()
+}
+
 pub fn observation(r: &Value) -> Mapped {
     if let Some(s) = status(r).filter(|s| s == "entered-in-error" || s == "cancelled") {
         return skip(&format!("status_{s}"));
@@ -890,7 +981,7 @@ pub fn observation(r: &Value) -> Mapped {
     }
     if rows.is_empty() {
         if truthy(r.get("hasMember")) {
-            return skip("panel_grouping"); // its members arrive as their own resources
+            return skip(PANEL_GROUPING); // its members arrive as their own resources
         }
         return unmapped("Observation without a value");
     }
@@ -2792,6 +2883,81 @@ mod tests {
             rows[0].timing.map(|t| (t.precision(), t.calendar_date().to_string())),
             Some((EffectivePrecision::Exact, "2026-12-07".into()))
         );
+    }
+
+    #[test]
+    fn a_ratio_or_a_range_is_text_and_never_a_number() {
+        let row = |key: &str, value: Value| {
+            let mut resource = json!({
+                "resourceType": "Observation", "status": "final",
+                "code": {"text": "Synthetic"}, "effectiveDateTime": "2026-12-07T00:30:00+01:00",
+            });
+            resource[key] = value;
+            match observation(&resource) {
+                Mapped::Observations(rows) => Some(rows[0].clone()),
+                _ => None,
+            }
+        };
+        let mg = |n: i64| json!({"value": n, "unit": "mg"});
+        for (key, value, text) in [
+            (
+                "valueRatio",
+                json!({"numerator": {"value": 1}, "denominator": {"value": 160}}),
+                "1:160",
+            ),
+            (
+                "valueRatio",
+                json!({"numerator": {"value": 1, "comparator": "<"}, "denominator": {"value": 80, "unit": "1"}}),
+                "<1:80",
+            ),
+            (
+                "valueRatio",
+                json!({"numerator": mg(30), "denominator": {"value": 1, "code": "g"}}),
+                "30 mg : 1 g",
+            ),
+            ("valueRatio", json!({"numerator": {"value": 1}}), "1:?"),
+            ("valueRange", json!({"low": mg(5), "high": mg(10)}), "5 - 10 mg"),
+            (
+                "valueRange",
+                json!({"low": {"value": 5}, "high": {"value": 10}}),
+                "5 - 10",
+            ),
+            (
+                "valueRange",
+                json!({"low": mg(5), "high": {"value": 1, "unit": "g"}}),
+                "5 mg - 1 g",
+            ),
+            ("valueRange", json!({"low": mg(5)}), "5 mg - ?"),
+            ("valueRange", json!({"high": mg(10)}), "? - 10 mg"),
+        ] {
+            let row = row(key, value).unwrap_or_else(|| panic!("no row for {text}"));
+            assert_eq!(row.printed_value, text);
+            assert_eq!(row.value_text.as_deref(), Some(text));
+            assert_eq!(
+                (row.value_num, row.value_cmp, row.unit_ucum),
+                (None, None, None),
+                "{text}"
+            );
+            // a range is never one result: it waits for a person
+            assert_eq!(
+                row.checks
+                    .iter()
+                    .any(|c| !c.ok && c.reason.as_deref() == Some("value_is_range")),
+                key == "valueRange",
+                "{text}"
+            );
+        }
+        // no number in either end is no value
+        assert_eq!(row("valueRatio", json!({"numerator": {"unit": "mg"}})), None);
+        assert_eq!(row("valueRange", json!({"low": {"unit": "mg"}})), None);
+        // and neither is an end whose value is not one
+        for odd in [json!(""), json!("high"), json!(true), json!({}), json!([1])] {
+            let end = json!({"value": odd, "unit": "mg"});
+            assert_eq!(row("valueRatio", json!({"numerator": end})), None, "{end}");
+            assert_eq!(row("valueRange", json!({"high": end})), None, "{end}");
+            let half = row("valueRange", json!({"low": mg(5), "high": end})).map(|r| r.printed_value);
+            assert_eq!(half.as_deref(), Some("5 mg - ?"), "{end}");
+        }
     }
 
     #[test]

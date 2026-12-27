@@ -13,6 +13,8 @@
 	import { rawGenomeFile } from '#lib/logic/genome';
 	import { cgmLines, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocId, fitHidden, fitLines } from '#lib/logic/fit_import';
+	import { leftOut } from '#lib/logic/left_out';
+	import LeftOut from '#lib/components/LeftOut.svelte';
 	import FitResult from './FitResult.svelte';
 	import GarminResult from './GarminResult.svelte';
 	import { exportNothing, garminReadings, exportSummary, isActivityExportJob, mixedGadgetbridge } from '#lib/logic/garmin_import';
@@ -208,6 +210,7 @@
 						<tr><td colspan="4" class="note">{t('i2_gadgetbridge_mixed')}</td></tr>
 					{/if}
 					{#if archive}<tr><td colspan="4"><GarminResult summary={archive} readings={j?.state === 'done' ? garminReadings(j.result) : null} /></td></tr>{/if}
+					{#if j?.state === 'done' && leftOut(j.result?.reasons).n}<tr><td colspan="4"><LeftOut reasons={j.result?.reasons} /></td></tr>{/if}
 					{#if cgm}
 						<tr>
 							<td colspan="4">

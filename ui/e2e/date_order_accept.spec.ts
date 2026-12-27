@@ -95,7 +95,7 @@ const report = {
 	flags: { date_order: JSON.parse(order) }, pages: 0, pages_info: [], open_review: 1
 };
 const item = {
-	id: itemId, document_id: docId, kind: 'candidate_row', status: 'open', reasons: ['date_invalid'], row_conf: 1,
+	id: itemId, document_id: docId, kind: 'candidate_row', status: 'open', seen: 'v1:card', reasons: ['date_invalid'], row_conf: 1,
 	payload: {
 		observation: {
 			printed_name: 'Synthetic glucose', printed_value: '92', printed_unit: 'mg/dL', value_num: '92',
@@ -572,16 +572,39 @@ for (const [document, link] of [[null, 0], [docId, 1]] as const) {
 		}
 		// no report asks for a date order, so the value can be decided here
 		await row.getByRole('button', { name: 'Accept', exact: true }).click();
-		await expect.poll(() => sent).toEqual([{ edits: null, kind: 'amended_report', day: '2025-03-11' }]);
+		await expect.poll(() => sent).toEqual([{ edits: null, kind: 'amended_report', day: '2025-03-11', seen: 'v1:card' }]);
 	});
 }
 
+test('a changed value shows what else of the earlier result its accept replaces', async ({ page }) => {
+	const old_fields = {
+		printed_name: 'Synthetic glucose', effective_at: '2025-03-11T08:15:00+00:00', effective_precision: 'exact', effective_offset_minutes: 60,
+		printed_ref_range: '70 - 100', ref_low: '70', ref_high: '100', printed_flag: 'H', loinc: null, alias_group: 'glucose', specimen: null, method: null, value_code: null
+	};
+	const amended = {
+		...item, kind: 'amended_report', reasons: ['amended_value'],
+		payload: { ...item.payload, effective_precision: 'date', checks: [{ name: 'dates', ok: true }], old_printed_value: '90', old_effective_date: '2025-03-11', old_fields }
+	};
+	await page.setViewportSize({ width: 375, height: 800 });
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const fields = page.locator(`[data-row="${itemId}"] .mcp-change-fields`);
+	await expect(fields.locator('dt')).toHaveText(['Value', 'range', 'Printed flag', 'Time']);
+	await expect(fields.locator('dd').nth(1)).toContainText('Current · 70 - 100 (70–100)');
+	await expect(fields.locator('dd').nth(1)).toContainText('no range shown');
+	await expect(fields.locator('dd').nth(2)).toContainText('Current · H');
+	await expect(fields.locator('dd').nth(3)).toContainText('Current · 09:15');
+	await expect(fields.locator('dd').nth(3)).toContainText('none');
+	expect(await page.evaluate(() => window.document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+});
+
 test('each selected row is accepted with the day it shows', async ({ page }) => {
-	const dated = (id: string, effective_at: string | undefined) => ({
-		...item, id, reasons: [], payload: { observation: { ...item.payload.observation, printed_name: id, effective_at }, checks: [] }
+	const dated = (id: string, effective_at: string | undefined, seen?: string) => ({
+		...item, id, seen, reasons: [], payload: { observation: { ...item.payload.observation, printed_name: id, effective_at }, checks: [] }
 	});
 	// late in the evening, and written with an offset: the day is the written one, in every time zone
-	const rows = [dated('19c7430c-bb62-429e-b311-92286a9ca5b1', '2025-03-11T23:30:00-05:00'), dated('19c7430c-bb62-429e-b311-92286a9ca5b2', undefined)];
+	const rows = [dated('19c7430c-bb62-429e-b311-92286a9ca5b1', '2025-03-11T23:30:00-05:00', 'v1:first'), dated('19c7430c-bb62-429e-b311-92286a9ca5b2', undefined)];
 	const sent: unknown[] = [];
 	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
 	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: rows.slice(sent.length), open: rows.length - sent.length } }));
@@ -593,8 +616,9 @@ test('each selected row is accepted with the day it shows', async ({ page }) => 
 	await page.getByRole('checkbox', { name: 'Select every row' }).check();
 	await page.getByRole('button', { name: 'Accept selected (2)' }).click();
 	await expect.poll(() => sent).toEqual([
-		{ edits: null, kind: 'candidate_row', day: '2025-03-11' },
-		{ edits: null, kind: 'candidate_row', day: null }
+		{ edits: null, kind: 'candidate_row', day: '2025-03-11', seen: 'v1:first' },
+		// a card without a token says so, and the server then refuses the accept
+		{ edits: null, kind: 'candidate_row', day: null, seen: null }
 	]);
 });
 

@@ -535,6 +535,73 @@ async fn a_structured_import_result_follows_what_its_document_shows() -> R {
     Ok(())
 }
 
+/// The parts of a panel an import left out are in its result, and in the summary its document keeps, for a
+/// person whose own grant reads every result. Anyone else gets the same as when the panel had no such part.
+#[tokio::test]
+async fn a_job_and_its_document_name_the_left_out_parts_to_who_reads_every_result() -> R {
+    const ALL: [&str; 5] = [
+        "read:records",
+        "read:labs",
+        "read:vitals",
+        "read:wearables",
+        "read:sensitive",
+    ];
+    let a = app().await?;
+    let doc = alex_document(&a, "panel_alex.json", None).await?;
+    let job = finished_document_job(&a, "import.fhir_bundle", doc).await?;
+    // every category, then each category of results missing in turn
+    for missing in [None, Some("read:labs"), Some("read:vitals"), Some("read:wearables")] {
+        let categories: Vec<&str> = ALL.into_iter().filter(|scope| Some(*scope) != missing).collect();
+        grant_sam(&a, &categories).await?;
+        let mut seen = Vec::new();
+        for (skipped, reasons) in [
+            (1, json!({"duplicate": 1})),
+            (
+                4,
+                json!({"duplicate": 1, "skip:component_absent": 2, "skip:component_no_value": 1}),
+            ),
+        ] {
+            let summary = json!({"document_id": doc.to_string(), "accepted": 3, "queued": 0,
+                "skipped": skipped, "reasons": reasons});
+            sqlx::query("update job set result = $2 where id = $1")
+                .bind(job)
+                .bind(&summary)
+                .execute(&a.rt.pool)
+                .await?;
+            sqlx::query("update document set flags = jsonb_build_object('import', $2::jsonb) where id = $1")
+                .bind(doc)
+                .bind(&summary)
+                .execute(&a.rt.pool)
+                .await?;
+            let mut answers = Vec::new();
+            for uri in [
+                format!("/jobs?ids={job}"),
+                format!("/documents/{doc}"),
+                "/profiles/alex/documents".to_string(),
+            ] {
+                let (status, answer) = a.get("sam", &uri).await?;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                answers.push(answer);
+            }
+            assert_eq!(answers[0]["jobs"][0]["result"]["accepted"], 3, "{}", answers[0]);
+            assert_eq!(answers[1]["flags"]["import"]["accepted"], 3, "{}", answers[1]);
+            assert!(answers[2].to_string().contains("\"accepted\":3"), "{}", answers[2]);
+            seen.push((summary, answers));
+        }
+        let (summary, told) = &seen[1];
+        if let Some(missing) = missing {
+            for (whole, lost) in seen[0].1.iter().zip(told) {
+                assert_eq!(whole, lost, "without {missing}");
+            }
+        } else {
+            assert_eq!(told[0]["jobs"][0]["result"], *summary);
+            assert_eq!(told[1]["flags"]["import"], *summary);
+            assert!(told[2].to_string().contains("skip:component_absent"), "{}", told[2]);
+        }
+    }
+    Ok(())
+}
+
 /// The `GET /api/jobs` read rows of `actor`: (profile, job ids).
 async fn job_reads(a: &App, actor: uuid::Uuid) -> anyhow::Result<Vec<(Option<uuid::Uuid>, Vec<String>)>> {
     Ok(sqlx::query_as(

@@ -35,6 +35,7 @@ use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{
     StoredFile, dispatch_archive_upload, dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
 };
+use ownhealth_core::ingest::without_panel_parts;
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
@@ -696,6 +697,7 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
 /// - the matches a PDF job counts with an earlier file: only to who may open that one
 ///   ([`earlier_files`]). An import from before the runs named their job, that overlapped another one of the same
 ///   document, shows no result to anyone ([`without_their_run`]).
+/// - the parts of a panel an import left out: only to who reads every result of the profile.
 /// - a [`WEARABLE_JOBS`] job: read:wearables on its profile; a DICOM import: read:records.
 ///
 /// A response that shows a job's filename, error or result writes one read audit row per profile it
@@ -877,6 +879,9 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                     }
                 }
             }
+        }
+        if !reader.is_some_and(|perm| perm.reads_every_result()) {
+            without_panel_parts(&mut j["result"]);
         }
         // A filename names a document, an error can quote it, and a result can expose health data. A
         // job that shows none of them (an unfinished poll, a withheld job) is no read.

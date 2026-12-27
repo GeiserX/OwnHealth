@@ -33,9 +33,10 @@ use ownhealth_core::access::{Permission, Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
-    ImportSource, ResourceIdentity, Version, lock_versions, resource_versions, reviewed_version,
+    ImportSource, ResourceIdentity, StoredUnder, Version, declined_update, lock_versions, name_of, resource_versions,
+    reviewed_version, stored_under,
 };
-use ownhealth_core::ingest::ImportSummary;
+use ownhealth_core::ingest::{ImportSummary, PANEL_PART};
 use ownhealth_core::observations::{EffectiveTiming, ObservationIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record_from_source};
@@ -462,6 +463,17 @@ pub struct PullSummary {
     pub context: i64,
     /// Entries per resource type, context included.
     pub counted: BTreeMap<String, i64>,
+}
+
+impl PullSummary {
+    /// The parts of a panel this pull could not bring, by reason: what a run's `skipped` says of the
+    /// import, whose other skips a run does not list.
+    pub fn left_out(&self) -> impl Iterator<Item = (String, i64)> + '_ {
+        let reasons = self.summary.reasons.iter();
+        reasons
+            .filter(|(reason, _)| reason.starts_with(PANEL_PART))
+            .map(|(reason, n)| (reason.clone(), *n))
+    }
 }
 
 /// A summary item lists this many import refs; the stored bundle holds every resource.
@@ -950,6 +962,11 @@ async fn import_with(
     // a file a person moved here: the move stands in for the identity check of its relatives'
     // shared route (finding 7); a pull never is
     let placed = pull.is_none() && family::intake::placed_on(&mut *conn, document_id, profile.id).await?;
+    let names = entries.iter().filter(|e| !context_entry(e));
+    let mut names: Vec<String> = names.map(|e| name_of(&resource_id(&e.resource)).to_string()).collect();
+    if names.len() < SEARCHED_TOGETHER {
+        names.clear();
+    }
     let mut run = Run {
         profile,
         document_id,
@@ -970,6 +987,9 @@ async fn import_with(
         subject,
         caller_vouched,
         placed,
+        names,
+        stored: HashMap::new(),
+        under: None,
     };
     // the file's sensitivity before any entry routes: a relative read from it is compared with
     // everything the file holds, not with the entries read before it (finding 12)
@@ -1177,6 +1197,10 @@ pub fn issuer_key(entries: &[Entry]) -> Option<String> {
     key.map(|k| hex::encode(Sha256::digest(k.as_bytes()))[..16].to_string())
 }
 
+/// From this many resources on, a file searches the stored imports once for all of them. That search costs
+/// more than the one of a single resource.
+const SEARCHED_TOGETHER: usize = 4;
+
 struct Run<'a> {
     profile: &'a Profile,
     document_id: Uuid,
@@ -1206,6 +1230,14 @@ struct Run<'a> {
     caller_vouched: bool,
     /// A person placed the file on this profile ([`family::intake::mark_placed`]).
     placed: bool,
+    /// The names of the file's resources, until the first lookup searches for all of them. Empty for a file
+    /// with fewer than [`SEARCHED_TOGETHER`].
+    names: Vec<String>,
+    /// What was stored under each name before this run, until the first resource looked up takes it.
+    stored: HashMap<String, StoredUnder>,
+    /// The entry of `stored` for the resource in hand. None for a repeated name: the run may have written
+    /// under it, so that resource looks through everything.
+    under: Option<StoredUnder>,
 }
 
 /// Whose family history a relative is ([`Run::family_subject`]): the identity of its own subject
@@ -1250,6 +1282,8 @@ impl Run<'_> {
     /// (skip, superseded candidate). Same JSON from the same issuer: skip. Changed at the same issuer: a
     /// conflict check naming the version it would replace, even when another issuer already holds the
     /// new JSON. Same JSON only from another issuer: skip. Another issuer's id otherwise: a separate fact.
+    /// A result a person corrected or withdrew counts as the version it was imported as, and a change
+    /// of it that a person declined is skipped.
     /// `medicine` is the (name, code) a medication read from the Medication it references: the stored
     /// JSON is the request alone, so a changed Medication behind an unchanged request is a change too.
     async fn dedupe(
@@ -1266,6 +1300,7 @@ impl Run<'_> {
                 identity.tail,
                 identity.resource,
                 self.reviewed_ingest,
+                self.under.as_ref(),
             )
             .await?
         {
@@ -1276,19 +1311,38 @@ impl Run<'_> {
         if self.reviewed_ingest {
             return Ok((false, None));
         }
-        let existing = resource_versions(conn, self.profile.id, &self.source, identity, false).await?;
+        let existing = resource_versions(
+            conn,
+            self.profile.id,
+            &self.source,
+            identity,
+            false,
+            self.under.as_ref(),
+        )
+        .await?;
         // the issuer's own versions decide first: another issuer's copy never hides its update
         if existing.iter().any(|version| version.same_issuer && version.same_json) {
             return Ok((true, None));
         }
         if let Some(version) = existing.iter().find(|version| version.same_issuer) {
+            // a file has no ledger, so an update a person declined is recognized by its review item
+            if identity.table == "observation"
+                && declined_update(conn, self.profile.id, version.id, identity.resource).await?
+            {
+                return Ok((true, None));
+            }
             checks.push(Check {
                 detail: Some("changed since import".into()),
                 ..Check::fail("upstream_version", "conflict")
             });
             return Ok((false, Some(version.id)));
         }
-        if existing.iter().any(|version| version.same_json) {
+        // a person's answer about one source's row says nothing of another's copy; it still holds for the
+        // same content when the file it came from has left, and with it who issued it
+        if existing
+            .iter()
+            .any(|version| version.same_json && !(version.decided && version.other_issuer))
+        {
             return Ok((true, None));
         }
         Ok((false, None))
@@ -1428,6 +1482,10 @@ impl Run<'_> {
         let m = self.map(e);
         let (sensitive, unprojected) = self.marks(e, m.as_ref());
         self.tally.sensitive += i64::from(sensitive);
+        // a panel's component that gives no row is counted by name, beside the rows its siblings give
+        for reason in m.iter().flat_map(|m| mapping::unread_components(&e.resource, m)) {
+            self.skipped(&format!("skip:{reason}"));
+        }
         let Some((source_id, sha)) = pulled else {
             self.import_one(&mut *conn, e, m, "").await?;
             return Ok(());
@@ -1484,12 +1542,16 @@ impl Run<'_> {
     ) -> Result<()> {
         let tail = format!("{}/{}", e.rtype(), resource_id(&e.resource));
         let reference = format!("{}/{tail}", self.bundle_key);
-        let mut here = false;
+        let (mut here, mut found) = (false, false);
         for row in rows {
             let row_key = format!("{key}{}", row.suffix);
             if ownhealth_core::dedup::pulled_before(&mut *conn, source_id, &row_key, self.profile.id).await? {
                 self.skipped("duplicate");
                 continue;
+            }
+            if !found {
+                self.find_stored(&mut *conn, e).await?;
+                found = true;
             }
             let (t, rf) = (format!("{tail}{}", row.suffix), format!("{reference}{}", row.suffix));
             if self.observation(&mut *conn, e, &row, &t, &rf).await? {
@@ -1564,9 +1626,22 @@ impl Run<'_> {
         })
     }
 
+    /// What the lookups of `e` start from. Called once for a resource, before its first lookup: a pull skips
+    /// what its ledger knows without one. The import holds the profile until it commits, so nobody else
+    /// stores under these names or reopens an item meanwhile.
+    async fn find_stored(&mut self, conn: &mut PgConnection, e: &Entry) -> Result<()> {
+        let names = std::mem::take(&mut self.names);
+        if !names.is_empty() {
+            self.stored = stored_under(conn, self.profile.id, names).await?;
+        }
+        self.under = self.stored.remove(name_of(&resource_id(&e.resource)));
+        Ok(())
+    }
+
     /// Import one resource as `m` maps it. `key` is its ledger key in a pull (empty for a file).
     /// Says whether this import holds it now, for the ledger.
     async fn import_one(&mut self, conn: &mut PgConnection, e: &Entry, m: Option<Mapped>, key: &str) -> Result<Held> {
+        self.find_stored(&mut *conn, e).await?;
         let rid = resource_id(&e.resource);
         let tail = format!("{}/{rid}", e.rtype());
         let reference = format!("{}/{tail}", self.bundle_key);
@@ -1574,7 +1649,14 @@ impl Run<'_> {
         if matches!(m, None | Some(Mapped::Unmapped(_)))
             && self
                 .source
-                .pending(conn, self.profile.id, &tail, &e.resource, self.reviewed_ingest)
+                .pending(
+                    conn,
+                    self.profile.id,
+                    &tail,
+                    &e.resource,
+                    self.reviewed_ingest,
+                    self.under.as_ref(),
+                )
                 .await?
         {
             self.skipped("duplicate");
@@ -3046,6 +3128,10 @@ async fn normalize_observation(
         // a smoking status coded with an answer the calculators read is a value, not printed text
         // that failed to read as a result
         checks.retain(|c| c.ok || !(c.name == "value" && c.reason.as_deref() == Some("implausible")));
+    }
+    if row.checks.iter().any(|c| !c.ok && c.name == "value_is_range") {
+        // the source said the value is a range: that its text is also no number is the same reason
+        checks.retain(|c| c.ok || c.name != "value");
     }
     Ok((obs, checks))
 }

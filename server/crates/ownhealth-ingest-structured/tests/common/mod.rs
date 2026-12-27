@@ -9,7 +9,11 @@ use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::ingest::ImportSummary;
+use ownhealth_core::observations::{get_observation, retract_observation};
 use ownhealth_core::testing::TestDb;
+use ownhealth_ingest_structured::fhir::import_fhir;
+use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -176,5 +180,135 @@ pub async fn stored_result(pool: &PgPool, document: Uuid) -> anyhow::Result<Opti
     )
     .bind(document)
     .fetch_optional(pool)
+    .await?)
+}
+
+/// One lab result of Alex's as its laboratory sends it.
+pub fn lab_result(id: &str, loinc: &str, name: &str, value: f64, unit: &str) -> Value {
+    json!({
+        "resourceType": "Observation", "id": id, "status": "final",
+        "category": [{"coding": [{
+            "system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
+        "code": {"coding": [{"system": "http://loinc.org", "code": loinc, "display": name}]},
+        "subject": {"reference": "Patient/alex-rivera"}, "effectiveDateTime": "2026-05-12T09:00:00+02:00",
+        "valueQuantity": {"value": value, "unit": unit, "system": "http://unitsofmeasure.org", "code": unit},
+    })
+}
+
+/// Import `resources` as a new file of Alex's: the export `export` of one laboratory, which names its
+/// patient the same way in every file. With `reviewed` every row waits for a person, as in a file an
+/// assistant sent.
+pub async fn import_labs(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &Family,
+    export: &str,
+    resources: &[Value],
+    reviewed: bool,
+) -> anyhow::Result<(Uuid, ImportSummary)> {
+    import_labs_born(conn, env, fam, export, "1979-05-14", resources, reviewed).await
+}
+
+/// Alex as the patient of a file: `lab` is the identifier system of its laboratory.
+pub fn lab_patient(lab: &str, born: &str) -> Value {
+    json!({
+        "resourceType": "Patient", "id": "alex-rivera", "name": [{"family": "Rivera", "given": ["Alex"]}],
+        "birthDate": born, "identifier": [{"system": lab, "value": "synthetic-alex"}],
+    })
+}
+
+/// [`import_labs`] from a file that says Alex was born on `born`.
+pub async fn import_labs_born(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &Family,
+    export: &str,
+    born: &str,
+    resources: &[Value],
+    reviewed: bool,
+) -> anyhow::Result<(Uuid, ImportSummary)> {
+    let patient = lab_patient("urn:labnorte", born);
+    import_labs_for(conn, env, fam, export, &patient, resources, reviewed).await
+}
+
+/// [`import_labs`] from a file whose first Patient is `patient`.
+pub async fn import_labs_for(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &Family,
+    export: &str,
+    patient: &Value,
+    resources: &[Value],
+    reviewed: bool,
+) -> anyhow::Result<(Uuid, ImportSummary)> {
+    let mut entries = vec![json!({"resource": patient})];
+    entries.extend(resources.iter().map(|resource| json!({"resource": resource})));
+    let bundle = json!({"resourceType": "Bundle", "id": export, "type": "collection", "entry": entries});
+    let name = format!("{export}.json");
+    let doc = store_doc(
+        &mut *conn,
+        &env.blobs,
+        fam,
+        "alex",
+        &serde_json::to_vec(&bundle)?,
+        &name,
+        JSON,
+    )
+    .await?;
+    if reviewed {
+        ownhealth_core::documents::mark_reviewed_ingest(&mut *conn, doc).await?;
+    }
+    let summary = import_fhir(&mut *conn, &env.blobs, doc).await?;
+    Ok((doc, summary))
+}
+
+/// Alex types `value` over the stored result `id`, keeping its time. The id of the new version.
+pub async fn correct_lab(conn: &mut PgConnection, fam: &Family, id: Uuid, value: &str) -> anyhow::Result<Uuid> {
+    let old = get_observation(&mut *conn, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no result {id}"))?;
+    let typed = ManualObservation {
+        profile_id: old.profile_id,
+        user_id: fam.user("alex"),
+        name: &old.printed_name,
+        value,
+        unit: old.printed_unit.as_deref(),
+        effective_at: old.preserved_effective_at(),
+        note: None,
+        category: None,
+        loinc: None,
+        value_code: None,
+        corrects: Some(id),
+        reason: Some("synthetic typo"),
+    };
+    Ok(add_manual_observation(conn, &typed).await?.id)
+}
+
+/// Alex withdraws the stored result `id`, as the retract route does.
+pub async fn withdraw_lab(conn: &mut PgConnection, id: Uuid) -> R {
+    Ok(retract_observation(conn, id, "synthetic entry error").await?)
+}
+
+/// The results shown under `name`: their ids and printed values.
+pub async fn live_labs(conn: &mut PgConnection, fam: &Family, name: &str) -> anyhow::Result<Vec<(Uuid, String)>> {
+    Ok(sqlx::query_as(
+        "select id, printed_value from observation where profile_id = $1 and printed_name = $2 \
+         and status in ('current', 'provisional') order by recorded_at, id",
+    )
+    .bind(fam.profile("alex"))
+    .bind(name)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The open results `doc` holds for review: the item, the printed name and the stored result each
+/// would replace, by name.
+pub async fn held_labs(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<(Uuid, String, Option<Uuid>)>> {
+    Ok(sqlx::query_as(
+        "select id, payload->'observation'->>'printed_name', (payload->>'supersedes')::uuid from review_item \
+         where document_id = $1 and status = 'open' and kind = 'candidate_row' order by 2, 1",
+    )
+    .bind(doc)
+    .fetch_all(conn)
     .await?)
 }

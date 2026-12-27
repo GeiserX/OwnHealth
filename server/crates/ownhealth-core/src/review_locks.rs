@@ -993,6 +993,11 @@ async fn add_replaced_documents(
         for document in correction_documents(&mut *conn, old).await? {
             set.document(document, RowMode::KeyShare);
         }
+        // the accept follows to the newest version ([`hold_newest_version`])
+        let newest = newest_version(&mut *conn, old).await?;
+        for document in correction_documents(&mut *conn, newest).await? {
+            set.document(document, RowMode::KeyShare);
+        }
     }
     Ok(())
 }
@@ -1772,6 +1777,41 @@ pub async fn hold_replaced_result(conn: &mut PgConnection, observation: Uuid) ->
         .await?;
     let documents = correction_documents(&mut *conn, observation).await?;
     share_documents_now(conn, &documents).await
+}
+
+/// The last version of the stored result `named`, whatever its status. A version has one successor at most. `named`
+/// itself when it has none, or is gone.
+async fn newest_version(conn: &mut PgConnection, named: Uuid) -> Result<Uuid> {
+    Ok(sqlx::query_scalar(
+        "with recursive line (id, depth) as ( \
+           select $1::uuid, 0 \
+           union all select o.id, line.depth + 1 from line join observation o on o.supersedes = line.id) \
+         select id from line order by depth desc limit 1",
+    )
+    .bind(named)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Hold the newest version of the stored result `named` as [`hold_replaced_result`] does, and return it. A version
+/// can be stored while this waits for the one before it: that wait is given up with its lock, so the request never
+/// holds one version while it waits for the next. Until the request ends no other version can follow the held one.
+///
+/// Call it after [`lock_review_item`], and check the reader's rights again after it: the newest version can be one
+/// that they may not read.
+pub async fn hold_newest_version(conn: &mut PgConnection, named: Uuid) -> Result<Uuid> {
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        let newest = newest_version(&mut *conn, named).await?;
+        let mut attempt = conn.begin().await?;
+        hold_replaced_result(&mut attempt, newest).await?;
+        // a new statement, so it sees what was committed during the wait
+        if newest_version(&mut attempt, newest).await? == newest {
+            attempt.commit().await?;
+            return Ok(newest);
+        }
+        attempt.rollback().await?;
+    }
+    Err(Error::Lifecycle(SOURCE_CHANGED.into()))
 }
 
 /// The profiles and documents of the current lab results a re-derivation reads.

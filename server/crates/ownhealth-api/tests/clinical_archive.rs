@@ -111,6 +111,36 @@ async fn pdf_dry_run_and_approval_corroborate_a_date_only_manual_fact() -> R {
     Ok(())
 }
 
+/// An archive row that cites a result typed by hand did not give it its value: the result is not called corrected
+/// because the report prints the number another way.
+#[tokio::test]
+async fn an_archive_row_that_cites_a_result_is_not_what_was_read() -> R {
+    let app = app().await?;
+    let target = saved_lab(&app, "92.0").await?;
+    let (original, _) = original(&app).await?;
+    let doc = original["document_id"].as_str().unwrap_or_default();
+    let path = format!("/documents/{doc}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    let approval = Some(json!({"version":preview["version"]}));
+    assert_eq!(
+        app.post("alex", &path, approval).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    let cited: Vec<Uuid> = sqlx::query_scalar(
+        "select unnest(result_ids) from review_item where status = 'accepted' and kind = 'candidate_row' \
+         and payload->'observation'->>'printed_value' = '92'",
+    )
+    .fetch_all(&app.rt.pool)
+    .await?;
+    assert_eq!(cited, [target]);
+    let mut c = app.conn().await?;
+    let now = ownhealth_core::review::stored_now(&mut c, target, true).await?;
+    let now = now.context("the result")?;
+    assert_eq!((now.value.printed_value.as_str(), now.corrected), ("92.0", false));
+    Ok(())
+}
+
 #[tokio::test]
 async fn jsonl_explains_every_row_and_preserves_originals_and_existing_versions() -> R {
     let app = app().await?;
@@ -1169,6 +1199,27 @@ async fn an_answer_does_not_open_an_older_preview() -> R {
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["detail"]["code"], "conflict", "{answer}");
     assert_eq!(app.count("select count(*) from observation").await?, 3);
+    Ok(())
+}
+
+/// The answer counts for the preview it was given on. With the version of the new preview it is asked again, although
+/// the same saved results are named.
+#[tokio::test]
+async fn an_answer_to_the_question_of_an_older_preview_is_asked_again() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let before = preview_version(&app, id).await?;
+    let (saved, question) = asked(&app, id, to_ldl(), None).await?;
+    // another glucose of that day: the row shows it, and the question about the LDL result does not name it
+    saved_lab(&app, "104").await?;
+    assert_ne!(preview_version(&app, id).await?, before);
+    let (named, next) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(named, saved);
+    assert_ne!(next, question);
+    let stored = correct_row(&app, id, to_ldl(), Some(&next)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    assert_eq!(app.count("select count(*) from observation").await?, 4);
     Ok(())
 }
 
@@ -3567,6 +3618,35 @@ async fn lock_waits(pool: &sqlx::PgPool, count: i64) -> anyhow::Result<()> {
     .with_context(|| format!("fewer than {count} backends waited for a lock"))?
 }
 
+/// A request waits for the transaction of backend `$1`.
+const BEHIND_THE_GATE: &str = "select exists (select 1 from pg_stat_activity a \
+     where a.datname = current_database() and a.wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(a.pid)))";
+
+/// One request waits for the transaction of backend `$1`, and another one waits for that request at the
+/// profile's row.
+const SECOND_AT_THE_PROFILE: &str = "select exists (select 1 from pg_stat_activity a \
+     join pg_stat_activity b on a.pid = any(pg_blocking_pids(b.pid)) \
+     where a.datname = current_database() and b.datname = current_database() \
+     and a.wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(a.pid)) \
+     and b.wait_event_type = 'Lock' and b.query like 'select id from profile where id = $1%')";
+
+/// Wait until `check` holds for the backend `gate`. It names who waits for whom, so a short wait of
+/// another backend does not count, as it does for [`lock_waits`].
+async fn gate_wait(pool: &sqlx::PgPool, gate: i32, check: &'static str) -> anyhow::Result<()> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(check).bind(gate).fetch_one(pool).await?;
+            if waiting {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the expected lock wait did not come")?
+}
+
 /// Issue 626: a person corrects a record by hand while a person accepts an agent's change of the same record.
 /// The correction takes the record-writer lock and then the record. An accept that takes the record first waits
 /// for that lock while the correction waits for the record, until the server aborts one of the two.
@@ -3658,36 +3738,31 @@ async fn an_agent_change_and_an_archive_batch_take_turns_on_the_profile() -> R {
             .bind(gated_id)
             .execute(&mut *gate)
             .await?;
+            let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+                .fetch_one(&mut *gate)
+                .await?;
             let accept = format!("/review/{proposal}/accept");
-            let (accept_after, batch_after) = (i64::from(batch_first), i64::from(!batch_first));
             let (accepted, batch, released) = tokio::join!(
                 async {
-                    lock_waits(&app.rt.pool, accept_after).await?;
+                    if batch_first {
+                        gate_wait(&app.rt.pool, gate_pid, BEHIND_THE_GATE).await?;
+                    }
                     app.post("alex", &accept, Some(json!({}))).await
                 },
                 async {
-                    lock_waits(&app.rt.pool, batch_after).await?;
+                    if !batch_first {
+                        gate_wait(&app.rt.pool, gate_pid, BEHIND_THE_GATE).await?;
+                    }
                     app.post("alex", &path, Some(json!({"version": preview["version"]})))
                         .await
                 },
                 async {
-                    let waited = lock_waits(&app.rt.pool, 2).await;
-                    let on_profile: i64 = sqlx::query_scalar(
-                        "select count(*) from pg_stat_activity where datname = current_database() \
-                         and wait_event_type = 'Lock' and query like 'select id from profile where id = $1%'",
-                    )
-                    .fetch_one(&app.rt.pool)
-                    .await?;
+                    let waited = gate_wait(&app.rt.pool, gate_pid, SECOND_AT_THE_PROFILE).await;
                     gate.rollback().await?;
-                    waited?;
-                    anyhow::Ok(on_profile)
+                    waited
                 }
             );
-            assert_eq!(
-                released.with_context(|| what.clone())?,
-                1,
-                "{what}: the second waits for the profile"
-            );
+            released.with_context(|| format!("{what}: the second waits for the profile"))?;
             let (accepted, batch) = (accepted?, batch?);
             assert_eq!(accepted.0, StatusCode::OK, "{what}: {}", accepted.1);
             // a batch that comes second finds the record its preview showed replaced

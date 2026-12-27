@@ -859,6 +859,10 @@ fn short_filename(f: Option<&str>) -> Option<String> {
 /// change its profile uploads the document again ([`restore_studies`]).
 pub const RETRACTED_WITH_DOCUMENT: &str = "document retracted: ";
 
+/// The status reason of a row withdrawn because its document moved to another profile, and the
+/// decision reason of the review items the move closed.
+pub const MOVED_WITH_DOCUMENT: &str = "document moved to another profile";
+
 /// The profile of each imaging study retracted with document `document_id` (its report), each study
 /// locked: the profiles [`restore_studies`] could bring a study back on, for the caller to check its
 /// grant on. None while the document itself is not active: the status is read under its row lock,

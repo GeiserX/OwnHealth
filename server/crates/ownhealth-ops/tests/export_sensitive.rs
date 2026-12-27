@@ -2040,3 +2040,52 @@ async fn i614_a_device_file_linked_to_a_sensitive_result_needs_its_own_scope() -
     }
     Ok(())
 }
+
+/// The summary a document keeps of its import names the parts of a panel the import left out. The archive
+/// of a caller who may not read every result says the same as when there was no such part.
+#[tokio::test]
+async fn the_parts_an_import_left_out_go_to_who_reads_every_result() -> R {
+    const ALL: [&str; 6] = [
+        "read:summary",
+        "read:records",
+        "read:labs",
+        "read:vitals",
+        "read:wearables",
+        "read:sensitive",
+    ];
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let doc = e.device_file(&mut c, "panel").await?;
+    drop(c);
+    for missing in [None, Some("read:labs"), Some("read:vitals"), Some("read:wearables")] {
+        let categories: Vec<&str> = ALL.into_iter().filter(|scope| Some(*scope) != missing).collect();
+        let reach = e.guardian(&categories).await?;
+        let mut seen = Vec::new();
+        for (skipped, reasons) in [
+            (1, json!({"duplicate": 1})),
+            (3, json!({"duplicate": 1, "skip:component_absent": 2})),
+        ] {
+            let summary = json!({"document_id": doc, "accepted": 3, "queued": 0, "skipped": skipped,
+                "reasons": reasons});
+            sqlx::query(
+                "update document set doc_type = null, flags = jsonb_build_object('import', $2::jsonb) where id = $1",
+            )
+            .bind(doc)
+            .bind(summary)
+            .execute(&e.db.pool)
+            .await?;
+            seen.push(e.archive(reach).await?);
+        }
+        assert!(text(&seen[0]).contains("\"accepted\":3"), "the document is gone");
+        let named = text(&seen[1]).contains("skip:component_absent");
+        assert_eq!(named, missing.is_none(), "without {missing:?}");
+        if missing.is_some() {
+            assert_eq!(
+                difference(&seen[0], &seen[1]),
+                Vec::<String>::new(),
+                "without {missing:?}"
+            );
+        }
+    }
+    Ok(())
+}

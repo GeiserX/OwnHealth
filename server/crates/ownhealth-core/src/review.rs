@@ -26,8 +26,8 @@ use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
 use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, received_identity, reviewed_version};
 use crate::observations::{
-    CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation,
-    supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation, get_observation,
+    only_derived_again, supersede_observation_with_options,
 };
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
@@ -589,6 +589,11 @@ pub const MOVED_FROM: &str = "moved_from_result";
 /// place of the one it hides (issue 586). One a stored item has is never read.
 const CARD_RANGE: &str = "card_range";
 
+/// The field [`accept_on_card`] gives an `amended_report`, or an update from the source, that it accepts, in memory
+/// only: the version of the earlier result that the reviewer knows ([`OnCard`]), which the accept replaces. One a
+/// stored item has is never read.
+pub const SEEN_VERSION: &str = "seen_version";
+
 /// The field of a row a PDF import holds that says how the printed value that gave the row its day was read (#655):
 /// [`DATE_CLEAR`], or the order it was read in, `day_first` or `month_first`. Only the import and the answer to the
 /// question about the date order write it. It stays with the row, as the document's printed dates can be those of a
@@ -893,14 +898,18 @@ struct GivenValue {
     value: ResultValue,
     /// `ref_basis.carried_ucum`. An archive approval can change it and nothing else of the value.
     given_ucum: Option<String>,
+    /// Whether the result says how it was read (`ref_basis`). One stored or queued before that was kept does not name
+    /// the code its source sent.
+    has_basis: bool,
 }
 
 impl GivenValue {
     /// Whether this is another value than `read`. `unit_ucum` does not count: the server derives it, so it can
-    /// change when nobody corrected the result.
+    /// change when nobody corrected the result. Neither does a given code when `read` cannot name its own: the next
+    /// version writes down the one the source sent, also when a person changed only the date.
     fn differs_from(&self, read: &GivenValue) -> bool {
         let (now, then) = (&self.value, &read.value);
-        self.given_ucum != read.given_ucum
+        read.has_basis && self.given_ucum != read.given_ucum
             || now.printed_value != then.printed_value
             || now.printed_unit != then.printed_unit
             || now.value_num != then.value_num
@@ -912,9 +921,12 @@ impl GivenValue {
 /// A stored result as it is now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredNow {
+    /// The version that `value` was read from.
+    pub id: Uuid,
     pub day: NaiveDate,
     pub value: ResultValue,
-    /// Whether a person gave it another value than its report prints, in its review or in a later correction.
+    /// Whether a person gave it another value than its report prints or its source sent last, in its review or in a
+    /// later correction. An update from the source that a person accepted is no correction.
     pub corrected: bool,
 }
 
@@ -925,6 +937,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
     #[derive(sqlx::FromRow)]
     struct Live {
         id: Uuid,
+        profile_id: Uuid,
         document_id: Option<Uuid>,
         candidate_row_id: Option<Uuid>,
         day: NaiveDate,
@@ -935,10 +948,10 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
         "with recursive line (id, depth) as ( \
            select id, 0 from observation where id = $1 \
            union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
-         select o.id, o.document_id, o.candidate_row_id, \
+         select o.id, o.profile_id, o.document_id, o.candidate_row_id, \
            coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
            o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
-           o.ref_basis->>'carried_ucum' as given_ucum \
+           o.ref_basis->>'carried_ucum' as given_ucum, o.ref_basis is not null as has_basis \
          from line join observation o on o.id = line.id \
          order by o.status in ('current', 'provisional') desc, line.depth limit 1",
     )
@@ -958,11 +971,45 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
     .bind(live.candidate_row_id)
     .fetch_optional(&mut *conn)
     .await?;
+    // A result of a structured source has no row of a report. The last item accepted as one of its versions keeps
+    // what the source sent then: it is an item of that version's own document, whose items an index gives. An archive
+    // row that only cites the result names it too, and has a row of its own. `offset 0` keeps the planner from opening
+    // the payload of an item before it knows that the item names the version.
+    let from_report = reviewed.is_some();
+    let reviewed = match reviewed {
+        None if live.candidate_row_id.is_none() => {
+            sqlx::query_scalar(
+                "with recursive line (id, depth) as ( \
+                   select $1::uuid, 0 \
+                   union all select o.supersedes, line.depth + 1 from line join observation o on o.id = line.id \
+                     where o.supersedes is not null and o.candidate_row_id is null) \
+                 select item.payload->'observation' from line join observation o on o.id = line.id \
+                 cross join lateral ( \
+                   select r.payload, r.decided_at from review_item r \
+                   where r.document_id = o.document_id and o.id = any(r.result_ids) and r.profile_id = $2 \
+                     and r.status = 'accepted' and r.kind = 'candidate_row' and r.candidate_row_id is null \
+                   offset 0) item \
+                 where item.payload->'observation'->>'printed_value' is not null \
+                 order by line.depth, item.decided_at limit 1",
+            )
+            .bind(live.id)
+            .bind(live.profile_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        reviewed => reviewed,
+    };
     // one of another shape counts as not there: it must not take the whole review list with it
-    let reviewed = reviewed.and_then(|read| {
+    let reviewed = reviewed.and_then(|read: Value| {
         let given_ucum = read["ref_basis"]["carried_ucum"].as_str().map(str::to_string);
+        // a report's row has only the code that a person gave it, so none is named when there is none
+        let has_basis = from_report || read["ref_basis"].is_object();
         let value = serde_json::from_value(read).ok()?;
-        Some(GivenValue { value, given_ucum })
+        Some(GivenValue {
+            value,
+            given_ucum,
+            has_basis,
+        })
     });
     let read: GivenValue = match reviewed {
         Some(read) => read,
@@ -975,7 +1022,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
                      join observation earlier on earlier.id = o.supersedes \
                        and earlier.candidate_row_id is not distinct from o.candidate_row_id) \
                  select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
-                   o.ref_basis->>'carried_ucum' as given_ucum \
+                   o.ref_basis->>'carried_ucum' as given_ucum, o.ref_basis is not null as has_basis \
                  from line join observation o on o.id = line.id order by line.depth desc limit 1",
             )
             .bind(live.id)
@@ -984,6 +1031,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
         }
     };
     Ok(Some(StoredNow {
+        id: live.id,
         day: live.day,
         corrected: live.given.differs_from(&read),
         value: live.given.value,
@@ -1191,6 +1239,23 @@ async fn last_withdrawn(conn: &mut PgConnection, old: Uuid, profile: Uuid) -> Re
     }
 }
 
+/// The version that an update of the stored result `named` replaces, held until the request ends. It is the newest one
+/// when `named` was only derived again since the import and still reads the same (#651), or when it is `seen`, a
+/// version that the caller checked for its reader ([`OnCard`]). Otherwise it is `named` itself, which the write
+/// refuses when another version replaced it.
+async fn updated_version(conn: &mut PgConnection, named: Uuid, seen: Option<&str>) -> Result<Uuid> {
+    let newest = review_locks::hold_newest_version(&mut *conn, named).await?;
+    if newest == named || seen == Some(newest.to_string().as_str()) {
+        return Ok(newest);
+    }
+    let earlier = get_observation(&mut *conn, named).await?;
+    let later = get_observation(&mut *conn, newest).await?;
+    let same = earlier
+        .zip(later)
+        .is_some_and(|(earlier, later)| only_derived_again(&earlier, &later));
+    Ok(if same { newest } else { named })
+}
+
 async fn accept_candidate(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -1273,8 +1338,8 @@ async fn accept_candidate(
     .with_timing(&timing);
     let mut committed = None;
     let mut withdrawn = None;
-    if let Some(old) = previous {
-        review_locks::hold_replaced_result(&mut *conn, old).await?;
+    if let Some(named) = previous {
+        let old = updated_version(&mut *conn, named, payload[SEEN_VERSION].as_str()).await?;
         // A changed upstream version replaces the value it corrects. If that one was withdrawn meanwhile,
         // the correction becomes the version after it, and the withdrawn one stays withdrawn. Any other refusal
         // (superseded by another correction, missing, another profile) stands: falling back there
@@ -1317,7 +1382,20 @@ struct AcceptOpts<'a> {
     archive_reexpression: bool,
     ask_if_saved: Option<ArchiveAnswer<'a>>,
     can_touch_cycle: bool,
-    card_range: Option<Value>,
+    card: OnCard,
+}
+
+/// What an accept takes from the card its reviewer saw.
+#[derive(Default)]
+pub struct OnCard {
+    /// The range the card shows in place of the one it hides (`ownhealth_normalize::hidden_card_range`). Edits of
+    /// the range are made on it (issue 586).
+    pub range: Option<Value>,
+    /// The newest version of the earlier result of an `amended_report`, or of the result that an update from the source
+    /// names. The caller holds it ([`review_locks::hold_newest_version`]) and checked that it is the one on the card
+    /// its reviewer saw, or that it shows them the same result as the version the item names. The card of an update
+    /// does not show that result, so there only the second counts.
+    pub seen_version: Option<Uuid>,
 }
 
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
@@ -1326,17 +1404,16 @@ pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits
     accept_in(conn, None, item_id, user_id, edits, None, AcceptOpts::default()).await
 }
 
-/// [`accept`] for a reviewer whose card hides the range of the result: `card_range` is the range it shows
-/// (`ownhealth_normalize::hidden_card_range`), which edits of the range are made on (issue 586).
+/// [`accept`] with what the reviewer saw on the card.
 pub async fn accept_on_card(
     conn: &mut PgConnection,
     item_id: Uuid,
     user_id: Uuid,
     edits: Option<&Value>,
-    card_range: Value,
+    card: OnCard,
 ) -> Result<Vec<Uuid>> {
     let opts = AcceptOpts {
-        card_range: Some(card_range),
+        card,
         ..AcceptOpts::default()
     };
     accept_in(conn, None, item_id, user_id, edits, None, opts).await
@@ -1512,7 +1589,7 @@ async fn accept_in(
         archive_reexpression,
         ask_if_saved,
         can_touch_cycle,
-        card_range,
+        card,
     } = opts;
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
@@ -1525,8 +1602,12 @@ async fn accept_in(
         lock_item_with(&mut *conn, item_id, "open", Decision::Accept(edits), prelocked).await?;
     if let Some(payload) = item.payload.as_object_mut() {
         payload.shift_remove(CARD_RANGE);
-        if let Some(range) = card_range {
+        payload.shift_remove(SEEN_VERSION);
+        if let Some(range) = card.range {
             payload.insert(CARD_RANGE.into(), range);
+        }
+        if let Some(version) = card.seen_version {
+            payload.insert(SEEN_VERSION.into(), json!(version));
         }
     }
     if archive_reexpression && !archive_pdf(&item) {

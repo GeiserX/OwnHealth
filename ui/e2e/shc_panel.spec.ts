@@ -85,3 +85,28 @@ test('the issuer questions of a link with held files stay when the approval requ
 	for (const f of sent.slice(1)) expect(f.held).toEqual([`${HELD[0].sha} ${HELD[0].content_type}`]);
 	expect(sent[2].approve).toEqual(['issuer.labnorte.example']);
 });
+
+test('a health card counts as already here only what is, and names the parts it left out', async ({ page }) => {
+	await answer(page, [
+		{
+			status: 'imported',
+			document_id: null,
+			created: true,
+			identity: 'matched',
+			cards: [],
+			summary: {
+				document_id: '',
+				accepted: 2,
+				queued: 1,
+				skipped: 6,
+				// a queued row can carry the reason `duplicate` too, so that count is not how many were skipped
+				reasons: { duplicate: 3, 'skip:component_absent': 1, 'skip:component_no_value': 1, 'skip:component_valueSampledData': 1, 'skip:panel_grouping': 1 }
+			}
+		}
+	]);
+	await openPanel(page);
+	await paste(page, 'shlink:/link-d');
+	const done = page.locator('section.shc').getByRole('status');
+	await expect(done).toContainText('2 added · 1 to review · 2 already here');
+	await expect(done).toContainText('4 parts left out (no value sent: 2, a type OwnHealth cannot read: 1, another reason: 1)');
+});

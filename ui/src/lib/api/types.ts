@@ -208,6 +208,8 @@ export interface ReviewItem {
 	profile_id: Uuid | null;
 	status: 'open' | 'accepted' | 'rejected' | 'dismissed';
 	reasons: string[];
+	/** A token of what this card shows, on an open item that holds results. Its accept sends it back. */
+	seen?: string;
 	document_id: Uuid | null;
 	candidate_row_id: Uuid | null;
 	observation_id: Uuid | null;
