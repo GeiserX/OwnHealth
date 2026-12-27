@@ -38,6 +38,6 @@ test('an uploaded FHIR file says which parts of a panel were left out', async ({
 		.locator('input[type=file]')
 		.first()
 		.setInputFiles({ name: 'panel.json', mimeType: 'application/fhir+json', buffer: Buffer.from(JSON.stringify(bundle), 'utf8') });
-	await expect(panel.getByRole('link', { name: 'panel.json' })).toBeVisible({ timeout: 60_000 });
+	await expect(panel.getByRole('row', { name: 'panel.json FHIR Imported' })).toBeVisible({ timeout: 20_000 });
 	await expect(panel).toContainText('2 parts left out (no value sent: 1, a type OwnHealth cannot read: 1)');
 });

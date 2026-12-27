@@ -590,7 +590,7 @@ test('a changed value shows what else of the earlier result its accept replaces'
 	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
 	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
 	const fields = page.locator(`[data-row="${itemId}"] .mcp-change-fields`);
-	await expect(fields.locator('dt')).toHaveText(['Value', 'range', 'Printed flag', 'Time']);
+	await expect(fields.locator('dt')).toHaveText(['Value and unit', 'range', 'Printed flag', 'Time']);
 	await expect(fields.locator('dd').nth(1)).toContainText('Current · 70 - 100 (70–100)');
 	await expect(fields.locator('dd').nth(1)).toContainText('no range shown');
 	await expect(fields.locator('dd').nth(2)).toContainText('Current · H');
