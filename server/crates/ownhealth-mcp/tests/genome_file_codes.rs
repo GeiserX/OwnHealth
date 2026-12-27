@@ -577,6 +577,7 @@ async fn an_unknown_key_of_a_finding_or_a_release_list_is_text() -> R {
     site["value"] = json!({
         "present": true, "trait": "t".repeat(2500), "kiv2_ci95": [15, 22], "reference": {HOSTILE: 1},
         "evaluated_in": [{"note": HOSTILE}], HOSTILE: "x", "lab": "Laboratorio Norte",
+        "country": "Norteland", "birth_date": "1980-01-02",
     });
     doc["provenance"]["db_versions"][HOSTILE] = json!("3.1");
     doc["provenance"]["db_versions"]["made_up"] = json!(HOSTILE);
@@ -603,13 +604,11 @@ async fn an_unknown_key_of_a_finding_or_a_release_list_is_text() -> R {
             assert_eq!(told.contains(MARKER), !a.minimal, "{mode} {at} {f}");
             assert_eq!(part.is_null(), a.minimal, "{mode} {at} {f}");
         }
-        // a laboratory inside that text is named only in full mode, as before
-        assert_eq!(
-            r.text.contains("Laboratorio Norte"),
-            mode == "full",
-            "{mode} {}",
-            r.text
-        );
+        // a laboratory, a country and a birth date inside that text are told only in full mode, as before
+        for told in ["Laboratorio Norte", "Norteland", "1980-01-02"] {
+            assert_eq!(r.text.contains(told), mode == "full", "{mode} {told} {}", r.text);
+            assert_eq!(r.sc.to_string().contains(told), mode == "full", "{mode} {told} {f}");
+        }
         let other = &r.ok()["db_versions"]["other"];
         let told = other["text"].as_str().unwrap_or_default();
         assert_eq!(

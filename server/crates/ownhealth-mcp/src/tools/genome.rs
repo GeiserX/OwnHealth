@@ -195,13 +195,15 @@ fn title_fits(f: &Map<String, Value>) -> bool {
 struct Loose<'a> {
     mode: &'a str,
     day: chrono::NaiveDate,
+    /// Whether the envelope drops the v2 keys of this call too.
+    v2: bool,
 }
 
 impl Loose<'_> {
     /// An object as one text, because its keys are text of the file too. The identity mode reads the keys, so it
     /// applies before they become text.
     fn text(&self, v: &Value) -> Value {
-        let v = crate::redact::apply(v.clone(), self.mode, self.day, &[]);
+        let v = crate::redact::redact(v.clone(), self.mode, self.day, &[], self.v2, &[]);
         reason_text(&Value::String(v.to_string()))
     }
 
@@ -425,6 +427,7 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
     let loose = Loose {
         mode: &call.mode,
         day: call.as_of.day,
+        v2: super::v2_call(Some(&FINDINGS_SPEC), &call.args),
     };
     for f in &mut findings {
         for key in ["confidence_basis", "evidence_native"] {
