@@ -388,16 +388,17 @@ async fn shows_the_same(
 }
 
 /// Stored results as this reader is shown them: without a range that a pregnancy decides, when they may not read that.
-/// Emergency access that shows such a range is recorded.
+/// Emergency access is recorded only when it shows such a range.
 async fn show_results(
     conn: &mut PgConnection,
     results: &mut [ownhealth_core::observations::Observation],
     perm: &Permission,
 ) -> R<()> {
     if perm.emergency.is_some()
-        && results
-            .iter()
-            .any(|row| ownhealth_normalize::pregnancy_assessment_withheld(row, &perm.own_only()))
+        && results.iter().any(|row| {
+            ownhealth_normalize::pregnancy_assessment_withheld(row, &perm.own_only())
+                && !ownhealth_normalize::pregnancy_assessment_withheld(row, perm)
+        })
     {
         perm.read_scopes();
     }

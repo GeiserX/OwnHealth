@@ -91,7 +91,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 		const itemId = '19c7430c-bb62-429e-b311-92286a9ca5e2';
 		const ordinary = { ...document, mime, flags: { reviewed_ingest: true } };
 		const candidate = {
-			id: itemId, document_id: docId, kind: 'candidate_row', status: 'open',
+			id: itemId, document_id: docId, kind: 'candidate_row', status: 'open', seen: 'v1:synthetic',
 			reasons: [], row_conf: 0.94, payload: { observation: {
 				printed_name: 'Glucose', printed_value: '92', printed_unit: 'mg/dL',
 				value_num: '92', unit_ucum: 'mg/dL', alias_group: 'glucose'
@@ -104,7 +104,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 			items: accepted ? [] : [candidate], open: Number(!accepted)
 		} }));
 		await page.route(`**/api/review/${itemId}/accept`, route => {
-			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' }, seen: null });
+			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' }, seen: 'v1:synthetic' });
 			accepted = true;
 			return route.fulfill({ json: { id: itemId, status: 'accepted', result_ids: [] } });
 		});
