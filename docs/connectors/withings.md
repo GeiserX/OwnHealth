@@ -88,3 +88,9 @@ no ban on scheduled queries, make these changes together:
 5. Move `withings` from the withheld tests to the served ones in
    `server/crates/ownhealth-core/src/providers.rs`. Give the `provider_policy` tests of `ownhealth-mcp`
    and `ownhealth-rules` another withheld cuff.
+
+## Compatible hardware
+
+- **Withings** smart scales, blood pressure monitors, sleep analyzers and accessories are available in Spain and the EU via **[Amazon.es](https://www.amazon.es/?tag=cashpilotclub-21)**.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you. As an Amazon Associate I earn from qualifying purchases.</sub>

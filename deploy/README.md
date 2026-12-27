@@ -333,6 +333,10 @@ Run it from cron or a systemd timer:
 45 4 * * 0  cd /opt/ownhealth && ./deploy/restic/restore-test.sh >> backup.log 2>&1
 ```
 
+If you want an external off-site copy of your encrypted backup archives, longitudinal health exports and lab PDFs outside the built-in restic job (the default OwnHealth image ships `restic` without `rclone`, so sync encrypted archives from the host or use an `rclone`-enabled custom image if targeting `rclone:pcloud:<path>`), **[pCloud](https://partner.pcloud.com/r/159820)** provides cloud storage with lifetime and annual plans.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep OwnHealth maintained.</sub>
+
 ## Restore test
 
 A backup that was never restored counts as missing. `restic/restore-test.sh` proves the latest snapshot works:

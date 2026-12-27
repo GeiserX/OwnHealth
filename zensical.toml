@@ -24,6 +24,7 @@ edit_uri = "edit/main/docs/"
 strict = true
 
 extra_css = ["stylesheets/theme.css"]
+extra_javascript = ["javascripts/outbound-telemetry.js"]
 
 # Files under docs/ that are not pages. Zensical publishes every file in docs/
 # whether or not it is in the nav, so anything that is not a page must be
