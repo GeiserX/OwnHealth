@@ -3,6 +3,7 @@
 	// runs here (#lib/logic/cited): the source id is the only thing the server gets. The inputs carry no
 	// name, so no form submission can put them in an address, and autocomplete and spelling help are off,
 	// because a browser can save the first and send the second to its maker.
+	import { appForm } from '#lib/actions/appForm';
 	import { ApiError, getSourcePrinted } from '#lib/api';
 	import type { SourcePrinted } from '#lib/api/types';
 	import SourceChip from '#lib/components/SourceChip.svelte';
@@ -89,7 +90,7 @@
 <section class="card" aria-labelledby="cc-h">
 	<h3 id="cc-h">{t('cc_t')}</h3>
 	<p class="note">{t('cc_d')}</p>
-	<form class="p2form" autocomplete="off" novalidate onsubmit={compare} oninput={reset}>
+	<form use:appForm class="p2form" autocomplete="off" novalidate onsubmit={compare} oninput={reset}>
 		<label>
 			{t('cc_src')}
 			<input class="p2in mono" bind:this={srcEl} bind:value={src} placeholder="src_…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-required="true" aria-invalid={problem?.field === 'src'} aria-describedby={problem?.field === 'src' ? 'cc-problem' : undefined} />
