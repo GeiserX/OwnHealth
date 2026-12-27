@@ -179,30 +179,35 @@ test('a missing value or an unreadable date is said at its field, by keyboard al
 	await expect(card.getByLabel('Date (if given)')).toHaveAttribute('aria-invalid', 'true');
 });
 
-test('an answer that arrives after an edit is dropped', async ({ page, slug }) => {
-	const saved = await lab(page, slug, '5.1');
-	await page.goto('/mcp-access?lang=en');
-	let release = () => {};
-	const held = new Promise<void>((resolve) => (release = resolve));
-	await page.route('**/api/sources/*/printed*', async (route) => {
-		await held;
-		await route.continue();
-	});
-	const out = await ask(page, saved.src, '5.1', 'mg/dL', '2026-03-01');
-	await expect(out).toContainText('Loading');
-	await cardOf(page).getByLabel('Value', { exact: true }).fill('5.2');
-	await expect(out).toBeEmpty();
+test.describe('an answer in flight', () => {
+	// The page route must hold the request even when the share target worker would claim the tab.
+	test.use({ serviceWorkers: 'block' });
 
-	const late = page.waitForResponse('**/api/sources/*/printed*');
-	release();
-	await (await late).finished();
-	// a second read, made after the late answer came in, has ended and two frames are drawn: a late result would show
-	await page.evaluate(async (url) => {
-		await (await fetch(url)).json();
-		await new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn)));
-	}, `/api/sources/${saved.src}/printed`);
-	expect(await out.innerText()).toBe('');
-	// control: the same answer shows when nothing is edited after the question
-	await cardOf(page).getByRole('button', { name: 'Compare', exact: true }).click();
-	await expect(out).toContainText('Does not match what is printed on file');
+	test('an answer that arrives after an edit is dropped', async ({ page, slug }) => {
+		const saved = await lab(page, slug, '5.1');
+		await page.goto('/mcp-access?lang=en');
+		let release = () => {};
+		const held = new Promise<void>((resolve) => (release = resolve));
+		await page.route('**/api/sources/*/printed*', async (route) => {
+			await held;
+			await route.continue();
+		});
+		const out = await ask(page, saved.src, '5.1', 'mg/dL', '2026-03-01');
+		await expect(out).toContainText('Loading');
+		await cardOf(page).getByLabel('Value', { exact: true }).fill('5.2');
+		await expect(out).toBeEmpty();
+
+		const late = page.waitForResponse('**/api/sources/*/printed*');
+		release();
+		await (await late).finished();
+		// a second read, made after the late answer came in, has ended and two frames are drawn: a late result would show
+		await page.evaluate(async (url) => {
+			await (await fetch(url)).json();
+			await new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn)));
+		}, `/api/sources/${saved.src}/printed`);
+		expect(await out.innerText()).toBe('');
+		// control: the same answer shows when nothing is edited after the question
+		await cardOf(page).getByRole('button', { name: 'Compare', exact: true }).click();
+		await expect(out).toContainText('Does not match what is printed on file');
+	});
 });
