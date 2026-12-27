@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import assert from 'node:assert/strict';
-import { BROWSER_DEFAULT, LANGS, intlLocale, isLang, missingKeys, pickLang, type Table } from '../src/lib/i18n/langs.ts';
+import { BROWSER_DEFAULT, intlLocale, isLang, missingKeys, pickLang, type Table } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { pluralKey } from '../src/lib/logic/plural.ts';
 

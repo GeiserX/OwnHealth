@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { authErrorKey, stepUpConfirmed, stepUpUrl, withoutAuthError } from '../src/lib/logic/auth_error.ts';
 
 const has = (k: string) => k in dict.en;

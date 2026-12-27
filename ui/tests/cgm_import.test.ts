@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CGM_REASONS, cgmDoc, cgmLines, tileIds, wearShown } from '../src/lib/logic/cgm_import.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const CGM_ERRORS = [
 	'err_cgm_unreadable',

@@ -205,7 +205,14 @@ test('a refusal that the page did not expect stays until the question is answere
 	await expect(refusal).toHaveCount(0);
 });
 
-test('a row that changed after the page showed it is not stored, and the page says so', async ({ page }) => {
+test('a row that changed after the page showed it is not stored, and the page says so', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+	const moved = {
+		...item, kind: 'amended_report', profile_id: profile.id,
+		payload: { ...item.payload, old_observation_id: '19c7430c-bb62-429e-b311-92286a9ca5f4', old_printed_value: '88', old_printed_unit: 'mg/dL', old_effective_date: '2025-03-11' }
+	};
+	await page.route(`**/api/review/${itemId}`, (route) => route.fulfill({ json: moved }));
 	let changed = false;
 	let reads = 0;
 	await page.route(`**/api/documents/${docId}`, (route) => {
@@ -214,8 +221,8 @@ test('a row that changed after the page showed it is not stored, and the page sa
 	});
 	// a report that the list names is read again only because of the refusal
 	await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({ json: { items: [{ ...report, flags: {} }] } }));
-	// somebody answered the date order again: the row now replaces a stored result, so it leaves the rows of the report
-	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: changed ? [] : [item], open: changed ? 0 : 1 } }));
+	// somebody answered the date order again: the row now replaces a stored result, so it moves to Other items
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [changed ? moved : item], open: 1 } }));
 	await page.route(`**/api/review/${itemId}/accept`, (route) => {
 		changed = true;
 		return route.fulfill({ status: 409, json: { detail: { code: 'review_item_changed', message: 'refused' } } });
@@ -223,23 +230,24 @@ test('a row that changed after the page showed it is not stored, and the page sa
 	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
 	const row = page.locator(`[data-row="${itemId}"]`);
 	await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
-	await expect(row).toHaveCount(0);
-	await expect(page.getByText('This result changed after the page showed it')).toBeVisible();
+	await expect(row).toContainText('Current · 88 mg/dL');
+	// said once, in the panel
+	await expect(page.getByTestId('draft').getByText('This result changed after the page showed it')).toBeVisible();
+	await expect(page.getByText('This result changed after the page showed it')).toHaveCount(1);
 	await expect.poll(() => reads).toBe(1);
 });
 
-test('a correction stays open when the row changed and is still in the list', async ({ page }) => {
-	let reads = 0;
+test('a correction is kept when the row changed and is still in the list', async ({ page, request }) => {
+	const me = await (await request.get('/api/me')).json();
+	const mine = { ...item, profile_id: me.profiles.find((p: { slug: string }) => p.slug === 'alex').id };
 	let refused = false;
 	const sent: { edits?: Record<string, unknown> }[] = [];
 	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {} } }));
 	await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({ json: { items: [{ ...report, flags: {} }] } }));
 	// the answer only gave the row another day, so it stays a row of the report
-	const dated = { ...item, payload: { ...item.payload, observation: { ...item.payload.observation, effective_at: '2025-11-03T00:00:00+00:00' } } };
-	await page.route('**/api/review?**', (route) => {
-		if (refused) reads++;
-		return route.fulfill({ json: { items: [refused ? dated : item], open: 1 } });
-	});
+	const dated = { ...mine, payload: { ...item.payload, observation: { ...item.payload.observation, effective_at: '2025-11-03T00:00:00+00:00' } } };
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [refused ? dated : mine], open: 1 } }));
+	await page.route(`**/api/review/${itemId}`, (route) => route.fulfill({ json: dated }));
 	await page.route(`**/api/review/${itemId}/accept`, (route) => {
 		refused = true;
 		sent.push(route.request().postDataJSON());
@@ -247,25 +255,28 @@ test('a correction stays open when the row changed and is still in the list', as
 	});
 	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
 	const row = page.locator(`[data-row="${itemId}"]`);
+	const panel = page.getByTestId('draft');
 	await row.getByRole('button', { name: 'Edit', exact: true }).click();
 	const value = row.getByRole('textbox', { name: 'Value', exact: true });
 	await value.fill('87.5');
 	await row.getByRole('button', { name: 'Save and accept' }).click();
-	const said = page.getByText('This result changed after the page showed it');
-	await expect(said).toBeVisible();
-	await expect.poll(() => reads).toBeGreaterThan(0);
+	// the panel says it once, with what changed and what was typed
+	const said = 'This result changed after the page showed it';
+	await expect(panel.getByText(said)).toBeVisible();
+	await expect(page.getByText(said)).toHaveCount(1);
+	await expect(panel.getByRole('listitem')).toHaveText(['Date: 2025-03-11 → 2025-11-03']);
+	await expect(panel).toContainText('Value: 87.5');
+	await panel.getByRole('button', { name: 'Go to the row' }).click();
 	await expect(value).toHaveValue('87.5');
-	// the page says it once
-	await expect(said).toHaveCount(1);
 	expect(sent.map((body) => body.edits?.value_num)).toEqual(['87.5']);
 
-	// the same for an accept without the form
+	// the same for an accept without the form, which takes the place of the first one
 	await row.getByRole('button', { name: 'Cancel', exact: true }).click();
-	const before = reads;
 	await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
-	await expect.poll(() => reads).toBeGreaterThan(before);
-	expect(sent).toHaveLength(2);
-	await expect(said).toHaveCount(1);
+	await expect(panel).not.toContainText('87.5');
+	await expect(panel.getByText(said)).toBeVisible();
+	await expect(page.getByText(said)).toHaveCount(1);
+	expect(sent.map((body) => body.edits)).toEqual([{ value_num: '87.5' }, null]);
 });
 
 test('an archive row that the page did not load brings up the question until an answer is saved', async ({ page, request }) => {

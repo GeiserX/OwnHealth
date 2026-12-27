@@ -4,4 +4,4 @@
 	import LoginScreen from '#lib/components/pages2/LoginScreen.svelte';
 </script>
 
-<LoginScreen ondone={() => (location.href = '/')} />
+<LoginScreen ondone={() => { location.href = '/'; }} />

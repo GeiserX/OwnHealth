@@ -4,7 +4,7 @@ import { acceptBody, type Shown } from '#lib/logic/accept_body';
 import { bulkAcceptBody } from '#lib/logic/date_problems';
 import { validationDetail } from '#lib/logic/errors';
 import { jobQueries } from '#lib/logic/poll';
-import { app } from '#lib/state/app.svelte';
+import { sessionGuard } from '#lib/state/app.svelte';
 import type { DateOrder, DateOrderChange, FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, ReviewRecheck, SourceDetail, SourcePrinted, Uuid } from './types';
 
 export class ApiError extends Error {
@@ -39,6 +39,7 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		init.body = JSON.stringify(opts.body);
 		(init.headers as Record<string, string>)['Content-Type'] = 'application/json';
 	}
+	const sessionEnded = sessionGuard();
 	const res = await fetch(withQuery(`/api${path}`, opts.query), init);
 	if (!res.ok) {
 		let code = 'http_' + res.status;
@@ -61,7 +62,7 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 			/* not JSON */
 		}
 		// A session that ended mid-use: the layout shows the sign-in screen instead of a broken page.
-		if (res.status === 401 && !path.startsWith('/auth/')) app.unauthenticated = true;
+		if (res.status === 401 && !path.startsWith('/auth/')) sessionEnded();
 		throw new ApiError(res.status, code, message, allowed, fix, detail);
 	}
 	return res;
@@ -95,7 +96,7 @@ export const getSource = (srcId: string, includeText = false) =>
 /** What is printed on file behind a source. The request holds the source id alone. */
 export const getSourcePrinted = (srcId: string) => get<SourcePrinted>(`/sources/${encodeURIComponent(srcId)}/printed`);
 
-export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid } = {}) =>
+export const listReview = (q: { status?: string; profile?: string; kind?: string; document_id?: Uuid; limit?: number } = {}) =>
 	get<{ items: ReviewItem[]; open: number; open_by_kind?: Record<string, number> }>('/review', q);
 export const getReviewItem = (id: Uuid) => get<ReviewItem>(`/review/${id}`);
 export const recheckReview = (id: Uuid) => post<ReviewRecheck>(`/review/${id}/recheck`);

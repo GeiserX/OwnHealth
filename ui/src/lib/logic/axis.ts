@@ -178,3 +178,12 @@ export function labsOf(points: { lab?: string | null }[]): { keys: (string | nul
 export function measKey(labCount: number): 'h1_meas' | 'h1_meas_nolab' {
 	return labCount > 0 ? 'h1_meas' : 'h1_meas_nolab';
 }
+
+/** Where a chart tooltip of `w` by `h` goes so that all of it is on screen: right of the pointer and under
+ *  it, moved left at the right edge, and above it where there is no room below. */
+export function tipPlace(x: number, y: number, w: number, h: number, vw: number, vh: number): { left: number; top: number } {
+	return {
+		left: Math.max(8, Math.min(x + 14, vw - w - 8)),
+		top: y + 12 + h <= vh - 8 ? y + 12 : Math.max(8, y - 12 - h)
+	};
+}

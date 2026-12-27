@@ -44,6 +44,7 @@
 	import { countryName } from '#lib/logic/country';
 	import { around, deletedNoteKeys, exportGap, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
 	import { app, setProfile } from '#lib/state/app.svelte';
+	import { drafts } from '#lib/state/draft.svelte';
 
 	const LOCKABLE: Scope[] = ['read:labs', 'read:vitals', 'read:wearables', 'read:records', 'read:genome', 'read:genome_raw', 'read:sensitive', 'read:documents_text'];
 	const ROLES: Role[] = ['viewer', 'caregiver', 'guardian'];
@@ -92,6 +93,7 @@
 			codesEl?.focus();
 		}, false);
 	async function signOut() {
+		drafts.drop();
 		await logout().catch(() => null);
 		location.href = '/';
 	}
