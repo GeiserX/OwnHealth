@@ -164,5 +164,6 @@
   },
   "result_ids": "null",
   "row_conf": "float",
+  "seen": "string",
   "status": "=open"
 }

@@ -456,6 +456,159 @@ async fn i618_a_replaced_fhir_resource_keeps_the_label() -> R {
     assert_still_sensitive(&a, old, "160").await
 }
 
+/// #651: a changed resource from the same issuer waits while the normalizer derives the stored result again. The
+/// accept replaces the new version.
+#[tokio::test]
+async fn i651_an_update_from_the_source_replaces_a_result_that_was_derived_again() -> R {
+    let a = app().await?;
+    assert_eq!(fhir_file(&a, 150, json!({})).await?, (1, 0));
+    let old: Uuid = sqlx::query_scalar("select id from observation where status = 'current'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(fhir_file(&a, 160, json!({})).await?, (0, 1));
+    let item: Uuid = sqlx::query_scalar("select id from review_item where payload->>'supersedes' = $1")
+        .bind(old.to_string())
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // an older version of the app converted the value another way
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set value_canonical = 151 where id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let changed = ownhealth_normalize::rederive(&mut tx, Some(a.family.profile("carmen")), None).await?;
+    tx.commit().await?;
+    assert_eq!(changed, 1);
+    let derived: Uuid = sqlx::query_scalar("select id from observation where supersedes = $1")
+        .bind(old)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // the row came from a FHIR file, and who accepts it must be able to open that file
+    alex_on_carmen(&a, &[&LAB_READER[..], &["read:records"]].concat()).await?;
+    let (status, body) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(current(&a).await?, [("160".to_string(), vec![])]);
+    let replaced: Option<Uuid> =
+        sqlx::query_scalar("select supersedes from observation where status = 'current' and printed_value = '160'")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(replaced, Some(derived));
+    Ok(())
+}
+
+/// The value of the newest version of `result`, and whether its card calls it corrected by a person.
+async fn stored_now(a: &App, result: Uuid) -> anyhow::Result<(String, bool)> {
+    let mut c = a.conn().await?;
+    let now = ownhealth_core::review::stored_now(&mut c, result, true).await?;
+    let now = now.expect("the result is stored");
+    Ok((now.value.printed_value, now.corrected))
+}
+
+/// Accepts the one waiting update from the source, with `edits`.
+async fn accept_update(a: &App, edits: serde_json::Value) -> R {
+    let item: Uuid =
+        sqlx::query_scalar("select id from review_item where status = 'open' and payload->>'supersedes' is not null")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    let (status, body) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({"edits": edits})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+/// A person corrects the current result by hand, with `fields` in place of what is stored.
+async fn correct_by_hand(a: &App, fields: serde_json::Value) -> R {
+    let id: Uuid = sqlx::query_scalar("select id from observation where status = 'current'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    let mut c = a.conn().await?;
+    let old = get_observation(&mut c, id).await?.expect("the result");
+    drop(c);
+    let mut body = json!({"name": old.printed_name, "value": old.printed_value, "unit": old.printed_unit,
+        "date": "2026-05-05", "corrects": id, "reason": "synthetic"});
+    if let (Some(body), serde_json::Value::Object(fields)) = (body.as_object_mut(), fields) {
+        body.extend(fields);
+    }
+    let (status, answer) = a
+        .post("alex", "/profiles/carmen/manual-observations", Some(body))
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    Ok(())
+}
+
+/// A result is corrected only when a person changed its value. An accepted update from the source is what was read
+/// from then on, also after a new derivation.
+#[tokio::test]
+async fn an_accepted_update_from_the_source_is_no_correction() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &[&LAB_READER[..], &["read:records"]].concat()).await?;
+    assert_eq!(fhir_file(&a, 150, json!({})).await?, (1, 0));
+    let first: Uuid = sqlx::query_scalar("select id from observation where status = 'current'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(stored_now(&a, first).await?, ("150".to_string(), false));
+
+    assert_eq!(fhir_file(&a, 160, json!({})).await?, (0, 1));
+    accept_update(&a, json!({})).await?;
+    assert_eq!(stored_now(&a, first).await?, ("160".to_string(), false));
+
+    // an older version of the app converted the value another way
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set value_canonical = 161 where status = 'current'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let changed = ownhealth_normalize::rederive(&mut tx, Some(a.family.profile("carmen")), None).await?;
+    tx.commit().await?;
+    assert_eq!(changed, 1);
+    assert_eq!(stored_now(&a, first).await?, ("160".to_string(), false));
+
+    // the person who accepts it can change the value too
+    assert_eq!(fhir_file(&a, 180, json!({})).await?, (0, 1));
+    accept_update(&a, json!({"printed_value": "185", "value_num": "185"})).await?;
+    assert_eq!(stored_now(&a, first).await?, ("185".to_string(), true));
+
+    correct_by_hand(&a, json!({"value": "190"})).await?;
+    assert_eq!(stored_now(&a, first).await?, ("190".to_string(), true));
+    Ok(())
+}
+
+/// A result stored before `ref_basis` does not name the code its source sent. A correction of only its date writes
+/// that code down, and that is no correction of the value.
+#[tokio::test]
+async fn a_corrected_date_of_an_old_result_is_no_corrected_value() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a, &LAB_READER).await?;
+    assert_eq!(fhir_file(&a, 150, json!({})).await?, (1, 0));
+    // the source printed another unit than its code
+    let mut tx = editing_stored(&a).await?;
+    let first: Uuid = sqlx::query_scalar(
+        "update observation set ref_basis = null, printed_unit = 'ug/L' where status = 'current' returning id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    correct_by_hand(&a, json!({"date": "2026-05-06"})).await?;
+    let (day, code): (String, Option<String>) = sqlx::query_as(
+        "select effective_date::text, ref_basis->>'carried_ucum' from observation where status = 'current'",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    assert_eq!((day.as_str(), code.as_deref()), ("2026-05-06", Some("ng/mL")));
+    assert_eq!(stored_now(&a, first).await?, ("150".to_string(), false));
+
+    correct_by_hand(&a, json!({"date": "2026-05-06", "value": "151"})).await?;
+    assert_eq!(stored_now(&a, first).await?, ("151".to_string(), true));
+    Ok(())
+}
+
 /// The data an agent of Alex's gets from the tool `name`.
 async fn agent(a: &App, token: &str, name: &str, arguments: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     use tower::ServiceExt as _;

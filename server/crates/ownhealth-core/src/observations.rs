@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::access::Permission;
 use crate::error::{Error, Result};
+use crate::issuer::group_without_issuer;
 use crate::lifecycle;
 use crate::provenance::{SrcRef, ensure_src};
 use crate::pyjson::{self, row};
@@ -740,6 +741,75 @@ pub struct ObservationEdit {
     method: Option<Option<String>>,
     #[serde(default, deserialize_with = "edit::text")]
     specimen: Option<Option<String>>,
+}
+
+/// What a person reads in a stored result: every field that [`ObservationEdit`] can set, as the row holds it. Two
+/// versions of a result with equal `ReadFields` say the same. As JSON it holds every difference that `==` finds.
+///
+/// Left out are the columns the server calculates (`value_canonical`, `unit_canonical`, `interpretation`,
+/// `ref_basis`, `ref_applies`) and the labels in `sensitivity`: a label may be hidden from the reader, so a caller
+/// that needs the labels compares them beside this.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReadFields {
+    printed_value: String,
+    /// A number is its exact text with no zeros at the end, so 1.0 and 1.00 are equal, here and as JSON.
+    value_num: Option<String>,
+    value_cmp: Option<String>,
+    value_text: Option<String>,
+    value_code: Option<String>,
+    printed_unit: Option<String>,
+    /// The code as stored: another spelling of the same unit counts as a difference.
+    unit_ucum: Option<String>,
+    #[serde(serialize_with = "row::ts")]
+    effective_at: DateTime<Utc>,
+    effective_precision: String,
+    effective_offset_minutes: Option<i16>,
+    /// The stored day. A row with a day and no time has no offset, so its instant alone does not give the day.
+    effective_date: Option<NaiveDate>,
+    printed_ref_range: Option<String>,
+    ref_low: Option<String>,
+    ref_high: Option<String>,
+    printed_flag: Option<String>,
+    printed_name: String,
+    loinc: Option<String>,
+    /// Without its lab part, which a reader may not be allowed to see.
+    alias_group: String,
+    specimen: Option<String>,
+    method: Option<String>,
+}
+
+/// The [`ReadFields`] of a stored result.
+pub fn read_fields(observation: &Observation) -> ReadFields {
+    let number = |n: Option<Decimal>| n.map(|n| n.normalize().to_string());
+    ReadFields {
+        printed_value: observation.printed_value.clone(),
+        value_num: number(observation.value_num),
+        value_cmp: observation.value_cmp.clone(),
+        value_text: observation.value_text.clone(),
+        value_code: observation.value_code.clone(),
+        printed_unit: observation.printed_unit.clone(),
+        unit_ucum: observation.unit_ucum.clone(),
+        effective_at: observation.effective_at,
+        effective_precision: observation.effective_precision.clone(),
+        effective_offset_minutes: observation.effective_offset_minutes,
+        effective_date: observation.effective_date,
+        printed_ref_range: observation.printed_ref_range.clone(),
+        ref_low: number(observation.ref_low),
+        ref_high: number(observation.ref_high),
+        printed_flag: observation.printed_flag.clone(),
+        printed_name: observation.printed_name.clone(),
+        loinc: observation.loinc.clone(),
+        alias_group: group_without_issuer(&observation.alias_group),
+        specimen: observation.specimen.clone(),
+        method: observation.method.clone(),
+    }
+}
+
+/// Whether `later`, a later version of the stored result `earlier`, was only derived again and still reads the same.
+/// A re-derivation keeps the source of the row. A correction by a person, an update and an amended report each bring
+/// a source of their own.
+pub fn only_derived_again(earlier: &Observation, later: &Observation) -> bool {
+    earlier.src_id == later.src_id && read_fields(earlier) == read_fields(later)
 }
 
 /// The range a review card showed when its reviewer edited it, as the item's `observation` had it. The
@@ -1856,5 +1926,168 @@ mod tests {
             (obs.unit_ucum.as_deref(), edited.ucum.as_deref()),
             (Some("-"), Some("-"))
         );
+    }
+
+    fn stored() -> Observation {
+        let at = DateTime::parse_from_rfc3339("2026-05-05T12:00:00Z")
+            .expect("time")
+            .to_utc();
+        Observation {
+            id: Uuid::from_u128(1),
+            profile_id: Uuid::from_u128(2),
+            category: "laboratory".into(),
+            document_id: None,
+            candidate_row_id: None,
+            source_kind: "clinical".into(),
+            printed_name: "Ferritin".into(),
+            printed_value: "150".into(),
+            printed_unit: Some("ng/mL".into()),
+            printed_ref_range: Some("10 - 291".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::new(150, 0)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::new(10, 0)),
+            ref_high: Some(Decimal::new(291, 0)),
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: Some("2276-4".into()),
+            alias_group: "ferritin@labnorte".into(),
+            unit_ucum: Some("ng/mL".into()),
+            value_canonical: Some(Decimal::new(150, 0)),
+            unit_canonical: Some("ng/mL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: at,
+            effective_precision: "date".into(),
+            effective_date: Some(at.date_naive()),
+            effective_offset_minutes: None,
+            effective_dedup_key: "2026-05-05".into(),
+            recorded_at: at,
+            src_id: "src:test".into(),
+            report_key: None,
+            accepted_by: "auto".into(),
+            reviewed_by: None,
+            reviewed_at: None,
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            superseded_at: None,
+            sensitivity: vec![],
+            fhir: Value::Null,
+            source_fhir: None,
+        }
+    }
+
+    /// Whether the two rows read the same, asked of the fields and of their JSON.
+    fn reads_the_same(a: &Observation, b: &Observation) -> bool {
+        let (a, b) = (read_fields(a), read_fields(b));
+        let json = |fields: &ReadFields| serde_json::to_string(fields).expect("json");
+        assert_eq!(
+            a == b,
+            json(&a) == json(&b),
+            "the JSON must tell the same: {a:?}, {b:?}"
+        );
+        a == b
+    }
+
+    /// The stored row with one column set to another value.
+    macro_rules! with {
+        ($column:ident, $value:expr) => {{
+            let mut row = stored();
+            row.$column = $value;
+            row
+        }};
+    }
+
+    /// Each field a reviewer can edit is one a person reads. The macro takes `ObservationEdit` apart with no `..`, so
+    /// a new field of it does not compile here until it has a value below.
+    #[test]
+    fn every_field_an_edit_can_set_is_a_read_field() {
+        macro_rules! each_edit {
+            ($($field:ident: $value:expr,)*) => {{
+                // `shown_range` is no column: it repeats the range that the card showed
+                let ObservationEdit { shown_range: _, $($field: _,)* } = ObservationEdit::default();
+                [$((stringify!($field), with!($field, $value)),)*]
+            }};
+        }
+        let text = || Some("other".to_string());
+        let rows = each_edit! {
+            printed_name: "Ferritin, serum".into(),
+            printed_value: "150.5".into(),
+            value_num: Some(Decimal::new(1505, 1)),
+            value_cmp: Some("<".into()),
+            value_text: text(),
+            value_code: text(),
+            printed_unit: text(),
+            unit_ucum: Some("ug/L".into()),
+            printed_ref_range: None,
+            ref_low: Some(Decimal::new(11, 0)),
+            ref_high: None,
+            printed_flag: Some("H".into()),
+            effective_at: stored().effective_at + chrono::Duration::minutes(1),
+            loinc: None,
+            alias_group: "transferrin@labnorte".into(),
+            method: text(),
+            specimen: text(),
+        };
+        assert!(reads_the_same(&stored(), &stored()));
+        for (field, row) in rows {
+            assert!(!reads_the_same(&stored(), &row), "{field}");
+        }
+    }
+
+    /// The same instant read as a day, or at another offset, is another time.
+    #[test]
+    fn the_time_is_read_with_its_precision_offset_and_day() {
+        let day = NaiveDate::from_ymd_opt(2026, 5, 6);
+        for (what, row) in [
+            ("precision", with!(effective_precision, "exact".into())),
+            ("offset", with!(effective_offset_minutes, Some(120))),
+            ("day", with!(effective_date, day)),
+        ] {
+            assert!(!reads_the_same(&stored(), &row), "{what}");
+        }
+    }
+
+    /// Zeros at the end change no number. A digit that a float cannot hold does.
+    #[test]
+    fn numbers_are_read_by_their_exact_value() {
+        let number = |text: &str| Some(text.parse::<Decimal>().expect("number"));
+        for (value, low, high) in [("150.0", "10.0", "291.0"), ("150.00", "10.00", "291.00")] {
+            assert!(reads_the_same(&stored(), &with!(value_num, number(value))), "{value}");
+            assert!(reads_the_same(&stored(), &with!(ref_low, number(low))), "{low}");
+            assert!(reads_the_same(&stored(), &with!(ref_high, number(high))), "{high}");
+        }
+        let (a, b) = (number("0.12345678901234567890"), number("0.12345678901234567891"));
+        assert!(!reads_the_same(&with!(value_num, a), &with!(value_num, b)));
+    }
+
+    /// What the server calculates, the labels, and the lab part of the group are not in it.
+    #[test]
+    fn labels_calculated_columns_and_the_lab_are_not_read_fields() {
+        let basis = serde_json::json!({"source": "typed", "lang": "en"});
+        let basis = sqlx::types::Json(serde_json::from_value::<RefBasis>(basis).expect("basis"));
+        for (what, row) in [
+            ("labels", with!(sensitivity, vec!["reproductive".into()])),
+            ("canonical value", with!(value_canonical, None)),
+            ("canonical unit", with!(unit_canonical, None)),
+            ("verdict", with!(interpretation, Some("H".into()))),
+            ("range basis", with!(ref_basis, Some(basis))),
+            (
+                "range condition",
+                with!(ref_applies, Some(serde_json::json!({"sex": "female"}))),
+            ),
+            ("lab", with!(alias_group, "ferritin@labsur".into())),
+            ("id", with!(id, Uuid::from_u128(3))),
+            ("derivation", with!(derivation_version, "later".into())),
+        ] {
+            assert!(reads_the_same(&stored(), &row), "{what}");
+        }
+        let json = serde_json::to_string(&read_fields(&stored())).expect("json");
+        assert!(!json.contains("labnorte"), "{json}");
     }
 }

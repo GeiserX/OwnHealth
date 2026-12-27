@@ -65,7 +65,9 @@ const COUNTS: [string, string][] = [
 	['due_withheld', 'routes/due/+page.svelte'],
 	['gap_withheld', 'lib/components/GapsCard.svelte'],
 	['gd_more', 'lib/components/GedcomImport.svelte'],
-	['i2_up_skipped', 'lib/components/pages2/UploadPanel.svelte']
+	['i2_up_skipped', 'lib/components/pages2/UploadPanel.svelte'],
+	['fr_held_d', 'lib/components/FirstRun.svelte'],
+	['fr_partial_d', 'lib/components/FirstRun.svelte']
 ];
 
 test('a count of one reads as one: each count message has its singular and is said through tp()', () => {

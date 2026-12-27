@@ -16,7 +16,8 @@ use ownhealth_core::dedup::{
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
-    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, get_observation, only_derived_again,
+    supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
@@ -1528,7 +1529,7 @@ fn merge(base: &Value, over: Option<&Value>) -> Value {
     Value::Object(m)
 }
 
-/// The code of the refusal to replace a result that has a newer version by now.
+/// The code of the refusal to replace a result that reads another way by now, or that a person corrected.
 pub const EARLIER_RESULT_CHANGED: &str = "earlier_result_changed";
 
 /// Its message. A person can have corrected the result, and replacing that version would drop the correction.
@@ -1568,7 +1569,9 @@ async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uui
     Err(Error::Review(message.into()))
 }
 
-/// Accepting an amended value supersedes the earlier edition's observation.
+/// Accepting an amended value supersedes the earlier edition's observation. When that one was only derived again since
+/// the import, and reads the same, its newest version is replaced (#651). Any other newer version is replaced only when
+/// the route says that the reviewer knows it (`ownhealth_core::review::SEEN_VERSION`).
 pub(crate) async fn accept_amended(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -1592,27 +1595,32 @@ pub(crate) async fn accept_amended(
     let src: SrcIn = serde_json::from_value::<SrcIn>(src_v)
         .map_err(|e| Error::Invalid(e.to_string()))?
         .validate()?;
-    let old_id = p["old_observation_id"]
+    let named_id = p["old_observation_id"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
-    ownhealth_core::review_locks::hold_replaced_result(&mut *conn, old_id).await?;
-    let status: Option<String> = sqlx::query_scalar("select status from observation where id = $1")
-        .bind(old_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if status.as_deref() == Some("superseded") {
-        return Err(Error::coded(
-            EARLIER_RESULT_CHANGED,
-            EARLIER_RESULT_CHANGED_MESSAGE,
-            json!({}),
-            true,
-        ));
-    }
-    if status.as_deref() == Some("retracted") {
+    let old_id = ownhealth_core::review_locks::hold_newest_version(&mut *conn, named_id).await?;
+    let old = get_observation(&mut *conn, old_id).await?;
+    if old.as_ref().is_some_and(|old| old.status == "retracted") {
         return Err(Error::Review(
             "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
         ));
+    }
+    // the reviewer's card showed this version, a correction too, or it shows them the same as the one the item names
+    let shown = p[ownhealth_core::review::SEEN_VERSION].as_str() == Some(old_id.to_string().as_str());
+    if old_id != named_id && !shown {
+        let named = get_observation(&mut *conn, named_id).await?;
+        let same = named
+            .zip(old)
+            .is_some_and(|(named, old)| only_derived_again(&named, &old));
+        if !same {
+            return Err(Error::coded(
+                EARLIER_RESULT_CHANGED,
+                EARLIER_RESULT_CHANGED_MESSAGE,
+                json!({}),
+                true,
+            ));
+        }
     }
     // the day the value is stored on, and the one the accept names: at an equal instant they can differ
     let named = match precision {

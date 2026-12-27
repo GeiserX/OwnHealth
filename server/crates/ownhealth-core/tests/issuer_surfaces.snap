@@ -90,6 +90,10 @@ let lab = text("lab", true, 0, 120, false).filter(|l| !l.is_empty());
 -- alias_group is set above through issuer::shown_groups and GroupsShown::group_shown
 "alias_group": alias_group,
 
+== ownhealth-api/src/routes/review_seen.rs
+-- the token of a review card: the next line takes the lab out of the group before anything is hashed
+if let Some(Value::String(group)) = observation.get_mut("alias_group") {
+
 == ownhealth-api/src/routes/shc.rs
 -- the label of a SMART Health Card link the owner made
 json!({"host": link.host, "label": link.label, "expires": link.exp, "passcode": link.needs_passcode(),

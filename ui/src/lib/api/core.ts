@@ -1,5 +1,6 @@
 // Typed fetch wrapper and the foundation endpoints. Same-origin; the session cookie rides along.
 import { filenameFromDisposition } from '#lib/logic/download';
+import { acceptBody, type Shown } from '#lib/logic/accept_body';
 import { bulkAcceptBody } from '#lib/logic/date_problems';
 import { validationDetail } from '#lib/logic/errors';
 import { jobQueries } from '#lib/logic/poll';
@@ -102,10 +103,10 @@ export const recheckReview = (id: Uuid) => post<ReviewRecheck>(`/review/${id}/re
 export const getFamilyPreview = (id: Uuid, ancestorId?: Uuid) =>
 	get<FamilyPreview>(`/review/${id}/family-preview${ancestorId ? `?ancestor_id=${encodeURIComponent(ancestorId)}` : ''}`);
 /** `saw` and `day` (`YYYY-MM-DD`, null for a row that shows none): the kind and the day of the row as the page shows it.
- *  The server refuses the accept when the row has another one by now (#647). */
-export const acceptReview = (id: Uuid, edits?: Record<string, unknown>, saw?: string, day?: string | null) =>
+ *  The server refuses the accept when the row has another one by now (#647), and when the card of `item` is another one. */
+export const acceptReview = (item: Shown, edits?: Record<string, unknown>, saw?: string, day?: string | null) =>
 	// `dropped_edges`: an adoption's answer only, the parent links it dropped
-	post<{ id: Uuid; status: 'accepted'; result_ids: Uuid[]; dropped_edges?: Uuid[] }>(`/review/${id}/accept`, { edits: edits ?? null, kind: saw, day });
+	post<{ id: Uuid; status: 'accepted'; result_ids: Uuid[]; dropped_edges?: Uuid[] }>(`/review/${item.id}/accept`, acceptBody(item, edits, saw, day));
 export const rejectReview = (id: Uuid, reason: string) => post<{ id: Uuid; status: 'rejected' }>(`/review/${id}/reject`, { reason });
 export const reopenReview = (id: Uuid) => post<{ id: Uuid; status: 'open' }>(`/review/${id}/reopen`);
 export const dismissReview = (id: Uuid, reason?: string) =>

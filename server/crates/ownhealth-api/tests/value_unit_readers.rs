@@ -308,6 +308,9 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("ownhealth-core/src/observations.rs", "drop_placeholder_code", "self"),
     ("ownhealth-core/src/observations.rs", "apply_with_archive", "self"),
     ("ownhealth-core/src/observations.rs", "commit_observation", "obs"),
+    // Compares two stored versions as they are: whether a later one still says what the reader saw (#651). It judges
+    // no value on this code, and another spelling of the same unit counts as a difference.
+    ("ownhealth-core/src/observations.rs", "read_fields", "observation"),
     // FHIR export rendering in `ownhealth-core/src/fhir.rs`.
     ("ownhealth-core/src/fhir.rs", "of_new", "o"),
     ("ownhealth-core/src/fhir.rs", "of_stored", "o"),

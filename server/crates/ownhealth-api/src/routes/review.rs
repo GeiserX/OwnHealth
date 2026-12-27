@@ -5,20 +5,29 @@
 //! GET  /api/review/{id}
 //! GET  /api/review/{id}/family-preview ?ancestor_id=
 //! POST /api/review/{id}/accept         {"edits": {...} | null, "kind": "candidate_row" | null,
-//!                                       "day": "YYYY-MM-DD" | null}
+//!                                       "day": "YYYY-MM-DD" | null, "seen": "v1:..."}
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
 //!      409 without it then, and when the range has changed since the card. An edit on a card that hides
 //!      the range replaces it whole, with or without "shown_range"
 //!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
 //!      the edits name no "effective_at". A changed value (`amended_report`) replaces a result of its own day:
-//!      409 on another day, as the edits name it or as the row holds it
+//!      409 on another day, as the edits name it or as the row holds it. When that result was only derived again
+//!      and shows the caller the same, its newest version is replaced. 409 `earlier_result_changed` when it shows
+//!      something else or a person corrected it, unless "seen" comes with it, and 409 `conflict` when it was withdrawn
+//!      An update from the source (`candidate_row` with "supersedes") follows the same rule, but "seen" does not speak
+//!      for the result it replaces: 409 `conflict` when that one changed. It is stored on its own when that result
+//!      was withdrawn
 //!      "kind" is the item's kind as the caller saw it. 409 `review_item_changed` when the item has another one
 //!      now, and without it on a row that an answer about the date order moved (`amended_report` to
 //!      `candidate_row` or back)
 //!      "day" is the day of a `candidate_row` or `amended_report` as the caller saw it, the first ten characters of its
 //!      `payload.observation.effective_at`. 409 `review_item_changed` when the row has another one now
 //!      or, for null (the caller saw no day), when it has one. It is compared before the edits
+//!      "seen" is the `seen` of the item as the caller read it, which an open `candidate_row`, `amended_report` or
+//!      `agent_proposal` has (routes/review_seen.rs). 409 `review_item_changed` when the card shows something else
+//!      now, and for any other value, null included. Without it nothing is compared. With it a changed value
+//!      replaces the newest version of the earlier result, the one the card shows
 //! POST /api/review/{id}/reject         {"reason": "..."}
 //! POST /api/review/{id}/reopen
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
@@ -59,6 +68,7 @@ use uuid::Uuid;
 use crate::Caller;
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
+use crate::routes::review_seen;
 use crate::validate::{Errors, Params, body_str, json_object, param, pydantic_datetimes, uuid_path};
 
 pub const ARCHIVE_REVIEW_REQUIRED: &str = "Open the clinical archive preview to reconcile this row.";
@@ -260,16 +270,25 @@ async fn item_out(
         && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
     {
         let now = review::stored_now(&mut *conn, old, item.status == "open").await?;
+        let stored = match &now {
+            Some(now) => ownhealth_core::observations::get_observation(&mut *conn, now.id).await?,
+            None => None,
+        };
         // a version stored after the check that let the item show can be one that this reader may not read
         let perm = item
             .profile_id
             .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
-        match perm {
+        let fields = match perm {
             Some(perm) if ownhealth_normalize::observations_readable(&mut *conn, perm, &[old]).await? => {
                 record_replaced_read(&mut *conn, item, perm).await?;
+                // its range as this reader is shown it on the result itself
+                let mut stored: Vec<_> = stored.into_iter().collect();
+                show_results(&mut *conn, &mut stored, perm).await?;
+                stored.first().map(ownhealth_core::observations::read_fields)
             }
             _ => return Ok(None),
-        }
+        };
+        payload.insert("old_fields".into(), json!(fields));
         payload.insert("old_effective_date".into(), json!(now.as_ref().map(|now| now.day)));
         payload.insert(
             "old_printed_unit".into(),
@@ -318,7 +337,72 @@ async fn item_out(
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {
         out.insert("context_documents".into(), docs.clone());
     }
+    // last, over what this reader is shown
+    review_seen::add(&mut out);
     Ok(Some(Value::Object(out)))
+}
+
+/// Refuses the accept of a card that shows its caller something else now than when they read it. `seen` is what they
+/// sent. Call it under the locks of the decision, with the newest version of the earlier result held. The card is
+/// made with the same rights as the list, emergency access included, and records the use of it as the list does.
+async fn refuse_another_card(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem, seen: &Value) -> R<()> {
+    let perms = accessible_profiles(&mut *conn, principal).await?;
+    let card = item_out(
+        &mut *conn,
+        &perms,
+        item,
+        &ReviewBatch::default(),
+        &CycleResultBatch::default(),
+    )
+    .await?
+    .ok_or_else(no_item)?;
+    match (seen.as_str(), card.get(review_seen::FIELD).and_then(Value::as_str)) {
+        (Some(seen), Some(now)) if seen == now => Ok(()),
+        _ => Err(review_seen::refused().into()),
+    }
+}
+
+/// Whether `newest`, the version held of the earlier result that `item` names as `named`, was only derived again and
+/// shows this caller the same result. The two are compared as the caller is shown them: a change of a range that they
+/// may not see must not refuse their accept, as the refusal would tell of it. Call it after the check of their rights.
+async fn shows_the_same(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    item: &ReviewItem,
+    named: Uuid,
+    newest: Uuid,
+) -> R<bool> {
+    let Some(profile_id) = item.profile_id else {
+        return Ok(false);
+    };
+    let perm = profile_permission(&mut *conn, principal, profile_id).await?;
+    let mut versions = Vec::new();
+    for id in [named, newest] {
+        versions.extend(ownhealth_core::observations::get_observation(&mut *conn, id).await?);
+    }
+    show_results(&mut *conn, &mut versions, &perm).await?;
+    Ok(match versions.as_slice() {
+        [named, newest] => ownhealth_core::observations::only_derived_again(named, newest),
+        _ => false,
+    })
+}
+
+/// Stored results as this reader is shown them: without a range that a pregnancy decides, when they may not read that.
+/// Emergency access is recorded only when it shows such a range.
+async fn show_results(
+    conn: &mut PgConnection,
+    results: &mut [ownhealth_core::observations::Observation],
+    perm: &Permission,
+) -> R<()> {
+    if perm.emergency.is_some()
+        && results.iter().any(|row| {
+            ownhealth_normalize::pregnancy_assessment_withheld(row, &perm.own_only())
+                && !ownhealth_normalize::pregnancy_assessment_withheld(row, perm)
+        })
+    {
+        perm.read_scopes();
+    }
+    Ok(ownhealth_normalize::show_judgements(conn, results, perm, None).await?)
 }
 
 /// The issuer in a held fact's payload (`src.label`, `observation.alias_group`) as the caller may see
@@ -1071,11 +1155,24 @@ async fn accept(
     // a card that shows no day sends null, which is not the same as a caller that sends no day
     let saw_day = body.contains_key("day").then(|| body_day(&mut e, &body, "day"));
     e.done()?;
+    // any value counts, null and a wrong type too: a page that lost what it saw must not pass as a caller that does
+    // not know the field. It is never answered with the usual 422, which repeats what was sent
+    let seen = body.get(review_seen::FIELD);
     use ownhealth_core::documents::import_transfer;
     let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;
     if let Some(item) = found.as_ref().filter(|item| {
         item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
     }) {
+        if seen.is_some() {
+            check(
+                &mut *rt.pool.acquire().await?,
+                principal,
+                Some(item.clone()),
+                ReviewAccess::Accept,
+            )
+            .await?;
+            return Err(review_seen::refused().into());
+        }
         // The preparation takes its own connections: it holds none while it waits for another
         // approval's verification of the same proposal.
         let result = match import_transfer::prepare_approval(&rt.pool, &rt.blobs, principal, item, edits.as_ref()).await
@@ -1140,13 +1237,15 @@ async fn accept(
         }
         found => found,
     };
-    // a changed value replaces its earlier result, held here until it does. A version stored during this wait can be
-    // one that the caller may not read, so the check below reads their rights after it
+    // an amended value and an update from the source replace the newest version of the earlier result, held here until
+    // they do. One stored during this wait can be one that the caller may not read, so the checks below read their
+    // rights after it
+    let mut earlier = None;
     if let Some(item) = &found
-        && item.kind == "amended_report"
+        && (item.kind == "amended_report" || item.payload["supersedes"].is_string())
         && let Some(old) = replaced_result(item)
     {
-        review_locks::hold_replaced_result(&mut tx, old).await?;
+        earlier = Some((old, review_locks::hold_newest_version(&mut tx, old).await?));
     }
     // accepting a document_identity item moves its document: lock the profile (if assigned) before
     // the document row to match delete_profile's profile-before-document order, then lock the
@@ -1245,6 +1344,9 @@ async fn accept(
     };
     let item = check(&mut tx, principal, found, ReviewAccess::Accept).await?;
     if item.kind == review::MCP_CHANGE_KIND {
+        if seen.is_some() {
+            return Err(review_seen::refused().into());
+        }
         let mut apply = (*tx).begin().await?;
         let result =
             ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await;
@@ -1291,6 +1393,19 @@ async fn accept(
     }
     ownhealth_ingest_pdf::date_order::refuse_another_kind(&mut tx, &item, saw.as_deref()).await?;
     ownhealth_ingest_pdf::date_order::refuse_another_day(&item, saw_day)?;
+    if let Some(seen) = seen {
+        refuse_another_card(&mut tx, principal, &item, seen).await?;
+    }
+    // the version of the earlier result that the caller knows: the one on their card, or one that shows them no other
+    // result than the version the item names. The card of an update does not show that result, so its token does not
+    // speak for it. The accept refuses any other version (#651)
+    let mut seen_version = None;
+    if let Some((named, newest)) = earlier {
+        let on_card = seen.is_some() && item.kind == "amended_report";
+        if on_card || (newest != named && shows_the_same(&mut tx, principal, &item, named, newest).await?) {
+            seen_version = Some(newest);
+        }
+    }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
     // the range the caller's card shows in place of one it hides, which their edits of the range are made on. The
@@ -1308,20 +1423,23 @@ async fn accept(
     }
     let user_id = principal.user_id.unwrap_or_default();
     let mut apply = (*tx).begin().await?;
-    let accepted = match card_range {
-        Some(range) => review::accept_on_card(&mut apply, item_id, user_id, edits.as_ref(), range).await,
-        None => {
-            review::accept_with(
-                &mut apply,
-                &rt.blobs,
-                item_id,
-                user_id,
-                edits.as_ref(),
-                locked_move.as_ref(),
-                can_touch_cycle,
-            )
-            .await
-        }
+    let accepted = if card_range.is_some() || seen_version.is_some() {
+        let card = review::OnCard {
+            range: card_range,
+            seen_version,
+        };
+        review::accept_on_card(&mut apply, item_id, user_id, edits.as_ref(), card).await
+    } else {
+        review::accept_with(
+            &mut apply,
+            &rt.blobs,
+            item_id,
+            user_id,
+            edits.as_ref(),
+            locked_move.as_ref(),
+            can_touch_cycle,
+        )
+        .await
     };
     let created = match accepted {
         Ok(ids) => {

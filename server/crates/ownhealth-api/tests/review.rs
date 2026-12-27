@@ -242,7 +242,8 @@ async fn test_caregiver_without_read_sensitive_cannot_see_a_sensitive_held_value
             "decided_at",
             "decision_reason",
             "result_ids",
-            "created_at"
+            "created_at",
+            "seen"
         ]
     );
     Ok(())
@@ -8168,7 +8169,7 @@ async fn carmen_pregnancy(a: &App) -> R {
 }
 
 /// An answer as text with every id (a uuid, a source id) and instant replaced: two scenarios on two
-/// databases differ in nothing else.
+/// databases differ in nothing else. The `seen` of a card goes with them, as a check it covers can name an id.
 fn ids_and_instants_normalized(v: &Value) -> anyhow::Result<String> {
     let uuid = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")?;
     let src = regex::Regex::new(r#""src_[^"]*""#)?;
@@ -8177,7 +8178,9 @@ fn ids_and_instants_normalized(v: &Value) -> anyhow::Result<String> {
     )?;
     let text = uuid.replace_all(&v.to_string(), "<uuid>").into_owned();
     let text = src.replace_all(&text, "\"<src>\"").into_owned();
-    Ok(instant.replace_all(&text, "<instant>").into_owned())
+    let text = instant.replace_all(&text, "<instant>").into_owned();
+    let seen = regex::Regex::new(r#""v1:[0-9a-f]{64}""#)?;
+    Ok(seen.replace_all(&text, "\"<seen>\"").into_owned())
 }
 
 /// Carmen's glucose of 2026-05-12, accepted and judged on the range for women: its id.
@@ -12229,6 +12232,357 @@ async fn an_accepted_review_of_another_shape_does_not_break_the_list() -> R {
     Ok(())
 }
 
+/// Store the next version of the result `old` in `tx`, which differs from it in the columns of `change` only. The
+/// row of `old` stays locked until `tx` ends, as under a correction.
+async fn next_version(tx: &mut sqlx::PgConnection, old: Uuid, change: Value) -> anyhow::Result<Uuid> {
+    let columns: String = sqlx::query_scalar(
+        "select string_agg(quote_ident(attname), ', ' order by attnum) from pg_attribute \
+         where attrelid = 'observation'::regclass and attnum > 0 and not attisdropped and attgenerated = ''",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let done = sqlx::query("update observation set status = 'superseded', superseded_at = now() where id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(done.rows_affected(), 1);
+    let id = Uuid::new_v4();
+    let mut row = json!({"id": id, "supersedes": old, "status": "current", "superseded_at": null});
+    for (column, value) in lane_i::obj(&change) {
+        row[column] = value;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "insert into observation ({columns}) select {columns} \
+         from jsonb_populate_record((select o from observation o where o.id = $1), $2)"
+    )))
+    .bind(old)
+    .bind(row)
+    .execute(&mut *tx)
+    .await?;
+    Ok(id)
+}
+
+/// The amendment of Carmen's glucose, for a reader of `scopes`: the app, the item, and the result it names.
+async fn amendment_for(scopes: &[&str]) -> anyhow::Result<(App, Uuid, Uuid)> {
+    let (a, _, item, _) = glucose_amendment(None).await?;
+    alex_on_carmen(&a, scopes).await?;
+    let old: Uuid = sqlx::query_scalar("select observation_id from review_item where id = $1")
+        .bind(item)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    Ok((a, item, old))
+}
+
+/// The result that replaced `old`.
+async fn successor(a: &App, old: Uuid) -> anyhow::Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar("select id from observation where supersedes = $1")
+        .bind(old)
+        .fetch_optional(&a.rt.pool)
+        .await?)
+}
+
+/// An accept of `item` that says nothing of what its caller saw.
+async fn accept_amendment(a: &App, item: Uuid) -> anyhow::Result<(StatusCode, Value)> {
+    a.post("alex", &format!("/review/{item}/accept"), Some(json!({}))).await
+}
+
+/// [`accept_amendment`] after the next version of `old` was stored, or while it is being stored: the accept is then
+/// seen waiting for it before it is committed. Returns the version and the answer.
+async fn accept_after_version(
+    a: &App,
+    item: Uuid,
+    old: Uuid,
+    change: Value,
+    during: bool,
+) -> anyhow::Result<(Uuid, (StatusCode, Value))> {
+    let mut storing = editing_stored(a).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *storing)
+        .await?;
+    let version = next_version(&mut storing, old, change).await?;
+    if !during {
+        storing.commit().await?;
+        return Ok((version, accept_amendment(a, item).await?));
+    }
+    let store = async {
+        let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+        storing.commit().await?;
+        waits
+    };
+    let (answer, stored) = tokio::join!(accept_amendment(a, item), store);
+    stored?;
+    Ok((version, answer?))
+}
+
+/// The amended value took the place of `old`, and Carmen has no other glucose on file.
+async fn assert_amended(a: &App, old: Uuid, (s, v): (StatusCode, Value)) -> R {
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let stored = successor(a, old).await?;
+    assert_eq!(Some(v["result_ids"][0].clone()), stored.map(|id| json!(id)), "{v}");
+    let on_file: Vec<(Uuid, String)> = sqlx::query_as(
+        "select id, printed_value from observation \
+         where profile_id = $1 and printed_name = 'Glucosa' and status = 'current'",
+    )
+    .bind(a.family.profile("carmen"))
+    .fetch_all(&a.rt.pool)
+    .await?;
+    assert_eq!(on_file, stored.map(|id| (id, "95".to_string())).as_slice());
+    Ok(())
+}
+
+/// The accept was refused because the earlier result changed. Nothing was stored after `last` and the item waits.
+async fn assert_result_changed(a: &App, item: Uuid, last: Uuid, (s, v): (StatusCode, Value)) -> R {
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (
+            StatusCode::CONFLICT,
+            &json!(ownhealth_ingest_pdf::EARLIER_RESULT_CHANGED)
+        ),
+        "{v}"
+    );
+    assert_eq!(status_of(a, item).await?, "open");
+    assert_eq!(successor(a, last).await?, None);
+    Ok(())
+}
+
+/// #651: the normalizer writes a new version of a result when it calculates it another way. A changed value that waits
+/// names the version before. Its accept replaces the newest one, also after a second derivation.
+#[tokio::test]
+async fn i651_a_changed_value_replaces_a_result_that_was_derived_again() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    // an older version of the app calculated another verdict
+    let mut tx = editing_stored(&a).await?;
+    sqlx::query("update observation set interpretation = 'H' where id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    ownhealth_normalize::rederive(&mut tx, Some(a.family.profile("carmen")), None).await?;
+    tx.commit().await?;
+    let derived = successor(&a, old).await?.expect("the result was derived again");
+    let mut tx = editing_stored(&a).await?;
+    let newest = next_version(&mut tx, derived, json!({"derivation_version": "later"})).await?;
+    tx.commit().await?;
+    assert_amended(&a, newest, accept_amendment(&a, item).await?).await
+}
+
+/// #651: the same while the accept waits for the new version. It replaces that one, not the one it waited for.
+#[tokio::test]
+async fn i651_a_changed_value_follows_a_derivation_that_runs_during_its_accept() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let change = json!({"derivation_version": "later"});
+    let (version, answer) = accept_after_version(&a, item, old, change, true).await?;
+    assert_amended(&a, version, answer).await
+}
+
+/// #651: a derivation that changed something a person reads refuses the accept, during it and before it.
+#[tokio::test]
+async fn i651_a_derivation_that_reads_another_way_refuses_the_accept() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let mut last = old;
+    for (change, during) in [
+        (json!({"ref_low": 61.5}), false),
+        (json!({"method": "hexokinase"}), true),
+        (json!({"derivation_version": "later"}), false),
+    ] {
+        let (version, answer) = accept_after_version(&a, item, last, change, during).await?;
+        assert_result_changed(&a, item, version, answer).await?;
+        last = version;
+    }
+    Ok(())
+}
+
+/// #651: a version with a source of its own is no derivation. It refuses the accept although it reads the same: a
+/// person looked at the result and kept what it says.
+#[tokio::test]
+async fn i651_a_correction_that_reads_the_same_refuses_the_accept() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let source: String = sqlx::query_scalar(
+        "select s.src_id from observation o \
+         join observation s on s.document_id = o.document_id and s.src_id <> o.src_id \
+         where o.id = $1 limit 1",
+    )
+    .bind(old)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let (version, answer) = accept_after_version(&a, item, old, json!({"src_id": source}), false).await?;
+    assert_result_changed(&a, item, version, answer).await?;
+    // a derivation of the corrected version does not make it the first one again
+    let change = json!({"derivation_version": "later"});
+    let (derived, answer) = accept_after_version(&a, item, version, change, false).await?;
+    assert_result_changed(&a, item, derived, answer).await
+}
+
+/// #651: a result that was withdrawn after it was derived again is not brought back.
+#[tokio::test]
+async fn i651_a_result_withdrawn_after_a_derivation_is_not_replaced() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let withdrawn = json!({"status": "retracted", "superseded_at": "2026-06-01T08:00:00+00:00"});
+    let (version, (s, v)) = accept_after_version(&a, item, old, withdrawn, false).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let told = v["detail"]["message"].as_str().unwrap_or_default();
+    assert!(told.contains("was withdrawn"), "{v}");
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert_eq!(successor(&a, version).await?, None);
+    Ok(())
+}
+
+/// #651: a label on the newest version decides who may accept, by the rights of the caller at that moment. Who may read
+/// it goes on, and the new version keeps the label (#618). Anyone else gets the answer of an unknown item.
+#[tokio::test]
+async fn i651_a_label_on_the_newest_version_is_asked_of_the_reader_and_kept() -> R {
+    let label = json!({"sensitivity": ["mental_health"]});
+    for during in [false, true] {
+        let (a, item, old) = amendment_for(&SENSITIVE_READER).await?;
+        let (version, answer) = accept_after_version(&a, item, old, label.clone(), during).await?;
+        assert_amended(&a, version, answer).await?;
+        let stored = successor(&a, version).await?.expect("the amended value");
+        assert_eq!(stored_as(&a, stored).await?.2, ["mental_health"], "during: {during}");
+
+        let (a, item, old) = amendment_for(&LAB_READER).await?;
+        let (version, answer) = accept_after_version(&a, item, old, label.clone(), during).await?;
+        let unknown = accept_amendment(&a, Uuid::new_v4()).await?;
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+        assert_eq!(answer, unknown, "during: {during}");
+        assert_eq!(status_of(&a, item).await?, "open");
+        assert_eq!(successor(&a, version).await?, None);
+    }
+    Ok(())
+}
+
+/// An update of Carmen's LDL from its source, 97 and now 98, that waits for a reader of `scopes`: the app, the item,
+/// and the result it names.
+async fn update_for(scopes: &[&str]) -> anyhow::Result<(App, Uuid, Uuid)> {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let stored = lane_i::obs(carmen, "97", json!({}));
+    let src = SrcRef::New(lane_i::manual_src());
+    let mut c = a.conn().await?;
+    let old = commit_observation(&mut c, &stored, &src, CommitOptions::new("person"))
+        .await?
+        .id;
+    drop(c);
+    let update = serde_json::to_value(lane_i::obs(carmen, "98", json!({})))?;
+    let payload = json!({"observation": update, "supersedes": old, "src": {"kind": "manual", "profile_id": carmen}});
+    let item = item(&a, "carmen", "candidate_row", Some(payload), json!({})).await?;
+    alex_on_carmen(&a, scopes).await?;
+    Ok((a, item, old))
+}
+
+/// The update was stored with `labels` as the version after `old`.
+async fn assert_updated(a: &App, old: Uuid, labels: &[&str], (s, v): (StatusCode, Value)) -> R {
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let stored = successor(a, old)
+        .await?
+        .expect("the update replaced the newest version");
+    assert_eq!(v["result_ids"], json!([stored]), "{v}");
+    let (status, value, kept) = stored_as(a, stored).await?;
+    assert_eq!((status.as_str(), value.as_str()), ("current", "98"));
+    assert_eq!(kept, labels);
+    Ok(())
+}
+
+/// The update was refused, still waits, and stored nothing over `version`.
+async fn assert_not_updated(a: &App, item: Uuid, version: Uuid, (s, v): (StatusCode, Value)) -> R {
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::CONFLICT, &json!("conflict")),
+        "{v}"
+    );
+    assert_eq!(status_of(a, item).await?, "open");
+    assert_eq!(successor(a, version).await?, None);
+    assert_eq!(stored_as(a, version).await?.0, "current");
+    Ok(())
+}
+
+/// #651: an update from the source waits, and the result it names is derived again while it is accepted. The update
+/// replaces the new version. `i651_an_update_from_the_source_replaces_a_result_that_was_derived_again` in
+/// amended_sensitive.rs does the same with a real file and a real derivation.
+#[tokio::test]
+async fn i651_an_update_follows_a_derivation_before_and_during_its_accept() -> R {
+    for during in [false, true] {
+        let (a, item, old) = update_for(&LAB_READER).await?;
+        let change = json!({"derivation_version": "later"});
+        let (version, answer) = accept_after_version(&a, item, old, change, during).await?;
+        assert_updated(&a, version, &[], answer).await?;
+    }
+    Ok(())
+}
+
+/// #651: an update never replaces a version that reads another way, or one with a source of its own, although it
+/// reads the same.
+#[tokio::test]
+async fn i651_an_update_does_not_replace_a_result_that_changed() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::SrcRef;
+    for corrected in [false, true] {
+        let (a, item, old) = update_for(&LAB_READER).await?;
+        let change = if corrected {
+            // another result brings the other source
+            let other = lane_i::obs(a.family.profile("carmen"), "90", json!({"day": "2026-01-10"}));
+            let src = SrcRef::New(lane_i::manual_src());
+            let mut c = a.conn().await?;
+            let other = commit_observation(&mut c, &other, &src, CommitOptions::new("person"))
+                .await?
+                .id;
+            let source: String = sqlx::query_scalar("select src_id from observation where id = $1")
+                .bind(other)
+                .fetch_one(&mut *c)
+                .await?;
+            json!({"src_id": source})
+        } else {
+            json!({"method": "direct"})
+        };
+        let (version, answer) = accept_after_version(&a, item, old, change, false).await?;
+        assert_not_updated(&a, item, version, answer).await?;
+    }
+    Ok(())
+}
+
+/// #651: an update of a withdrawn result is stored after it and keeps the labels (#618), also when the result was
+/// derived again before it was withdrawn. The withdrawn version stays withdrawn.
+#[tokio::test]
+async fn i651_an_update_of_a_result_withdrawn_after_a_derivation_is_stored_after_it() -> R {
+    let (a, item, old) = update_for(&SENSITIVE_READER).await?;
+    let withdrawn = json!({"status": "retracted", "superseded_at": "2026-10-01T08:00:00+00:00",
+                           "sensitivity": ["mental_health"]});
+    let (version, (s, v)) = accept_after_version(&a, item, old, withdrawn, false).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_as(&a, version).await?.0, "retracted");
+    let stored: Uuid = serde_json::from_value(v["result_ids"][0].clone())?;
+    assert_eq!(successor(&a, version).await?, Some(stored));
+    let expected = (
+        "current".to_string(),
+        "98".to_string(),
+        vec!["mental_health".to_string()],
+    );
+    assert_eq!(stored_as(&a, stored).await?, expected);
+    Ok(())
+}
+
+/// #651: a label on the newest version decides who may accept an update, by the rights of the caller at that moment.
+#[tokio::test]
+async fn i651_a_label_on_the_newest_version_is_asked_before_an_update_and_kept() -> R {
+    let label = json!({"sensitivity": ["mental_health"]});
+    for during in [false, true] {
+        let (a, item, old) = update_for(&SENSITIVE_READER).await?;
+        let (version, answer) = accept_after_version(&a, item, old, label.clone(), during).await?;
+        assert_updated(&a, version, &["mental_health"], answer).await?;
+
+        let (a, item, old) = update_for(&LAB_READER).await?;
+        let (version, answer) = accept_after_version(&a, item, old, label.clone(), during).await?;
+        let unknown = accept_amendment(&a, Uuid::new_v4()).await?;
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+        assert_eq!(answer, unknown, "during: {during}");
+        assert_eq!(status_of(&a, item).await?, "open");
+        assert_eq!(successor(&a, version).await?, None);
+    }
+    Ok(())
+}
+
 /// #647: the answer that reads another day takes the row off the earlier result. Both stay, each on its own day.
 #[tokio::test]
 async fn a_changed_value_on_another_day_leaves_the_earlier_result() -> R {
@@ -14519,5 +14873,692 @@ async fn the_job_of_a_run_shows_nowhere() -> R {
     // the import itself is listed by its id, so the search above can find the number
     let (_, jobs) = a.get("alex", "/jobs?limit=200").await?;
     assert!(jobs.to_string().contains(&JOB.to_string()), "{jobs}");
+    Ok(())
+}
+
+/// The card of `item` as Alex reads it now, and its `seen`.
+async fn card_seen(a: &App, item: Uuid) -> anyhow::Result<(Value, Value)> {
+    let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!(s, StatusCode::OK, "{card}");
+    let seen = card["seen"].clone();
+    assert!(
+        seen.as_str().is_some_and(|seen| seen.starts_with("v1:")),
+        "no token: {card}"
+    );
+    Ok((card, seen))
+}
+
+/// An accept that says what its caller saw.
+async fn accept_seen(a: &App, item: Uuid, seen: &Value) -> anyhow::Result<(StatusCode, Value)> {
+    a.post("alex", &format!("/review/{item}/accept"), Some(json!({"seen": seen})))
+        .await
+}
+
+/// The refusal of an accept whose card shows something else now. It repeats nothing of what was sent.
+fn assert_another_card((s, v): (StatusCode, Value)) {
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::CONFLICT, &json!("review_item_changed")),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("v1:"), "{v}");
+    let told: Vec<&String> = v["detail"]
+        .as_object()
+        .into_iter()
+        .flat_map(|detail| detail.keys())
+        .collect();
+    assert_eq!(told, ["code", "message"], "{v}");
+}
+
+/// [`accept_seen`] while the next version of `old` is being stored: the accept is seen waiting for it before it is
+/// committed. Returns the version and the answer.
+async fn accept_during(
+    a: &App,
+    item: Uuid,
+    seen: &Value,
+    old: Uuid,
+    change: Value,
+) -> anyhow::Result<(Uuid, (StatusCode, Value))> {
+    let mut storing = editing_stored(a).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *storing)
+        .await?;
+    let version = next_version(&mut storing, old, change).await?;
+    let store = async {
+        let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+        storing.commit().await?;
+        waits
+    };
+    let (answer, stored) = tokio::join!(accept_seen(a, item, seen), store);
+    stored?;
+    Ok((version, answer?))
+}
+
+/// A waiting row can be written again under its id. An accept stores it only as its card showed it: a warning or a
+/// time of day that came later is refused, with and without an edit, and the card read again is accepted.
+#[tokio::test]
+async fn an_accept_stores_only_what_its_card_showed() -> R {
+    let a = app().await?;
+    let (doc, accept) = redated_row(&a).await?;
+    let item: Uuid = accept.split('/').nth(2).unwrap_or_default().parse()?;
+    let edits = json!({"printed_value": "84", "value_num": "84"});
+    let mut seen = card_seen(&a, item).await?.1;
+    for change in [
+        "reasons = reasons || '{identity_mismatch}'",
+        "payload = jsonb_set(payload, '{observation,effective_at}', '\"2025-11-03T09:15:00+00:00\"')",
+        "payload = jsonb_set(payload, '{checks}', payload->'checks' || '[{\"name\": \"unit\", \"ok\": false}]')",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update review_item set {change} where id = $1"
+        )))
+        .bind(item)
+        .execute(&a.rt.pool)
+        .await?;
+        assert_another_card(accept_seen(&a, item, &seen).await?);
+        let edited = json!({"kind": "candidate_row", "day": "2025-11-03", "edits": edits, "seen": seen});
+        assert_another_card(a.post("alex", &accept, Some(edited)).await?);
+        assert_eq!(status_of(&a, item).await?, "open", "{change}");
+        assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new(), "{change}");
+        let now = card_seen(&a, item).await?.1;
+        assert_ne!(now, seen, "{change}");
+        seen = now;
+    }
+    // the token says what the card showed, not what the person typed
+    let body = json!({"edits": edits, "seen": seen});
+    let (s, v) = a.post("alex", &accept, Some(body)).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let stored: Vec<String> = sqlx::query_scalar("select printed_value from observation where document_id = $1")
+        .bind(doc)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(stored, ["84"]);
+    // a decided item has none, and the audit holds none
+    let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+    assert_eq!((s, card.get("seen")), (StatusCode::OK, None), "{card}");
+    let kept: i64 = sqlx::query_scalar("select count(*) from audit_event e where e::text like '%v1:%'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(kept, 0);
+    Ok(())
+}
+
+/// Anything but the token of the card is refused in one way, never with the 422 that repeats what was sent. Only a
+/// caller who leaves the field out is not compared.
+#[tokio::test]
+async fn any_other_value_than_the_token_of_the_card_is_refused() -> R {
+    let a = app().await?;
+    let (doc, accept) = redated_row(&a).await?;
+    let item: Uuid = accept.split('/').nth(2).unwrap_or_default().parse()?;
+    let seen = card_seen(&a, item).await?.1;
+    let text = seen.as_str().unwrap_or_default();
+    for wrong in [
+        json!(null),
+        json!(""),
+        json!(7),
+        json!([seen]),
+        json!({"seen": seen}),
+        json!(text.replacen("v1:", "v0:", 1)),
+        json!(text[..text.len() - 1]),
+    ] {
+        assert_another_card(accept_seen(&a, item, &wrong).await?);
+    }
+    let (s, v) = a.post("alex", &accept, Some(json!({"kind": 7, "seen": seen}))).await?;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(!v.to_string().contains(text), "{v}");
+    assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+
+    // an item whose card has none cannot be accepted with one
+    let other = resultless_item(&a).await?;
+    let (s, card) = a.get("alex", &format!("/review/{other}")).await?;
+    assert_eq!((s, card.get("seen")), (StatusCode::OK, None), "{card}");
+    assert_another_card(accept_seen(&a, other, &seen).await?);
+
+    let (s, v) = a.post("alex", &accept, Some(json!({}))).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored_days(&a, doc).await?, ["2025-11-03"]);
+    Ok(())
+}
+
+/// An open item of a kind that holds no result.
+async fn resultless_item(a: &App) -> anyhow::Result<Uuid> {
+    item(a, "alex", "pending_document", Some(json!({})), json!({})).await
+}
+
+/// The token says what the card holds, not how it is shown: the list and the item give the same one, in any language
+/// and with any unit preference. Accepting another row of the report leaves it.
+#[tokio::test]
+async fn the_token_depends_on_no_language_unit_or_other_row() -> R {
+    use ownhealth_core::acceptance::Check;
+    let a = app().await?;
+    let held = || vec![Check::fail("range", "range_parse")];
+    let rows = vec![("97", json!({}), held()), ("98", json!({}), held())];
+    let (doc, rows) = two_way_document(&a, "alex", None, rows).await?;
+    keep_both_readings(&a, doc, "2025-11-03").await?;
+    let order = json!({"document_id": doc, "order": "month_first"});
+    let (s, v) = a.post("alex", "/review/date-order", Some(order)).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let list = http::Request::get(format!("/review?document_id={doc}"))
+        .header("cookie", a.cookie("alex").await?)
+        .header("accept-language", "es")
+        .body(axum::body::Body::empty())?;
+    let (s, list) = a.send(list).await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let mut listed = std::collections::HashMap::new();
+    for card in list["items"].as_array().into_iter().flatten() {
+        listed.insert(
+            card["id"].as_str().unwrap_or_default().to_string(),
+            card["seen"].clone(),
+        );
+    }
+    sqlx::query("update profile set unit_pref = 'as_reported' where id = $1")
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let [first, second] = [rows[0], rows[1]].map(|row| listed.remove(&row.to_string()).unwrap_or_default());
+    assert_ne!(first, second);
+    assert_eq!(card_seen(&a, rows[0]).await?.1, first);
+    let (s, v) = accept_seen(&a, rows[0], &first).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(card_seen(&a, rows[1]).await?.1, second);
+    Ok(())
+}
+
+/// An agent can send its proposal again while it waits, which replaces what the item holds.
+#[tokio::test]
+async fn a_proposal_sent_again_is_not_accepted_from_the_card_of_the_first() -> R {
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let profile = a.family.profile("alex");
+    let mut setup = a.rt.pool.begin().await?;
+    let (document, _) = lab_document(&mut setup, &a, "alex").await?;
+    let mut sent = grounded_proposal(profile, document);
+    let proposal = create_item(
+        &mut setup,
+        &ReviewItemIn {
+            kind: "agent_proposal".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(profile),
+            document_id: Some(document),
+            payload: sent.clone(),
+            ..ReviewItemIn::default()
+        },
+    )
+    .await?;
+    setup.commit().await?;
+    let seen = card_seen(&a, proposal).await?.1;
+    sent["rows"][0]["observation"] = json!(lane_i::obs(profile, "98", json!({"document_id": document})));
+    sqlx::query("update review_item set payload = $2 where id = $1")
+        .bind(proposal)
+        .bind(sent)
+        .execute(&a.rt.pool)
+        .await?;
+    assert_another_card(accept_seen(&a, proposal, &seen).await?);
+    assert_eq!(status_of(&a, proposal).await?, "open");
+    assert_eq!(count(&a, "observation", profile).await?, 0);
+    let now = card_seen(&a, proposal).await?.1;
+    assert_ne!(now, seen);
+    let body = json!({"edits": {"rows": [0]}, "seen": now});
+    let (s, v) = a
+        .post("alex", &format!("/review/{proposal}/accept"), Some(body))
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(status_of(&a, proposal).await?, "accepted");
+    let stored: Vec<(Uuid, String)> = sqlx::query_as("select id, printed_value from observation where profile_id = $1")
+        .bind(profile)
+        .fetch_all(&a.rt.pool)
+        .await?;
+    let accepted: Vec<Uuid> = serde_json::from_value(v["result_ids"].clone())?;
+    assert_eq!(accepted.len(), 1, "{v}");
+    assert_eq!(stored, [(accepted[0], "98".to_string())]);
+    Ok(())
+}
+
+/// A check about a result that this reader may not read is not on their card. When it goes, their token stays and
+/// their accept is not refused, so nothing tells them of it. The token is in the review answers only.
+#[tokio::test]
+async fn a_change_that_the_reader_may_not_see_leaves_the_token() -> R {
+    let (a, doc, item, hidden) = glucose_amendment(Some(("99", "current"))).await?;
+    let hidden = hidden.ok_or_else(|| anyhow::anyhow!("no sensitive result"))?;
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    let told = card_seen(&a, item).await?.1;
+    for (place, shown) in review_places(&a, &LAB_READER, doc, item).await? {
+        let holds = ["list", "list of a document", "item"].contains(&place.as_str());
+        assert_eq!(shown.to_string().contains("\"seen\":\"v1:"), holds, "{place}");
+    }
+    let seen = card_seen(&a, item).await?.1;
+    assert_ne!(seen, told);
+    let done = sqlx::query(
+        "update review_item set payload = jsonb_set(payload, '{stored_matches}', \
+           (select coalesce(jsonb_agg(c), '[]') from jsonb_array_elements(payload->'stored_matches') c \
+            where c::text not like '%' || $2 || '%')) \
+         where id = $1 and (payload->'stored_matches')::text like '%' || $2 || '%'",
+    )
+    .bind(item)
+    .bind(hidden.to_string())
+    .execute(&a.rt.pool)
+    .await?;
+    assert_eq!(done.rows_affected(), 1);
+    assert_eq!(card_seen(&a, item).await?.1, seen);
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    assert_ne!(
+        card_seen(&a, item).await?.1,
+        told,
+        "the control: who may read it sees the change"
+    );
+    alex_on_carmen(&a, &LAB_READER).await?;
+    let (s, v) = accept_seen(&a, item, &seen).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    Ok(())
+}
+
+/// The accept makes the card again under its locks. An answer that adds a warning holds the report: the accept waits
+/// for it, and then sees the warning.
+#[tokio::test]
+async fn an_accept_during_an_answer_sees_the_warning_it_adds() -> R {
+    let a = app().await?;
+    let (doc, accept) = redated_row(&a).await?;
+    let item: Uuid = accept.split('/').nth(2).unwrap_or_default().parse()?;
+    let seen = card_seen(&a, item).await?.1;
+    let mut answer = a.rt.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *answer)
+        .await?;
+    ownhealth_core::review_locks::lock_document_for_change(&mut answer, doc, None).await?;
+    sqlx::query("update review_item set reasons = reasons || '{identity_mismatch}' where id = $1")
+        .bind(item)
+        .execute(&mut *answer)
+        .await?;
+    let save = async {
+        let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+        answer.commit().await?;
+        waits
+    };
+    let body = json!({"kind": "candidate_row", "day": "2025-11-03", "seen": seen});
+    let (accepted, saved) = tokio::join!(a.post("alex", &accept, Some(body)), save);
+    saved?;
+    assert_another_card(accepted?);
+    assert_eq!(status_of(&a, item).await?, "open");
+    assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+    Ok(())
+}
+
+/// #651: a correction of the earlier result while the accept waits for it refuses the accept. The card read again
+/// shows the corrected version, and its token replaces that one. The second round corrects a correction: the accept
+/// must wait for the version the card showed, not for the one the item names.
+#[tokio::test]
+async fn an_accept_replaces_the_version_of_the_earlier_result_that_its_card_showed() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let mut newest = old;
+    for range in ["60 - 99", "61 - 99"] {
+        let seen = card_seen(&a, item).await?.1;
+        let change = json!({"printed_ref_range": range});
+        let (version, answer) = accept_during(&a, item, &seen, newest, change).await?;
+        assert_another_card(answer);
+        assert_eq!(status_of(&a, item).await?, "open", "{range}");
+        assert_eq!(successor(&a, version).await?, None, "{range}");
+        let (card, now) = card_seen(&a, item).await?;
+        assert_eq!(
+            card["payload"]["old_fields"]["printed_ref_range"],
+            json!(range),
+            "{card}"
+        );
+        assert_ne!(now, seen, "{range}");
+        newest = version;
+    }
+    // a caller who does not say what they saw could drop the correction
+    let (s, v) = a
+        .post("alex", &format!("/review/{item}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (
+            StatusCode::CONFLICT,
+            &json!(ownhealth_ingest_pdf::EARLIER_RESULT_CHANGED)
+        ),
+        "{v}"
+    );
+    let seen = card_seen(&a, item).await?.1;
+    let (s, v) = accept_seen(&a, item, &seen).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        Some(v["result_ids"][0].clone()),
+        successor(&a, newest).await?.map(|id| json!(id))
+    );
+    assert_eq!(stored_as(&a, newest).await?.0, "superseded");
+    Ok(())
+}
+
+/// #651: a version that reads the same is stored while the accept waits. The card is still true, so the accept goes
+/// on, and it replaces that version, not the one it waited for.
+#[tokio::test]
+async fn a_version_that_reads_the_same_refuses_no_accept() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let seen = card_seen(&a, item).await?.1;
+    let (version, (s, v)) = accept_during(&a, item, &seen, old, json!({"derivation_version": "later"})).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        Some(v["result_ids"][0].clone()),
+        successor(&a, version).await?.map(|id| json!(id))
+    );
+    assert_eq!(stored_as(&a, version).await?.0, "superseded");
+    Ok(())
+}
+
+/// A version that is stored while an accept waits for the one before it is the one the accept holds then. The accept
+/// gives up the one it waited for.
+#[tokio::test]
+async fn the_version_stored_during_the_wait_is_the_one_held() -> R {
+    let (a, _, old) = amendment_for(&LAB_READER).await?;
+    let mut storing = editing_stored(&a).await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *storing)
+        .await?;
+    let version = next_version(&mut storing, old, json!({"derivation_version": "later"})).await?;
+    let mut accept = a.rt.pool.begin().await?;
+    let store = async {
+        let waits = wait_for_review_lock(&a.rt.pool, pid, None).await;
+        storing.commit().await?;
+        waits
+    };
+    let hold = ownhealth_core::review_locks::hold_newest_version(&mut accept, old);
+    let (held, stored) = tokio::join!(hold, store);
+    stored?;
+    assert_eq!(held?, version);
+    let free: Vec<Uuid> = sqlx::query_scalar("select id from observation where id = any($1) for update skip locked")
+        .bind([old, version])
+        .fetch_all(&a.rt.pool)
+        .await?;
+    assert_eq!(free, [old]);
+    Ok(())
+}
+
+/// The other way round: the accept holds the earlier result first and a correction by hand waits for it. Neither
+/// waits for the other, and the correction finds its result replaced.
+#[tokio::test]
+async fn a_correction_during_an_accept_waits_and_both_finish() -> R {
+    use ownhealth_core::review::{self, OnCard};
+    use ownhealth_core::review_locks::{Decision, hold_newest_version, lock_review_item};
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let mut accept = a.rt.pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *accept)
+        .await?;
+    let waiting = review::get_item(&mut accept, item).await?.expect("the item");
+    lock_review_item(&mut accept, waiting, Decision::Accept(None)).await?;
+    let version = hold_newest_version(&mut accept, old).await?;
+    assert_eq!(version, old);
+    let body = json!({"name": "Glucosa", "value": "89", "unit": "mg/dL", "date": "2026-05-05", "corrects": old,
+                      "reason": "typo"});
+    let store = async {
+        wait_for_review_lock(&a.rt.pool, pid, None).await?;
+        let card = OnCard {
+            seen_version: Some(version),
+            ..OnCard::default()
+        };
+        let ids = review::accept_on_card(&mut accept, item, a.family.user("alex"), None, card).await?;
+        accept.commit().await?;
+        Ok::<_, anyhow::Error>(ids)
+    };
+    let correct = a.post("alex", "/profiles/carmen/manual-observations", Some(body));
+    let (corrected, stored) = tokio::join!(correct, store);
+    let stored = stored?;
+    let (s, v) = corrected?;
+    assert_eq!(
+        (s, &v["detail"]["code"]),
+        (StatusCode::CONFLICT, &json!("conflict")),
+        "{v}"
+    );
+    assert_eq!(stored.len(), 1);
+    assert_eq!(successor(&a, old).await?, stored.first().copied());
+    Ok(())
+}
+
+/// Range, time, test, unit code, flag and coded value of the earlier result are on the card, so a version that
+/// differs in one of them only is another card.
+#[tokio::test]
+async fn each_field_of_the_earlier_result_is_on_the_card_and_in_the_token() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let mut seen = card_seen(&a, item).await?.1;
+    let mut newest = old;
+    let time = json!({"effective_at": "2026-05-05T09:30:00+00:00", "effective_precision": "exact",
+        "effective_date": "2026-05-05", "effective_offset_minutes": 0});
+    for (field, change) in [
+        ("ref_low", json!({"ref_low": 61.5})),
+        ("ref_high", json!({"ref_high": 98.5})),
+        ("printed_ref_range", json!({"printed_ref_range": "61,5 - 98,5"})),
+        ("printed_flag", json!({"printed_flag": "H"})),
+        ("effective_at", time),
+        ("printed_name", json!({"printed_name": "Glucosa basal"})),
+        ("loinc", json!({"loinc": "1558-6"})),
+        ("specimen", json!({"specimen": "plasma"})),
+        ("method", json!({"method": "hexokinase"})),
+        ("value_code", json!({"value_code": "260385009"})),
+    ] {
+        let before = card_seen(&a, item).await?.0;
+        let mut tx = editing_stored(&a).await?;
+        newest = next_version(&mut tx, newest, change).await?;
+        tx.commit().await?;
+        let (card, now) = card_seen(&a, item).await?;
+        assert_ne!(now, seen, "{field}");
+        let of = |card: &Value| card["payload"]["old_fields"][field].clone();
+        assert_ne!(of(&card), of(&before), "{field}: {card}");
+        assert_another_card(accept_seen(&a, item, &seen).await?);
+        seen = now;
+    }
+    assert_eq!(successor(&a, newest).await?, None);
+    Ok(())
+}
+
+/// A withdrawn earlier result is never replaced, whichever version was withdrawn and whatever the caller saw.
+#[tokio::test]
+async fn a_withdrawn_earlier_result_is_replaced_with_no_token() -> R {
+    for corrected in [false, true] {
+        let (a, item, old) = amendment_for(&LAB_READER).await?;
+        let mut tx = editing_stored(&a).await?;
+        let mut last = old;
+        if corrected {
+            last = next_version(&mut tx, old, json!({"printed_value": "91", "value_num": 91})).await?;
+        }
+        sqlx::query("update observation set status = 'retracted', superseded_at = now() where id = $1")
+            .bind(last)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let seen = card_seen(&a, item).await?.1;
+        for body in [json!({}), json!({"seen": seen})] {
+            let (s, v) = a.post("alex", &format!("/review/{item}/accept"), Some(body)).await?;
+            assert_eq!(
+                (s, &v["detail"]["code"]),
+                (StatusCode::CONFLICT, &json!("conflict")),
+                "corrected {corrected}: {v}"
+            );
+            let told = v["detail"]["message"].as_str().unwrap_or_default();
+            assert!(told.contains("was withdrawn"), "corrected {corrected}: {v}");
+        }
+        assert_eq!(status_of(&a, item).await?, "open", "corrected {corrected}");
+        assert_eq!(successor(&a, last).await?, None, "corrected {corrected}");
+    }
+    Ok(())
+}
+
+/// The newest version can be one that this reader may not read, also when it was stored while their accept waited.
+/// The answer is then the one for an item that does not exist, and says nothing of a change.
+#[tokio::test]
+async fn a_version_the_reader_may_not_read_answers_as_no_item() -> R {
+    let label = json!({"sensitivity": ["mental_health"]});
+    for during in [true, false] {
+        let (a, item, old) = amendment_for(&LAB_READER).await?;
+        let seen = card_seen(&a, item).await?.1;
+        let (version, (s, v)) = if during {
+            accept_during(&a, item, &seen, old, label.clone()).await?
+        } else {
+            let mut tx = editing_stored(&a).await?;
+            let version = next_version(&mut tx, old, label.clone()).await?;
+            tx.commit().await?;
+            (version, accept_seen(&a, item, &seen).await?)
+        };
+        let unknown = accept_seen(&a, Uuid::new_v4(), &seen).await?;
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+        assert_eq!((s, v), unknown, "during the accept: {during}");
+        assert_eq!(status_of(&a, item).await?, "open");
+        assert_eq!(successor(&a, version).await?, None);
+    }
+    Ok(())
+}
+
+/// #618: a label that came after the card is no part of the token, as a reader may not be allowed to know of one. The
+/// accept goes on, and the new version keeps the label.
+#[tokio::test]
+async fn a_label_added_after_the_card_refuses_nothing_and_is_kept() -> R {
+    for during in [true, false] {
+        let (a, item, old) = amendment_for(&SENSITIVE_READER).await?;
+        let label = json!({"sensitivity": ["mental_health"]});
+        let seen = card_seen(&a, item).await?.1;
+        let (s, v) = if during {
+            accept_during(&a, item, &seen, old, label).await?.1
+        } else {
+            let mut tx = editing_stored(&a).await?;
+            next_version(&mut tx, old, label).await?;
+            tx.commit().await?;
+            assert_eq!(card_seen(&a, item).await?.1, seen);
+            accept_seen(&a, item, &seen).await?
+        };
+        assert_eq!(s, StatusCode::OK, "during the accept: {during}: {v}");
+        let stored: Uuid = serde_json::from_value(v["result_ids"][0].clone())?;
+        assert_eq!(
+            stored_as(&a, stored).await?.2,
+            ["mental_health"],
+            "during the accept: {during}"
+        );
+    }
+    Ok(())
+}
+
+/// #651: a derivation that changes only a range which the caller may not see refuses no accept without a token, as the
+/// refusal would tell of the change. Who sees the range is refused, and so is everyone when a range they see changed.
+#[tokio::test]
+async fn a_hidden_change_of_the_earlier_result_refuses_no_accept() -> R {
+    let hidden = json!({"source": "received", "lang": "es", "pregnancy_range_sent": true});
+    for (scopes, basis, accepted) in [
+        (&LAB_READER[..], Some(&hidden), true),
+        (&SENSITIVE_READER[..], Some(&hidden), false),
+        (&LAB_READER[..], None, false),
+        (&SENSITIVE_READER[..], None, false),
+    ] {
+        let (a, item, old) = amendment_for(scopes).await?;
+        let mut tx = editing_stored(&a).await?;
+        sqlx::query(
+            "update observation set ref_low = 63, ref_high = 95, printed_ref_range = '63 - 95', \
+               ref_basis = coalesce($2, ref_basis) where id = $1",
+        )
+        .bind(old)
+        .bind(basis)
+        .execute(&mut *tx)
+        .await?;
+        let change = json!({"ref_low": 64, "printed_ref_range": "64 - 95"});
+        let version = next_version(&mut tx, old, change).await?;
+        tx.commit().await?;
+        let answer = accept_amendment(&a, item).await?;
+        if accepted {
+            assert_amended(&a, version, answer).await?;
+        } else {
+            assert_result_changed(&a, item, version, answer).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The earlier result shows on the card as it does everywhere else: without the range that a band for pregnancy
+/// decides, for a reader who may not read that. A change of that range leaves their token.
+#[tokio::test]
+async fn the_card_hides_the_range_of_the_earlier_result_that_a_pregnancy_decides() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let set = async |low: i32| -> R {
+        let mut tx = editing_stored(&a).await?;
+        sqlx::query(
+            "update observation set ref_low = $2::int, ref_high = 95, printed_ref_range = $2::int::text || ' - 95', \
+             ref_basis = '{\"source\": \"received\", \"lang\": \"es\", \"pregnancy_range_sent\": true}' where id = $1",
+        )
+        .bind(old)
+        .bind(low)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    };
+    let range = |card: &Value| {
+        let fields = &card["payload"]["old_fields"];
+        json!([fields["ref_low"], fields["ref_high"], fields["printed_ref_range"]])
+    };
+    set(63).await?;
+    let (card, seen) = card_seen(&a, item).await?;
+    assert_eq!(range(&card), json!([null, null, null]), "{card}");
+    alex_on_carmen(&a, &SENSITIVE_READER).await?;
+    let (card, told) = card_seen(&a, item).await?;
+    assert_eq!(range(&card), json!(["63", "95", "63 - 95"]), "{card}");
+    set(64).await?;
+    assert_ne!(card_seen(&a, item).await?.1, told);
+    alex_on_carmen(&a, &LAB_READER).await?;
+    assert_eq!(card_seen(&a, item).await?.1, seen);
+    Ok(())
+}
+
+/// #651: a derivation changes only the range of the result that an update names. Who may not see that range is not
+/// refused, with and without the token of their card, as the refusal would tell of the change. Who sees it is refused
+/// in both cases: the card does not show the earlier result, so the token does not speak for it.
+#[tokio::test]
+async fn i651_a_hidden_change_refuses_no_update_and_a_token_hides_no_change() -> R {
+    let hidden = json!({"source": "received", "lang": "es", "pregnancy_range_sent": true});
+    for (scopes, with_token, accepted) in [
+        (&LAB_READER[..], false, true),
+        (&LAB_READER[..], true, true),
+        (&SENSITIVE_READER[..], false, false),
+        (&SENSITIVE_READER[..], true, false),
+    ] {
+        let (a, item, old) = update_for(scopes).await?;
+        let mut tx = editing_stored(&a).await?;
+        sqlx::query(
+            "update observation set ref_low = 63, ref_high = 95, printed_ref_range = '63 - 95', ref_basis = $2 \
+             where id = $1",
+        )
+        .bind(old)
+        .bind(&hidden)
+        .execute(&mut *tx)
+        .await?;
+        let change = json!({"ref_low": 64, "printed_ref_range": "64 - 95"});
+        let version = next_version(&mut tx, old, change).await?;
+        tx.commit().await?;
+        let body = if with_token {
+            json!({"seen": card_seen(&a, item).await?.1})
+        } else {
+            json!({})
+        };
+        let answer = a.post("alex", &format!("/review/{item}/accept"), Some(body)).await?;
+        if accepted {
+            assert_updated(&a, version, &[], answer).await?;
+        } else {
+            assert_not_updated(&a, item, version, answer).await?;
+        }
+    }
+    Ok(())
+}
+
+/// #651: the page sends the token of every card. The one of an update does not cover the result it names, so it never
+/// lets the update replace a correction, whether the card was read before the correction or after it.
+#[tokio::test]
+async fn i651_a_token_never_lets_an_update_replace_a_corrected_result() -> R {
+    for read_after in [false, true] {
+        let (a, item, old) = update_for(&LAB_READER).await?;
+        let mut seen = card_seen(&a, item).await?.1;
+        let mut tx = editing_stored(&a).await?;
+        let version = next_version(&mut tx, old, json!({"printed_value": "91", "value_num": 91})).await?;
+        tx.commit().await?;
+        if read_after {
+            seen = card_seen(&a, item).await?.1;
+        }
+        let answer = accept_seen(&a, item, &seen).await?;
+        assert_not_updated(&a, item, version, answer).await?;
+    }
     Ok(())
 }

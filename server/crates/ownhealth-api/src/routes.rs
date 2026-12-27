@@ -39,6 +39,7 @@ pub mod ow_proxy;
 pub mod private_records;
 pub mod records;
 pub mod review;
+mod review_seen;
 pub mod session_report;
 pub mod shc;
 pub mod shl;

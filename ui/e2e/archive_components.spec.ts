@@ -91,7 +91,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 		const itemId = '19c7430c-bb62-429e-b311-92286a9ca5e2';
 		const ordinary = { ...document, mime, flags: { reviewed_ingest: true } };
 		const candidate = {
-			id: itemId, document_id: docId, kind: 'candidate_row', status: 'open',
+			id: itemId, document_id: docId, kind: 'candidate_row', status: 'open', seen: 'v1:synthetic',
 			reasons: [], row_conf: 0.94, payload: { observation: {
 				printed_name: 'Glucose', printed_value: '92', printed_unit: 'mg/dL',
 				value_num: '92', unit_ucum: 'mg/dL', alias_group: 'glucose'
@@ -104,7 +104,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 			items: accepted ? [] : [candidate], open: Number(!accepted)
 		} }));
 		await page.route(`**/api/review/${itemId}/accept`, route => {
-			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' } });
+			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' }, seen: 'v1:synthetic' });
 			accepted = true;
 			return route.fulfill({ json: { id: itemId, status: 'accepted', result_ids: [] } });
 		});
@@ -515,7 +515,7 @@ test('agent proposals remain actionable alongside archive review at phone width'
 	const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
 	const id = '19c7430c-bb62-429e-b311-92286a9ca5e3';
 	const proposal = {
-		id, document_id: docId, kind: 'agent_proposal', status: 'open', reasons: [],
+		id, document_id: docId, kind: 'agent_proposal', status: 'open', seen: 'v1:card', reasons: [],
 		payload: { kind: 'observations', rows: [{
 			input: { name: 'Glucose', value: '92', unit: 'mg/dL', page: 1 },
 			grounding: 'grounded', bbox: [1, 1, 2, 2], observation: {}
@@ -526,7 +526,7 @@ test('agent proposals remain actionable alongside archive review at phone width'
 	await page.route(`**/api/documents/${docId}/archive`, route => route.fulfill({ json: { version: 'preview', facts: {}, rows: [] } }));
 	await page.route('**/api/review?**', route => route.fulfill({ json: { items: accepted ? [] : [proposal], open: Number(!accepted) } }));
 	await page.route(`**/api/review/${id}/accept`, route => {
-		expect(route.request().postDataJSON()).toEqual({ edits: { rows: [0] } });
+		expect(route.request().postDataJSON()).toEqual({ edits: { rows: [0] }, seen: 'v1:card' });
 		accepted = true;
 		return route.fulfill({ json: { id, status: 'accepted', result_ids: [] } });
 	});
