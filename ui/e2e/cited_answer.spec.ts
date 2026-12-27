@@ -54,12 +54,12 @@ test('a match, a wrong value, a wrong unit and a wrong date', async ({ page, slu
 	await cardOf(page).getByLabel('Value', { exact: true }).fill('5');
 	await expect(out).toBeEmpty();
 
-	for (const [row, answer] of [
-		['Value', ['5.2', 'mg/dL', '2026-03-01']],
-		['Unit (if given)', ['5.1', 'mmol/L', '2026-03-01']],
-		['Date (if given)', ['5.1', 'mg/dL', '2026-03-02']]
+	for (const [row, value, unit, date] of [
+		['Value', '5.2', 'mg/dL', '2026-03-01'],
+		['Unit (if given)', '5.1', 'mmol/L', '2026-03-01'],
+		['Date (if given)', '5.1', 'mg/dL', '2026-03-02']
 	] as const) {
-		out = await ask(page, saved.src, ...answer);
+		out = await ask(page, saved.src, value, unit, date);
 		await expect(out).toContainText('Does not match what is printed on file');
 		await expect(out.getByRole('row').filter({ hasText: 'Different' })).toHaveCount(1);
 		await expect(out.getByRole('row').filter({ has: page.getByRole('rowheader', { name: row, exact: true }) })).toContainText('Different');
