@@ -18,9 +18,6 @@
 //!      An update from the source (`candidate_row` with "supersedes") follows the same rule, but "seen" does not speak
 //!      for the result it replaces: 409 `conflict` when that one changed. It is stored on its own when that result
 //!      was withdrawn
-//!      A row of a reviewed file names no result it would replace. 409 `corrected_by_person` when a person corrected
-//!      the one it is a new version of. The same content as before stores nothing, and the correction stays. A
-//!      bulk accept leaves such a row open and takes the others
 //!      "kind" is the item's kind as the caller saw it. 409 `review_item_changed` when the item has another one
 //!      now, and without it on a row that an answer about the date order moved (`amended_report` to
 //!      `candidate_row` or back)
@@ -1859,10 +1856,7 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         }
         let moved = collected_on.map(|day| on_day(&item, day));
         let edits = moved.as_ref().map(|at| json!({"effective_at": at}));
-        let user_id = principal.user_id.unwrap_or_default();
-        if !review::accept_in_bulk(&mut tx, item.id, user_id, edits.as_ref()).await? {
-            continue;
-        }
+        review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;
         if moved_to.is_none() {
             moved_to = moved;
         }

@@ -3,10 +3,10 @@
 
 mod common;
 
-use common::{Env, JSON, R, assert_correction_stands, family, fhir_file, item_status, store_doc};
+use common::{Env, JSON, R, family, fhir_file, store_doc};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use ownhealth_core::records::{RecordIn, list_records, retract_record, supersede_record};
+use ownhealth_core::records::{RecordIn, list_records, supersede_record};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_ingest_structured::fhir::{HELD_FUTURE_VISIT, HELD_UNKNOWN_VISIT_STATUS, import_fhir};
 use serde_json::{Value, json};
@@ -399,24 +399,19 @@ async fn reviewed_encounter_reexports_resolve_to_the_manual_visit_version() -> R
         assert_eq!(held.len(), 1);
         assert!(held[0].payload["supersedes"].is_null());
 
-        let answer = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await;
-        let current = list_records(&mut tx, "visit", profile, None, true).await?;
-        assert_eq!(current.len(), 1, "approval added a second visit for {export}");
-        assert_eq!(current[0]["id"], json!(manual));
-        assert_eq!(current[0]["period_end"], "2026-05-12T07:45:00+00:00");
-        if end == BAD_END {
-            assert!(answer?.is_empty());
-            continue;
-        }
-        // the card shows no manual version, so the approval does not replace it
-        assert_correction_stands(&answer);
-        assert_eq!(item_status(&mut tx, held[0].id).await?, "open");
-        retract_record(&mut tx, "visit", manual, "synthetic entry error").await?;
         let ids = review::accept(&mut tx, held[0].id, fam.user("alex"), None).await?;
         let current = list_records(&mut tx, "visit", profile, None, true).await?;
-        assert_eq!(current.len(), 1);
-        assert_eq!(current[0]["id"], json!(ids[0]));
-        assert_eq!(current[0]["period_end"], "2026-05-12T08:00:00+00:00");
+        assert_eq!(current.len(), 1, "approval added a second visit for {export}");
+        if end == BAD_END {
+            assert!(ids.is_empty());
+            assert_eq!(current[0]["id"], json!(manual));
+            assert_eq!(current[0]["period_end"], "2026-05-12T07:45:00+00:00");
+        } else {
+            assert_eq!(ids.len(), 1);
+            assert_eq!(current[0]["id"], json!(ids[0]));
+            assert_eq!(current[0]["supersedes"], json!(manual));
+            assert_eq!(current[0]["period_end"], "2026-05-12T08:00:00+00:00");
+        }
     }
     Ok(())
 }

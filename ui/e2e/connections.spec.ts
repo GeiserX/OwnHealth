@@ -71,14 +71,6 @@ test('a person connects a record, sees a short grant, reconnects after the vendo
 	const reconnectButton = card.getByRole('button', { name: 'Reconnect' });
 	await expect(reconnectButton).toHaveClass(/\bpri\b/); // a short grant makes Reconnect the main button
 
-	// the last sync left out parts of a panel: the card says how many and why, and nothing about its other skips
-	await expect(card).not.toContainText('left out');
-	sql(
-		`update source_run set skipped = '{"context": 1, "skip:component_absent": 2, "skip:component_valueSampledData": 1}' where id = (select max(id) from source_run where source_id = '${source}')`
-	);
-	await page.reload();
-	await expect(card).toContainText('3 parts left out (no value sent: 2, a type OwnHealth cannot read: 1)');
-
 	// the vendor refused the refresh token: the screen asks for a new sign-in
 	sql(`update source set reconsent_needed_at = now() where id = '${source}'`);
 	await page.reload();

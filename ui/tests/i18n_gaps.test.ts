@@ -47,7 +47,7 @@ test('the Family rename buttons and the cycle date error use keys every table ha
 });
 
 test('server refusals a screen can reach have their own sentence in every language', () => {
-	for (const code of ['name_taken', 'member_enrolled', 'birth_date_changed', 'corrected_by_person']) {
+	for (const code of ['name_taken', 'member_enrolled', 'birth_date_changed']) {
 		assert.equal(errKey(code, 'English text from the server', has), `err_${code}`, code);
 		for (const l of LANGS) assert.ok((l.table as Record<string, string>)[`err_${code}`]?.trim(), `${l.code}: err_${code}`);
 	}
@@ -66,7 +66,6 @@ const COUNTS: [string, string][] = [
 	['gap_withheld', 'lib/components/GapsCard.svelte'],
 	['gd_more', 'lib/components/GedcomImport.svelte'],
 	['i2_up_skipped', 'lib/components/pages2/UploadPanel.svelte'],
-	['i2_left_out', 'lib/components/LeftOut.svelte'],
 	['fr_held_d', 'lib/components/FirstRun.svelte'],
 	['fr_partial_d', 'lib/components/FirstRun.svelte']
 ];

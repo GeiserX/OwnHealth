@@ -4,7 +4,7 @@
 mod common;
 
 use chrono::NaiveDate;
-use common::{Env, JSON, R, assert_correction_stands, family, item_status, store_doc};
+use common::{Env, JSON, R, family, store_doc};
 use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
 use ownhealth_core::lifecycle::VersionView;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
@@ -255,83 +255,6 @@ async fn upstream_changes_after_local_correction_or_retraction_wait_for_review()
     assert_eq!(current.len(), 1);
     assert_eq!(current[0]["supersedes"], json!(fixed));
     assert_eq!(current[0]["occurred_at"], "2026-03-02T08:30:00Z");
-    Ok(())
-}
-
-/// The rows of a reviewed file name no stored dose. An approval leaves a dose a person corrected, and adds one
-/// beside a dose a person withdrew.
-#[tokio::test]
-async fn an_approved_dose_of_a_reviewed_file_leaves_a_corrected_one() -> R {
-    let env = Env::new().await?;
-    let mut tx = env.tx().await?;
-    let fam = family(&mut tx).await?;
-    let (pid, user) = (fam.profile("carmen"), fam.user("alex"));
-    let spec = kinds::DOSE_EVENT;
-    let file = |at: &str| {
-        let doses = ["corrected", "withdrawn"].map(|id| {
-            json!({
-                "resourceType":"MedicationAdministration", "id":id, "status":"completed",
-                "medicationCodeableConcept":{"text":id}, "subject":{"reference":"Patient/carmen-ortega"},
-                "effectiveDateTime":at,
-            })
-        });
-        serde_json::to_vec(&bundle("carmen-log", &doses))
-    };
-    let first = file("2026-03-02T08:00:00Z")?;
-    let doc = store_doc(&mut tx, &env.blobs, &fam, "carmen", &first, "original.json", JSON).await?;
-    import_fhir(&mut tx, &env.blobs, doc).await?;
-    let rows = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
-    let stored = |name: &str| -> anyhow::Result<uuid::Uuid> {
-        let row = rows.iter().find(|r| r["medicine"] == name).expect("imported");
-        Ok(serde_json::from_value(row["id"].clone())?)
-    };
-    let fixed = log::correct(
-        &mut tx,
-        spec,
-        pid,
-        stored("corrected")?,
-        json!({"note":"by hand"}).as_object().expect("patch"),
-        None,
-        &SrcRef::New(SrcIn::manual(Some(user))),
-        &WriteOptions::new("person", true),
-        "local edit",
-    )
-    .await?
-    .id;
-    log::retract(&mut tx, spec, pid, stored("withdrawn")?, "duplicate").await?;
-
-    let changed = file("2026-03-02T08:30:00Z")?;
-    let doc = store_doc(&mut tx, &env.blobs, &fam, "carmen", &changed, "changed.json", JSON).await?;
-    ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
-    import_fhir(&mut tx, &env.blobs, doc).await?;
-    let query = ItemQuery {
-        document_id: Some(doc),
-        status: Some("open".into()),
-        ..ItemQuery::default()
-    };
-    let held = review::list_items(&mut tx, &query).await?;
-    let item = |name: &str| {
-        let item = held.iter().find(|i| i.payload["record"]["medicine"] == name);
-        item.expect("a held dose")
-    };
-    let (update, returning) = (item("corrected"), item("withdrawn"));
-    assert!(update.payload["supersedes"].is_null(), "{:?}", update.payload);
-
-    assert_correction_stands(&review::accept(&mut tx, update.id, user, None).await);
-    assert_eq!(item_status(&mut tx, update.id).await?, "open");
-    let current = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
-    assert_eq!(current.len(), 1);
-    assert_eq!(current[0]["id"], json!(fixed));
-
-    let again = review::accept(&mut tx, returning.id, user, None).await?;
-    assert_eq!(again.len(), 1, "the approved dose was not stored");
-    log::retract(&mut tx, spec, pid, fixed, "synthetic entry error").await?;
-    let newer = review::accept(&mut tx, update.id, user, None).await?;
-    let current = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
-    assert_eq!(current.len(), 2);
-    for id in [again[0], newer[0]] {
-        assert!(current.iter().any(|row| row["id"] == json!(id)), "{current:?}");
-    }
     Ok(())
 }
 

@@ -3171,36 +3171,3 @@ async fn medicines_past_the_read_cap_leave_each_run_partial_with_no_state_kept()
     assert_eq!(names, ["Metformin 850 mg"], "the unread one is not projected");
     Ok(())
 }
-
-/// The run names each part of a panel the pull could not bring, and no other reason of the import.
-#[tokio::test]
-async fn a_run_names_the_panel_parts_its_pull_left_out() -> R {
-    let w = world(Behaviour::default()).await?;
-    let lab = |id: &str, status: &str| {
-        json!({"resourceType": "Observation", "id": id, "status": status,
-               "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "laboratory"}]}],
-               "code": {"coding": [{"system": "http://loinc.org", "code": "24323-8"}]},
-               "subject": {"reference": "Patient/sam-rivera"}, "effectiveDateTime": "2026-11-01T07:30:00-05:00"})
-    };
-    let mut panel = lab("sam-panel", "final");
-    panel["component"] = json!([
-        {"code": {"coding": [{"system": "http://loinc.org", "code": "2345-7"}]},
-         "valueQuantity": {"value": 94, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"}},
-        {"code": {"coding": [{"system": "http://loinc.org", "code": "2160-0"}]},
-         "dataAbsentReason": {"text": "Muestra hemolizada"}},
-    ]);
-    w.fake.book().extra.extend([panel, lab("sam-cancelled", "cancelled")]);
-    let source = w.connect(t0()).await?;
-    let got = w
-        .day(source, t0() + Duration::minutes(2))
-        .await?
-        .map_err(anyhow::Error::msg)?;
-    let left_out: BTreeMap<&str, i64> = got
-        .skipped
-        .iter()
-        .filter(|(reason, _)| reason.starts_with("skip:"))
-        .map(|(reason, n)| (reason.as_str(), *n))
-        .collect();
-    assert_eq!(left_out, BTreeMap::from([("skip:component_absent", 1)]), "{got:?}");
-    Ok(())
-}

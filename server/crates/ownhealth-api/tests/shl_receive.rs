@@ -463,20 +463,9 @@ mod mapped {
         Ok(())
     }
 
-    /// The Immunization card of Alex, signed by [`card_of`].
-    fn signed_card() -> (String, Value) {
-        card_of(&json!({"resourceType": "Bundle", "type": "collection", "entry": [
-            {"fullUrl": "resource:0", "resource": {"resourceType": "Patient",
-                "name": [{"family": "Rivera", "given": ["Alex"]}], "birthDate": "1979-05-14"}},
-            {"fullUrl": "resource:1", "resource": {"resourceType": "Immunization", "status": "completed",
-                "vaccineCode": {"coding": [{"system": "http://hl7.org/fhir/sid/cvx", "code": "207"}]},
-                "patient": {"reference": "resource:0"}, "occurrenceDateTime": "2026-03-02"}}
-        ]}))
-    }
-
-    /// A SMART Health Card from `ISS` that holds `bundle`: DEFLATE, then ES256 over the compact parts, with the
+    /// A SMART Health Card from `ISS` for Alex: DEFLATE, then ES256 over the compact parts, with the
     /// key's RFC 7638 thumbprint as its kid. Returns the card and the issuer's JWKS.
-    fn card_of(bundle: &Value) -> (String, Value) {
+    fn signed_card() -> (String, Value) {
         use p256::ecdsa::Signature;
         use p256::ecdsa::signature::Signer as _;
         use std::io::Write as _;
@@ -489,6 +478,13 @@ mod mapped {
         );
         let kid = b64u(&Sha256::digest(thumb.as_bytes()));
         k["kid"] = json!(kid);
+        let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"fullUrl": "resource:0", "resource": {"resourceType": "Patient",
+                "name": [{"family": "Rivera", "given": ["Alex"]}], "birthDate": "1979-05-14"}},
+            {"fullUrl": "resource:1", "resource": {"resourceType": "Immunization", "status": "completed",
+                "vaccineCode": {"coding": [{"system": "http://hl7.org/fhir/sid/cvx", "code": "207"}]},
+                "patient": {"reference": "resource:0"}, "occurrenceDateTime": "2026-03-02"}}
+        ]});
         let payload = json!({"iss": ISS, "nbf": chrono::Utc::now().timestamp() - 86_400, "vc": {
             "type": ["https://smarthealth.cards#health-card"],
             "credentialSubject": {"fhirVersion": "4.0.1", "fhirBundle": bundle}}});
@@ -502,82 +498,6 @@ mod mapped {
         );
         let sig: Signature = key.sign(input.as_bytes());
         (format!("{input}.{}", b64u(&sig.to_bytes())), json!({"keys": [k]}))
-    }
-
-    /// Lucía's restricted panel: a glucose, and with `lost` a part without a value.
-    fn panel(lost: bool) -> Value {
-        let part = |code: &str| json!({"coding": [{"system": "http://loinc.org", "code": code}]});
-        let mut parts = vec![json!({"code": part("2345-7"),
-            "valueQuantity": {"value": 94, "unit": "mg/dL", "system": "http://unitsofmeasure.org", "code": "mg/dL"}})];
-        if lost {
-            parts.push(json!({"code": part("2160-0"), "dataAbsentReason": {"text": "Muestra hemolizada"}}));
-        }
-        json!({"resourceType": "Bundle", "type": "collection", "entry": [
-            {"fullUrl": "resource:0", "resource": {"resourceType": "Patient",
-                "name": [{"family": "Rivera", "given": ["Lucía"]}], "birthDate": "2017-06-21"}},
-            {"fullUrl": "resource:1", "resource": {"resourceType": "Observation", "status": "final",
-                "meta": {"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "SEX"}]},
-                "code": part("24323-8"), "subject": {"reference": "resource:0"},
-                "effectiveDateTime": "2026-11-01T07:30:00-05:00", "component": parts}}
-        ]})
-    }
-
-    /// What Sam, with `categories` on Lucía's profile, is told of [`panel`], sent as a card or behind a
-    /// link: the summary without its document id.
-    async fn told(categories: &[&str], link: bool, lost: bool) -> anyhow::Result<Value> {
-        let (port, l) = fake_port().await?;
-        let a = app_mapped(port).await?;
-        let done = sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
-            .bind(a.family.user("sam"))
-            .bind(a.family.profile("lucia"))
-            .bind(categories)
-            .execute(&a.rt.pool)
-            .await?;
-        assert_eq!(done.rows_affected(), 1);
-        let bundle = panel(lost);
-        let (card, jwks) = card_of(&bundle);
-        let file = jose::encrypt(&KEY, bundle.to_string().as_bytes(), Some("application/fhir+json"), true)?;
-        serve(
-            l,
-            Manifest {
-                files: one_file(&file),
-                jwks: Some(jwks),
-                ..Manifest::default()
-            },
-        );
-        let (text, host) = if link {
-            (fake_link(None), FAKE_HOST)
-        } else {
-            (json!({"verifiableCredential": [card]}).to_string(), ISS_HOST)
-        };
-        let (s, mut v) = send(&a, "sam", &[("profile", "lucia"), ("text", &text), ("approve", host)]).await?;
-        assert_eq!((s, v["status"].clone()), (StatusCode::OK, json!("imported")), "{v}");
-        v["summary"]["document_id"] = Value::Null;
-        Ok(v["summary"].take())
-    }
-
-    /// The parts of a panel an import left out are told to a person whose own grant reads every result
-    /// of the profile. Anyone else is told the same as when the panel had no such part.
-    #[tokio::test]
-    async fn an_import_names_its_left_out_parts_to_who_reads_every_result() -> R {
-        const READS: [&str; 5] = [
-            "read:records",
-            "read:labs",
-            "read:vitals",
-            "read:wearables",
-            "read:sensitive",
-        ];
-        for link in [true, false] {
-            let whole = told(&READS, link, false).await?;
-            assert_eq!(whole["skipped"], 0, "{whole}");
-            let lost = told(&READS, link, true).await?;
-            assert_eq!(lost["skipped"], 1, "{lost}");
-            assert_eq!(lost["reasons"]["skip:component_absent"], 1, "{lost}");
-            let without = &READS[..4];
-            let (whole, lost) = (told(without, link, false).await?, told(without, link, true).await?);
-            assert_eq!(whole, lost, "link: {link}");
-        }
-        Ok(())
     }
 
     /// A manifest file with an empty contentType whose JWE cty says it is a card file: the first

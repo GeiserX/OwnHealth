@@ -542,7 +542,7 @@ async fn correct_by_hand(a: &App, fields: serde_json::Value) -> R {
 }
 
 /// A result is corrected only when a person changed its value. An accepted update from the source is what was read
-/// from then on, also after a new derivation and after an earlier correction that it replaced.
+/// from then on, also after a new derivation.
 #[tokio::test]
 async fn an_accepted_update_from_the_source_is_no_correction() -> R {
     let a = app().await?;
@@ -569,17 +569,13 @@ async fn an_accepted_update_from_the_source_is_no_correction() -> R {
     assert_eq!(changed, 1);
     assert_eq!(stored_now(&a, first).await?, ("160".to_string(), false));
 
-    correct_by_hand(&a, json!({"value": "165"})).await?;
-    assert_eq!(stored_now(&a, first).await?, ("165".to_string(), true));
-
-    assert_eq!(fhir_file(&a, 170, json!({})).await?, (0, 1));
-    accept_update(&a, json!({})).await?;
-    assert_eq!(stored_now(&a, first).await?, ("170".to_string(), false));
-
     // the person who accepts it can change the value too
     assert_eq!(fhir_file(&a, 180, json!({})).await?, (0, 1));
     accept_update(&a, json!({"printed_value": "185", "value_num": "185"})).await?;
     assert_eq!(stored_now(&a, first).await?, ("185".to_string(), true));
+
+    correct_by_hand(&a, json!({"value": "190"})).await?;
+    assert_eq!(stored_now(&a, first).await?, ("190".to_string(), true));
     Ok(())
 }
 

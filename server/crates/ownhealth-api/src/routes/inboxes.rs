@@ -10,7 +10,7 @@
 //! | `GET /inboxes/{id}/runs?limit=` | recent runs and their errors |
 //! | `POST /inboxes/{id}/token` | a new push token, shown once (step-up) |
 //! | `POST /inboxes/{id}/sync` | poll now |
-//! | `GET /inboxes/health` | `[{id, kind, label, profile_id, enabled, last_run_at, last_success_at, last_error_at, last_error, consecutive_failures, stale, last_run_status, last_run_problems, last_run_problem, can_manage}]`, plus `created_at, poll_seconds, reconsent_needed_at, grant_expires_at, access_expires_at, open_gaps, server` when `can_manage`, `last_run_left_out` when that run left parts of a panel out and the person's own grant reads every result of the profile, and for a Blue Button connection `claim_count` |
+//! | `GET /inboxes/health` | `[{id, kind, label, profile_id, enabled, last_run_at, last_success_at, last_error_at, last_error, consecutive_failures, stale, last_run_status, last_run_problems, last_run_problem, can_manage}]`, plus `created_at, poll_seconds, reconsent_needed_at, grant_expires_at, access_expires_at, open_gaps, server` when `can_manage`, and for a Blue Button connection `claim_count` |
 //! | `GET /inboxes/{id}/health` | one source's row; a session, or that source's own `oh_ing_` token |
 //!
 //! Both health routes take `?format=prometheus` and answer in the Prometheus text format, so a
@@ -23,11 +23,10 @@
 //! source's profile (for a household-wide source: any profile of the household), so the screen lists
 //! and reconnects only those. Only then does the row also carry `created_at` and `poll_seconds`,
 //! `reconsent_needed_at`, `grant_expires_at`, `access_expires_at`, `server`, the open sync-gap
-//! alerts filed on the source's profile (`open_gaps`), the parts of a panel the newest finished run
-//! could not bring, by reason (`last_run_left_out`, for a source with a profile, to a person whose own
-//! grant reads every result of it), and for Blue Button the distinct Medicare claims the latest pull
-//! read (`claim_count`, absent when that pull failed or its claim search did not answer): a viewer is
-//! sent no more than before v1.0. A source token gets none of them and no `can_manage`.
+//! alerts filed on the source's profile (`open_gaps`), and for Blue Button the distinct Medicare
+//! claims the latest pull read (`claim_count`, absent when that pull failed or its claim search did
+//! not answer): a viewer is sent no more than before v1.0. A source token gets none of them and no
+//! `can_manage`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -701,7 +700,7 @@ async fn visible(
     Ok(sources::source_health(conn, household_id)
         .await?
         .into_iter()
-        .filter_map(|mut h| {
+        .filter_map(|h| {
             let m = h.profile_id.map_or(!managed.is_empty(), |p| managed.contains(&p));
             if !keep(&h, m) {
                 return None;
@@ -718,10 +717,6 @@ async fn visible(
                     shown
                 })
             });
-            let perm = h.profile_id.and_then(|p| profiles.get(&p));
-            if !perm.is_some_and(|perm| perm.reads_every_result()) {
-                h.managed.last_run_left_out = None;
-            }
             shown.then_some((h, Some(m)))
         })
         .collect())
@@ -955,7 +950,6 @@ mod tests {
                 open_gaps: 0,
                 server: Some("https://fhir.labnorte.example/r4".into()),
                 claim_count: (kind == "bluebutton").then_some(42),
-                last_run_left_out: (kind == "smart").then(|| json!({"skip:component_absent": 1})),
             },
         }
     }
@@ -1014,19 +1008,6 @@ mod tests {
             assert_eq!(
                 value.get("claim_count").and_then(Value::as_i64),
                 (manager == Some(true)).then_some(42)
-            );
-        }
-    }
-
-    #[test]
-    fn left_out_parts_are_visible_to_the_connection_manager() {
-        for manager in [Some(true), Some(false), None] {
-            let rows = [(row("smart"), manager)];
-            let (json, _) = out(&rows);
-            let value = serde_json::to_value(&json[0]).expect("a JSON source health row");
-            assert_eq!(
-                value.get("last_run_left_out").cloned(),
-                (manager == Some(true)).then(|| json!({"skip:component_absent": 1}))
             );
         }
     }

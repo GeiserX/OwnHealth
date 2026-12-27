@@ -47,8 +47,6 @@ export interface ConnectionRow {
 	server?: string | null;
 	/** Distinct Medicare claims received in the latest claim pull. */
 	claim_count?: number;
-	/** The panel parts the newest finished run could not bring, by reason (`skip:component_*`); absent for none. */
-	last_run_left_out?: Record<string, number>;
 }
 
 export type ConnectionState = 'reconsent' | 'expired' | 'grant_soon' | 'off' | 'out' | 'partial' | 'stale' | 'nodata' | 'gap' | 'ok';
