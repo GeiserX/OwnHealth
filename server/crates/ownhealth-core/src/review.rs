@@ -24,7 +24,9 @@ use uuid::Uuid;
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
-use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, received_identity, reviewed_version};
+use crate::fhir::versions::{
+    CORRECTED_BY_PERSON, ResourceIdentity, Version, lock_versions, received_identity, reviewed_version,
+};
 use crate::observations::{
     CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation, get_observation,
     only_derived_again, supersede_observation_with_options,
@@ -1752,7 +1754,8 @@ pub async fn dismiss(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, reas
 }
 
 /// Accept every open candidate row of a document that passed every check and has
-/// row_conf >= min_row_conf. Rows with any reason code stay open. Returns accepted item ids.
+/// row_conf >= min_row_conf. Rows with any reason code stay open, and so does a row that [`accept_in_bulk`]
+/// leaves. Returns accepted item ids.
 pub async fn bulk_accept(
     conn: &mut PgConnection,
     document_id: Uuid,
@@ -1767,11 +1770,27 @@ pub async fn bulk_accept(
     };
     let mut ids = Vec::new();
     for item in lock_bulk_candidates(&mut *conn, document_id, profile_id, min_row_conf, false, |_| true).await? {
-        accept(&mut *conn, item.id, user_id, None).await?;
-        ids.push(item.id);
+        if accept_in_bulk(&mut *conn, item.id, user_id, None).await? {
+            ids.push(item.id);
+        }
     }
     decision.commit().await?;
     Ok(ids)
+}
+
+/// [`accept`] for one row of a bulk accept, and whether it was accepted. A row that would replace a person's
+/// correction stays open, and the other rows are not held up: accepted alone, it says why.
+pub async fn accept_in_bulk(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    user_id: Uuid,
+    edits: Option<&Value>,
+) -> Result<bool> {
+    match accept(conn, item_id, user_id, edits).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.coded_code() == Some(CORRECTED_BY_PERSON) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Lock and recheck every eligible candidate that `keep` admits, before any of them is decided, in one

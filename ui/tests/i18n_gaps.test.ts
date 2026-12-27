@@ -47,7 +47,7 @@ test('the Family rename buttons and the cycle date error use keys every table ha
 });
 
 test('server refusals a screen can reach have their own sentence in every language', () => {
-	for (const code of ['name_taken', 'member_enrolled', 'birth_date_changed']) {
+	for (const code of ['name_taken', 'member_enrolled', 'birth_date_changed', 'corrected_by_person']) {
 		assert.equal(errKey(code, 'English text from the server', has), `err_${code}`, code);
 		for (const l of LANGS) assert.ok((l.table as Record<string, string>)[`err_${code}`]?.trim(), `${l.code}: err_${code}`);
 	}

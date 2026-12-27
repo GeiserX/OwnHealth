@@ -1998,6 +1998,7 @@ export const pt: Table = {
 	err_date_order_unanswered: "A data deste resultado ainda não está definida. Escolhe primeiro a ordem das datas do relatório.",
 	err_review_item_changed: "Este resultado mudou depois de a página o mostrar. Verifica-o antes de o aceitares.",
 	err_earlier_result_changed: "O resultado guardado mudou desde que este cartão foi criado, por isso nada foi guardado. Vê primeiro o resultado guardado. Se o valor deste cartão estiver certo, rejeita o cartão e corrige à mão o resultado guardado.",
+	err_corrected_by_person: "Uma pessoa corrigiu o registo guardado, por isso nada foi guardado. Para manter a correção, rejeita esta linha. Para guardar esta linha em vez dela, retira primeiro o registo corrigido e depois aceita a linha.",
 	i2_inbox_tile: "Caixa de entrada",
 	fu_tile_sources: "{n} origens",
 	fu_tile_sources_one: "1 origem",

@@ -1998,6 +1998,7 @@ export const it: Table = {
 	err_date_order_unanswered: "La data di questo risultato non è ancora stabilita. Scegli prima l'ordine delle date del referto.",
 	err_review_item_changed: "Questo risultato è cambiato dopo che la pagina lo ha mostrato. Controllalo prima di accettarlo.",
 	err_earlier_result_changed: "Il risultato salvato è cambiato da quando è stata creata questa scheda, quindi non è stato salvato nulla. Guarda prima il risultato salvato. Se il valore di questa scheda è quello giusto, rifiuta la scheda e correggi a mano il risultato salvato.",
+	err_corrected_by_person: "Una persona ha corretto la voce salvata, quindi non è stato salvato nulla. Per tenere la correzione, rifiuta questa riga. Per salvare invece questa riga, ritira prima la voce corretta, poi accetta la riga.",
 	i2_inbox_tile: "Posta in arrivo",
 	fu_tile_sources: "{n} fonti",
 	fu_tile_sources_one: "1 fonte",

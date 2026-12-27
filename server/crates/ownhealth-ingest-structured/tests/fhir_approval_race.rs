@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    Env, R, backend, correct_lab, family, held_labs, import_labs, import_labs_for, lab_patient, lab_result, live_labs,
-    withdraw_lab,
+    Env, R, assert_correction_stands, backend, correct_lab, family, held_labs, import_labs, import_labs_for,
+    item_status, lab_patient, lab_result, live_labs, withdraw_lab,
 };
 use ownhealth_core::Error;
 use ownhealth_core::demo::Family;
@@ -85,7 +85,7 @@ impl Case {
     }
 
     /// Approve the item while `holding`, an open change of the stored result, commits.
-    async fn approve_during(&self, holding: Tx) -> anyhow::Result<Vec<Uuid>> {
+    async fn approve_during(&self, holding: Tx) -> anyhow::Result<ownhealth_core::Result<Vec<Uuid>>> {
         let mut approving = self.env.tx().await?;
         let waiter = backend(&mut approving).await?;
         let (approved, awaited) = tokio::join!(
@@ -93,9 +93,18 @@ impl Case {
             commit_when_awaited(&self.env.db.pool, holding, waiter)
         );
         awaited?;
-        let approved = approved?;
-        approving.commit().await?;
+        if approved.is_ok() {
+            approving.commit().await?;
+        } else {
+            approving.rollback().await?;
+        }
         Ok(approved)
+    }
+
+    /// The item still waits for an answer.
+    async fn assert_open(&self) -> R {
+        assert_eq!(item_status(&mut *self.env.tx().await?, self.item).await?, "open");
+        Ok(())
     }
 
     /// Correct result `id` on a connection of its own, not committed yet.
@@ -138,49 +147,42 @@ async fn a_result_approved_during_its_correction_is_not_stored_beside_it() -> R 
     let case = Case::new(a1c(5.9), a1c(5.9)).await?;
     let mut correcting = case.env.tx().await?;
     let corrected = correct_lab(&mut correcting, &case.fam, case.stored, "5.7").await?;
-    let approved = case.approve_during(correcting).await?;
+    let approved = case.approve_during(correcting).await??;
     assert_eq!(case.live().await?, [(corrected, "5.7".to_string())]);
     assert!(approved.is_empty(), "{approved:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_update_approved_during_a_correction_replaces_the_correction() -> R {
+async fn an_update_approved_during_a_correction_leaves_the_correction() -> R {
     let case = Case::new(a1c(5.9), a1c(6.1)).await?;
     let mut correcting = case.env.tx().await?;
     let corrected = correct_lab(&mut correcting, &case.fam, case.stored, "5.7").await?;
-    let approved = case.approve_during(correcting).await?;
-    assert_eq!(case.live().await?, [(approved[0], "6.1".to_string())]);
-    assert_eq!(
-        case.version(approved[0]).await?,
-        ("current".to_string(), Some(corrected))
-    );
-    Ok(())
+    assert_correction_stands(&case.approve_during(correcting).await?);
+    assert_eq!(case.live().await?, [(corrected, "5.7".to_string())]);
+    case.assert_open().await
 }
 
+/// The update brings no label itself, so the one that stays is the correction's own.
 #[tokio::test]
-async fn a_sensitive_result_approved_during_its_correction_is_stored_once() -> R {
+async fn an_update_of_a_sensitive_result_approved_during_its_correction_leaves_the_correction() -> R {
     let labelled = |value: f64| {
         let mut result = a1c(value);
         result["meta"] =
             json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "PSY"}]});
         result
     };
-    let case = Case::new(labelled(5.9), labelled(6.1)).await?;
+    let case = Case::new(labelled(5.9), a1c(6.1)).await?;
     let mut correcting = case.env.tx().await?;
     let corrected = correct_lab(&mut correcting, &case.fam, case.stored, "5.7").await?;
-    let approved = case.approve_during(correcting).await?;
-    assert_eq!(case.live().await?, [(approved[0], "6.1".to_string())]);
-    assert_eq!(
-        case.version(approved[0]).await?,
-        ("current".to_string(), Some(corrected))
-    );
+    assert_correction_stands(&case.approve_during(correcting).await?);
+    assert_eq!(case.live().await?, [(corrected, "5.7".to_string())]);
     let labels: Vec<String> = sqlx::query_scalar("select unnest(sensitivity) from observation where id = $1")
-        .bind(approved[0])
+        .bind(corrected)
         .fetch_all(&case.env.db.pool)
         .await?;
     assert!(!labels.is_empty(), "the result was not a sensitive one");
-    Ok(())
+    case.assert_open().await
 }
 
 /// The person approves the row after the result was withdrawn, so the result comes back, once.
@@ -189,7 +191,7 @@ async fn a_result_approved_during_its_withdrawal_comes_back_once() -> R {
     let case = Case::new(a1c(5.9), a1c(5.9)).await?;
     let mut withdrawing = case.env.tx().await?;
     withdraw_lab(&mut withdrawing, case.stored).await?;
-    let approved = case.approve_during(withdrawing).await?;
+    let approved = case.approve_during(withdrawing).await??;
     assert_eq!(case.live().await?, [(approved[0], "5.9".to_string())]);
     assert_eq!(case.version(case.stored).await?.0, "retracted");
     Ok(())
@@ -265,7 +267,10 @@ struct Correction {
 /// between two reads of the approval. Another laboratory's result with the same name makes the room for
 /// that: while the approval waits for the one, the other is corrected. The approval reads the result
 /// stored last first, which is why `ours` is stored after `theirs`.
-async fn approve_while_corrected(case: &Case, times: usize) -> anyhow::Result<(ownhealth_core::Result<Uuid>, Uuid)> {
+async fn approve_while_corrected(
+    case: &Case,
+    times: usize,
+) -> anyhow::Result<(ownhealth_core::Result<Vec<Uuid>>, Uuid)> {
     let pool = &case.env.db.pool;
     let theirs: Uuid = sqlx::query_scalar(
         "select id from observation where profile_id = $1 and status = 'current' and printed_value = '7.5'",
@@ -300,17 +305,13 @@ async fn approve_while_corrected(case: &Case, times: usize) -> anyhow::Result<(o
         Ok(our_third.id)
     };
     let (approved, last) = tokio::join!(case.approve(&mut approving), changes);
-    // an approval that ended early leaves the changes waiting for it, so its answer comes first
-    let approved = match approved {
-        Ok(ids) => {
-            approving.commit().await?;
-            let live = case.live().await?;
-            assert_eq!(live.len(), 2, "one result of each laboratory: {live:?}");
-            Ok(ids[0])
-        }
-        Err(error) => Err(error),
-    };
-    Ok((approved, last?))
+    let last = last?;
+    if approved.is_ok() {
+        approving.commit().await?;
+    } else {
+        approving.rollback().await?;
+    }
+    Ok((approved, last))
 }
 
 async fn two_laboratories() -> anyhow::Result<Case> {
@@ -339,14 +340,17 @@ async fn two_laboratories() -> anyhow::Result<Case> {
     })
 }
 
-/// The second read of the approval waits for a correction too, and misses its result as the first one did.
+/// The second read of the approval waits for a correction too, and misses its result as the first one did. The
+/// third one finds the last correction, which stands.
 #[tokio::test]
-async fn a_result_corrected_twice_during_its_approval_is_stored_once() -> R {
+async fn a_result_corrected_twice_during_its_approval_is_not_stored_beside_it() -> R {
     let case = two_laboratories().await?;
     let (approved, corrected) = approve_while_corrected(&case, 2).await?;
-    let approved = approved?;
-    assert_eq!(case.version(approved).await?, ("current".to_string(), Some(corrected)));
-    Ok(())
+    assert_correction_stands(&approved);
+    let mut live = case.live().await?;
+    live.retain(|(_, value)| value != "7.7");
+    assert_eq!(live, [(corrected, "5.2".to_string())]);
+    case.assert_open().await
 }
 
 /// An approval whose result changes each time it looks stores nothing, and the item waits as before.
@@ -362,10 +366,5 @@ async fn an_approval_stops_when_its_result_keeps_changing() -> R {
     let mut live = case.live().await?;
     live.retain(|(_, value)| value != "7.7");
     assert_eq!(live, [(corrected, "5.3".to_string())]);
-    let item: String = sqlx::query_scalar("select status from review_item where id = $1")
-        .bind(case.item)
-        .fetch_one(&case.env.db.pool)
-        .await?;
-    assert_eq!(item, "open");
-    Ok(())
+    case.assert_open().await
 }

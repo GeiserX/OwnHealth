@@ -476,6 +476,24 @@ for (const [lang, accept, why] of [
 	});
 }
 
+for (const [lang, accept, why] of [
+	['en', 'Accept', 'A person corrected the saved entry, so nothing was stored. To keep the correction, reject this row. To store this row instead, withdraw the corrected entry first, then accept the row.'],
+	['es', 'Aceptar', 'Una persona corrigió la entrada guardada, así que no se ha guardado nada. Para conservar la corrección, rechaza esta fila. Para guardar esta fila en su lugar, retira primero la entrada corregida y después acepta la fila.']
+] as const) {
+	test(`a row that would replace a correction by a person says what to do, in ${lang}`, async ({ page }) => {
+		const plain = { ...item, reasons: [], payload: { ...item.payload, checks: [{ name: 'dates', ok: true }] } };
+		await page.route('**/api/documents/19c7430c-*', (route) => route.fulfill({ json: { ...report, flags: {} } }));
+		await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [plain], open: 1 } }));
+		await page.route(`**/api/review/${itemId}/accept`, (route) =>
+			route.fulfill({ status: 409, json: { detail: { code: 'corrected_by_person', message: 'Raw server words.' } } }));
+		await page.goto(`/import-review?profile=alex&lang=${lang}&doc=${docId}`);
+		const row = page.locator(`[data-row="${itemId}"]`);
+		await row.getByRole('button', { name: accept, exact: true }).click();
+		await expect(page.getByText(why)).toBeVisible();
+		await expect(row).toBeVisible();
+	});
+}
+
 test('a refused accept of a changed value opens the question of its own document', async ({ page }) => {
 	// its date check passed, so the page learns from the refusal that the date waits
 	const amended = {

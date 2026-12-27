@@ -9,6 +9,7 @@ use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::fhir::versions::CORRECTED_BY_PERSON;
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{get_observation, retract_observation};
 use ownhealth_core::testing::TestDb;
@@ -311,4 +312,19 @@ pub async fn held_labs(conn: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec
     .bind(doc)
     .fetch_all(conn)
     .await?)
+}
+
+/// The refusal of an approval that would replace a person's correction.
+#[track_caller]
+pub fn assert_correction_stands<T: std::fmt::Debug>(answer: &ownhealth_core::Result<T>) {
+    let code = answer.as_ref().err().and_then(|e| e.coded_code());
+    assert_eq!(code, Some(CORRECTED_BY_PERSON), "{answer:?}");
+}
+
+/// The status of a review item.
+pub async fn item_status(conn: &mut PgConnection, item: Uuid) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar("select status from review_item where id = $1")
+        .bind(item)
+        .fetch_one(conn)
+        .await?)
 }

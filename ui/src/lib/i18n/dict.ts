@@ -2012,6 +2012,7 @@ export const dict = {
 		err_date_order_unanswered: "The date of this result is not settled. Choose the date order of the report first.",
 		err_review_item_changed: "This result changed after the page showed it. Check it before you accept it.",
 		err_earlier_result_changed: "The saved result has changed since this card was made, so nothing was stored. Look at the saved result first. If the value on this card is right, reject the card and correct the saved result by hand.",
+		err_corrected_by_person: "A person corrected the saved entry, so nothing was stored. To keep the correction, reject this row. To store this row instead, withdraw the corrected entry first, then accept the row.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Inbox",
 		fu_tile_sources: "{n} sources",
@@ -5545,6 +5546,7 @@ export const dict = {
 		err_date_order_unanswered: "La fecha de este resultado no está decidida. Elige primero el orden de las fechas del informe.",
 		err_review_item_changed: "Este resultado cambió después de mostrarse en la página. Revísalo antes de aceptarlo.",
 		err_earlier_result_changed: "El resultado guardado ha cambiado desde que se creó esta tarjeta, así que no se ha guardado nada. Mira primero el resultado guardado. Si el valor de esta tarjeta es el correcto, rechaza la tarjeta y corrige a mano el resultado guardado.",
+		err_corrected_by_person: "Una persona corrigió la entrada guardada, así que no se ha guardado nada. Para conservar la corrección, rechaza esta fila. Para guardar esta fila en su lugar, retira primero la entrada corregida y después acepta la fila.",
 		// ---- UI polish batch 4: intake screens ----
 		i2_inbox_tile: "Bandeja de entrada",
 		fu_tile_sources: "{n} orígenes",

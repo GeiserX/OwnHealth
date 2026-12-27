@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection, types::Json};
 use uuid::Uuid;
 
@@ -433,6 +433,8 @@ pub struct ResourceVersion {
     /// A person withdrew this result, or corrected this row, since it was imported. Always false for a visit
     /// and a health log entry.
     pub decided: bool,
+    /// The live version is a person's correction of the imported row, in every table. A withdrawn one is none.
+    corrected: bool,
 }
 
 /// The stored versions an incoming resource is compared with, live ones before withdrawn ones. `under` is
@@ -533,7 +535,7 @@ pub async fn resource_versions(
                   {same_medicine}, false) as same_json,
          {SOURCE_COLUMNS},
          cardinality({labels}) > 0 as sensitive, {category} as category, {withdrawn} as withdrawn,
-         {decided} as decided
+         {decided} as decided, f.status <> 'retracted' and upstream.id <> f.id as corrected
          from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
          {SOURCE_ISSUER_JOINS}
          left join lateral (
@@ -582,6 +584,14 @@ pub async fn lock_versions(conn: &mut PgConnection, profile_id: Uuid) -> Result<
         .await?;
     Ok(())
 }
+
+/// The code of the refusal to replace a person's correction that the item does not name.
+pub const CORRECTED_BY_PERSON: &str = "corrected_by_person";
+
+/// Its message. The card of a reviewed file's row shows neither the saved version nor its correction.
+const CORRECTED_BY_PERSON_MESSAGE: &str = "A person corrected the saved version of this entry, so nothing was stored. \
+     To keep the correction, reject this row. To store this row instead, withdraw the corrected entry first, then \
+     accept the row.";
 
 pub enum Version {
     Unchanged,
@@ -679,6 +689,10 @@ async fn held_versions(
 
 /// Resolve identity only at review time and only against versions the reviewer can read.
 /// The caller holds the profile version lock so concurrent decisions also see newly added facts.
+///
+/// The item does not name the version it would replace, so its reviewer never saw it. When that version is a
+/// correction by a person, the approval is refused with [`CORRECTED_BY_PERSON`]. The same content as the source
+/// sent before stays `Unchanged`, and the correction stands.
 pub async fn reviewed_version(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -729,6 +743,14 @@ pub async fn reviewed_version(
     if let Some(candidate) = matches.first()
         && (observation_reference.is_none() || !exact.is_empty() || matches.len() == 1)
     {
+        if candidate.corrected {
+            return Err(Error::coded(
+                CORRECTED_BY_PERSON,
+                CORRECTED_BY_PERSON_MESSAGE,
+                json!({}),
+                true,
+            ));
+        }
         return Ok(Version::Changed(candidate.id));
     }
     Ok(Version::New)

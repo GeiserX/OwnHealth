@@ -5731,6 +5731,87 @@ async fn changed_export(a: &App, format: Format, reviewed: bool) -> anyhow::Resu
     Ok((first, old, item))
 }
 
+/// The item of a reviewed file does not name the result it would replace. When a person corrected that result, the
+/// accept is refused for a reviewer who may read the correction, alone and in bulk. For one who may not, the
+/// result is stored on its own, as if there were no correction.
+#[tokio::test]
+async fn an_accept_of_a_reviewed_file_leaves_a_correction_its_reviewer_may_read() -> R {
+    use ownhealth_core::fhir::versions::CORRECTED_BY_PERSON;
+    use ownhealth_ingest_structured::manual::{ManualObservation, add_manual_observation};
+    for hidden in [false, true] {
+        let a = app().await?;
+        let profile = a.family.profile("alex");
+        sqlx::query(
+            "update profile_grant set role = 'caregiver', categories = array['read:records', 'read:labs']
+             where profile_id = $1 and user_id = $2",
+        )
+        .bind(profile)
+        .bind(a.family.user("sam"))
+        .execute(&a.rt.pool)
+        .await?;
+        glucose_export(&a, Format::Fhir, "synthetic-first", 95.0, false).await?;
+        let (old, name): (Uuid, String) =
+            sqlx::query_as("select id, printed_name from observation where profile_id = $1 and status = 'current'")
+                .bind(profile)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        let typed = ManualObservation {
+            profile_id: profile,
+            user_id: a.family.user("alex"),
+            name: &name,
+            value: "96",
+            unit: Some("mg/dL"),
+            effective_at: chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00+02:00")?,
+            note: None,
+            category: None,
+            loinc: None,
+            value_code: None,
+            corrects: Some(old),
+            reason: Some("typo"),
+        };
+        let corrected = add_manual_observation(&mut *a.conn().await?, &typed).await?.id;
+        if hidden {
+            let mut tx = editing_stored(&a).await?;
+            sqlx::query("update observation set sensitivity = '{mental_health}' where id = $1")
+                .bind(corrected)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        let second = glucose_export(&a, Format::Fhir, "synthetic-second", 97.5, true).await?;
+        let item: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+            .bind(second)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        let live = async || -> anyhow::Result<Vec<(String, Option<Uuid>)>> {
+            Ok(sqlx::query_as(
+                "select printed_value, supersedes from observation where profile_id = $1 and status = 'current' \
+                 order by printed_value",
+            )
+            .bind(profile)
+            .fetch_all(&a.rt.pool)
+            .await?)
+        };
+        let correction = ("96".to_string(), Some(old));
+        let accept = format!("/review/{item}/accept");
+        if hidden {
+            let (s, v) = a.post("sam", &accept, Some(json!({}))).await?;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            assert_eq!(live().await?, [correction, ("97.5".to_string(), None)]);
+            continue;
+        }
+        let (s, v) = a.post("sam", &accept, Some(json!({}))).await?;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["detail"]["code"], CORRECTED_BY_PERSON, "{v}");
+        let bulk = json!({"document_id": second});
+        let (s, v) = a.post("sam", "/review/bulk-accept", Some(bulk)).await?;
+        assert_eq!((s, &v), (StatusCode::OK, &json!({"accepted": []})));
+        assert_eq!(status_of(&a, item).await?, "open");
+        assert_eq!(live().await?, [correction]);
+    }
+    Ok(())
+}
+
 /// Issue 592: an accept that replaces a result of a received file, while that file moves or is retracted.
 /// A FHIR file's move writes its owner's profile, which an accept holds in share mode from its first lock
 /// on, so the accept waits there. A C-CDA file's move holds the profile in share mode too: only the lock on

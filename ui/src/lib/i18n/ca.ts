@@ -1998,6 +1998,7 @@ export const ca: Table = {
 	err_date_order_unanswered: "La data d'aquest resultat no està decidida. Tria primer l'ordre de les dates de l'informe.",
 	err_review_item_changed: "Aquest resultat ha canviat després de mostrar-se a la pàgina. Revisa'l abans d'acceptar-lo.",
 	err_earlier_result_changed: "El resultat desat ha canviat des que es va crear aquesta targeta, així que no s'ha desat res. Mira primer el resultat desat. Si el valor d'aquesta targeta és el correcte, rebutja la targeta i corregeix a mà el resultat desat.",
+	err_corrected_by_person: "Una persona va corregir l'entrada desada, així que no s'ha desat res. Per conservar la correcció, rebutja aquesta fila. Per desar aquesta fila en el seu lloc, retira primer l'entrada corregida i després accepta la fila.",
 	i2_inbox_tile: "Safata d'entrada",
 	fu_tile_sources: "{n} orígens",
 	fu_tile_sources_one: "1 origen",

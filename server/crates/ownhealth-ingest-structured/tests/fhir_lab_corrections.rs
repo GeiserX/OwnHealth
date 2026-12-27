@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    Env, R, correct_lab, family, held_labs, import_labs, import_labs_born, import_labs_for, lab_patient, lab_result,
-    live_labs, withdraw_lab,
+    Env, R, assert_correction_stands, correct_lab, family, held_labs, import_labs, import_labs_born, import_labs_for,
+    item_status, lab_patient, lab_result, live_labs, withdraw_lab,
 };
 use ownhealth_core::demo::Family;
 use ownhealth_core::ingest::ImportSummary;
@@ -327,8 +327,9 @@ async fn each_part_of_a_panel_keeps_its_own_correction() -> R {
     Ok(())
 }
 
-/// A file every row of which waits for a person: approving the unchanged result keeps the correction,
-/// and approving an update replaces it.
+/// A file every row of which waits for a person: approving the unchanged result keeps the correction, and an
+/// edited row or an update is refused, as its card does not show the correction it would replace. Once the
+/// correction is withdrawn, the update can be stored.
 #[tokio::test]
 async fn an_approved_row_of_a_reviewed_file_resolves_to_the_corrected_lab() -> R {
     let env = Env::new().await?;
@@ -342,6 +343,9 @@ async fn an_approved_row_of_a_reviewed_file_resolves_to_the_corrected_lab() -> R
     let (doc, _) = import_labs(&mut tx, &env, &fam, "same", &a1c(5.9), true).await?;
     let held = held_labs(&mut tx, doc).await?;
     assert_eq!(held.len(), 1, "{held:?}");
+    let edits = json!({"printed_value": "5.8", "value_num": "5.8"});
+    assert_correction_stands(&review::accept(&mut tx, held[0].0, fam.user("alex"), Some(&edits)).await);
+    assert_eq!(live_labs(&mut tx, &fam, A1C).await?, [(corrected, "5.7".to_string())]);
     let stored = review::accept(&mut tx, held[0].0, fam.user("alex"), None).await?;
     assert!(
         stored.is_empty(),
@@ -352,13 +356,38 @@ async fn an_approved_row_of_a_reviewed_file_resolves_to_the_corrected_lab() -> R
     let (doc, _) = import_labs(&mut tx, &env, &fam, "update", &a1c(6.1), true).await?;
     let held = held_labs(&mut tx, doc).await?;
     assert_eq!(held.len(), 1, "{held:?}");
+    assert_correction_stands(&review::accept(&mut tx, held[0].0, fam.user("alex"), None).await);
+    assert_eq!(live_labs(&mut tx, &fam, A1C).await?, [(corrected, "5.7".to_string())]);
+    assert_eq!(item_status(&mut tx, held[0].0).await?, "open");
+
+    withdraw_lab(&mut tx, corrected).await?;
     let newer = review::accept(&mut tx, held[0].0, fam.user("alex"), None).await?;
     assert_eq!(live_labs(&mut tx, &fam, A1C).await?, [(newer[0], "6.1".to_string())]);
-    let replaced: Option<Uuid> = sqlx::query_scalar("select supersedes from observation where id = $1")
-        .bind(newer[0])
-        .fetch_one(&mut *tx)
-        .await?;
-    assert_eq!(replaced, Some(corrected));
+    Ok(())
+}
+
+/// A bulk accept of such a file leaves the row that would replace a correction, and takes the other one.
+#[tokio::test]
+async fn a_bulk_accept_of_a_reviewed_file_leaves_the_row_of_a_corrected_lab() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    import_labs(&mut tx, &env, &fam, "first", &labs(5.9, 92.5), false).await?;
+    let sent = only(&mut tx, &fam, A1C).await?;
+    let corrected = correct_lab(&mut tx, &fam, sent, "5.7").await?;
+
+    let (doc, _) = import_labs(&mut tx, &env, &fam, "update", &labs(6.1, 97.5), true).await?;
+    let held = held_labs(&mut tx, doc).await?;
+    let [glucose, a1c] = held.as_slice() else {
+        anyhow::bail!("{held:?}");
+    };
+    let accepted = review::bulk_accept(&mut tx, doc, fam.user("alex"), 0.9).await?;
+    assert_eq!(accepted, [glucose.0]);
+    assert_eq!(live_labs(&mut tx, &fam, A1C).await?, [(corrected, "5.7".to_string())]);
+    assert_eq!(item_status(&mut tx, a1c.0).await?, "open");
+    let glucose = live_labs(&mut tx, &fam, GLUCOSE).await?;
+    assert_eq!(glucose.len(), 1, "{glucose:?}");
+    assert_eq!(glucose[0].1, "97.5");
     Ok(())
 }
 

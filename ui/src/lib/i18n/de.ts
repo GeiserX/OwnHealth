@@ -1998,6 +1998,7 @@ export const de: Table = {
 	err_date_order_unanswered: "Das Datum dieses Ergebnisses steht noch nicht fest. Wähle zuerst die Reihenfolge der Daten im Bericht.",
 	err_review_item_changed: "Dieses Ergebnis hat sich geändert, nachdem die Seite es angezeigt hat. Prüfe es, bevor du es annimmst.",
 	err_earlier_result_changed: "Das gespeicherte Ergebnis hat sich geändert, seit diese Karte erstellt wurde. Deshalb wurde nichts gespeichert. Sieh dir zuerst das gespeicherte Ergebnis an. Wenn der Wert auf dieser Karte stimmt, lehne die Karte ab und korrigiere das gespeicherte Ergebnis von Hand.",
+	err_corrected_by_person: "Eine Person hat den gespeicherten Eintrag korrigiert. Deshalb wurde nichts gespeichert. Um die Korrektur zu behalten, lehne diese Zeile ab. Um stattdessen diese Zeile zu speichern, ziehe zuerst den korrigierten Eintrag zurück und übernimm dann die Zeile.",
 	i2_inbox_tile: "Posteingang",
 	fu_tile_sources: "{n} Quellen",
 	fu_tile_sources_one: "1 Quelle",

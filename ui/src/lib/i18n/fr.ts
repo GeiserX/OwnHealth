@@ -1998,6 +1998,7 @@ export const fr: Table = {
 	err_date_order_unanswered: "La date de ce résultat n'est pas encore fixée. Choisissez d'abord l'ordre des dates du rapport.",
 	err_review_item_changed: "Ce résultat a changé après son affichage. Vérifiez-le avant de l'accepter.",
 	err_earlier_result_changed: "Le résultat enregistré a changé depuis la création de cette carte, et rien n'a été enregistré. Regardez d'abord le résultat enregistré. Si la valeur de cette carte est la bonne, rejetez la carte et corrigez le résultat enregistré à la main.",
+	err_corrected_by_person: "Une personne a corrigé l'entrée enregistrée, et rien n'a été enregistré. Pour garder la correction, rejetez cette ligne. Pour enregistrer cette ligne à la place, retirez d'abord l'entrée corrigée, puis acceptez la ligne.",
 	i2_inbox_tile: "Boîte de réception",
 	fu_tile_sources: "{n} sources",
 	fu_tile_sources_one: "{n} source",

@@ -3,12 +3,15 @@
 
 mod common;
 
-use common::{Env, R, backend, commit_once_waited_for, family, import_labs, import_labs_for, lab_patient};
+use common::{
+    Env, R, assert_correction_stands, backend, commit_once_waited_for, family, import_labs, import_labs_for,
+    lab_patient,
+};
 use ownhealth_core::demo::Family;
 use ownhealth_core::family::{self as relatives, LinkChange, MemberIn};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use ownhealth_core::records::{get_record, prepare_record_patch, supersede_record};
+use ownhealth_core::records::{get_record, prepare_record_patch, retract_record, supersede_record};
 use ownhealth_core::review;
 use ownhealth_ingest_structured::retract::retract_document_facts_as_system;
 use serde_json::{Map, Value, json};
@@ -255,16 +258,35 @@ async fn an_approved_record_of_a_reviewed_file_resolves_to_the_corrected_one() -
         for (export, file) in [("second", &sent), ("third", &updated)] {
             let (doc, summary) = import_labs(&mut tx, &env, &fam, export, file, true).await?;
             assert_eq!(counts(&summary), (0, mine.len() as i64, 0), "{summary:?}");
-            for item in held(&mut tx, doc).await?.0 {
-                let stored = review::accept(&mut tx, item, fam.user("alex"), None).await?;
-                assert_eq!(stored.len(), usize::from(export == "third"), "{export}");
+            let items = held(&mut tx, doc).await?.0;
+            for item in &items {
+                let answer = review::accept(&mut tx, *item, fam.user("alex"), None).await;
+                if export == "second" {
+                    assert!(answer?.is_empty(), "a second row beside the correction");
+                } else {
+                    assert_correction_stands(&answer);
+                }
+            }
+            assert_eq!(live(&mut tx, &fam).await?, mine, "{export}");
+            if export == "second" {
+                continue;
+            }
+            // the refused rows wait, and can be stored once the corrected ones are withdrawn
+            assert_eq!(held(&mut tx, doc).await?.0.len(), items.len());
+            for row in &mine {
+                if row.kind == "relative" {
+                    relatives::retract(&mut tx, row.id, "synthetic entry error").await?;
+                } else {
+                    retract_record(&mut tx, &row.kind, row.id, "synthetic entry error").await?;
+                }
+            }
+            assert!(live(&mut tx, &fam).await?.is_empty());
+            for item in items {
+                assert_eq!(review::accept(&mut tx, item, fam.user("alex"), None).await?.len(), 1);
             }
             let after = live(&mut tx, &fam).await?;
-            if export == "second" {
-                assert_eq!(after, mine, "a second row beside the correction");
-            } else {
-                assert_each_replaced(&mine, &after);
-            }
+            assert_eq!(after.len(), mine.len(), "{after:?}");
+            assert!(after.iter().all(|row| row.supersedes.is_none()), "{after:?}");
         }
         tx.rollback().await?;
     }
@@ -272,7 +294,8 @@ async fn an_approved_record_of_a_reviewed_file_resolves_to_the_corrected_one() -
 }
 
 /// A person marked the corrected row as sensitive, and the source sends an update without that label. The row that
-/// replaces it keeps the label (#639).
+/// replaces it keeps the label (#639). A reviewed file does not name that row, so there the label is a correction
+/// that stands.
 #[tokio::test]
 async fn an_approved_update_keeps_the_label_of_a_corrected_record() -> R {
     const LABEL: [&str; 1] = ["mental_health"];
@@ -289,15 +312,23 @@ async fn an_approved_update_keeps_the_label_of_a_corrected_record() -> R {
             let (doc, update) = import_labs(&mut tx, &env, &fam, "second", &updated, reviewed).await?;
             assert_eq!(counts(&update), (0, mine.len() as i64, 0), "{update:?}");
             for item in held(&mut tx, doc).await?.0 {
-                let stored = review::accept(&mut tx, item, fam.user("alex"), None).await?;
-                assert_eq!(stored.len(), 1);
+                let answer = review::accept(&mut tx, item, fam.user("alex"), None).await;
+                if reviewed {
+                    assert_correction_stands(&answer);
+                } else {
+                    assert_eq!(answer?.len(), 1);
+                }
             }
             let after = live(&mut tx, &fam).await?;
-            assert_each_replaced(&mine, &after);
-            assert!(
-                after.iter().all(|row| row.labels == LABEL),
-                "reviewed {reviewed}, the update took the label off: {after:?}"
-            );
+            if reviewed {
+                assert_eq!(after, mine);
+            } else {
+                assert_each_replaced(&mine, &after);
+                assert!(
+                    after.iter().all(|row| row.labels == LABEL),
+                    "the update took the label off: {after:?}"
+                );
+            }
             tx.rollback().await?;
         }
     }
