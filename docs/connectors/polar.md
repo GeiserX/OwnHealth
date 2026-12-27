@@ -59,6 +59,6 @@ served, on this reading:
 
 ## Compatible hardware
 
-- **Polar** watches, chest straps (H10, Verity Sense) and accessories are available in Spain and the EU via **[Amazon.es](https://www.amazon.es/?tag=cashpilotclub-21)**.
+- **Polar** watches, chest straps (H9, H10), the Verity Sense optical armband sensor, and accessories are available in Spain and the EU via **[Amazon.es](https://www.amazon.es/?tag=cashpilotclub-21)**.
 
 <sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you. As an Amazon Associate I earn from qualifying purchases.</sub>
