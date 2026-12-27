@@ -401,7 +401,7 @@
 									{#if w.basis}<div>{w.label && !w.summary ? w.label + ' · ' : ''}{t('gen_src_basis')}: {w.basis}</div>{/if}
 								</div>
 							{/each}
-							{#if f.hla_markers}<HlaFileText conditions={hlaConditions(f.hla_markers, t)} notes={hlaFileNotes(f.hla_markers, t)} title={t('gen_hla_file_more')} none={t('gen_hla_none')} unread={t('gen_hla_unread')} />{/if}
+							{#if f.hla_markers}<HlaFileText conditions={hlaConditions(f.hla_markers, t)} says={t('gen_src_summary')} notes={hlaFileNotes(f.hla_markers, t)} title={t('gen_hla_file_more')} none={t('gen_hla_none')} unread={t('gen_hla_unread')} />{/if}
 						</td>
 						<td>{#each f.hla_evidences?.length ? f.hla_evidences : [f.evidence] as ev, i (ev)}{i ? ' ' : ''}<span class="pgx ev-{ev}" title={t('i2_ev_' + ev)}>{ev}</span>{/each}</td>
 						<td>{#if f.confidence}<span class="pill {conf(f.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + f.confidence)}</span>{:else}<span class="dim">—</span>{/if}</td>

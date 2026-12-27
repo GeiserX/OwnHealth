@@ -33,7 +33,7 @@ async function block(findings: ReturnType<typeof hla>[]): Promise<string> {
 	const { default: HlaFileText } = await import('data:text/javascript,' + encodeURIComponent(code));
 	const [row] = groupHla(findings);
 	const markers = row.hla_markers ?? [];
-	const props = { conditions: hlaConditions(markers, t), notes: hlaFileNotes(markers, t), title: dict.en.gen_hla_file_more, none: NONE, unread: UNREAD };
+	const props = { conditions: hlaConditions(markers, t), says: dict.en.gen_src_summary, notes: hlaFileNotes(markers, t), title: dict.en.gen_hla_file_more, none: NONE, unread: UNREAD };
 	return render(HlaFileText, { props }).body.replace(/<!--.*?-->/g, '');
 }
 
@@ -43,7 +43,7 @@ const says = (findings: ReturnType<typeof hla>[]) => findingTexts(groupHla(findi
 test('the closed row names a condition only beside the result of its markers', async () => {
 	const html = await block([hla('f_1', 'HLA-DQ2.5', false), hla('f_2', 'HLA-DQ8', false)]);
 	const closed = html.slice(0, html.indexOf('<details'));
-	assert.ok(closed.includes('Coeliac disease: DQ2.5 absent · DQ8 absent'), closed);
+	assert.ok(closed.includes('The file says: Coeliac disease: DQ2.5 absent · DQ8 absent'), closed);
 	assert.equal(html.split('Coeliac disease').length, 2, 'the name stands nowhere without a result');
 	assert.ok(!/<details[^>]*open/.test(html), 'the limits start closed');
 });
@@ -77,7 +77,7 @@ test('a file without a summary says so', async () => {
 
 test('a marker with a summary and no limits has nothing more to open', async () => {
 	const html = await block([hla('f_1', 'HLA-DQ2.5', true, { limitations: null })]);
-	assert.ok(html.includes('Coeliac disease: DQ2.5 present') && !html.includes('<details'), html);
+	assert.ok(html.includes('The file says: Coeliac disease: DQ2.5 present') && !html.includes('<details'), html);
 });
 
 test('a marker that was not read shows no summary anywhere, and the row says why', async () => {

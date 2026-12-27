@@ -19,7 +19,7 @@ export type Verdict = 'same' | 'differs' | 'unsure';
 export type Why =
 	| 'format' | 'mark' | 'sign' | 'number' | 'case' | 'text'
 	| 'unit_missing' | 'unit_extra' | 'unit_spelling' | 'unit'
-	| 'date_missing' | 'day' | 'day_only' | 'zone' | 'instant' | 'date';
+	| 'date_missing' | 'day' | 'day_only' | 'day_unsure' | 'zone' | 'instant' | 'date';
 export interface FieldResult {
 	verdict: Verdict;
 	why: Why | null;
@@ -115,51 +115,57 @@ export function compareUnit(given: string, file: string | null): FieldResult {
 
 export interface GivenDate {
 	day: string;
-	/** The clock as written, in milliseconds as if it were UTC; null when only a day was given. */
+	/** The clock as written, in whole microseconds as if it were UTC, the finest the server keeps; null when
+	 *  only a day was given. */
 	clock: number | null;
-	/** Written to the second, not only to the minute. */
-	seconds: boolean;
+	/** The smallest step the clock was written with, in microseconds: a minute, a second or a part of one. */
+	step: number;
 	/** Minutes east of UTC; null when no time zone was given. */
 	offset: number | null;
 }
 
-const DATE = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?: ?(?:(Z)|([+-])(\d{2}):?(\d{2})))?)?$/i;
+const SECOND = 1_000_000;
+const MINUTE = 60 * SECOND;
+const DATE = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?: ?(?:(Z)|([+-])(\d{2}):?(\d{2})))?)?$/i;
 
 /** '2026-09-14', '2026-09-14T08:30' or '2026-09-14T08:30:00+02:00'. Null for any other text: a date
  *  such as 03/04/2026 can be read in two ways, so it is not read at all. */
 export function readDate(text: string): GivenDate | null {
 	const m = DATE.exec(tidy(text));
 	if (!m) return null;
-	const [, day, hour, minute, second, , way, oh, om] = m;
+	const [, day, hour, minute, second, fraction, utc, way, oh, om] = m;
 	const start = Date.parse(day + 'T00:00:00Z');
 	if (Number.isNaN(start) || new Date(start).toISOString().slice(0, 10) !== day) return null;
-	if (hour === undefined) return { day, clock: null, seconds: false, offset: null };
+	if (hour === undefined) return { day, clock: null, step: MINUTE, offset: null };
 	const [h, min, s] = [Number(hour), Number(minute), Number(second ?? 0)];
 	if (h > 23 || min > 59 || s > 59) return null;
-	let offset: number | null = m[5] ? 0 : null;
+	let offset: number | null = utc ? 0 : null;
 	if (way) {
 		const minutes = Number(oh) * 60 + Number(om);
 		// the server keeps offsets from -14:00 to +14:00
 		if (Number(om) > 59 || minutes > 14 * 60) return null;
 		offset = way === '-' ? -minutes : minutes;
 	}
-	return { day, clock: start + ((h * 60 + min) * 60 + s) * 1000, seconds: second !== undefined, offset };
+	const micros = Number((fraction ?? '').slice(0, 6).padEnd(6, '0'));
+	const step = fraction ? 10 ** Math.max(0, 6 - fraction.length) : second ? SECOND : MINUTE;
+	return { day, clock: start * 1000 + ((h * 60 + min) * 60 + s) * SECOND + micros, step, offset };
 }
 
-export function compareDate(given: GivenDate | null, file: Pick<PrintedValue, 'date' | 'at'>): FieldResult {
+export function compareDate(given: GivenDate | null, file: Pick<PrintedValue, 'date' | 'date_precision' | 'at'>): FieldResult {
 	if (!given) return unsure('date_missing');
 	const at = file.at ? readDate(file.at) : null;
 	if (at?.clock == null || at.offset === null) {
+		// a date sent as a month or a year stands on file as its first day
+		if (file.date_precision === 'unspecified') return unsure('day_unsure');
 		if (given.day !== file.date) return differs('date');
 		return given.clock === null ? same() : unsure('day_only');
 	}
 	if (given.clock === null) return given.day === file.date ? same('day') : differs('date');
-	// an answer written to the minute is compared to the minute
-	const step = given.seconds ? 1000 : 60_000;
-	const equal = (a: number, b: number) => Math.floor(a / step) === Math.floor(b / step);
-	const instant = at.clock - at.offset * 60_000;
+	// an answer is compared as finely as it was written: to the minute, the second or a part of one
+	const equal = (a: number, b: number) => Math.floor(a / given.step) === Math.floor(b / given.step);
+	const instant = at.clock - at.offset * MINUTE;
 	if (given.offset === null) return equal(given.clock, at.clock) || equal(given.clock, instant) ? unsure('zone') : differs('date');
-	if (!equal(given.clock - given.offset * 60_000, instant)) return differs('date');
+	if (!equal(given.clock - given.offset * MINUTE, instant)) return differs('date');
 	return given.offset === at.offset ? same() : same('instant');
 }
 

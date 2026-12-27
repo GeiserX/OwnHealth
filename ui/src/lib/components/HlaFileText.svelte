@@ -3,10 +3,10 @@
 	// names, and why a marker has no summary. The file's text shows as plain text, with no conclusion of ours.
 	import type { HlaFileNote } from '#lib/logic/genome';
 
-	let { conditions, notes, title, none, unread }: { conditions: string[]; notes: HlaFileNote[]; title: string; none: string; unread: string } = $props();
+	let { conditions, says, notes, title, none, unread }: { conditions: string[]; says: string; notes: HlaFileNote[]; title: string; none: string; unread: string } = $props();
 </script>
 
-{#each conditions as c (c)}<div class="cond">{c}</div>{/each}
+{#each conditions as c (c)}<div class="cond">{says}: {c}</div>{/each}
 {#if notes.length}
 	<details class="hlafile">
 		<summary>{title}</summary>

@@ -117,9 +117,13 @@ test('a power of ten, a square, a cube and micro are one unit in each spelling',
 });
 
 test('a date is compared by what the file holds: a day, or a time with its zone', () => {
-	const day = { date: '2026-09-14', at: null };
-	const exact = { date: '2026-09-14', at: '2026-09-14T00:30:00+02:00' };
-	const cases: [string, { date: string; at: string | null }, string, string | null][] = [
+	type Printed = Parameters<typeof compareDate>[1];
+	const day: Printed = { date: '2026-09-14', date_precision: 'date', at: null };
+	const exact: Printed = { date: '2026-09-14', date_precision: 'exact', at: '2026-09-14T00:30:00+02:00' };
+	// a file that names only September 2026 stands as the first day of the month
+	const month: Printed = { date: '2026-09-01', date_precision: 'unspecified', at: null };
+	const parts: Printed = { date: '2026-09-14', date_precision: 'exact', at: '2026-09-14T08:30:00.900Z' };
+	const cases: [string, Printed, string, string | null][] = [
 		['2026-09-14', day, 'same', null],
 		['2026-09-13', day, 'differs', 'date'],
 		['2026-09-14T08:00', day, 'unsure', 'day_only'],
@@ -133,7 +137,18 @@ test('a date is compared by what the file holds: a day, or a time with its zone'
 		['2026-09-14T00:30:01+02:00', exact, 'differs', 'date'],
 		['2026-09-14T00:30', exact, 'unsure', 'zone'],
 		['2026-09-13T22:30', exact, 'unsure', 'zone'],
-		['2026-09-14T01:30', exact, 'differs', 'date']
+		['2026-09-14T01:30', exact, 'differs', 'date'],
+		['2026-09-01', month, 'unsure', 'day_unsure'],
+		['2026-09-14', month, 'unsure', 'day_unsure'],
+		['2026-09-01T08:00Z', month, 'unsure', 'day_unsure'],
+		['2026-09-14T08:30:00.900Z', parts, 'same', null],
+		['2026-09-14T08:30:00.9Z', parts, 'same', null],
+		['2026-09-14T10:30:00.900+02:00', parts, 'same', 'instant'],
+		['2026-09-14T08:30:00.100Z', parts, 'differs', 'date'],
+		['2026-09-14T08:30:00.900001Z', parts, 'differs', 'date'],
+		['2026-09-14T08:30:00Z', parts, 'same', null],
+		['2026-09-14T08:30Z', parts, 'same', null],
+		['2026-09-14T00:30:00.5+02:00', exact, 'differs', 'date']
 	];
 	for (const [given, printed, verdict, why] of cases) {
 		const read = readDate(given);
@@ -171,7 +186,7 @@ test('only text with the shape of a source id is one', () => {
 test('every verdict, state and reason has its words', () => {
 	const logic = readFileSync(new URL('../src/lib/logic/cited.ts', import.meta.url), 'utf8');
 	const reasons = new Set([...logic.matchAll(/(?:same|differs|unsure)\((?:[^()]*\([^()]*\))*[^()]*\)/g)].flatMap((m) => [...m[0].matchAll(/'([a-z_]+)'/g)].map((x) => x[1])));
-	assert.equal(reasons.size, 16, [...reasons].join());
+	assert.equal(reasons.size, 17, [...reasons].join());
 	const keys = [...[...reasons].map((r) => 'cc_w_' + r), ...['same', 'differs', 'unsure'].flatMap((v) => ['cc_v_' + v, 'cc_r_' + v]), ...['unchanged', 'corrected', 'withdrawn'].map((s) => 'cc_s_' + s)];
 	for (const k of keys) assert.ok(k in dict.en, k);
 	const words = Object.keys(dict.en).filter((k) => k.startsWith('cc_w_'));
