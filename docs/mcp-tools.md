@@ -179,19 +179,55 @@ Input: `code`, `window` (`P3Y`, `P90D`, `all`), `resolution`, `cursor`, `as_of`.
 
 ### get_genome_findings
 
-Curated findings from the profile's [OwnGenome](https://github.com/GeiserX/OwnGenome) `genome-facts.json`: pharmacogenes, pathogenic variants, carrier status, HLA and risk markers. Each has its evidence level (E1 to E4), confidence and `call_state`. Sensitive findings (such as APOE) stay out unless the profile switched them on for agents and the token holds `read:sensitive`; the count shows in `withheld.sensitive`. For a minor, adult-onset findings stay out, and so does any finding that tells a carrier state, whatever its category ([the rule](design/genomics.md#7-consent-sensitive-findings-minors)). A finding that rests on two variants of one gene carries `phase_note`: it is not known whether both sit on the same copy. A PGx or HLA call carries `stale` when a newer CPIC or PharmCAT release came out after it was made (`null` means none is known, also when the file's versions are unreadable, not that the call is proven current), with the OwnGenome `rerun_steps` that make it again (each `{step, name, cite}`). A PRS carries `prs.status`: `not_interpretable` means it lost its percentile, and `reason_code` says why. A chip call of a rare-variant category carries `chip_note`: `ppv_pct` is the share of very rare array calls that proved real in UK Biobank, not this call's own chance.
+Curated findings from the profile's [OwnGenome](https://github.com/GeiserX/OwnGenome) `genome-facts.json`: pharmacogenes, pathogenic variants, carrier status, HLA and risk markers. Each has its evidence level (E1 to E4), confidence and `call_state`, what the file says about it (`summary`) and why it gives that confidence (`confidence_basis`). Read both before you repeat a category as a result: a finding can be uncertain whatever its label. Both are text from the file, so they come wrapped as `untrusted_text`, are `null` when the file has none, and are left out in `minimal` mode. The file's words on the evidence (`evidence_native` in the full form, and `clinvar.native` here and in `lookup_variant`) follow the same rule. So do the platform, the version of the tool, and any code of the file (an HGVS name, a genotype, an allele, a drug name, a LOINC or RxNorm code, a guideline's level or link, a release, the target of a `not_assessed` row) that does not have the exact form of its field ([the forms](design/mcp.md#54-get_genome_findings)). Sensitive findings (such as APOE) stay out unless the profile switched them on for agents and the token holds `read:sensitive`; the count shows in `withheld.sensitive`. For a minor, adult-onset findings stay out, and so does any finding that tells a carrier state, whatever its category ([the rule](design/genomics.md#7-consent-sensitive-findings-minors)). A finding that rests on two variants of one gene carries `phase_note`: it is not known whether both sit on the same copy. A PGx or HLA call carries `stale` when a newer CPIC or PharmCAT release came out after it was made (`null` means none is known, also when the file's versions are unreadable, not that the call is proven current), with the OwnGenome `rerun_steps` that make it again (each `{step, name, cite}`). A PRS carries `prs.status`: `not_interpretable` means it lost its percentile, and `reason_code` says why. A chip call of a rare-variant category carries `chip_note`: `ppv_pct` is the share of very rare array calls that proved real in UK Biobank, not this call's own chance.
+
+An empty list carries `no_findings: true`. It means only that no finding the token can see matches the query, never a negative result. When the call names a `gene`, `coverage` says how well the newest file read it, in both the summary and the full form. `state` is one of:
+
+- `assessed`: the file read the gene, with `fraction_callable` when it gives one.
+- `partial`: the file read part of the gene. `reason` says why the rest is missing.
+- `not_assessed`: the file could not read the gene.
+- `unknown`: the file does not list the gene (`not_in_coverage_map`), or the profile has no genome (`no_genome`).
+- `withheld`: the token may not see findings of this gene, so the answer is the same for everyone and says nothing about the person. `not_assessed` is empty and `no_findings` is absent.
+
+While the profile's switch is off, the token lacks `read:sensitive`, or the profile is a child's, a call that names a gene never tells whether a hidden finding exists. A gene of the sensitive list always answers `withheld`. For a child, so does a gene of the carrier panel, except the genes that guide prescriptions. Any other gene keeps its coverage and the findings the token may see. In both cases `withheld.sensitive` and `withheld.minor_rule` say `not_told` in place of a number, and `limitations` says that a hidden finding could exist. A drug gene without a call the token may see has the reason `no_visible_call`. Never conclude from such an answer that the gene has nothing.
+
+For example, a gene read in part, with no finding, for a token that may see every finding:
+
+```json
+"data": {
+  "findings": [],
+  "no_findings": true,
+  "coverage": [{"target": "PMS2", "panel": "acmg_sf_v3.3", "state": "partial", "reason": "paralog",
+                "fraction_callable": 0.81}],
+  "…": "…"
+}
+```
+
+The same call without the right to sensitive findings, whatever the file holds:
+
+```json
+"data": {"findings": [], "coverage": [{"target": "PMS2", "state": "withheld"}]},
+"withheld": {"sensitive": "not_told", "by_scope": [], "minor_rule": "not_told"}
+```
+
+A call without `gene` has no `coverage`.
 
 Input: `category`, `gene`, `min_evidence`, `detail`, `cursor`, `as_of`. Scope: `read:genome`.
 
 ```json
 "data": {
-  "assay": {"type": "wgs", "platform": "Illumina 30x", "build": "GRCh38", "mean_depth": 33.8,
-            "callable_fraction": 0.94, "source_tool": "OwnGenome 1.4.2", "src": "src_gd_iswsc7j5"},
+  "assay": {"type": "wgs", "platform": {"trust": "untrusted_text", "origin": "genome_facts", "text": "Illumina 30x"},
+            "build": "GRCh38", "mean_depth": 33.8, "callable_fraction": 0.94,
+            "source_tool": {"trust": "untrusted_text", "origin": "genome_facts", "text": "OwnGenome 1.4.2"},
+            "src": "src_gd_iswsc7j5"},
   "findings": [
     {"id": "f_ea014b238101d928", "category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*2",
      "phenotype": "Intermediate Metabolizer", "rsid": "rs4244285", "zygosity": "het",
-     "evidence": "E1", "confidence": "high", "call_state": "alt", "verification": "provisional",
-     "drugs": ["clopidogrel", "omeprazole"], "src": "src_g_ea014b2381"},
+     "evidence": "E1", "confidence": "high",
+     "confidence_basis": {"trust": "untrusted_text", "origin": "genome_facts", "text": "two callers agree"},
+     "call_state": "alt", "verification": "provisional", "drugs": ["clopidogrel", "omeprazole"],
+     "summary": {"trust": "untrusted_text", "origin": "genome_facts", "text": "CYP2C19 *1/*2: Intermediate Metabolizer."},
+     "src": "src_g_ea014b2381"},
     "…"
   ]
 },
@@ -203,7 +239,7 @@ Input: `category`, `gene`, `min_evidence`, `detail`, `cursor`, `as_of`. Scope: `
 
 ### lookup_variant
 
-What the genome says at one position: an rsID, an HGVS name or a region up to 1 Mb, read from the tabix-indexed VCF. `call_state` is always one of `ref`, `alt`, `no_call`, `not_on_array` or `not_covered`, so "not tested" never reads as "normal". 200 lookups per day per token.
+What the genome says at one position: an rsID, an HGVS name or a region up to 1 Mb, read from the tabix-indexed VCF. `call_state` is always one of `ref`, `alt`, `no_call`, `not_on_array` or `not_covered`, so "not tested" never reads as "normal". 200 lookups per day per token. An HGVS name, a genotype, an allele or a record's id without the exact form of its field comes wrapped as `untrusted_text`, as in `get_genome_findings`.
 
 An rsID is looked up among the variants in the person's imported facts file, then in a curated rsID index, which ships empty in v0.1. An rsID outside it returns the error `rsid_unknown` instead of a `call_state`. Ask by position then: `region` as `chrN:pos-pos` on GRCh38 always returns a `call_state`.
 
@@ -431,7 +467,7 @@ Daily rollups of a profile's wearable metrics between `from` and `to`: with `vie
 
 ### list_genome_comparisons
 
-ClinVar comparison coverage by genome dataset, or the visible ClinVar change events of a profile (`view`). Each entry names the releases compared and the facts release in use. Needs `read:genome`.
+ClinVar comparison coverage by genome dataset, or the visible ClinVar change events of a profile (`view`). Each entry names the releases compared and the facts release in use. A release the file gives in no form of a version or a date comes wrapped as `untrusted_text` (`redacted` in `minimal` mode). Needs `read:genome`.
 
 ### list_notes
 

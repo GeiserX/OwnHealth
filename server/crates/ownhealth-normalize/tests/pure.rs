@@ -512,6 +512,110 @@ fn test_every_language_has_aliases_for_the_core_panel() {
     }
 }
 
+/// A limit written in words reads as the same limit in symbols, in every report language.
+#[test]
+fn a_limit_in_words_reads_as_its_symbol() {
+    for (words, symbol) in [
+        ("Inferior a 0,5", "< 0,5"),
+        ("INFERIOR A 0,5", "< 0,5"),
+        ("Menor de 0,5", "< 0,5"),
+        ("menor que 0,5", "< 0,5"),
+        ("menor a 0,5", "< 0,5"),
+        ("menos de 0,5", "< 0,5"),
+        ("Inferior o igual a 0,5", "≤ 0,5"),
+        ("menor o igual que 0,5", "≤ 0,5"),
+        ("menor o igual a 0,5", "≤ 0,5"),
+        ("Superior a 90", "> 90"),
+        ("mayor de 90", "> 90"),
+        ("mayor a 90", "> 90"),
+        ("más de 90", "> 90"),
+        ("Superior o igual a 90", "≥ 90"),
+        ("mayor o igual que 90", "≥ 90"),
+        ("less than 0.5", "< 0.5"),
+        ("Less than or equal to 0.5", "<= 0.5"),
+        ("below 0.5", "< 0.5"),
+        ("greater than 90", "> 90"),
+        ("more than 90", "> 90"),
+        ("above 90", "> 90"),
+        ("Greater than or equal to 90", ">= 90"),
+        ("kleiner oder gleich 90", "≤ 90"),
+        ("größer oder gleich 90", "≥ 90"),
+        ("inférieur ou égal à 90", "≤ 90"),
+        ("supérieur ou égal à 90", "≥ 90"),
+    ] {
+        let read = parse_value(words, "es", None).unwrap_or_else(|e| panic!("{e}"));
+        let expected = parse_value(symbol, "es", None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(read.value.is_some() && read.comparator.is_some(), "{words}: {read:?}");
+        assert_eq!(
+            (read.value, read.comparator, read.reason),
+            (expected.value, expected.comparator, expected.reason),
+            "{words}"
+        );
+        assert_eq!(read.printed, words);
+    }
+}
+
+/// A capital ß in a limit reads as ss, as the small one does.
+#[test]
+fn a_limit_with_a_capital_eszett_reads_as_its_symbol() {
+    for (words, symbol) in [
+        ("GRÖẞER ALS 90", ">"),
+        ("Größer als 90", ">"),
+        ("GRÖẞER ODER GLEICH 90", ">="),
+    ] {
+        let read = parse_value(words, "de", None).unwrap_or_else(|e| panic!("{e}"));
+        let value = read.value.map(|v| v.to_string());
+        assert_eq!(
+            (value.as_deref(), read.comparator.as_deref()),
+            (Some("90"), Some(symbol)),
+            "{words}"
+        );
+    }
+}
+
+#[test]
+fn a_colon_between_a_limit_and_its_number_is_read() {
+    for (words, symbol) in [
+        ("Inferior a: 5", "<"),
+        ("Superior o igual a : 5", ">="),
+        ("Less than:5", "<"),
+    ] {
+        let read = parse_value(words, "es", None).unwrap_or_else(|e| panic!("{e}"));
+        let value = read.value.map(|v| v.to_string());
+        assert_eq!(
+            (value.as_deref(), read.comparator.as_deref()),
+            (Some("5"), Some(symbol)),
+            "{words}"
+        );
+    }
+}
+
+/// Words that do not name one limit leave the number unread. They never make an exact result.
+#[test]
+fn an_unclear_limit_is_not_a_value() {
+    for printed in [
+        "no superior a 5",
+        "no inferior a 5",
+        "hasta 5",
+        "entre 5 y 10",
+        "aprox. 5",
+        "igual a 5",
+        "inferior 5",
+        "inferior a",
+        "inferior a 1/80",
+        "inferior a: 1/80",
+        "(inferior a) 5",
+        "5 (o menos)",
+        "0,5 o menos",
+        "non inférieur à 5",
+        "not less than 5",
+        "less thanks 5",
+    ] {
+        let read = parse_value(printed, "es", None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((read.value, read.comparator), (None, None), "{printed}");
+    }
+}
+
 #[test]
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();

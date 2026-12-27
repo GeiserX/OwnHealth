@@ -131,20 +131,66 @@ pub(crate) fn annotation_interpretation(printed: &str, code: &str) -> Option<&'s
     }
 }
 
-const COMPARATOR_WORDS: [(&str, &str); 12] = [
+/// A limit written in words. A phrase that starts with another one comes first.
+const COMPARATOR_WORDS: [(&str, &str); 37] = [
+    ("inferior o igual a", "<="),
     ("inferior a", "<"),
+    ("menor o igual a", "<="),
+    ("menor o igual que", "<="),
     ("menor de", "<"),
     ("menor que", "<"),
+    ("menor a", "<"),
+    ("menos de", "<"),
+    ("superior o igual a", ">="),
     ("superior a", ">"),
+    ("mayor o igual a", ">="),
+    ("mayor o igual que", ">="),
     ("mayor de", ">"),
     ("mayor que", ">"),
+    ("mayor a", ">"),
+    ("mas de", ">"),
+    ("kleiner oder gleich", "<="),
     ("kleiner als", "<"),
+    ("grosser oder gleich", ">="),
     ("grosser als", ">"),
+    ("inferieur ou egal a", "<="),
     ("inferieur a", "<"),
+    ("superieur ou egal a", ">="),
     ("superieur a", ">"),
+    ("less than or equal to", "<="),
     ("less than", "<"),
+    ("lower than", "<"),
+    ("below", "<"),
+    ("under", "<"),
+    ("greater than or equal to", ">="),
     ("greater than", ">"),
+    ("higher than", ">"),
+    ("more than", ">"),
+    ("above", ">"),
+    ("over", ">"),
+    ("moins de", "<"),
+    ("plus de", ">"),
 ];
+
+/// The limit a folded text starts with when it is written in words ("inferior a 0,5"): its
+/// comparator and the text after it. The table reader keeps these words with their number.
+pub fn written_comparator(folded: &str) -> Option<(&'static str, &str)> {
+    COMPARATOR_WORDS.iter().find_map(|(words, cmp)| {
+        let rest = folded.strip_prefix(words)?;
+        (!rest.starts_with(char::is_alphabetic)).then_some((*cmp, rest))
+    })
+}
+
+/// Whether a folded text ends in a written limit of two or more words with no number after it ("no
+/// inferior a"). One word alone, such as "above", can be the lab's own flag.
+pub fn ends_in_written_limit(folded: &str) -> bool {
+    COMPARATOR_WORDS.iter().any(|(words, _)| {
+        words.contains(' ')
+            && folded
+                .strip_suffix(words)
+                .is_some_and(|before| !before.ends_with(char::is_alphabetic))
+    })
+}
 
 use ownhealth_core::titre::manual_text_code;
 pub use ownhealth_core::titre::qualitative_code as text_code;
@@ -435,7 +481,8 @@ pub struct Parsed {
 }
 
 pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
-    let f = fold(printed);
+    // the shared fold keeps a capital ẞ as ß, and stored names depend on it
+    let f = fold(printed).replace('ß', "ss");
     let f = FLAG_TAIL.replace_all(&f, "");
     let f = f.trim();
     if let Some(code) = text_code(strip_chars(f, "() ")) {
@@ -462,11 +509,7 @@ pub fn parse_value(printed: &str, locale: &str, ucum: Option<&str>) -> Parsed {
     let rest = f.trim_start_matches(['<', '>', '≤', '≥', '=']);
     let compared = normalize_comparator(&f[..f.len() - rest.len()])
         .map(|cmp| (cmp, rest))
-        .or_else(|| {
-            COMPARATOR_WORDS
-                .iter()
-                .find_map(|(word, cmp)| f.strip_prefix(word).map(|rest| (*cmp, rest)))
-        });
+        .or_else(|| written_comparator(f).map(|(cmp, rest)| (cmp, rest.strip_prefix(':').unwrap_or(rest))));
     let (cmp, number) = compared.map_or((None, f), |(cmp, rest)| (Some(cmp), rest.trim()));
     let (num, reason) = parse_number(number, locale, is_count_unit(ucum));
     Parsed {

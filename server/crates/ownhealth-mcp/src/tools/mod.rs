@@ -352,6 +352,11 @@ impl ToolSpec {
             output["properties"]["data"] = cycle::list_data_schema();
         } else if self.name == cycle::HISTORY_SPEC.name {
             output["properties"]["data"] = cycle::history_data_schema();
+        } else if self.name == genome::FINDINGS_SPEC.name {
+            for count in ["sensitive", "minor_rule"] {
+                output["properties"]["withheld"]["properties"][count] =
+                    json!({"anyOf": [{"type": "integer"}, {"const": gate::NOT_TOLD}]});
+            }
         }
         json!({
             "name": self.name,

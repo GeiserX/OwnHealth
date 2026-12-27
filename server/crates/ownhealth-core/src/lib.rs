@@ -11,6 +11,7 @@ pub mod blobs;
 pub mod break_glass;
 pub mod canonical;
 pub mod care_plans;
+pub mod citation_state;
 pub mod config;
 pub mod connector_oauth;
 pub mod connector_profiles;

@@ -8,6 +8,21 @@ use common::*;
 use ownhealth_genome::synthetic;
 use serde_json::{Value, json};
 
+/// The pages of a get_genome_findings answer, in order, read as an agent does: with each page's next_cursor.
+async fn pages(c: &Client, mut args: Value) -> anyhow::Result<Vec<ToolRes>> {
+    let mut out = Vec::new();
+    loop {
+        let r = c.call_tool("get_genome_findings", args.clone()).await?;
+        let next = r.ok()["next_cursor"].clone();
+        out.push(r);
+        if next.is_null() {
+            return Ok(out);
+        }
+        assert!(out.len() < 12, "the pages do not end");
+        args["cursor"] = next;
+    }
+}
+
 #[tokio::test]
 async fn an_agent_reads_stale_the_prs_code_and_the_chip_ppv_note() -> R {
     let w = world().await?;
@@ -32,10 +47,16 @@ async fn an_agent_reads_stale_the_prs_code_and_the_chip_ppv_note() -> R {
     w.set_switch("sam", true).await?;
     let c = w.connect_real(&w.tok().await?).await?;
 
-    let env = c
-        .call_tool("get_genome_findings", json!({"profile": "alex", "min_evidence": "E3"}))
-        .await?
-        .ok();
+    // the findings page by size, so the first page may end before TPMT: it says that there is more
+    let list = pages(&c, json!({"profile": "alex", "min_evidence": "E3"})).await?;
+    let first = list[0].ok();
+    assert_eq!(first["budget"]["truncated"], true, "{first}");
+    assert!(first["next_cursor"].is_string(), "{first}");
+    assert!(
+        list[0].text.contains("(more results; pass it as cursor)"),
+        "{}",
+        list[0].text
+    );
     let find = |env: &Value, gene: &str| -> Value {
         env["data"]["findings"]
             .as_array()
@@ -45,7 +66,11 @@ async fn an_agent_reads_stale_the_prs_code_and_the_chip_ppv_note() -> R {
             .cloned()
             .unwrap_or_default()
     };
-    let tpmt = find(&env, "TPMT");
+    let tpmt = list
+        .iter()
+        .map(|page| find(&page.ok(), "TPMT"))
+        .find(|f| !f.is_null())
+        .unwrap_or_default();
     let steps = &tpmt["stale"]["rerun_steps"];
     assert_eq!(
         (&steps[0]["step"], &steps[1]["step"], &steps[2]["step"]),
@@ -59,7 +84,7 @@ async fn an_agent_reads_stale_the_prs_code_and_the_chip_ppv_note() -> R {
             .is_some_and(|c| c.starts_with("https://github.com/GeiserX/OwnGenome/")),
         "{tpmt}"
     );
-    // the findings page by size, so the score is read in its own category
+    // the score is read in its own category
     let env = c
         .call_tool(
             "get_genome_findings",

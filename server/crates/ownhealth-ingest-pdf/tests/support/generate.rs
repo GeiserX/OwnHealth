@@ -233,6 +233,10 @@ pub struct Layout {
     pub names: Vec<(&'static str, &'static str)>,
     /// printed lines that replace the default `Paciente: ...  F. nacimiento: ...` line (identity layouts)
     pub patient_lines: Vec<&'static str>,
+    /// column -> printed header, in place of the built-in header words
+    pub header_words: Vec<(&'static str, String)>,
+    /// whose decimal and thousands separators the numbers use; the layout's language by default
+    pub numbers: &'static str,
 }
 
 impl Layout {
@@ -271,10 +275,13 @@ impl Layout {
             meta: Vec::new(),
             names: Vec::new(),
             patient_lines: Vec::new(),
+            header_words: Vec::new(),
+            numbers: lang,
         }
     }
 
-    /// The `layout` block of the truth (every field but analytes, changes, meta, names and patient_lines).
+    /// The `layout` block of the truth (every field but analytes, changes, meta, names, patient_lines, header_words
+    /// and numbers).
     fn as_json(&self) -> Value {
         json!({
             "id": self.id, "lang": self.lang, "lab": self.lab, "header": self.header, "columns": self.columns,
@@ -425,7 +432,7 @@ fn rows_for(lay: &Layout) -> Vec<RowIn> {
         let (value, num, reference, flag);
         match (a.decimals, a.low, a.high) {
             (Some(dec), Some(low), Some(high)) => {
-                let bounds = [fmt(low, dec, lay.lang, false), fmt(high, dec, lay.lang, false)];
+                let bounds = [fmt(low, dec, lay.numbers, false), fmt(high, dec, lay.numbers, false)];
                 let mut x;
                 loop {
                     // a value printed exactly on a range bound is a review case of its own; not here
@@ -435,7 +442,7 @@ fn rows_for(lay: &Layout) -> Vec<RowIn> {
                         rng.uniform(low, high)
                     };
                     x = x.max(high * 0.05);
-                    if !bounds.contains(&fmt(x, dec, lay.lang, false)) {
+                    if !bounds.contains(&fmt(x, dec, lay.numbers, false)) {
                         break;
                     }
                 }
@@ -448,11 +455,15 @@ fn rows_for(lay: &Layout) -> Vec<RowIn> {
                     x = (x.round_ties_even()) * 1000.0;
                     unit = "/µL".into();
                     let (lowp, highp) = ((low * 1000.0).trunc(), (high * 1000.0).trunc());
-                    v = fmt(x, 0, lay.lang, true);
-                    r = format!("{} - {}", fmt(lowp, 0, lay.lang, true), fmt(highp, 0, lay.lang, true));
+                    v = fmt(x, 0, lay.numbers, true);
+                    r = format!(
+                        "{} - {}",
+                        fmt(lowp, 0, lay.numbers, true),
+                        fmt(highp, 0, lay.numbers, true)
+                    );
                     n = format!("{}", x as i64);
                 } else {
-                    let mut vv = fmt(x, dec, lay.lang, false);
+                    let mut vv = fmt(x, dec, lay.numbers, false);
                     let mut nn = dec_str(&vv.replace(',', "."));
                     if let Some((_, forced)) = lay.changes.iter().find(|(c, _)| c == k) {
                         vv = forced.to_string();
@@ -465,20 +476,20 @@ fn rows_for(lay: &Layout) -> Vec<RowIn> {
                         format!(
                             "{}: {} - {}\n{}: {} - {}",
                             lab.male,
-                            fmt(13.5, 1, lay.lang, false),
-                            fmt(17.5, 1, lay.lang, false),
+                            fmt(13.5, 1, lay.numbers, false),
+                            fmt(17.5, 1, lay.numbers, false),
                             lab.female,
-                            fmt(12.0, 1, lay.lang, false),
-                            fmt(15.5, 1, lay.lang, false)
+                            fmt(12.0, 1, lay.numbers, false),
+                            fmt(15.5, 1, lay.numbers, false)
                         )
                     } else if low != 0.0 {
                         format!(
                             "{} - {}",
-                            fmt(low, dec, lay.lang, false),
-                            fmt(high, dec, lay.lang, false)
+                            fmt(low, dec, lay.numbers, false),
+                            fmt(high, dec, lay.numbers, false)
                         )
                     } else {
-                        format!("< {}", fmt(high, dec, lay.lang, false))
+                        format!("< {}", fmt(high, dec, lay.numbers, false))
                     };
                 }
                 let xv: f64 = n.parse().unwrap_or(0.0);
@@ -688,10 +699,11 @@ impl Writer {
             if *kind == "flag" && (!lay.flag_header || matches!(lay.flag_style, "asterisk" | "bold" | "none")) {
                 continue;
             }
+            let own = lay.header_words.iter().find(|(k, _)| k == kind);
             self.text(
                 x + x_off,
                 y,
-                header_of(lay.lang, lay.header, kind),
+                own.map_or(header_of(lay.lang, lay.header, kind), |(_, words)| words.as_str()),
                 true,
                 Some(lay.size - 0.5),
                 None,
@@ -798,16 +810,17 @@ impl Writer {
 
 pub type Hook<'a> = &'a dyn Fn(&mut Writer, usize, f64);
 
-/// Render one layout. `hook(writer, page_no, y)` may draw extra things (injection fixtures).
-pub fn render(lay: &Layout, hook: Option<Hook<'_>>) -> (Vec<u8>, Value) {
-    let mut w = Writer::new(lay);
+/// Draw the writer's layout after the `before` pages already drawn; returns how many pages it took.
+/// `total` is the printed page count when other layouts share the file.
+fn draw(w: &mut Writer, before: usize, total: Option<usize>, hook: Option<Hook<'_>>) -> usize {
+    let lay = &w.lay.clone();
     let rows = rows_for(lay);
     let lab = labels(lay.lang);
     let per_page = rows.len().div_ceil(lay.pages);
     let chunks: Vec<&[RowIn]> = rows.chunks(per_page.max(1)).collect();
     for (pi, chunk) in chunks.iter().enumerate() {
-        let p = pi + 1;
-        let mut y = w.page_header(p, chunks.len());
+        let p = before + pi + 1;
+        let mut y = w.page_header(p, total.unwrap_or(chunks.len()));
         if lay.two_column {
             let half = chunk.len().div_ceil(2);
             for (col, part) in [&chunk[..half], &chunk[half..]].iter().enumerate() {
@@ -834,12 +847,29 @@ pub fn render(lay: &Layout, hook: Option<Hook<'_>>) -> (Vec<u8>, Value) {
                 }
             }
             if let Some(h) = hook {
-                h(&mut w, p, y);
+                h(w, p, y);
             }
         }
         w.footer();
         w.pdf.show_page();
     }
+    chunks.len()
+}
+
+/// One PDF with one page per layout, and the rows it prints. The first layout names the file.
+pub fn render_pages(lays: &[Layout]) -> (Vec<u8>, Vec<Value>) {
+    let mut w = Writer::new(&lays[0]);
+    for (i, lay) in lays.iter().enumerate() {
+        w.lay = lay.clone();
+        draw(&mut w, i, Some(lays.len()), None);
+    }
+    (w.pdf.finish(), w.truth)
+}
+
+/// Render one layout. `hook(writer, page_no, y)` may draw extra things (injection fixtures).
+pub fn render(lay: &Layout, hook: Option<Hook<'_>>) -> (Vec<u8>, Value) {
+    let mut w = Writer::new(lay);
+    let pages = draw(&mut w, 0, None, hook);
     let pdf = w.pdf.finish();
     let p = person(lay.person);
     let (rows, pending): (Vec<Value>, Vec<Value>) = w.truth.into_iter().partition(|r| r["kind"] == "result");
@@ -852,7 +882,7 @@ pub fn render(lay: &Layout, hook: Option<Hook<'_>>) -> (Vec<u8>, Value) {
         "collected": lay.collected,
         "sample": lay.sample,
         "status": lay.status,
-        "pages": chunks.len(),
+        "pages": pages,
         "rows": rows,
         "pending": pending,
         "layout": lay.as_json(),

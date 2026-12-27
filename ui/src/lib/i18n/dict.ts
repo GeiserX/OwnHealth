@@ -1,8 +1,11 @@
 // UI strings, es and en. Keys and English/Spanish text come from docs/mockup/index.html; add keys to both.
 // Lanes add their own keys in a block marked with the lane name, keeping both languages in step.
 
+import { cited_en, cited_es } from './cited.ts';
+
 export const dict = {
 	en: {
+		...cited_en,
 		i2_recheck_unavailable: "This item has insufficient saved FHIR content for a new check.",
 		i2_recheck_button: "New check",
 		i2_recheck_results: "Current checks",
@@ -639,6 +642,7 @@ export const dict = {
 		h1_src_status: "Status",
 		h1_src_doc: "Document",
 		h1_src_page: "Page",
+		h1_src_printed: "Printed on",
 		h1_src_collected: "Collected",
 		h1_src_ref: "Import reference",
 		h1_src_noimg: "Page image not available.",
@@ -2602,7 +2606,12 @@ export const dict = {
 		gen_prs_low_variant_match: "the score matched fewer than 75% of its variants",
 		gen_prs_ancestry_outside_evaluation: "ancestry outside the groups the score was validated in",
 		gen_chip_note: "Unconfirmed array call. Array calls of common variants mostly hold up, but of very rare pathogenic calls only about {pct}% were real (UK Biobank, PMID 33589468).",
+		gen_hla_file_more: "More from the genome file",
+		gen_hla_none: "The file does not say what this result means.",
+		gen_hla_unread: "This marker was not read, so the file's summary is not shown.",
 		gen_phase_note: "The file reports another pathogenic or likely pathogenic variant in this gene. It is not known whether the two sit on the same copy of the gene or on different copies.",
+		gen_src_summary: "The file says",
+		gen_src_basis: "Why this confidence",
 		gen_lim_chip: "Chip: rare pathogenic calls are unconfirmed (only about 16% of very rare array calls were real in UK Biobank, PMID 33589468) and a negative is not reassurance.",
 		gen_stale_steps: "OwnGenome makes these calls again with bin/og recheck --sample <name> --rerun, which re-runs these steps:",
 		gen_grid_legend: "Amber frame: the call changes the CPIC guidance.",
@@ -3497,6 +3506,7 @@ export const dict = {
 		fu_mon_token_d: "A token an uptime monitor (Uptime Kuma or similar) uses to read whether this inbox works. It reads nothing else.",
 	},
 	es: {
+		...cited_es,
 		i2_recheck_unavailable: "El contenido FHIR guardado no es suficiente para comprobar este elemento de nuevo.",
 		i2_recheck_button: "Nueva comprobación",
 		i2_recheck_results: "Comprobaciones actuales",
@@ -4133,6 +4143,7 @@ export const dict = {
 		h1_src_status: "Estado",
 		h1_src_doc: "Documento",
 		h1_src_page: "Página",
+		h1_src_printed: "Impreso en",
 		h1_src_collected: "Extracción",
 		h1_src_ref: "Referencia de importación",
 		h1_src_noimg: "Imagen de la página no disponible.",
@@ -6096,7 +6107,12 @@ export const dict = {
 		gen_prs_low_variant_match: "la puntuación encontró menos del 75 % de sus variantes",
 		gen_prs_ancestry_outside_evaluation: "ascendencia fuera de los grupos en los que se validó la puntuación",
 		gen_chip_note: "Resultado de chip sin confirmar. En los chips, las variantes comunes suelen confirmarse, pero de las variantes patogénicas muy raras solo en torno al {pct} % resultaron reales (UK Biobank, PMID 33589468).",
+		gen_hla_file_more: "Más del archivo del genoma",
+		gen_hla_none: "El archivo no explica qué significa este resultado.",
+		gen_hla_unread: "Este marcador no se leyó: el resumen del archivo no se muestra.",
 		gen_phase_note: "El archivo indica otra variante patogénica o probablemente patogénica en este gen. No se sabe si las dos están en la misma copia del gen o en copias distintas.",
+		gen_src_summary: "El archivo dice",
+		gen_src_basis: "Por qué esta confianza",
 		gen_lim_chip: "Chip: las variantes patogénicas raras no están confirmadas (solo en torno al 16 % de las variantes muy raras de los chips resultaron reales en UK Biobank, PMID 33589468) y un resultado negativo no descarta nada.",
 		gen_stale_steps: "OwnGenome obtiene de nuevo estos resultados con bin/og recheck --sample <name> --rerun, que vuelve a ejecutar estos pasos:",
 		gen_grid_legend: "Marco ámbar: el resultado cambia la recomendación de CPIC.",

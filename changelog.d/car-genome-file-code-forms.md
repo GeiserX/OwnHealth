@@ -1,0 +1,3 @@
+### Fixed
+
+- **A sentence in a code field of a facts file reaches an agent marked as text from the file.** Fields such as an HGVS name, an allele, a genotype, a drug name, a LOINC or RxNorm code, a database release, the target of a coverage row and a guideline's level or link came as plain strings, whatever the file held. So did a title built from them, and any field name the file made up. In `get_genome_findings`, `lookup_variant` and `list_genome_comparisons` they stay plain only in the exact form of their field, and any other value comes as `untrusted_text`. The platform and the tool version are now always `untrusted_text`. The import accepts the same files as before.

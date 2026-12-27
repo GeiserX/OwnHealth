@@ -126,6 +126,7 @@ const SOURCES: &[(&str, Source)] = &[
     ("review_select_all_scope", |_| {
         Box::pin(async { dict_words("i2_sa_more") })
     }),
+    ("cited_answer", |_| Box::pin(async { dict_words("cc_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
         Box::pin(async { dict_words("st_project_support") })
@@ -235,7 +236,8 @@ const SOURCES: &[(&str, Source)] = &[
     }),
 ];
 
-/// The UI string files the gate reads: dict.ts (en, es) and one file per other registry language.
+/// The UI string files the gate reads: dict.ts (en, es), one file per other registry language, and the
+/// files of single cards, which hold every language.
 const UI_TABLES: &[&str] = &[
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/dict.ts")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/de.ts")),
@@ -243,6 +245,10 @@ const UI_TABLES: &[&str] = &[
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/ca.ts")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/it.ts")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/pt.ts")),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../ui/src/lib/i18n/cited.ts"
+    )),
 ];
 
 fn fitbit_takeout_words() -> anyhow::Result<Vec<Value>> {
