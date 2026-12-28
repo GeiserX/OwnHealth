@@ -19,6 +19,10 @@
 //! Priority picks the readings the figures count, not the time worn: a lower reading a higher stream
 //! holds still covers its time, and the covered time is the union of every stream's spans, so adding a
 //! feed never lowers wear and overlapping feeds never pass 100%.
+//!
+//! A sensor export marks a reading outside the sensor's range as Low or High, with no number. No figure
+//! counts one (percentages, mean, GMI, and wear, which reads its minutes as not worn): `readings` is
+//! what the figures count, and [`OutsideRange`] says how many marks of the window they leave out.
 
 use chrono::{DateTime, Duration, Utc};
 use ownhealth_core::error::{Error, Result};
@@ -36,12 +40,29 @@ pub const DEFAULT_DAYS: i64 = 14;
 /// The reading interval when the data cannot tell (most sensors write every 5 minutes).
 pub const DEFAULT_INTERVAL_MINUTES: f64 = 5.0;
 
+/// The Low and High marks of a window, which no figure of its summary counts: a reading under or over the
+/// sensor's range, written in the export as a word. Counted from the files that carry such marks
+/// (LibreView, Dexcom Clarity), each sensor's mark at one time once, however many files hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OutsideRange {
+    /// Marks under the range. Null when none was found and a file is not counted: not known, never 0.
+    pub below: Option<i64>,
+    /// Marks over the range, by the same rule.
+    pub above: Option<i64>,
+    /// Files that may hold marks of this window but were read before marks were kept. When there are
+    /// any, a count above is the least there are. The same file uploaded again is counted.
+    pub exports_not_counted: i64,
+}
+
 /// One summary over `[start, end)`. Percentages are 0..100 of the readings.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CgmSummary {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
+    /// The readings with a number: what the mean, GMI and every percentage count.
     pub readings: i64,
+    /// None for a summary of bare readings ([`summarize`], [`summarize_streams`]), which cannot tell.
+    pub outside_range: Option<OutsideRange>,
     pub wear_fraction: f64,
     pub valid: bool,
     /// Why not valid (`no_readings`, `short_window`, `insufficient_wear`), when not.
@@ -130,6 +151,7 @@ fn figures(
         start,
         end,
         readings: r.len() as i64,
+        outside_range: None,
         wear_fraction: (wear * 1000.0).round() / 1000.0,
         valid: false,
         invalid_reason: None,
@@ -297,7 +319,44 @@ pub fn summarize_streams(streams: &[Stream], start: DateTime<Utc>, end: DateTime
     Ok(figures(&readings, start, end, wear, used))
 }
 
-/// The summary of a profile's stored readings over the last `days` days before `end`.
+/// The Low and High marks a profile's exports hold in `[start, end)`.
+async fn outside_range(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<OutsideRange> {
+    let (below, above): (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where x.side = 'below'), count(*) filter (where x.side = 'above') \
+         from (select distinct on (provider, device, external_id, t) side from cgm_marker \
+               where profile_id = $1 and t >= $2 and t < $3 \
+               order by provider, device, external_id, t, document_id) x",
+    )
+    .bind(profile_id)
+    .bind(start)
+    .bind(end)
+    .fetch_one(&mut *conn)
+    .await?;
+    // an import takes no reading dated more than a day ahead, and it makes the document's row itself, so
+    // a file stored more than a day before the window starts holds nothing of it
+    let exports_not_counted: i64 = sqlx::query_scalar(
+        "select count(*) from document d where d.profile_id = $1 and d.status = 'active' \
+         and d.flags ? 'cgm_csv' and d.flags #> '{cgm_csv,markers}' is null and d.created_at > $2",
+    )
+    .bind(profile_id)
+    .bind(start - Duration::days(1))
+    .fetch_one(&mut *conn)
+    .await?;
+    let known = |n: i64| (n > 0 || exports_not_counted == 0).then_some(n);
+    Ok(OutsideRange {
+        below: known(below),
+        above: known(above),
+        exports_not_counted,
+    })
+}
+
+/// The summary of a profile's stored readings over the last `days` days before `end`, with the Low and
+/// High marks its figures leave out.
 pub async fn cgm_summary(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -326,7 +385,9 @@ pub async fn cgm_summary(
             None => streams.push((source, vec![(t, f64::from(v))])),
         }
     }
-    summarize_streams(&streams, start, end)
+    let mut summary = summarize_streams(&streams, start, end)?;
+    summary.outside_range = Some(outside_range(&mut *conn, profile_id, start, end).await?);
+    Ok(summary)
 }
 
 #[cfg(test)]

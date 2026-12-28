@@ -256,6 +256,7 @@ Each crate's `src/lib.rs` documents them. The shapes:
 | | `apple_health::rebuild_rollups(conn, profile, metric) -> Result<i64>` | H |
 | | `manual::add_manual_observation(conn, &ManualObservation) -> Result<Committed>` | I |
 | | `wearables::series(conn, profile, metric, since, until, resolution) -> Result<Value>`; `metric_info(key)` | E, I |
+| | `partial_days::partial_days(conn, profile, metric, points, reader) -> Result<Vec<PartialDay>>`: the shown days of a continuous feed that another one covers in at least 3 more hours, with the hours only the other has; it never chooses a source | F, I |
 | genome (D) | `gate_for(&Permission, surface, on, age_of_majority) -> Result<Gate>` | E, F, I |
 | | `validate_facts(&Value) -> Result<Vec<String>>`; `import_genome_facts(conn, blobs, doc, attachments, actor)` | job |
 | | `list_findings(conn, profile, &Gate, &FindingsQuery) -> Result<Value>` | E, F, I |
@@ -488,6 +489,17 @@ source_for_token(conn, token) -> Result<Option<Source>>  // constant time; push 
 begin_run(conn, source_id, trigger: "poll"|"push"|"manual", job_id) -> Result<i64>
 finish_run(conn, run_id, Ok(&RunOutcome) | Err(&str)) -> Result<()>   // problems => "partial", still a success
 source_health(conn, household_id) -> Result<Vec<SourceHealth>>        // last_success_at, consecutive_failures, stale
+register_gap_check(kind, GapCheck) / register_gap_check_with(kind, GapCheck, ItemFailures)   // a polled kind's sync gap
+register_feed_notice(kind, FeedNotice)                   // a push feed's: core::feeds measures the silence
+// update_source stamps source.resumed_at (migration 1925) when it switches a source back on
+
+// core::feeds: push feeds that go silent (Health Auto Export). Silence runs from the last run with
+// items_new > 0, or from created_at / resumed_at when later; a push without new readings does not end it.
+FEED_KINDS / feed_name(kind) -> Option<&'static str>
+check_config(&config) -> Result<(), String>              // config.expected_hours: 6..=720; absent or null: no notice
+silent_feeds(conn, profile, until, now) -> Result<Vec<Silence>>   // the caller holds read:wearables
+limitation(name, since) -> String                        // get_wearables limitations
+// GET /profiles/{p}/wearables/summary adds no_new_readings [{kind, name, since}] only when a feed is silent
 pub type Poller = fn(JobContext, Source) -> BoxFuture<'static, Result<RunOutcome, JobError>>;
 register_poller(kind, Poller)                            // one per source kind, from the lane's register()
 schedule_due(conn) -> Result<Vec<i64>> / enqueue_poll(conn, source_id) -> Result<Option<i64>>
@@ -570,7 +582,10 @@ fit job "import.fit" (core sniffs the .FIT header, gzipped or not, as fit or fit
 fit::import_fit(conn, &BlobStore, document_id, source_id) -> Result<(ImportSummary, Value)>
 fit::strip(bytes, &Read::position_fields) -> Result<Vec<u8>>    // the stored copy: every position the invalid value
 cgm::summarize(&[(DateTime, f64)], start, end, interval_minutes) -> Result<CgmSummary>
-cgm::cgm_summary(conn, profile_id, end, days) -> Result<CgmSummary>
+cgm::cgm_summary(conn, profile_id, end, days) -> Result<CgmSummary>   // with outside_range: Some(OutsideRange)
+cgm::OutsideRange { below: Option<i64>, above: Option<i64>, exports_not_counted: i64 }   // Low and High marks no figure counts; None = not known, never 0
+cgm_marker(document_id, profile_id, provider, device, external_id, t, side)   // 1920; the sensor named as in wearable_source, which gets no row for a mark; each export's own marks, written by import_cgm_csv, deleted by retract_locked_document_facts
+document.flags.cgm_csv.markers {below, above, untimed}    // set when an export's marks are stored; absent = read before marks were kept
 
 // E: ownhealth_auth::oauth (canonical_resource and pkce_s256 are implemented)
 fetch_client(conn, client_id: &str) -> Result<ClientMetadata>   // CIMD through core::net, cached in oauth_client

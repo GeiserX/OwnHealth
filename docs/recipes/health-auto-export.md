@@ -45,7 +45,17 @@ If the push fails:
 - `403 wrong_inbox`: the token belongs to another kind of source.
 - No run at all: the phone cannot reach the server, or iOS did not let the app run. Open the app to push now.
 
-To be told when pushes stop, alert on the source's last successful sync: [Monitoring the inboxes](https://github.com/GeiserX/OwnHealth/blob/main/deploy/README.md#monitoring-the-inboxes). A push source is never marked stale by OwnHealth itself (it has no schedule), so alert on the time since the last success instead.
+## When readings stop
+
+The app can stop sending without any error. OwnHealth can tell you, if you ask it to. In **Connections**, under **Phone feeds**, set how long may pass without new readings. When it takes longer, one notice opens in the review queue of the profile. Only the people who manage the profile see it. The notice says since when nothing new arrived, and that the reason is not known. It closes by itself when new readings arrive.
+
+- **The interval.** From 6 hours to 30 days, for each phone. 36 hours is a suggestion. Over the API it is `expected_hours` in the source's `config`, a whole number from 6 to 720. Without it, OwnHealth opens no notice and says nothing about the feed.
+- **A phone that is already silent.** If no readings came for longer than the interval you set, its notice opens within a minute.
+- **A push without new readings does not count.** An empty push, or one that repeats readings OwnHealth already has, is a successful run and brings nothing new.
+- **A pause.** Switch the source off when you expect no readings. A source that is off opens no notice, and the interval starts again when you switch it on.
+- **Days without readings stay empty.** They are never stored or shown as zero. With an interval set, the Wearables page and the `get_wearables` tool say since when no new readings arrived.
+
+To be told outside OwnHealth, alert on the source's last successful sync: [Monitoring the inboxes](https://github.com/GeiserX/OwnHealth/blob/main/deploy/README.md#monitoring-the-inboxes). That alert reads the last successful push, so it does not see pushes that arrive empty.
 
 ## Notes
 

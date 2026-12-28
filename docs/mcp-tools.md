@@ -463,7 +463,9 @@ A profile's family history: relatives (`view: "members"`, the default), the pare
 
 ### get_wearables
 
-Daily rollups of a profile's wearable metrics between `from` and `to`: with `view: "summary"` the latest value and coverage of every metric, with `view: "series"` and a `metric` one metric's daily series. Days from vendors whose terms keep their data from AI agents are counted in `withheld.vendor_terms` and never shown. Needs `read:wearables`.
+Daily rollups of a profile's wearable metrics between `from` and `to`: with `view: "summary"` the latest value and coverage of every metric, with `view: "series"` and a `metric` one metric's daily series. Days from vendors whose terms keep their data from AI agents are counted in `withheld.vendor_terms` and never shown. When a person set an expected interval on a phone feed (Health Auto Export) and it brought no new readings for longer than that, `limitations` says since when. The reason is not known, and a day without readings is not zero. Needs `read:wearables`.
+
+One source gives each day: the person's order decides, then the default order, never the coverage. For heart rate and continuous glucose, when another source has data in at least 3 more hours of the day, the item has `partial_day` with `source`, `hours_with_data`, `other_source`, `other_hours_with_data` and `gaps`: the local hours in which only the other source has data. In `minimal` mode the two sources are `null`. The 3 hours are a provisional choice. Steps, energy and spot checks are never marked: they come only when something happens, so an hour without them says nothing. An hour without data does not show that a device was not worn.
 
 ### list_genome_comparisons
 

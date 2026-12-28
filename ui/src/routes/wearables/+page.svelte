@@ -10,11 +10,11 @@
 	import TrendChart from '#lib/components/TrendChart.svelte';
 	import { axisTicks } from '#lib/logic/axis';
 	import { cgmBands } from '#lib/logic/inbox';
-	import { tileIds, wearShown } from '#lib/logic/cgm_import';
+	import { cgmCounted, cgmOlderEnd, cgmSays, tileIds, wearShown } from '#lib/logic/cgm_import';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { hoursMinutes } from '#lib/logic/duration';
-	import { sliceSources, sliceStats } from '#lib/logic/health';
+	import { gapText, partialDays, sliceSources, sliceStats } from '#lib/logic/health';
 	import { todayIso } from '#lib/logic/people';
 	import { canImport } from '#lib/logic/grants';
 	import { ago } from '#lib/components/pages2/fmt';
@@ -40,7 +40,8 @@
 		glucose: { color: C.accent, minSpan: 40 }
 	};
 	const ORDER = ['sleep_asleep', 'sleep_in_bed', 'hrv_rmssd', 'hr_resting', 'steps', 'vo2max'];
-	// CGM glucose has its own card below; a second line chart of it would repeat it.
+	// CGM glucose has its own card below; a second line chart of it would repeat it. Its figures merge the
+	// readings of every sensor, so no day there comes from one device that another one exceeds.
 	const OWN_CARD = new Set(['glucose_cgm']);
 
 	const profile = $derived(currentProfile());
@@ -58,11 +59,11 @@
 		if (slug) w.run(() => getWearables(slug, lang, undefined, todayIso()), slug);
 		if (slug) cgm.run(() => getCgmSummary(slug), slug);
 	}
-	// No glucose in the last 14 days but an older CGM report: the card shows the 14 days to its newest
+	// No glucose and no known mark in the last 14 days but an older CGM report: the card shows the 14 days to its newest
 	// reading, and says which days, so an imported old report is never "no readings yet".
 	const cgmLast = $derived(w.data?.metrics.find((m) => m.metric === 'glucose_cgm')?.latest_date ?? null);
 	const cgmOld = new Loader<CgmSummary>();
-	const cgmOldEnd = $derived(cgm.data && cgm.data.readings === 0 ? cgmLast : null);
+	const cgmOldEnd = $derived(cgmOlderEnd(cgm.data, cgmLast));
 	// the newest day is the device's local day: the read ends where that day ends, not at midnight UTC
 	function loadCgmOld() {
 		const slug = profile?.slug;
@@ -169,7 +170,8 @@
 		const st = sliceStats(ser.map((p) => p.value));
 		return {
 			sources: sliceSources(ser).map(providerName),
-			rows: ser.map((p) => ({ date: p.date, value: p.value, device: p.device ? providerName(p.device) : null })),
+			rows: ser.map((p) => ({ date: p.date, value: p.value, device: p.device ? providerName(p.device) : null, partial: p.partial_day })),
+			partial: partialDays(ser),
 			avg: mDays === 30 && m.avg_30d != null && !older ? m.avg_30d : st.avg,
 			older,
 			last: ser.length ? ser[ser.length - 1].date : '',
@@ -211,6 +213,9 @@
 	</div>
 </div>
 
+{#each w.data?.no_new_readings ?? [] as f, i (i)}
+	<div class="banner" role="status">{tf('pf_quiet', { name: f.name, since: localTime(f.since) })}</div>
+{/each}
 {#if w.loading && !w.data}
 	<div class="card"><div class="empty">{t('loading')}</div></div>
 {:else if w.error}
@@ -322,6 +327,7 @@
 					</div>
 					<!-- The server's own line, in the page's language: an HRV series shows one vendor and names the rest. -->
 					{#each m.limitations ?? [] as l (l)}<div class="note" style="margin-top:6px">{l}</div>{/each}
+					{#if c?.partial}<div class="note" style="margin-top:6px">{tf('h1_w_partial', { n: c.partial })}</div>{/if}
 					<!-- The chart's own days as text, for a keyboard or a screen reader: date, value, source. -->
 					{#if c}
 						<details class="days">
@@ -330,7 +336,7 @@
 								<thead><tr><th scope="col">{t('h1_w_t_day')}</th><th scope="col">{m.label}</th><th scope="col">{t('h1_w_t_src')}</th></tr></thead>
 								<tbody>
 									{#each c.rows as r (r.date)}
-										<tr><th scope="row">{dayText(r.date)}</th><td class="num">{r.value == null ? t('h1_w_t_none') : fmtVal(m, r.value, c.k, c.unit)}</td><td>{r.device ?? ''}</td></tr>
+										<tr><th scope="row">{dayText(r.date)}</th><td class="num">{r.value == null ? t('h1_w_t_none') : fmtVal(m, r.value, c.k, c.unit)}</td><td>{r.device ?? ''}{#if r.partial}<div class="dim">{tf('h1_w_t_partial', { h: r.partial.hours_with_data, o: providerName(r.partial.other_device), m: r.partial.other_hours_with_data, g: gapText(r.partial.gaps) })}</div>{/if}</td></tr>
 									{/each}
 								</tbody>
 							</table>
@@ -347,6 +353,13 @@
 		<DailyWearables slug={profile.slug} canImport={profile.role !== 'viewer' && !profile.break_glass} {devices} />
 	{/key}
 {/if}
+
+<!-- What the figures count and what they leave out: a Low or High mark has no number and is in none of them. -->
+{#snippet counted(g: CgmSummary)}
+	<div class="dim cgm-n">
+		{#each cgmCounted(g) as l (l.key)}<div>{l.n == null ? t(l.key) : tp(l.key, l.n)}</div>{/each}
+	</div>
+{/snippet}
 
 <!-- Outside the wearables branches: a failed or empty wearables summary never hides the CGM card. -->
 <div class="wg" style="margin-top:12px">
@@ -378,6 +391,10 @@
 				</div>
 			{/if}
 			{#if !g.valid}<div class="note" style="margin-top:6px">{t('h1_cgm_bad_' + (g.invalid_reason ?? 'no_readings'))}</div>{/if}
+			{@render counted(g)}
+		{:else if cgmShown && cgmSays(cgmShown)}
+			<div class="note">{t('h1_cgm_bad_no_readings')}</div>
+			{@render counted(cgmShown)}
 		{:else}
 			<div class="empty">{t('h1_cgm_d')}</div>
 		{/if}
@@ -397,6 +414,10 @@
 	}
 	.cgm b {
 		font-size: 18px;
+	}
+	.cgm-n {
+		margin-top: 6px;
+		font-size: 11px;
 	}
 	/* The CGM card takes two of the three desktop columns, as in the mockup; one column under 760 px. */
 	.cgm-card {

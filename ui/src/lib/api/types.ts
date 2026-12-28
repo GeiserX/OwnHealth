@@ -436,6 +436,16 @@ export interface VariantLookup {
 
 // ---------------------------------------------------- lane C: wearables, records ----
 
+/** Only on a day of a continuous metric whose source has data in at least 3 hours fewer than another source. */
+export interface PartialDay {
+	hours_with_data: number;
+	other_source_id: number;
+	other_device: string;
+	other_hours_with_data: number;
+	/** the hours in which only the other source has data, local HH:MM (24:00 is the end of the day) */
+	gaps: { from: string; to: string }[];
+}
+
 export interface WearableMetric {
 	metric: string;
 	label: string;
@@ -448,7 +458,7 @@ export interface WearableMetric {
 	avg_30d: number | null;
 	avg_30d_days: number;
 	/** each day comes from the highest-priority source that has data, named on the day */
-	series: { date: IsoDate; value: number | null; min: number | null; max: number | null; source_id: number | null; device: string | null }[];
+	series: { date: IsoDate; value: number | null; min: number | null; max: number | null; source_id: number | null; device: string | null; partial_day?: PartialDay }[];
 	coverage_pct: number;
 	/** the one source of the days read, or null when several (or none) gave them */
 	source: string | null;
@@ -480,6 +490,7 @@ export interface WearableSeries {
 		coverage: number;
 		source_id: number;
 		device: string | null;
+		partial_day?: PartialDay;
 	}[];
 	/** only when an HRV source was left out of this series */
 	limitations?: string[];
@@ -488,6 +499,8 @@ export interface WearableSeries {
 export interface WearablesSummary {
 	metrics: WearableMetric[];
 	devices: { source_id: number; provider: string; device: string | null; device_id: string | null; last_sample: IsoDateTime | null; coverage_pct: number }[];
+	/** Only when a push feed went silent: when its last new readings came in. */
+	no_new_readings?: { kind: string; name: string; since: IsoDateTime }[];
 }
 
 export interface RecordOut {

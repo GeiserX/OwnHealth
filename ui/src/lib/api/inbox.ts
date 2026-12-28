@@ -179,7 +179,11 @@ export const revokeConsent = (id: Uuid) => del<{ ok: true }>(`/oauth/consents/${
 export interface CgmSummary {
 	start: IsoDateTime;
 	end: IsoDateTime;
+	/** The readings with a number: what every figure counts. */
 	readings: number;
+	/** Low and High marks of the window, which no figure counts. A null count is not known, never 0; with
+	 * `exports_not_counted` files read before marks were kept, a count is the least there are. */
+	outside_range: { below: number | null; above: number | null; exports_not_counted: number } | null;
 	wear_fraction: number;
 	valid: boolean;
 	invalid_reason: 'no_readings' | 'short_window' | 'insufficient_wear' | null;

@@ -44,7 +44,7 @@ test('coverage says what it counts and over which window (devices-24)', () => {
 
 test('an old CGM report is shown with the 14 days to its newest reading (devices-26)', () => {
 	assert.match(page, /getCgmSummary\(slug, 14, localDayEnd\(end\)\)/);
-	assert.match(page, /const cgmOldEnd = \$derived\(cgm\.data && cgm\.data\.readings === 0 \? cgmLast : null\)/);
+	assert.match(page, /const cgmOldEnd = \$derived\(cgmOlderEnd\(cgm\.data, cgmLast\)\);/);
 	assert.match(page, /tf\('h1_cgm_window_to', \{ d: dayText\(cgmOldEnd\) \}\)/);
 	assert.equal(dict.en.h1_cgm_window_to, '14 days to {d} · 70–180 mg/dL');
 });

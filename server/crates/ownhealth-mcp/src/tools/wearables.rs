@@ -5,11 +5,12 @@
 //! only the providers the policy serves to agents. The buckets a withheld provider holds are
 //! counted in `withheld.vendor_terms` and said in `limitations`, never shown or named.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ownhealth_core::derived_wearables as dw;
 use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
+use ownhealth_ingest_structured::partial_days as pd;
 use ownhealth_ingest_structured::py::round as py_round;
 use ownhealth_ingest_structured::wearables as w;
 use serde_json::{Map, Value, json};
@@ -85,7 +86,31 @@ pub fn data_schema() -> Value {
                         "unit": {"type": "string"},
                         "coverage": {
                             "type": ["number", "null"], "minimum": 0, "maximum": 1,
-                            "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1.",
+                            "description": "Series view: 1 for a daily reading or total, else the share of the day's 24 hours \
+    with a sample (a whole day of steps is below 1). A derived series gives the coverage its file states.",
+                        },
+                        "partial_day": {
+                            "type": "object",
+                            "description": "Only for a metric a device reads around the clock, when the source shown has data in \
+    at least 3 hours fewer of that day than another source you may see. It never changes the value.",
+                            "required": ["source", "hours_with_data", "other_source", "other_hours_with_data", "gaps"],
+                            "properties": {
+                                "source": {"type": ["object", "null"]},
+                                "hours_with_data": {"type": "integer", "minimum": 0, "maximum": 24},
+                                "other_source": {"type": ["object", "null"]},
+                                "other_hours_with_data": {"type": "integer", "minimum": 0, "maximum": 24},
+                                "gaps": {
+                                    "type": "array",
+                                    "description": "The hours, in local time, in which only other_source has data.",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["from", "to"],
+                                        "properties": {"from": {"type": "string"}, "to": {"type": "string"}},
+                                        "additionalProperties": false,
+                                    },
+                                },
+                            },
+                            "additionalProperties": false,
                         },
                         "coverage_pct": {
                             "type": "number", "minimum": 0, "maximum": 100,
@@ -229,6 +254,102 @@ fn sort_key(row: &Value) -> (&str, &str) {
         row["date"].as_str().unwrap_or_default(),
         row["metric"].as_str().unwrap_or_default(),
     )
+}
+
+/// The days of the other sources of `partial` that the caller may see, by source and day. The day of an
+/// Apple Health source rests on its imports, cited as an item's own day is (`Cite`); the others cite none.
+async fn visible_others(
+    call: &mut Call<'_>,
+    pid: Uuid,
+    cite: &Cite,
+    metric: &str,
+    partial: &[pd::PartialDay],
+) -> ToolResult<HashSet<(i16, String)>> {
+    let others: Vec<w::Point> = partial.iter().flat_map(pd::PartialDay::other_points).collect();
+    let produced = cite.days(call, pid, metric, &others).await?;
+    let days: Vec<Value> = others
+        .iter()
+        .map(|pt| {
+            let mut day = Map::from_iter([
+                ("source_id".into(), json!(pt.source_id)),
+                ("date".into(), json!(py_date(&pt.t.date_naive()))),
+            ]);
+            if cite.apple.contains(&pt.source_id) {
+                let srcs = produced
+                    .get(&(pt.source_id, pt.t))
+                    .filter(|srcs| !srcs.is_empty())
+                    .map_or(cite.src.as_slice(), Vec::as_slice);
+                add_day_sources(&mut day, srcs);
+            }
+            Value::Object(day)
+        })
+        .collect();
+    // not counted as withheld: the day itself is in the answer
+    let (visible, _) = visible_v2_rows(call, days).await?;
+    Ok(visible
+        .iter()
+        .filter_map(|day| {
+            let source = i16::try_from(day["source_id"].as_i64()?).ok()?;
+            Some((source, day["date"].as_str()?.to_string()))
+        })
+        .collect())
+}
+
+/// Write `partial_day` on each of `rows` whose source has data in clearly fewer hours of the day than
+/// another source the caller may see. `points` holds the point behind each row, by metric and date.
+/// Returns whether any row has one.
+async fn mark_partial_days(
+    call: &mut Call<'_>,
+    pid: Uuid,
+    cite: &Cite,
+    points: &HashMap<(String, String), w::Point>,
+    rows: &mut [Value],
+) -> ToolResult<bool> {
+    let row_key = |row: &Value| {
+        let (date, metric) = sort_key(row);
+        (metric.to_string(), date.to_string())
+    };
+    let mut shown: BTreeMap<String, Vec<w::Point>> = BTreeMap::new();
+    for row in rows.iter() {
+        let k = row_key(row);
+        if let Some(pt) = points.get(&k) {
+            shown.entry(k.0).or_default().push(pt.clone());
+        }
+    }
+    let mut found: HashMap<(String, String), Value> = HashMap::new();
+    for (metric, points) in shown {
+        let partial = pd::partial_days(&mut *call.conn, pid, &metric, &points, w::Reader::Shared).await?;
+        if partial.is_empty() {
+            continue;
+        }
+        let visible = visible_others(call, pid, cite, &metric, &partial).await?;
+        for day in &partial {
+            let date = py_date(&day.t.date_naive());
+            let Some(other) = day
+                .others
+                .iter()
+                .find(|s| visible.contains(&(s.source_id, date.clone())))
+            else {
+                continue;
+            };
+            // device names come from imports
+            let marked = json!({
+                "source": untrusted(Some(&day.shown.name), "fhir_note")?,
+                "hours_with_data": day.shown.hours,
+                "other_source": untrusted(Some(&other.name), "fhir_note")?,
+                "other_hours_with_data": other.hours,
+                "gaps": other.gaps.iter().map(|g| json!({"from": g.from, "to": g.to})).collect::<Vec<_>>(),
+            });
+            found.insert((metric.clone(), date), marked);
+        }
+    }
+    let any = !found.is_empty();
+    for row in rows.iter_mut() {
+        if let Some(partial) = found.remove(&row_key(row)) {
+            row["partial_day"] = partial;
+        }
+    }
+    Ok(any)
 }
 
 fn key(row: &Value) -> Value {
@@ -381,6 +502,8 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
     let mut limitations: Vec<Value> = Vec::new();
     let mut withheld_days = 0usize;
     let mut items: Vec<Value> = Vec::new();
+    // the point behind each item, by metric and date
+    let mut chosen: HashMap<(String, String), w::Point> = HashMap::new();
     match view.as_str() {
         "series" => {
             let m = metric.clone().unwrap_or_default();
@@ -389,6 +512,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
             limitations.extend(read.limitations);
             let produced = cite.days(call, pid, &m, &read.series.points).await?;
             for pt in read.series.points.iter().rev() {
+                chosen.insert((m.clone(), py_date(&pt.t.date_naive())), pt.clone());
                 let mut item = Map::from_iter([
                     ("metric".into(), json!(m.clone())),
                     ("date".into(), json!(py_date(&pt.t.date_naive()))),
@@ -415,6 +539,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                 let Some(newest) = read.series.points.last() else {
                     continue;
                 };
+                chosen.insert((m.clone(), py_date(&newest.t.date_naive())), newest.clone());
                 let coverage: f64 = read.series.points.iter().map(|p| p.coverage).sum();
                 let produced = cite.days(call, pid, m, std::slice::from_ref(newest)).await?;
                 let mut item = Map::from_iter([
@@ -456,6 +581,9 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
     let limit = v2::collection_limit(&call.args);
     let more = rows.len() > limit;
     rows.truncate(limit);
+    if mark_partial_days(call, pid, &cite, &chosen, &mut rows).await? {
+        limitations.push(json!(pd::PARTIAL_DAY_SENTENCE));
+    }
     let shown: Vec<String> = rows
         .iter()
         .filter_map(|row| row["metric"].as_str().map(String::from))
@@ -469,8 +597,22 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
     answer.pageable = Some("items");
     answer.keyset = Some(Keyset { more, key });
     answer.limitations = limitations;
+    answer.limitations.extend(silent_feeds(call, pid, to).await?);
     answer.withheld = Some(Value::Object(withheld.as_map()));
     answer.audit_resources = Some(("wearable_rollup", shown));
     answer.prune = false;
     Ok(answer)
+}
+
+/// One limitation per push feed of the profile that went silent before the end of the window, read at the
+/// call's cutoff (an explicit `as_of` day may end in the future, and silence never counts ahead).
+async fn silent_feeds(call: &mut Call<'_>, pid: Uuid, to: chrono::NaiveDate) -> ToolResult<Vec<Value>> {
+    let clock = chrono::Utc::now();
+    let now = call.as_of.at_utc().map_or(clock, |at| at.min(clock));
+    let silent = ownhealth_core::feeds::silent_feeds(&mut *call.conn, pid, to, now).await?;
+    Ok(silent
+        .iter()
+        .filter(|s| ownhealth_core::providers::served(&s.kind))
+        .map(|s| json!(ownhealth_core::feeds::limitation(s.name, s.since)))
+        .collect())
 }

@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, sync::LazyLock};
 
 use chrono::{DateTime, Duration, Utc};
+use ownhealth_core::feeds::{self, Silence};
 use ownhealth_core::{langs, sources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,6 +25,8 @@ struct Policy {
     openwearables: Localized,
     openwearables_down: Localized,
     dexcom: Localized,
+    /// A push feed that brings no new readings (`{name}`, `{since}`).
+    push_feed: Localized,
 }
 
 const FILE: &str = "data/connectors/sync_gaps.json";
@@ -48,6 +51,7 @@ fn parse(text: &str) -> Result<Policy, String> {
         ("openwearables", &policy.openwearables),
         ("openwearables_down", &policy.openwearables_down),
         ("dexcom", &policy.dexcom),
+        ("push_feed", &policy.push_feed),
     ] {
         let have: Vec<&str> = texts
             .iter()
@@ -194,6 +198,18 @@ fn dexcom_gap(_: Option<&Value>, pull_failed: bool, _: DateTime<Utc>) -> Option<
     pull_failed.then(|| json!({"message": policy.dexcom}))
 }
 
+/// The notice of a push feed that went silent. `feed` names the feed's kind: a person who manages the profile
+/// is shown the notice, a token only with read:wearables (`ownhealth_mcp::review_shown::visible`).
+fn feed_notice(silence: &Silence) -> Option<Value> {
+    let since = silence.since.format("%Y-%m-%d %H:%M UTC").to_string();
+    let message: BTreeMap<_, _> = policy()?
+        .push_feed
+        .iter()
+        .map(|(lang, text)| (lang, text.replace("{name}", silence.name).replace("{since}", &since)))
+        .collect();
+    Some(json!({"message": message, "feed": silence.kind, "since": silence.since}))
+}
+
 /// Register the gap checks at start. A policy that does not read is logged here, not at a gap check.
 pub(crate) fn register() {
     if policy().is_none() {
@@ -201,6 +217,9 @@ pub(crate) fn register() {
     }
     sources::register_gap_check(super::KIND, openwearables_gap);
     sources::register_gap_check_with("dexcom", dexcom_gap, sources::ItemFailures::Count);
+    for (kind, _) in feeds::FEED_KINDS {
+        sources::register_feed_notice(kind, feed_notice);
+    }
 }
 
 #[cfg(test)]
@@ -268,7 +287,7 @@ mod tests {
     /// Every alert text exists in every registry language, so no alert opens without its guidance.
     #[test]
     fn every_alert_text_needs_every_registry_language() {
-        for section in ["openwearables", "openwearables_down", "dexcom"] {
+        for section in ["openwearables", "openwearables_down", "dexcom", "push_feed"] {
             for lang in langs::LANGS {
                 let shipped: Value = serde_json::from_str(SHIPPED).expect("the shipped policy is JSON");
                 let mut missing = shipped.clone();
@@ -286,6 +305,20 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Every language gives the source and the time, and says that a missing day is not zero. No text says
+    /// anything about the person or the device.
+    #[test]
+    fn the_push_feed_text_names_the_source_and_the_time() {
+        let policy = parse(SHIPPED).expect("the shipped policy reads");
+        for (lang, text) in &policy.push_feed {
+            assert!(text.contains("{name}") && text.contains("{since}"), "{lang}: {text}");
+        }
+        let en = policy.push_feed["en"].to_lowercase();
+        for guess in ["wear", "worn", "did not use", "not used"] {
+            assert!(!en.contains(guess), "{guess}: {en}");
         }
     }
 }

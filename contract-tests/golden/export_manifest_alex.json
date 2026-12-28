@@ -12,6 +12,7 @@
     "ownhealth/appointment": "int",
     "ownhealth/audit_event": "int",
     "ownhealth/care_directive": "int",
+    "ownhealth/cgm_marker": "int",
     "ownhealth/cycle_entry": "int",
     "ownhealth/cycle_interval": "int",
     "ownhealth/cycle_source_link": "int",

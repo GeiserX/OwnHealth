@@ -525,7 +525,7 @@ pub async fn staging_access(conn: &mut PgConnection, write: bool) -> Result<Stag
 // session: stages less than SLEEP_GAP apart are one session (one night), dated by the local date of
 // its last stage's end. Parameters: $1 profile, $2 metrics, $3 sources, $4 sleep metrics, $5 daily.
 const SLEEP_GAP: &str = "2 hours";
-const LOCAL_DAY: &str =
+pub(crate) const LOCAL_DAY: &str =
     "(date_trunc('day', (s.at at time zone 'UTC') + make_interval(mins => coalesce(s.off, 0))) at time zone 'UTC')";
 const HOUR: &str = "(date_trunc('hour', s.at at time zone 'UTC') at time zone 'UTC')";
 
@@ -535,7 +535,7 @@ fn cols(a: &str) -> String {
 
 /// Live samples plus the active staged ones, as one table for [`samples`]: what the rollups count
 /// while partition preparation holds samples aside. Use it only when staging is usable.
-fn with_staged() -> String {
+pub(crate) fn with_staged() -> String {
     let live = cols("w");
     let staged = cols("h");
     format!(
@@ -1123,6 +1123,20 @@ pub async fn metrics_present(conn: &mut PgConnection, profile_id: Uuid) -> Resul
     .await?)
 }
 
+/// The statement of [`devices`]: `$1` the profile, `$2` and `$3` the first and last day of the window.
+/// One read of the profile's samples finds the newest one of every source: the unique key of
+/// `wearable_sample` starts with the profile, and no index serves a lookup by source alone. A sample
+/// has the profile of its source, because every writer takes the source from the profile it writes to.
+/// The newest is the latest end, not the last start: a night can end after a sample that began later.
+pub const DEVICES_SQL: &str = "select ws.id, ws.provider, ws.device, ws.external_id, newest.last_sample, \
+     (select coalesce(sum(c), 0) from (select max(coverage) as c from wearable_rollup where source_id = ws.id \
+       and bucket = 'day' and t >= $2 and t <= $3 group by t) d) as cov \
+     from wearable_source ws left join (select source_id, max(coalesce(t_end, t)) as last_sample \
+       from wearable_sample where profile_id = $1 \
+       and t + make_interval(mins => coalesce(tz_offset_min, 0)) < $3 + interval '1 day' \
+       group by source_id) newest on newest.source_id = ws.id \
+     where ws.profile_id = $1 order by ws.id";
+
 /// Every source of the profile with its newest sample up to the window's last day and its mean daily
 /// coverage in the window. The last day ends where the chart's local day ends (the sample's own UTC
 /// offset, as `LOCAL_DAY`), not at midnight UTC. A source whose first sample comes after the window is
@@ -1135,19 +1149,12 @@ pub async fn devices(
 ) -> Result<Vec<Value>> {
     let days = ((until.date_naive() - since.date_naive()).num_days() + 1).max(1);
     type DeviceRow = (i16, String, Option<String>, Option<String>, Option<DateTime<Utc>>, f32);
-    let rows: Vec<DeviceRow> = sqlx::query_as(
-        "select ws.id, ws.provider, ws.device, ws.external_id, \
-         (select max(coalesce(t_end, t)) from wearable_sample where source_id = ws.id \
-           and t + make_interval(mins => coalesce(tz_offset_min, 0)) < $3 + interval '1 day') as last_sample, \
-         (select coalesce(sum(c), 0) from (select max(coverage) as c from wearable_rollup where source_id = ws.id \
-           and bucket = 'day' and t >= $2 and t <= $3 group by t) d) as cov \
-         from wearable_source ws where ws.profile_id = $1 order by ws.id",
-    )
-    .bind(profile_id)
-    .bind(since)
-    .bind(until)
-    .fetch_all(conn)
-    .await?;
+    let rows: Vec<DeviceRow> = sqlx::query_as(DEVICES_SQL)
+        .bind(profile_id)
+        .bind(since)
+        .bind(until)
+        .fetch_all(conn)
+        .await?;
     Ok(rows
         .into_iter()
         // a source whose samples were all retracted is not a device the person still has data from

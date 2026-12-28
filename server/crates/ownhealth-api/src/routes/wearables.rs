@@ -17,8 +17,10 @@ use chrono::{Days, NaiveDate, TimeDelta, Utc};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::feeds;
 use ownhealth_core::langs::LANGS;
 use ownhealth_core::pyjson::{py_date, pydantic_datetime_utc};
+use ownhealth_ingest_structured::partial_days::{PartialDay, partial_days};
 use ownhealth_ingest_structured::py::round as py_round;
 use ownhealth_ingest_structured::wearables::{self as w, Point, Reader};
 use serde_json::{Value, json};
@@ -215,6 +217,34 @@ fn r(v: Option<f64>, metric: &str) -> Value {
     }
 }
 
+/// `partial_day` of each day of `points` that has one, keyed by the day: the shown source has data in
+/// clearly fewer hours than the other source it names, and `gaps` are the hours it lacks (`partial_days`,
+/// continuous feeds only). Every other day has no such key.
+async fn partial_by_day(
+    conn: &mut PgConnection,
+    profile_id: uuid::Uuid,
+    metric: &str,
+    points: &[Point],
+) -> Result<BTreeMap<NaiveDate, Value>, ApiError> {
+    let found = partial_days(conn, profile_id, metric, points, Reader::WearablesPage).await?;
+    Ok(found
+        .into_iter()
+        .filter_map(|PartialDay { t, shown, others }| {
+            let other = others.into_iter().next()?;
+            Some((
+                t.date_naive(),
+                json!({
+                    "hours_with_data": shown.hours,
+                    "other_source_id": other.source_id,
+                    "other_device": other.name,
+                    "other_hours_with_data": other.hours,
+                    "gaps": other.gaps.iter().map(|g| json!({"from": g.from, "to": g.to})).collect::<Vec<_>>(),
+                }),
+            ))
+        })
+        .collect())
+}
+
 fn label(info: &w::Metric, lang: &str) -> String {
     ownhealth_core::langs::pick(&info.labels(), lang).to_string()
 }
@@ -238,8 +268,11 @@ const MEAN_DAYS: u64 = 30;
 /// - Each series day names the source it comes from (`source_id`, `device`); `sources` lists the sources
 ///   of the days on screen with their day counts, and `source` is the one device when every shown day
 ///   comes from one, else null. A source without a device name (a phone inbox) is named by its provider.
+/// - A day of a continuous feed whose source has data in clearly fewer hours than another source of that
+///   day says so in `partial_day`, with the hours of both and the hours it lacks. It changes no value.
 /// - A metric with values only before the window is still listed, with an empty series and its
 ///   `latest`/`latest_date`, so the page can say when the last value was instead of "no data".
+/// - `no_new_readings` is there only when a push feed of the profile went silent (`core::feeds`).
 async fn summary(
     State(rt): State<Runtime>,
     caller: Caller,
@@ -312,18 +345,24 @@ async fn summary(
         let Some(newest) = newest else {
             continue;
         };
+        let on_screen: Vec<Point> = shown.values().cloned().collect();
+        let mut partial = partial_by_day(&mut tx, perm.profile.id, metric, &on_screen).await?;
         let mut series = Vec::with_capacity(usize::try_from(days).unwrap_or_default());
         for i in 0..days {
             let d = start.checked_add_days(Days::new(i)).unwrap_or(start);
             let pt = shown.get(&d);
-            series.push(json!({
+            let mut day = json!({
                 "date": py_date(&d),
                 "value": pt.map_or(Value::Null, |p| r(p.value, metric)),
                 "min": pt.map_or(Value::Null, |p| r(p.min, metric)),
                 "max": pt.map_or(Value::Null, |p| r(p.max, metric)),
                 "source_id": pt.map_or(Value::Null, |p| json!(p.source_id)),
                 "device": pt.map_or(Value::Null, |p| json!(names.get(&p.source_id).cloned().or_else(|| p.device.clone()))),
-            }));
+            });
+            if let Some(partial) = partial.remove(&d) {
+                day["partial_day"] = partial;
+            }
+            series.push(day);
         }
         let coverage: f64 = shown.values().map(|p| p.coverage).sum();
         let mut by_source: BTreeMap<i16, i64> = BTreeMap::new();
@@ -364,8 +403,17 @@ async fn summary(
         .collect();
     audit(&mut tx, &caller.0, &perm, "wearables.summary", shown).await?;
     let devices = w::devices(&mut tx, perm.profile.id, since, until).await?;
+    let silent = feeds::silent_feeds(&mut tx, perm.profile.id, end, Utc::now()).await?;
     tx.commit().await?;
-    Ok(Json(json!({"metrics": out, "devices": devices})))
+    let mut body = json!({"metrics": out, "devices": devices});
+    // only when a feed went silent: when its last new readings came in, never a reason or a value
+    if !silent.is_empty() {
+        body["no_new_readings"] = silent
+            .iter()
+            .map(|s| json!({"kind": s.kind, "name": s.name, "since": s.since}))
+            .collect();
+    }
+    Ok(Json(body))
 }
 
 /// What the page calls each source of the profile: its device name, or for a source without one (a
@@ -440,12 +488,17 @@ async fn metric_series(
     .await?;
     let points = &series.points;
     audit(&mut tx, &caller.0, &perm, "wearables.series", vec![metric.clone()]).await?;
+    let mut partial = if resolution == "day" {
+        partial_by_day(&mut tx, perm.profile.id, &metric, points).await?
+    } else {
+        BTreeMap::new()
+    };
     let priority = w::priority(&mut tx, perm.profile.id, &metric).await?;
     tx.commit().await?;
     let pts: Vec<Value> = points
         .iter()
         .map(|pt| {
-            json!({
+            let mut point = json!({
                 "t": pydantic_datetime_utc(&pt.t),
                 "value": r(pt.value, &metric),
                 "min": r(pt.min, &metric),
@@ -458,7 +511,11 @@ async fn metric_series(
                 "coverage": py_round(pt.coverage, 3),
                 "source_id": pt.source_id,
                 "device": pt.device,
-            })
+            });
+            if let Some(partial) = partial.remove(&pt.t.date_naive()) {
+                point["partial_day"] = partial;
+            }
+            point
         })
         .collect();
     let mut body = json!({

@@ -98,6 +98,11 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
     if item.kind == SOURCE_GAP && !can_manage(perm) {
         return false;
     }
+    // a silent push feed (`ownhealth_core::feeds`): a person who manages it is told, a token needs its scope
+    let feed = item.kind == SOURCE_GAP && item.payload.get("feed").is_some();
+    if feed && perm.is_token() && !perm.has("read:wearables") {
+        return false;
+    }
     if item.kind == ownhealth_imaging::import::REVIEW_KIND && !perm.has("read:records") {
         return false;
     }
