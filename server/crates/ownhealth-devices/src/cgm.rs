@@ -328,8 +328,9 @@ async fn outside_range(
 ) -> Result<OutsideRange> {
     let (below, above): (i64, i64) = sqlx::query_as(
         "select count(*) filter (where x.side = 'below'), count(*) filter (where x.side = 'above') \
-         from (select distinct on (source_id, t) side from cgm_marker \
-               where profile_id = $1 and t >= $2 and t < $3 order by source_id, t, document_id) x",
+         from (select distinct on (provider, device, external_id, t) side from cgm_marker \
+               where profile_id = $1 and t >= $2 and t < $3 \
+               order by provider, device, external_id, t, document_id) x",
     )
     .bind(profile_id)
     .bind(start)

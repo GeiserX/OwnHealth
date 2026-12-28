@@ -30,10 +30,8 @@ async fn the_archive_holds_the_marks_of_its_profile() -> anyhow::Result<()> {
         )
         .await?;
         sqlx::query(
-            "with w as (insert into wearable_source (profile_id, provider, device) \
-              values ($1, 'dexcom_clarity', 'Dexcom G7') returning id) \
-             insert into cgm_marker (document_id, profile_id, source_id, t, side) \
-              select $2, $1, id, '2026-03-01T08:05:00Z', $3 from w",
+            "insert into cgm_marker (document_id, profile_id, provider, device, external_id, t, side) \
+             values ($2, $1, 'dexcom_clarity', 'Dexcom G7', 'iOS G7', '2026-03-01T08:05:00Z', $3)",
         )
         .bind(pid)
         .bind(doc.id)

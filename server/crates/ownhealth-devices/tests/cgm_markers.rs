@@ -10,6 +10,7 @@ use common::{Env, R};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents;
 use ownhealth_devices::{cgm, cgm_csv};
+use ownhealth_ingest_structured::wearables;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -380,22 +381,132 @@ async fn a_count_beside_an_uncounted_file_is_never_given_as_none() -> R {
     Ok(())
 }
 
+/// One glucose row of `sensor` in a Clarity export.
+fn line(t: DateTime<Utc>, sensor: &str, cell: &str) -> String {
+    let t = t.format("%Y-%m-%dT%H:%M:%S");
+    format!("1,{t},EGV,,,,{sensor},{cell},,,,,1,8M4TQZ\n")
+}
+
+/// A Clarity export of these rows.
+fn export(rows: &str) -> Vec<u8> {
+    format!("{HEAD}{rows}").into_bytes()
+}
+
+/// The rows `slots` of the 14 days, every 15 minutes, in which the first sensor reads 110 and the second 220.
+fn pair(slots: std::ops::Range<i64>, first: &str, second: &str) -> String {
+    slots
+        .flat_map(|i| [line(at(i * 15), first, "110"), line(at(i * 15), second, "220")])
+        .collect()
+}
+
+/// `with` is `without` but for the count of marks and the ids of the sources.
+fn same_figures(without: &Value, mut with: Value) {
+    for key in ["outside_range", "sources"] {
+        with[key] = without[key].clone();
+    }
+    assert_eq!(&with, without);
+}
+
+/// The sensors of a profile that have a source, in the order they got it.
+async fn sources(env: &Env, slug: &str) -> anyhow::Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("select external_id from wearable_source where profile_id = $1 order by id")
+            .bind(env.fam.profile(slug))
+            .fetch_all(&env.db.pool)
+            .await?,
+    )
+}
+
+/// A file that only has marks of sensor B, then one in which A and B read at the same times, A first. A sensor
+/// takes its place with its first number, so the figures are A's, as without the first file.
+#[tokio::test]
+async fn marks_of_an_earlier_file_give_a_sensor_no_place() -> R {
+    let env = Env::new().await?;
+    let marks = line(at(5), "Sensor B", "Low") + &line(at(20), "Sensor B", "High");
+    let numbers = export(&pair(0..ROWS, "Sensor A", "Sensor B"));
+    import(&env, "lucia", &export(&marks), None).await?;
+    let only_marks = summary(&env, "lucia").await?;
+    assert_eq!(only_marks["readings"], json!(0), "{only_marks}");
+    assert_eq!(
+        only_marks["outside_range"],
+        outside(json!(1), json!(1), 0),
+        "{only_marks}"
+    );
+    assert_eq!(sources(&env, "lucia").await?, Vec::<String>::new());
+
+    import(&env, "alex", &numbers, None).await?;
+    import(&env, "lucia", &numbers, None).await?;
+    assert_eq!(sources(&env, "lucia").await?, ["Sensor A", "Sensor B"]);
+    let without = summary(&env, "alex").await?;
+    let with = summary(&env, "lucia").await?;
+    assert_eq!(without["mean_mg_dl"], json!(110.0), "{without}");
+    assert_eq!(with["outside_range"], outside(json!(1), json!(1), 0), "{with}");
+    same_figures(&without, with);
+    Ok(())
+}
+
+/// A file that only has marks of sensor C between two files with numbers: A's on the first day, then B's and C's
+/// at the same times, B first.
+#[tokio::test]
+async fn marks_between_two_files_with_numbers_change_no_figure() -> R {
+    let env = Env::new().await?;
+    let first: String = (0..96).map(|i| line(at(i * 15), "Sensor A", "110")).collect();
+    let second = export(&pair(96..ROWS, "Sensor B", "Sensor C"));
+    for slug in ["alex", "lucia"] {
+        import(&env, slug, &export(&first), None).await?;
+        if slug == "lucia" {
+            import(&env, slug, &export(&line(at(5), "Sensor C", "Low")), None).await?;
+        }
+        import(&env, slug, &second, None).await?;
+        assert_eq!(sources(&env, slug).await?, ["Sensor A", "Sensor B", "Sensor C"]);
+    }
+    let without = summary(&env, "alex").await?;
+    let with = summary(&env, "lucia").await?;
+    assert_eq!(without["mean_mg_dl"], json!(110.0), "{without}");
+    assert_eq!(with["outside_range"], outside(json!(1), json!(0), 0), "{with}");
+    same_figures(&without, with);
+    Ok(())
+}
+
+/// The order a person set stays as it is, whatever marks come before or after it.
+#[tokio::test]
+async fn marks_leave_the_order_a_person_set() -> R {
+    let env = Env::new().await?;
+    let pid = env.fam.profile("alex");
+    import(&env, "alex", &export(&line(at(5), "Sensor B", "Low")), None).await?;
+    import(&env, "alex", &export(&pair(0..ROWS, "Sensor A", "Sensor B")), None).await?;
+    assert_eq!(summary(&env, "alex").await?["mean_mg_dl"], json!(110.0));
+    let mut c = env.db.pool.acquire().await?;
+    let b: i16 =
+        sqlx::query_scalar("select id from wearable_source where profile_id = $1 and external_id = 'Sensor B'")
+            .bind(pid)
+            .fetch_one(&mut *c)
+            .await?;
+    wearables::set_priority(&mut c, pid, cgm::METRIC, &[b]).await?;
+    let set = summary(&env, "alex").await?;
+    assert_eq!(set["mean_mg_dl"], json!(220.0), "{set}");
+
+    let later = line(at(35), "Sensor A", "High") + &line(at(35), "Sensor B", "Low");
+    import(&env, "alex", &export(&later), None).await?;
+    let mut after = summary(&env, "alex").await?;
+    assert_eq!(after["outside_range"], outside(json!(2), json!(1), 0), "{after}");
+    after["outside_range"] = set["outside_range"].clone();
+    assert_eq!(after, set);
+    assert_eq!(wearables::priority(&mut c, pid, cgm::METRIC).await?.first(), Some(&b));
+    assert_eq!(sources(&env, "alex").await?, ["Sensor A", "Sensor B"]);
+    Ok(())
+}
+
 /// Two sensors that read at the same times, 110 and 220. The summary counts one of them, the one whose row
 /// with a number comes first, and a Low row before it moves no figure to the other sensor. A sensor that
 /// only has marks comes after both.
 #[tokio::test]
 async fn a_leading_mark_changes_no_figure_of_two_sensors() -> R {
     let env = Env::new().await?;
-    let line = |t: DateTime<Utc>, sensor: &str, cell: &str| {
-        let t = t.format("%Y-%m-%dT%H:%M:%S");
-        format!("1,{t},EGV,,,,{sensor},{cell},,,,,1,8M4TQZ\n")
-    };
-    let numbers: String = (0..ROWS)
-        .flat_map(|i| [line(at(i * 15), "Sensor A", "110"), line(at(i * 15), "Sensor B", "220")])
-        .collect();
+    let numbers = pair(0..ROWS, "Sensor A", "Sensor B");
     let marks = line(at(5), "Sensor C", "High") + &line(at(5), "Sensor B", "Low");
-    let (.., plain) = import(&env, "alex", format!("{HEAD}{numbers}").as_bytes(), None).await?;
-    let (.., marked) = import(&env, "lucia", format!("{HEAD}{marks}{numbers}").as_bytes(), None).await?;
+    let (.., plain) = import(&env, "alex", &export(&numbers), None).await?;
+    let (.., marked) = import(&env, "lucia", &export(&(marks + &numbers)), None).await?;
     assert_eq!(plain["devices"], json!(["Sensor A", "Sensor B"]), "{plain}");
     assert_eq!(
         marked["devices"],
@@ -404,14 +515,12 @@ async fn a_leading_mark_changes_no_figure_of_two_sensors() -> R {
     );
 
     let without = summary(&env, "alex").await?;
-    let mut with = summary(&env, "lucia").await?;
+    let with = summary(&env, "lucia").await?;
     assert_eq!(without["mean_mg_dl"], json!(110.0), "{without}");
     assert_eq!(with["outside_range"], outside(json!(1), json!(1), 0), "{with}");
-    // the count of marks and the ids of the sources are the only differences
-    for key in ["outside_range", "sources"] {
-        with[key] = without[key].clone();
-    }
-    assert_eq!(with, without);
+    same_figures(&without, with);
+    // a sensor that only has marks gets no source
+    assert_eq!(sources(&env, "lucia").await?, ["Sensor A", "Sensor B"]);
     Ok(())
 }
 

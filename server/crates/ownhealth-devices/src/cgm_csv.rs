@@ -57,9 +57,11 @@
 //! cut from 131 to 13 is never stored. A last row that holds every cell this importer reads stays a
 //! reading, line break or not.
 //!
-//! Each sensor of the file becomes a `wearable_source`, whose id is a counter of the whole install: a
-//! file that names more than [`MAX_DEVICES`] sensors is refused before anything is written. Device names
-//! and serials are cut to 80 characters.
+//! Each sensor of the file with a number becomes a `wearable_source`, whose id is a counter of the whole
+//! install: a file that names more than [`MAX_DEVICES`] sensors is refused before anything is written.
+//! Device names and serials are cut to 80 characters. Of two sensors of equal rank the summary prefers the
+//! lower id, so a sensor that only has Low and High rows gets no source: it takes its place with its first
+//! number, in whichever file that comes, and its marks name it by its own names (`cgm_marker`).
 //!
 //! Re-import: `Conflict::Keep`, the first file to bring a reading owns it. The same file again, or a
 //! longer export that holds it, adds only readings that are not stored yet; the rest count as
@@ -334,6 +336,8 @@ pub struct Parsed {
     /// The unit of the (first) glucose column.
     pub unit: Unit,
     pub devices: Vec<Device>,
+    /// How many of `devices` have a row with a number. They come first; the others only have marks.
+    pub numbered: usize,
     pub readings: Vec<Reading>,
     /// The Low and High rows whose time reads. `skipped` counts every one, whatever its time.
     pub markers: Vec<Marker>,
@@ -637,11 +641,12 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
         Vendor::Clarity => (pending.iter().map(|p| iso_time(&p.1)).collect(), None),
         Vendor::LibreView => libre_times_ordered(&pending.iter().map(|p| p.1.as_str()).collect::<Vec<_>>()),
     };
-    // Of two sensors of equal rank the summary prefers the one stored first, and they are stored in this
+    // Of two sensors of equal rank the summary prefers the source made first, and they are made in this
     // order. A mark has no number and may change no figure: the sensors come in the order of their first
     // row with a number, then those that only have marks.
     let numbers = pending.iter().filter(|p| p.2.is_ok());
     let marks = pending.iter().filter(|p| p.2.is_err());
+    let numbered = numbers.clone().map(|p| p.0).collect::<BTreeSet<_>>().len();
     let mut order: Vec<usize> = Vec::with_capacity(devices.len());
     for (device, ..) in numbers.chain(marks) {
         if !order.contains(device) {
@@ -694,6 +699,7 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
         vendor,
         unit: cols.glucose[0].1,
         devices,
+        numbered,
         readings,
         markers,
         markers_untimed,
@@ -1028,34 +1034,43 @@ async fn delete_own(conn: &mut PgConnection, profile_id: Uuid, document_id: Uuid
 
 /// Make `markers` the Low and High marks document `document_id` holds: those it held before go, so an
 /// import again, in whatever zone, never leaves one behind. A sensor's marks at one instant count once,
-/// the first in the file. Returns how many it holds now, below and above the sensor's range.
+/// the first in the file. `provider` and the device name the sensor, as its `wearable_source` would.
+/// Returns how many it holds now, below and above the sensor's range.
 async fn store_markers(
     conn: &mut PgConnection,
     profile_id: Uuid,
     document_id: Uuid,
-    markers: &[(i16, DateTime<Utc>, Side)],
+    provider: &str,
+    markers: &[(&Device, DateTime<Utc>, Side)],
 ) -> Result<(i64, i64)> {
     sqlx::query("delete from cgm_marker where document_id = $1")
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
-    let mut seen: HashSet<(i16, DateTime<Utc>)> = HashSet::new();
-    let own: Vec<&(i16, DateTime<Utc>, Side)> = markers.iter().filter(|m| seen.insert((m.0, m.1))).collect();
+    let mut seen: HashSet<(&str, &str, DateTime<Utc>)> = HashSet::new();
+    let own: Vec<(&str, &str, DateTime<Utc>, Side)> = markers
+        .iter()
+        .map(|(d, t, side)| (d.name.as_str(), d.external_id.as_deref().unwrap_or_default(), *t, *side))
+        .filter(|m| seen.insert((m.0, m.1, m.2)))
+        .collect();
     for chunk in own.chunks(ZONE_CHUNK) {
         sqlx::query(
-            "insert into cgm_marker (document_id, profile_id, source_id, t, side) \
-             select $1, $2, x.s, x.t, x.side \
-             from unnest(cast($3 as smallint[]), cast($4 as timestamptz[]), cast($5 as text[])) as x(s, t, side)",
+            "insert into cgm_marker (document_id, profile_id, provider, device, external_id, t, side) \
+             select $1, $2, $3, x.device, x.external_id, x.t, x.side \
+             from unnest(cast($4 as text[]), cast($5 as text[]), cast($6 as timestamptz[]), cast($7 as text[])) \
+               as x(device, external_id, t, side)",
         )
         .bind(document_id)
         .bind(profile_id)
-        .bind(chunk.iter().map(|m| m.0).collect::<Vec<i16>>())
-        .bind(chunk.iter().map(|m| m.1).collect::<Vec<DateTime<Utc>>>())
-        .bind(chunk.iter().map(|m| m.2.as_str()).collect::<Vec<&str>>())
+        .bind(provider)
+        .bind(chunk.iter().map(|m| m.0).collect::<Vec<&str>>())
+        .bind(chunk.iter().map(|m| m.1).collect::<Vec<&str>>())
+        .bind(chunk.iter().map(|m| m.2).collect::<Vec<DateTime<Utc>>>())
+        .bind(chunk.iter().map(|m| m.3.as_str()).collect::<Vec<&str>>())
         .execute(&mut *conn)
         .await?;
     }
-    let below = own.iter().filter(|m| m.2 == Side::Below).count() as i64;
+    let below = own.iter().filter(|m| m.3 == Side::Below).count() as i64;
     Ok((below, own.len() as i64 - below))
 }
 
@@ -1187,8 +1202,10 @@ async fn import_locked(
         0
     };
     let provider = parsed.vendor.provider();
-    let mut sources = Vec::with_capacity(parsed.devices.len());
-    for d in &parsed.devices {
+    // a source for each sensor with a number, and none for one that only has marks: its place among sensors
+    // of equal rank is that of its first number
+    let mut sources = Vec::with_capacity(parsed.numbered);
+    for d in parsed.devices.iter().take(parsed.numbered) {
         sources.push(
             store::device_source(
                 &mut *conn,
@@ -1241,11 +1258,11 @@ async fn import_locked(
     let mut marked = Vec::with_capacity(parsed.markers.len());
     for (m, i) in parsed.markers.iter().zip(marked_at) {
         match i {
-            Instant::At(t, _) if t <= latest => marked.push((sources[m.device], t, m.side)),
+            Instant::At(t, _) if t <= latest => marked.push((&parsed.devices[m.device], t, m.side)),
             _ => untimed += 1,
         }
     }
-    let (below, above) = store_markers(&mut *conn, profile.id, document_id, &marked).await?;
+    let (below, above) = store_markers(&mut *conn, profile.id, document_id, provider, &marked).await?;
     let markers = json!({"below": below, "above": above, "untimed": untimed});
     if replaced > 0 {
         // the instants this file left may hold readings another export brings, which this file kept out

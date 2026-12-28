@@ -584,7 +584,7 @@ fit::strip(bytes, &Read::position_fields) -> Result<Vec<u8>>    // the stored co
 cgm::summarize(&[(DateTime, f64)], start, end, interval_minutes) -> Result<CgmSummary>
 cgm::cgm_summary(conn, profile_id, end, days) -> Result<CgmSummary>   // with outside_range: Some(OutsideRange)
 cgm::OutsideRange { below: Option<i64>, above: Option<i64>, exports_not_counted: i64 }   // Low and High marks no figure counts; None = not known, never 0
-cgm_marker(document_id, profile_id, source_id, t, side)   // 1920; each export's own marks, written by import_cgm_csv, deleted by retract_locked_document_facts
+cgm_marker(document_id, profile_id, provider, device, external_id, t, side)   // 1920; the sensor named as in wearable_source, which gets no row for a mark; each export's own marks, written by import_cgm_csv, deleted by retract_locked_document_facts
 document.flags.cgm_csv.markers {below, above, untimed}    // set when an export's marks are stored; absent = read before marks were kept
 
 // E: ownhealth_auth::oauth (canonical_resource and pkce_s256 are implemented)
