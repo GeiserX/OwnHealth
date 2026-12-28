@@ -12297,6 +12297,7 @@ async fn a_code_read_from_the_printed_value_is_no_correction() -> R {
         let (doc, _) = lab_document(&mut tx, &a, "alex").await?;
         let src = SrcRef::New(SrcIn {
             profile_id: Some(alex),
+            document_id: Some(doc),
             import_ref: Some(format!("fhir:Observation/{name}")),
             ..SrcIn::new("fhir_import")
         });

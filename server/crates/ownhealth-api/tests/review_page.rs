@@ -258,8 +258,8 @@ async fn a_missing_right_answers_the_same_with_and_without_an_account() -> R {
             }
             let named = from_page(body, &json!(a.family.user("carmen")));
             let named = a.post("alex", uri, Some(named)).await?;
-            // a dismissal that gives no reason has no body
-            let body = Some(body.clone()).filter(|body| *body != json!({}));
+            // a dismissal that gives no reason has no body; an accept always has one
+            let body = Some(body.clone()).filter(|body| uri.ends_with("/accept") || *body != json!({}));
             let none = a.post("alex", uri, body).await?;
             assert!(
                 [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND].contains(&none.0),
@@ -395,7 +395,7 @@ async fn a_hidden_row_neither_refuses_nor_slows_the_accept_of_a_row_alone() -> R
     let accepted = async |hidden: Option<Hidden>| -> anyhow::Result<Value> {
         let a = app().await?;
         let (row, other) = beside_a_hidden_row(&a, hidden).await?;
-        alex_on_carmen(&a, &["read:summary", "read:labs"]).await?;
+        alex_on_carmen(&a, &["read:summary", "read:labs", "read:records"]).await?;
         // somebody else holds the hidden row: an accept that locked it too would not end
         let mut holder = a.rt.pool.begin().await?;
         sqlx::query("select id from review_item where id = $1 for update")
@@ -434,7 +434,14 @@ async fn a_hidden_row_neither_refuses_nor_slows_the_accept_of_a_row_alone() -> R
         // the control: the same rows for a caller who may see both
         let a = app().await?;
         let (row, other) = beside_a_hidden_row(&a, Some(hidden)).await?;
-        alex_on_carmen(&a, &["read:summary", "read:labs", "read:vitals", "read:sensitive"]).await?;
+        let all = [
+            "read:summary",
+            "read:labs",
+            "read:records",
+            "read:vitals",
+            "read:sensitive",
+        ];
+        alex_on_carmen(&a, &all).await?;
         assert_not_alone(accept_alone(&a, row).await?, other.unwrap_or_default());
         assert_eq!(status_of(&a, row).await?, "open", "{hidden:?}");
     }
