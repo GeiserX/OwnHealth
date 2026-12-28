@@ -933,7 +933,10 @@
                     ],
                     "properties": {
                       "source": {
-                        "type": "object"
+                        "type": [
+                          "object",
+                          "null"
+                        ]
                       },
                       "hours_with_data": {
                         "type": "integer",
@@ -941,7 +944,10 @@
                         "maximum": 24
                       },
                       "other_source": {
-                        "type": "object"
+                        "type": [
+                          "object",
+                          "null"
+                        ]
                       },
                       "other_hours_with_data": {
                         "type": "integer",

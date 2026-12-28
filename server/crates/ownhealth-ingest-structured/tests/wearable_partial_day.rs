@@ -405,3 +405,49 @@ async fn a_watch_worn_briefly_is_a_continuous_feed() -> R {
     );
     Ok(())
 }
+
+/// Five and a half hours ahead of UTC: the watch reads from 08:05 to 11:50 and the phone from 07:55 to
+/// 13:00. The local clock shows 4 and 7 hours, UTC shows 5 and 6.
+#[tokio::test]
+async fn three_more_local_hours_count_where_utc_shows_one_more() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let p = family(&mut tx).await?.profile("alex");
+    let minute = |h: i64, m: i64| the_day() + Duration::minutes(h * 60 + m);
+    for (feed, from, to) in [
+        (WATCH, minute(2, 35), minute(6, 20)),
+        (PHONE, minute(2, 25), minute(7, 30)),
+    ] {
+        let feed = Feed {
+            hours: 2..8,
+            offset: 330,
+            ..feed
+        };
+        seed(&mut tx, p, "hr", &feed).await?;
+        sqlx::query(
+            "delete from wearable_sample s using wearable_source w where w.id = s.source_id and w.device = $2 \
+             and s.profile_id = $1 and (s.t < $3 or s.t > $4)",
+        )
+        .bind(p)
+        .bind(feed.device)
+        .bind(from)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    }
+    wearables::recompute_rollups(&mut tx, p, None, None).await?;
+    let coverage: Vec<f64> = sqlx::query_scalar(
+        "select round(r.coverage::numeric * 24)::float8 from wearable_rollup r \
+         join wearable_source w on w.id = r.source_id \
+         where r.profile_id = $1 and r.metric = 'hr' and r.bucket = 'day' order by w.device",
+    )
+    .bind(p)
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(coverage, [5.0, 6.0], "positive control: the hours in UTC");
+    assert_eq!(
+        partial(&mut tx, p, "hr", Reader::WearablesPage).await?.as_deref(),
+        Some("Apple Watch 4 h; iPhone 7 h, alone 07:00-08:00 12:00-14:00")
+    );
+    Ok(())
+}

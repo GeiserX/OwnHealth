@@ -217,3 +217,27 @@ async fn a_day_owed_past_a_clock_set_back_stays_owed() -> anyhow::Result<()> {
     assert_eq!(owed, [day], "the unread day is no longer owed");
     Ok(())
 }
+
+/// Polar's sync stood still for longer than its window, then the report names no vendor at all. Polar keeps
+/// its health, so its alert stays open, but nothing says that its account is still connected.
+#[tokio::test]
+async fn an_empty_report_leaves_no_account_connected() -> anyhow::Result<()> {
+    let env = Env::new().await?;
+    let id = env.seed_source().await?;
+    only_polar(&env, json!(Utc::now() - Duration::days(2)));
+    let mut said = Vec::new();
+    for named in [true, false] {
+        if !named {
+            env.fake().connections = json!([]);
+        }
+        poll(&env.ctx, &env.base, id).await?;
+        let cursor = cursor_at(&env, id, &[]).await?;
+        said.push(feeds(cursor.as_ref(), true, Utc::now()).first().map(|f| f.connected));
+    }
+    assert_eq!(said, [Some(Some(true)), Some(None)]);
+    assert!(
+        cursor_at(&env, id, &["connections", "polar"]).await?.is_some(),
+        "its health is gone"
+    );
+    Ok(())
+}

@@ -143,6 +143,31 @@ async fn the_account_and_a_waiting_sync_are_said_apart_from_the_period() -> R {
     Ok(())
 }
 
+/// A new sign-in may open another account, so what an earlier one read is not known to be read with it. The
+/// answer is the one of a connection that never synced, until a sync of the new sign-in ends ok.
+#[tokio::test]
+async fn a_new_sign_in_starts_with_no_period_known() -> R {
+    let env = Env::new(true).await?;
+    let mut a = env.as_user(env.user("alex")).await?;
+    let id = connection(&env, "smart", None).await?;
+    let never = row(&mut a, id).await?["recovery"].clone();
+    let sign_in = "update source set oauth_grant_id = gen_random_uuid() where id = $1";
+    // a run belongs to the sign-in it began with
+    let synced = "update source_run r set oauth_grant_id = s.oauth_grant_id from source s \
+                  where s.id = r.source_id and s.id = $1 and r.oauth_grant_id is null";
+    for days in [5, 1] {
+        sqlx::query(sign_in).bind(id).execute(env.pool()).await?;
+        assert_eq!(row(&mut a, id).await?["recovery"], never, "{days}");
+        let full = now() - Duration::days(days);
+        run(&env, id, "ok", full, json!({"not_granted": 2})).await?;
+        sqlx::query(synced).bind(id).execute(env.pool()).await?;
+        let r = row(&mut a, id).await?["recovery"].clone();
+        assert_eq!(at(&r["feeds"][0]["covered_to"]), Some(full), "{r}");
+        assert_eq!(r["feeds"][0]["earlier"], "whole_record", "{r}");
+    }
+    Ok(())
+}
+
 /// Open Wearables: each vendor on its own, from the cursor its polls left.
 #[tokio::test]
 async fn each_open_wearables_vendor_says_what_it_read_and_what_the_next_sync_reads() -> R {

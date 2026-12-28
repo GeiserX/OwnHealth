@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { LANGS } from '../src/lib/i18n/tables.ts';
-import { recoveryLines, type RecoveryFeed } from '../src/lib/logic/connection_recovery.ts';
+import { recoveryAt, recoveryLines, type RecoveryFeed } from '../src/lib/logic/connection_recovery.ts';
 
 const FROM = '2026-11-01T00:00:00Z';
 const TO = '2026-11-20T00:00:00Z';
@@ -68,6 +68,21 @@ test('an ended account keeps its period and previews the sync after it is back',
 	assert.equal(keys(feed({ connected: null }))[0], 'con_rec_account=con_rec_unknown');
 });
 
+test('a sign-in that ends while the page is open ends the account and keeps its period', () => {
+	const ends = '2026-11-21T10:00:00Z';
+	const record = { running: true, feeds: [feed({ provider: null, covered_from: null, earlier: 'whole_record' })] };
+	const said = (when: string, end: string | null = ends) => {
+		const r = recoveryAt(record, end, new Date(when));
+		return keys(r.feeds[0], r.running);
+	};
+	const rest = ['con_rec_covered=con_rec_record', 'con_rec_earlier=con_rec_whole_record'];
+	const open = ['con_rec_account=con_rec_connected', 'con_rec_catchup=con_rec_running', ...rest];
+	assert.deepEqual(said('2026-11-21T09:59:00Z'), open);
+	assert.deepEqual(said(ends), ['con_rec_account=con_rec_disconnected', ...rest]);
+	assert.deepEqual(said(ends, null), open);
+	assert.equal(recoveryAt({ running: false, feeds: [feed()] }, ends, new Date(ends)).feeds[0].connected, true);
+});
+
 test('a record server has no start and no preview, and says when the sign-in left records out', () => {
 	const record = feed({ provider: null, covered_from: null, earlier: 'whole_record' });
 	assert.deepEqual(keys(record), ['con_rec_account=con_rec_connected', 'con_rec_covered=con_rec_record', 'con_rec_earlier=con_rec_whole_record']);
@@ -94,5 +109,5 @@ test('every line has its words in every language', () => {
 
 test('the card shows the lines of every connection that sends them', () => {
 	const page = readFileSync(new URL('../src/routes/connections/+page.svelte', import.meta.url), 'utf8');
-	assert.match(page, /\{#if r\.recovery\}<RecoveryState recovery=\{r\.recovery\} \{vendorName\} \/>\{\/if\}/);
+	assert.match(page, /\{#if r\.recovery\}<RecoveryState recovery=\{recoveryAt\(r\.recovery, r\.grant_expires_at, now\)\} \{vendorName\} \/>\{\/if\}/);
 });

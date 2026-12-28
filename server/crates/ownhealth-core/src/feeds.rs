@@ -75,11 +75,16 @@ async fn silences(
     now: DateTime<Utc>,
 ) -> Result<Vec<Silence>> {
     let kinds: Vec<&str> = FEED_KINDS.iter().map(|(kind, _)| *kind).collect();
-    // the newest run that stored a new reading ends the scan of source_run (source_id, started_at desc)
+    // The latest end of a run that stored a new reading and had ended at `now`. The run that started last
+    // ends the scan of source_run (source_id, started_at desc). One that started up to a day before it may
+    // have ended later; a push takes seconds, so a day is ample and keeps the read bounded.
     let feeds: Vec<(String, Value, DateTime<Utc>)> = sqlx::query_as(
         "select s.kind, s.config, greatest(s.created_at, s.resumed_at, r.finished_at) from source s \
-         left join lateral (select finished_at from source_run where source_id = s.id and items_new > 0 \
-           and finished_at is not null and started_at <= $4 order by started_at desc, id desc limit 1) r on true \
+         left join lateral (select max(e.finished_at) as finished_at \
+           from (select started_at from source_run where source_id = s.id and items_new > 0 \
+             and finished_at <= $4 and started_at <= $4 order by started_at desc limit 1) n \
+           join source_run e on e.source_id = s.id and e.items_new > 0 and e.finished_at <= $4 \
+             and e.started_at between n.started_at - interval '1 day' and n.started_at) r on true \
          where s.enabled and s.profile_id is not null and s.kind = any($1) \
          and ($2::uuid is null or s.id = $2) and ($3::uuid is null or s.profile_id = $3) order by s.kind, s.id",
     )

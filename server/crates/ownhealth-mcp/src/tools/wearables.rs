@@ -95,9 +95,9 @@ pub fn data_schema() -> Value {
     at least 3 hours fewer of that day than another source you may see. It never changes the value.",
                             "required": ["source", "hours_with_data", "other_source", "other_hours_with_data", "gaps"],
                             "properties": {
-                                "source": {"type": "object"},
+                                "source": {"type": ["object", "null"]},
                                 "hours_with_data": {"type": "integer", "minimum": 0, "maximum": 24},
-                                "other_source": {"type": "object"},
+                                "other_source": {"type": ["object", "null"]},
                                 "other_hours_with_data": {"type": "integer", "minimum": 0, "maximum": 24},
                                 "gaps": {
                                     "type": "array",

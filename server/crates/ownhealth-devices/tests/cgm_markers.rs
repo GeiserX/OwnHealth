@@ -380,6 +380,41 @@ async fn a_count_beside_an_uncounted_file_is_never_given_as_none() -> R {
     Ok(())
 }
 
+/// Two sensors that read at the same times, 110 and 220. The summary counts one of them, the one whose row
+/// with a number comes first, and a Low row before it moves no figure to the other sensor. A sensor that
+/// only has marks comes after both.
+#[tokio::test]
+async fn a_leading_mark_changes_no_figure_of_two_sensors() -> R {
+    let env = Env::new().await?;
+    let line = |t: DateTime<Utc>, sensor: &str, cell: &str| {
+        let t = t.format("%Y-%m-%dT%H:%M:%S");
+        format!("1,{t},EGV,,,,{sensor},{cell},,,,,1,8M4TQZ\n")
+    };
+    let numbers: String = (0..ROWS)
+        .flat_map(|i| [line(at(i * 15), "Sensor A", "110"), line(at(i * 15), "Sensor B", "220")])
+        .collect();
+    let marks = line(at(5), "Sensor C", "High") + &line(at(5), "Sensor B", "Low");
+    let (.., plain) = import(&env, "alex", format!("{HEAD}{numbers}").as_bytes(), None).await?;
+    let (.., marked) = import(&env, "lucia", format!("{HEAD}{marks}{numbers}").as_bytes(), None).await?;
+    assert_eq!(plain["devices"], json!(["Sensor A", "Sensor B"]), "{plain}");
+    assert_eq!(
+        marked["devices"],
+        json!(["Sensor A", "Sensor B", "Sensor C"]),
+        "{marked}"
+    );
+
+    let without = summary(&env, "alex").await?;
+    let mut with = summary(&env, "lucia").await?;
+    assert_eq!(without["mean_mg_dl"], json!(110.0), "{without}");
+    assert_eq!(with["outside_range"], outside(json!(1), json!(1), 0), "{with}");
+    // the count of marks and the ids of the sources are the only differences
+    for key in ["outside_range", "sources"] {
+        with[key] = without[key].clone();
+    }
+    assert_eq!(with, without);
+    Ok(())
+}
+
 /// Deleting a profile deletes its marks, and only those.
 #[tokio::test]
 async fn deleting_a_profile_deletes_its_marks() -> R {

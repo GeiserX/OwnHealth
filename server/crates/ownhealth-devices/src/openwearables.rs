@@ -1009,6 +1009,7 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
     }
     let mut next = cursor.unwrap_or_else(|| json!({}));
     next[gaps::CURSOR_KEY] = json!(observed);
+    next[coverage::REPORTED_AT_KEY] = json!(now);
     if let Some(next) = next.as_object_mut() {
         next.shift_remove(gaps::REPORT_FAILED_KEY);
     }

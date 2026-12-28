@@ -19,6 +19,7 @@
 	import { dict } from '#lib/i18n/dict';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
+	import { recoveryAt } from '#lib/logic/connection_recovery';
 	import { afterColon } from '#lib/logic/format';
 	import {
 		callbackOutcome,
@@ -324,7 +325,7 @@
 						<dd>{#if r.access_expires_at && new Date(r.access_expires_at) > now}{tf(renewsItself(s) ? 'con_access_until' : 'con_access_until_kept', { time: time(r.access_expires_at) })}{:else}<span class="dim">{t('con_access_none')}</span>{/if}</dd>
 					{/if}
 				</dl>
-				{#if r.recovery}<RecoveryState recovery={r.recovery} {vendorName} />{/if}
+				{#if r.recovery}<RecoveryState recovery={recoveryAt(r.recovery, r.grant_expires_at, now)} {vendorName} />{/if}
 				{#if line}<div class="note state" role="status" style="color:{line.tone}">{line.text}</div>{/if}
 				{#if (run === 'out' || r.last_run_status === 'error') && r.last_error}
 					<div class="err" role="status">⚠ {tp('fu_failed_n', r.consecutive_failures)} {afterColon(lastErr, i18n.lang)}</div>

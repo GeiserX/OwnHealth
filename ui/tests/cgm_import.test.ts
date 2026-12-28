@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { CGM_REASONS, cgmCounted, cgmDoc, cgmLines, cgmMarked, tileIds, wearShown } from '../src/lib/logic/cgm_import.ts';
+import { CGM_REASONS, cgmCounted, cgmDoc, cgmLines, cgmMarked, cgmOlderEnd, cgmSays, tileIds, wearShown } from '../src/lib/logic/cgm_import.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
 
@@ -177,11 +177,31 @@ test('the CGM card says how many readings it counts and how many Low and High ma
 	assert.equal(cgmMarked({ readings: 0, outside_range: { below: null, above: null, exports_not_counted: 1 } }), false);
 });
 
-test('the CGM card shows those lines with its figures, and with marks alone', () => {
+const window14 = (readings: number, below: number | null, exports_not_counted = 0) => ({ readings, outside_range: { below, above: below, exports_not_counted } });
+
+test('marks of these days are not hidden behind an older report', () => {
+	const end = '2026-10-02';
+	assert.equal(cgmOlderEnd(window14(0, 3), end), null);
+	assert.equal(cgmOlderEnd(window14(0, 0), end), end);
+	assert.equal(cgmOlderEnd(window14(0, null, 1), end), end);
+	assert.equal(cgmOlderEnd(window14(5, 0), end), null);
+	assert.equal(cgmOlderEnd(null, end), null);
+	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /const cgmOldEnd = \$derived\(cgmOlderEnd\(cgm\.data, cgmLast\)\);/);
+});
+
+test('a file nobody counted is named also when no mark is known', () => {
+	assert.equal(cgmSays(window14(0, null, 1)), true);
+	assert.equal(cgmSays(window14(0, 3)), true);
+	assert.equal(cgmSays(window14(0, 0)), false);
+	assert.deepEqual(cgmCounted(window14(0, null, 1)).at(-1), { key: 'h1_cgm_out_unknown', n: 1 });
+});
+
+test('the CGM card shows those lines with its figures, and without a reading when there is something to say', () => {
 	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
 	assert.match(page, /\{#each cgmCounted\(g\) as l \(l\.key\)\}/);
 	assert.match(page, /\{@render counted\(g\)\}/);
-	assert.match(page, /\{:else if cgmShown && cgmMarked\(cgmShown\)\}[\s\S]*?\{@render counted\(cgmShown\)\}/);
+	assert.match(page, /\{:else if cgmShown && cgmSays\(cgmShown\)\}[\s\S]*?\{@render counted\(cgmShown\)\}/);
 });
 
 test('an import says how many Low and High marks have no usable time', () => {

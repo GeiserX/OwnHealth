@@ -122,6 +122,14 @@ export interface CgmCounts {
 /** Whether the summary's days hold a Low or High mark. */
 export const cgmMarked = (g: CgmCounts): boolean => num(g.outside_range?.below) + num(g.outside_range?.above) > 0;
 
+/** Whether a summary without a reading still has something to say: known marks, or files nobody counted. */
+export const cgmSays = (g: CgmCounts): boolean => cgmMarked(g) || num(g.outside_range?.exports_not_counted) > 0;
+
+/** The day `last` of the older report the card reads instead, only when the window has no reading and no
+ * known mark: marks of these days are never hidden behind older ones. */
+export const cgmOlderEnd = (g: CgmCounts | null, last: string | null): string | null =>
+	g && g.readings === 0 && !cgmMarked(g) ? last : null;
+
 /**
  * The lines under the CGM figures: how many readings they count, how many marks they leave out, and
  * how many files may hold marks nobody counted. A count the server does not know is never shown as 0,

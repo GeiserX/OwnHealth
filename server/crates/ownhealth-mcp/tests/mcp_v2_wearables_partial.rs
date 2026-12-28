@@ -147,6 +147,41 @@ async fn a_partial_day_names_both_sources_and_a_preference_changes_the_day_and_i
     Ok(())
 }
 
+/// Minimal mode names no device. The answer still fits the schema the tool lists.
+#[tokio::test]
+async fn a_partial_day_in_minimal_mode_keeps_the_hours_and_names_no_device() -> R {
+    let w = world().await?;
+    watch_and_phone(&w).await?;
+    let token = w
+        .token(Tok {
+            identity_mode: "minimal",
+            ..Tok::default()
+        })
+        .await?;
+    let c = w.connect_real(&token).await?;
+    let from = (today() - Duration::days(9)).to_string();
+    let args =
+        json!({"profile": w.handle(&token, "alex").await?, "metric": "hr", "from": from, "to": today().to_string()});
+    let env = c.call("get_wearables", args).await?.ok();
+    let partial = &env["data"]["items"][0]["partial_day"];
+    assert_eq!(
+        *partial,
+        json!({"source": null, "hours_with_data": 5, "other_source": null, "other_hours_with_data": 14,
+               "gaps": [{"from": "12:00", "to": "21:00"}]}),
+        "{env}"
+    );
+    let listed = ownhealth_mcp::tools::wearables::SPEC.as_mcp();
+    let schema =
+        &listed["outputSchema"]["properties"]["data"]["properties"]["items"]["items"]["properties"]["partial_day"];
+    assert!(schema.is_object(), "{listed}");
+    let errors: Vec<String> = jsonschema::validator_for(schema)?
+        .iter_errors(partial)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    Ok(())
+}
+
 /// The other source counts only when the caller may see its day.
 #[tokio::test]
 async fn a_source_the_caller_may_not_see_makes_no_day_partial() -> R {

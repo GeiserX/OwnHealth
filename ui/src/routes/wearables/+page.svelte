@@ -10,7 +10,7 @@
 	import TrendChart from '#lib/components/TrendChart.svelte';
 	import { axisTicks } from '#lib/logic/axis';
 	import { cgmBands } from '#lib/logic/inbox';
-	import { cgmCounted, cgmMarked, tileIds, wearShown } from '#lib/logic/cgm_import';
+	import { cgmCounted, cgmOlderEnd, cgmSays, tileIds, wearShown } from '#lib/logic/cgm_import';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { hoursMinutes } from '#lib/logic/duration';
@@ -40,7 +40,8 @@
 		glucose: { color: C.accent, minSpan: 40 }
 	};
 	const ORDER = ['sleep_asleep', 'sleep_in_bed', 'hrv_rmssd', 'hr_resting', 'steps', 'vo2max'];
-	// CGM glucose has its own card below; a second line chart of it would repeat it.
+	// CGM glucose has its own card below; a second line chart of it would repeat it. Its figures merge the
+	// readings of every sensor, so no day there comes from one device that another one exceeds.
 	const OWN_CARD = new Set(['glucose_cgm']);
 
 	const profile = $derived(currentProfile());
@@ -58,11 +59,11 @@
 		if (slug) w.run(() => getWearables(slug, lang, undefined, todayIso()), slug);
 		if (slug) cgm.run(() => getCgmSummary(slug), slug);
 	}
-	// No glucose in the last 14 days but an older CGM report: the card shows the 14 days to its newest
+	// No glucose and no known mark in the last 14 days but an older CGM report: the card shows the 14 days to its newest
 	// reading, and says which days, so an imported old report is never "no readings yet".
 	const cgmLast = $derived(w.data?.metrics.find((m) => m.metric === 'glucose_cgm')?.latest_date ?? null);
 	const cgmOld = new Loader<CgmSummary>();
-	const cgmOldEnd = $derived(cgm.data && cgm.data.readings === 0 ? cgmLast : null);
+	const cgmOldEnd = $derived(cgmOlderEnd(cgm.data, cgmLast));
 	// the newest day is the device's local day: the read ends where that day ends, not at midnight UTC
 	function loadCgmOld() {
 		const slug = profile?.slug;
@@ -391,7 +392,7 @@
 			{/if}
 			{#if !g.valid}<div class="note" style="margin-top:6px">{t('h1_cgm_bad_' + (g.invalid_reason ?? 'no_readings'))}</div>{/if}
 			{@render counted(g)}
-		{:else if cgmShown && cgmMarked(cgmShown)}
+		{:else if cgmShown && cgmSays(cgmShown)}
 			<div class="note">{t('h1_cgm_bad_no_readings')}</div>
 			{@render counted(cgmShown)}
 		{:else}

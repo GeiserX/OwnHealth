@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use common::{Env, R};
+use ownhealth_core::feeds::silent_feeds;
 use ownhealth_core::sources::{self, RunOutcome, SourcePatch};
 use ownhealth_devices::hae;
 use serde_json::{Value, json};
@@ -316,5 +317,33 @@ async fn feeds_already_silent_open_nothing_until_a_person_sets_an_interval() -> 
     let all = notices(&env, feeds[1]).await?;
     let reasons: Vec<_> = all.iter().map(|n| n.decision_reason.as_deref()).collect();
     assert_eq!(reasons, [Some("not_watched")], "it did not recover");
+    Ok(())
+}
+
+/// The silence at a moment counts from the last run that had ended by then: not from one that was still
+/// running, and not from the one that started last when an earlier one ended after it.
+#[tokio::test]
+async fn a_silence_counts_from_the_latest_end_before_its_moment() -> R {
+    let env = Env::new().await?;
+    let id = feed(&env, json!({"expected_hours": 36})).await?;
+    let minute = |m: i64| at(10) + Duration::minutes(m);
+    for (started, finished) in [(minute(0), minute(3)), (minute(1), minute(2)), (at(99), at(101))] {
+        sqlx::query(
+            "insert into source_run (source_id, trigger, started_at, finished_at, status, items_new) \
+             values ($1, 'push', $2, $3, 'ok', 5)",
+        )
+        .bind(id)
+        .bind(started)
+        .bind(finished)
+        .execute(&env.db.pool)
+        .await?;
+    }
+    let mut conn = env.db.pool.acquire().await?;
+    let mut since = Vec::new();
+    for now in [at(100), at(102), at(138)] {
+        let found = silent_feeds(&mut conn, env.fam.profile("alex"), now.date_naive(), now).await?;
+        since.push(found.first().map(|s| s.since));
+    }
+    assert_eq!(since, [Some(minute(3)), None, Some(at(101))]);
     Ok(())
 }

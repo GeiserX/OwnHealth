@@ -637,11 +637,27 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
         Vendor::Clarity => (pending.iter().map(|p| iso_time(&p.1)).collect(), None),
         Vendor::LibreView => libre_times_ordered(&pending.iter().map(|p| p.1.as_str()).collect::<Vec<_>>()),
     };
+    // Of two sensors of equal rank the summary prefers the one stored first, and they are stored in this
+    // order. A mark has no number and may change no figure: the sensors come in the order of their first
+    // row with a number, then those that only have marks.
+    let numbers = pending.iter().filter(|p| p.2.is_ok());
+    let marks = pending.iter().filter(|p| p.2.is_err());
+    let mut order: Vec<usize> = Vec::with_capacity(devices.len());
+    for (device, ..) in numbers.chain(marks) {
+        if !order.contains(device) {
+            order.push(*device);
+        }
+    }
+    let mut place = vec![0; devices.len()];
+    for (new, old) in order.iter().enumerate() {
+        place[*old] = new;
+    }
     let earliest = NaiveDate::from_ymd_opt(EARLIEST_YEAR, 1, 1).unwrap_or_default();
     let mut readings = Vec::with_capacity(pending.len());
     let mut markers = Vec::new();
     let mut markers_untimed = 0i64;
     for ((device, _, value), local) in pending.into_iter().zip(times) {
+        let device = place[device];
         match (value, local.filter(|l| l.date() >= earliest)) {
             (Ok(mg_dl), Some(local)) => readings.push(Reading { device, local, mg_dl }),
             (Ok(_), None) => bump(&mut skipped, "bad_time"),
@@ -650,8 +666,9 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
             (Err(_), None) => markers_untimed += 1,
         }
     }
-    let devices = devices
+    let devices = order
         .into_iter()
+        .map(|old| devices[old].clone())
         .map(|(device, serial)| match vendor {
             Vendor::LibreView => Device {
                 name: if device.is_empty() {

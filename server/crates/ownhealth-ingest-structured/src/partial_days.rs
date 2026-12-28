@@ -184,7 +184,8 @@ pub async fn partial_days(
     let shown_ids: Vec<i16> = shown.values().copied().collect();
     // The stored coverage is the share of the day's hours with a sample. It picks the days worth a look at
     // the samples, which most days are not. It counts UTC hours: where the local clock is half an hour off,
-    // the same run of samples can touch one hour more or less, so one hour less passes here.
+    // the same run of samples can touch one hour more or less. That can happen to both sources, in opposite
+    // ways, so two hours less pass here. A source with several breaks in its day can differ by more.
     type Row = (DateTime<Utc>, i16, String, String);
     let rows: Vec<Row> = sqlx::query_as(
         "select r.t, r.source_id, ws.provider, \
@@ -200,7 +201,7 @@ pub async fn partial_days(
     .bind(metric)
     .bind(&days)
     .bind(&shown_ids)
-    .bind((MORE_HOURS - 1) as f64)
+    .bind((MORE_HOURS - 2) as f64)
     .fetch_all(&mut *conn)
     .await?;
     let mut names: BTreeMap<i16, String> = BTreeMap::new();

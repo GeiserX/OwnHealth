@@ -15,6 +15,8 @@ use super::gaps::{self, Status};
 use super::{BACKFILL_DAYS, OVERLAP_DAYS, PROVIDERS, READS_PER_POLL, holes, mark};
 
 const KEY: &str = "covered";
+/// The cursor key that holds when a connection report last read, also one that names no vendor.
+pub(super) const REPORTED_AT_KEY: &str = "reported_at";
 
 /// The period of one vendor in the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -51,6 +53,8 @@ fn extend(known: Option<Covered>, read: Stretch, to: DateTime<Utc>) -> Option<Co
         first_pull: read.first_pull,
     };
     Some(match known {
+        // read wholly before the period, as after the clock was set back: the days between are not known
+        Some(c) if end < c.from => c,
         Some(c) if read.from <= c.to => Covered {
             to: c.to.max(end),
             ..if read.from < c.from { fresh } else { c }
@@ -137,7 +141,11 @@ pub struct Feed {
 /// next sync.
 pub fn feeds(cursor: Option<&Value>, enabled: bool, now: DateTime<Utc>) -> Vec<Feed> {
     let connections = gaps::observed_connections(cursor);
-    let last_report = connections.values().filter_map(|c| c.observed_at).max();
+    // a vendor in a gap keeps its health when a report leaves it out, so the report says its own time; a
+    // cursor from before it did has only the times of its vendors
+    let last_report = cursor
+        .and_then(|c| serde_json::from_value(c.get(REPORTED_AT_KEY)?.clone()).ok())
+        .or_else(|| connections.values().filter_map(|c| c.observed_at).max());
     PROVIDERS
         .into_iter()
         .filter_map(|provider| {
@@ -272,6 +280,40 @@ mod tests {
             (Some(false), false, None)
         );
         assert_eq!(off.covered_to, Some(day(10)));
+    }
+
+    #[test]
+    fn a_vendor_an_empty_report_left_out_is_not_known() {
+        let mut c = cursor("active", 10, 10);
+        assert_eq!(polar(&c, day(20)).connected, Some(true));
+        c[REPORTED_AT_KEY] = json!(day(20));
+        let left_out = polar(&c, day(20));
+        assert_eq!((left_out.connected, left_out.catching_up), (None, false));
+        assert_eq!(left_out.covered_to, Some(day(10)));
+    }
+
+    #[test]
+    fn a_stretch_read_before_the_period_does_not_join_over_the_days_between() {
+        let known = Covered {
+            from: day(15),
+            to: day(20),
+            first_pull: false,
+        };
+        let read = |to: u32| {
+            let stretch = Stretch {
+                from: day(3),
+                synced: Some(day(25)),
+                first_pull: true,
+            };
+            extend(Some(known), stretch, day(to))
+        };
+        assert_eq!(read(4), Some(known));
+        let joined = Covered {
+            from: day(3),
+            to: day(20),
+            first_pull: true,
+        };
+        assert_eq!(read(15), Some(joined), "the periods meet");
     }
 
     #[test]

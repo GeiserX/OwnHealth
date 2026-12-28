@@ -24,6 +24,13 @@ export interface Recovery {
 	feeds: RecoveryFeed[];
 }
 
+/** `recovery` at `now`: an account whose sign-in ended after the server answered is not connected any more.
+ * What it read stays. Only a connection that is one account has a sign-in that ends (`grantEnds`). */
+export function recoveryAt(recovery: Recovery, grantEnds: string | null | undefined, now: Date): Recovery {
+	if (!grantEnds || new Date(grantEnds) > now) return recovery;
+	return { ...recovery, feeds: recovery.feeds.map((f) => (f.provider == null ? { ...f, connected: false } : f)) };
+}
+
 /** One line of the card: the i18n keys of its label and its text, and the text's values. */
 export interface RecoveryLine {
 	label: string;

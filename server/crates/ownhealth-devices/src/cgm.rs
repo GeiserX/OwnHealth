@@ -336,8 +336,8 @@ async fn outside_range(
     .bind(end)
     .fetch_one(&mut *conn)
     .await?;
-    // an import takes no reading dated more than a day ahead, so a file stored more than a day before
-    // the window starts holds nothing of it
+    // an import takes no reading dated more than a day ahead, and it makes the document's row itself, so
+    // a file stored more than a day before the window starts holds nothing of it
     let exports_not_counted: i64 = sqlx::query_scalar(
         "select count(*) from document d where d.profile_id = $1 and d.status = 'active' \
          and d.flags ? 'cgm_csv' and d.flags #> '{cgm_csv,markers}' is null and d.created_at > $2",

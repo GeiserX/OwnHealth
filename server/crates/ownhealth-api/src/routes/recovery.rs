@@ -7,7 +7,8 @@
 //! - `openwearables`: one feed per vendor, from the cursor ([`openwearables::feeds`]). Its API takes an
 //!   interval, so a feed that has days to catch up on says which the next sync reads.
 //! - `smart`, `bluebutton`: every sync asks for the whole record, so the record is covered up to the
-//!   start of the last sync that ended `ok`. A sync with a problem read only a part.
+//!   start of the last sync that ended `ok` with the present sign-in: another one may open another
+//!   account. A sync with a problem read only a part.
 //! - `dexcom`: nothing pulls it yet, so its period is not known.
 //! - Any other source has no `recovery`: an inbox, or the provider directory, which holds no readings.
 
@@ -41,7 +42,7 @@ struct Stored {
     /// Enabled, the vendor asks for no new sign-in and its grant has not ended.
     signed_in: bool,
     running: bool,
-    /// The start of the last sync that read everything it asked for.
+    /// The start of the last sync of the present sign-in that read everything it asked for.
     read_at: Option<DateTime<Utc>>,
     /// The sign-in of that sync left out some kinds of record.
     scope_limited: bool,
@@ -63,6 +64,7 @@ pub async fn of_connections(
          r.started_at as read_at, coalesce(r.scope_limited, false) as scope_limited \
          from source s left join lateral (select started_at, skipped ? 'not_granted' as scope_limited \
            from source_run where source_id = s.id and s.kind <> 'openwearables' and status = 'ok' \
+           and oauth_grant_id is not distinct from s.oauth_grant_id \
            and trigger in ('poll', 'manual') order by started_at desc, id desc limit 1) r on true \
          where s.id = any($1) and s.kind = any($2)",
     )
