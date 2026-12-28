@@ -33,6 +33,7 @@ use ownhealth_core::jobs::{JobContext, JobError};
 use ownhealth_core::net::{self, Egress};
 use ownhealth_core::secrets::{SecretBox, SecretString, read_secret};
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source, begin_run, finish_run};
+use ownhealth_core::storage::Full;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -415,6 +416,8 @@ async fn poll(ctx: &JobContext, source: &Source) -> Result<RunOutcome> {
                         cursor.clone_from(&meta.modified);
                     }
                 }
+                // nothing more goes in while the disk is full: the poll waits and starts from its cursor
+                Err(e) if Full::of(&e).is_some() => return Err(e),
                 Err(e) => {
                     out.seen += 1;
                     failed = true;
@@ -478,6 +481,8 @@ async fn reconcile(
         for meta in results.iter().filter(|m| !handled.contains(&m.id.to_string())) {
             match pull(&ctx.pool, &ctx.blobs, source, cfg, client, meta).await {
                 Ok(a) => count(out, &a),
+                // nothing more goes in while the disk is full: the poll waits and starts from its cursor
+                Err(e) if Full::of(&e).is_some() => return Err(e),
                 Err(e) => {
                     out.seen += 1;
                     out.problems.push(RunProblem {

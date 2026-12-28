@@ -10,6 +10,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use crate::storage::Full;
+
 /// How one fetch may go out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Egress {
@@ -94,6 +96,9 @@ pub enum NetError {
     Connect(String),
     #[error("could not write the download: {0}")]
     Write(String),
+    /// The disk the download goes to is full.
+    #[error("could not write the download: {0}")]
+    Full(#[source] Full),
 }
 
 impl From<NetError> for crate::Error {
@@ -349,7 +354,8 @@ pub async fn download(url: &str, egress: &Egress, dest: &std::path::Path) -> Res
     if status != 200 {
         return Ok((status, 0));
     }
-    let write = |e: std::io::Error| NetError::Write(e.kind().to_string());
+    let write =
+        |e: std::io::Error| Full::find(&e).map_or_else(|| NetError::Write(e.kind().to_string()), NetError::Full);
     let mut file = tokio::fs::File::create(dest).await.map_err(write)?;
     let mut written: u64 = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|e| body_error(&host, e))? {

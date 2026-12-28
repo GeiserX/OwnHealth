@@ -3,8 +3,8 @@
 //! Workers claim one job with `SELECT ... FOR UPDATE SKIP LOCKED`, run its handler, and mark it
 //! done. A failure retries with backoff (2^attempts * 30 s); after max_attempts the job is `dead`
 //! and a `job_failed` review item appears. An error that waits for something outside the job
-//! ([`JobError::waits`]: the wearable_sample partition switch) runs again after an hour and spends
-//! no attempt. Handlers must be idempotent: a job may run twice after a crash.
+//! ([`JobError::waits`]: the wearable_sample partition switch, a full disk) runs again within an hour and
+//! spends no attempt. Handlers must be idempotent: a job may run twice after a crash.
 //!
 //! Lanes register their kinds with `register_handler` from their crate's `register()`:
 //!
@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::blobs::BlobStore;
 use crate::config::Settings;
 use crate::review::{ReviewItemIn, create_item};
+use crate::storage::Full;
 
 pub const LEASE_SECONDS: f64 = 300.0;
 /// `run_one` renews the lease this often while a handler runs.
@@ -41,6 +42,27 @@ pub const PARTITION_BOUND: &str = "wearable_sample_hist_bound";
 const REAP_EVERY_SECONDS: u64 = 60;
 /// The type name of a job error that says a newer version has upgraded the database.
 const SCHEMA_NEWER: &str = "SchemaNewerError";
+/// The type name of a job error that says a disk is full ([`Full`]): the job waits.
+pub const STORAGE_FULL: &str = "StorageFullError";
+/// The type name of the error an import ends with when its wait for space took [`STORAGE_WAIT_DAYS`].
+pub const STORAGE_WAIT_OVER: &str = "StorageWaitError";
+/// Jobs that wait for space wake in this many different minutes, the last at [`WAIT_SECONDS`].
+const STORAGE_WAKE_MINUTES: i64 = 30;
+/// An import waits for space until it is this many days old. Then it ends as any failed import does, so
+/// the uploaded file of a disk nobody clears does not stay for ever.
+pub const STORAGE_WAIT_DAYS: i32 = 30;
+
+/// Whether `kind` brings data in. Only these are checked for space before they run, and only their wait
+/// ends: a job that removes files must run on a full disk.
+fn is_import(kind: &str) -> bool {
+    kind.starts_with("import.")
+}
+
+/// How long job `id` waits for space: between half an hour and an hour, in steps of a minute, by its id.
+/// Jobs that hit the full disk together do not all wake together.
+pub fn storage_wait_seconds(id: i64) -> f64 {
+    WAIT_SECONDS - 60.0 * id.rem_euclid(STORAGE_WAKE_MINUTES) as f64
+}
 
 /// The job kinds the Python backend registers; the Rust lanes register the same names.
 pub const JOB_KINDS: [&str; 6] = [
@@ -139,7 +161,7 @@ pub struct JobError {
     /// A retry cannot help (bad input): the job goes straight to dead.
     pub permanent: bool,
     /// Not this job's failure: something it needs is not ready yet. It runs again after
-    /// [`WAIT_SECONDS`] without spending an attempt.
+    /// [`WAIT_SECONDS`] ([`storage_wait_seconds`] for a full disk) without spending an attempt.
     pub waits: bool,
 }
 
@@ -197,6 +219,14 @@ impl From<crate::Error> for JobError {
             return JobError {
                 waits: true,
                 ..JobError::typed(SCHEMA_NEWER, e.to_string())
+            };
+        }
+        // a full disk is not this job's failure: it keeps its attempts, and so the file it names
+        if let Some(full) = Full::of(&e) {
+            full.log();
+            return JobError {
+                waits: true,
+                ..JobError::typed(STORAGE_FULL, format!("{full}. {}", crate::storage::RUNS_AGAIN))
             };
         }
         let type_name = match &e {
@@ -457,12 +487,35 @@ enum Guard<'a> {
     Expired,
 }
 
+/// The error to record for `err`: its own, or the end of the wait of an import that is too old to wait
+/// for space any longer.
+async fn wait_or_end(conn: &mut PgConnection, job: &Job, err: &JobError) -> sqlx::Result<JobError> {
+    if err.type_name != STORAGE_FULL || !is_import(&job.kind) {
+        return Ok(err.clone());
+    }
+    let over: Option<bool> =
+        sqlx::query_scalar("select created_at < now() - make_interval(days => $2) from job where id = $1")
+            .bind(job.id)
+            .bind(STORAGE_WAIT_DAYS)
+            .fetch_optional(conn)
+            .await?;
+    if over != Some(true) {
+        return Ok(err.clone());
+    }
+    let full = err.message.trim_end_matches(crate::storage::RUNS_AGAIN);
+    Ok(JobError {
+        permanent: true,
+        ..JobError::typed(STORAGE_WAIT_OVER, format!("{full}{}", crate::storage::GAVE_UP))
+    })
+}
+
 async fn record_failure(
     conn: &mut PgConnection,
     job: &Job,
     err: &JobError,
     guard: Guard<'_>,
 ) -> sqlx::Result<&'static str> {
+    let err = &wait_or_end(&mut *conn, job, err).await?;
     let dead = !err.waits && (job.attempts >= job.max_attempts || err.permanent);
     let (guard_sql, worker) = match guard {
         Guard::Worker(w) => ("locked_by = $3", Some(w)),
@@ -491,14 +544,12 @@ async fn record_failure(
         // a wait gives back the attempt the claim took; a worker of the current version can take a job an
         // older one gave back at once, and the older one claims none
         let (backoff, given_back) = if err.waits {
-            (
-                if err.type_name == SCHEMA_NEWER {
-                    0.0
-                } else {
-                    WAIT_SECONDS
-                },
-                1,
-            )
+            let wait = match err.type_name.as_str() {
+                SCHEMA_NEWER => 0.0,
+                STORAGE_FULL => storage_wait_seconds(job.id),
+                _ => WAIT_SECONDS,
+            };
+            (wait, 1)
         } else {
             (2f64.powi(job.attempts) * BACKOFF_BASE_SECONDS, 0)
         };
@@ -790,6 +841,30 @@ pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
     Ok(reaped)
 }
 
+/// The volume that is still full for an import that last waited for space, before its work starts. Only
+/// the blob store's volumes can be measured: PostgreSQL tells about its own disk when it writes. A check
+/// that itself fails on a full disk is an answer too; any other failure of it lets the work start.
+async fn still_full(ctx: &JobContext, job: &Job) -> Option<Full> {
+    if !is_import(&job.kind) {
+        return None;
+    }
+    let waited: sqlx::Result<bool> =
+        sqlx::query_scalar("select coalesce(starts_with(last_error, $2::text || ':'), false) from job where id = $1")
+            .bind(job.id)
+            .bind(STORAGE_FULL)
+            .fetch_one(&ctx.pool)
+            .await;
+    match waited {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => return Full::find(&e),
+    }
+    match ctx.blobs.spaces() {
+        Ok(spaces) => spaces.check(1, 1).err(),
+        Err(e) => Full::find(&e),
+    }
+}
+
 /// Claim and run one job. Returns the job it ran, or None when the queue was empty.
 pub async fn run_one(ctx: &JobContext, queue: &str, kinds: Option<&[String]>) -> sqlx::Result<Option<Job>> {
     let Some(job) = claim(&ctx.pool, queue, &ctx.worker_id, kinds).await? else {
@@ -811,9 +886,12 @@ pub async fn run_one(ctx: &JobContext, queue: &str, kinds: Option<&[String]>) ->
     let outcome = match handler_for(&job.kind) {
         None => Err(JobError::permanent(format!("no handler for job kind {}", job.kind))),
         // A panic in a handler is a failed attempt, never a dead worker.
-        Some(h) => match tokio::spawn(h(ctx.clone(), job.clone())).await {
-            Ok(r) => r,
-            Err(e) => Err(JobError::typed("RuntimeError", format!("handler panicked: {e}"))),
+        Some(h) => match still_full(ctx, &job).await {
+            Some(full) => Err(crate::Error::from(full).into()),
+            None => match tokio::spawn(h(ctx.clone(), job.clone())).await {
+                Ok(r) => r,
+                Err(e) => Err(JobError::typed("RuntimeError", format!("handler panicked: {e}"))),
+            },
         },
     };
     lease.abort();

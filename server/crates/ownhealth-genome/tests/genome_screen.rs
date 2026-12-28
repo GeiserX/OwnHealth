@@ -8,6 +8,7 @@ mod common;
 use chrono::NaiveDate;
 use common::{R, env, fact_mut};
 use ownhealth_genome::findings::{CpicChange, PgxReleases, Release, RerunStep, pgx_grid};
+use ownhealth_genome::withdrawal::{list_withdrawn, withdraw};
 use ownhealth_genome::{FindingsQuery, Gate, list_findings_typed, pgx_for_drug, synthetic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -204,6 +205,246 @@ async fn a_prs_outside_its_coverage_or_ancestry_has_no_percentile() -> R {
         assert!(!text.contains("86") && !text.contains("percentile"), "{field}: {text}");
         assert_eq!(f["value"]["pgs_id"], "PGS000018");
     }
+    Ok(())
+}
+
+/// The numbers that place a person in a score, made up. Two of the keys are in no list OwnHealth has.
+const POSITION: [(&str, f64); 6] = [
+    ("percentile", 86.4),
+    ("z_norm1", 1.1127),
+    ("z_norm2", 1.0793),
+    ("z_score", 1.0951),
+    ("percentile_adjusted", 85.9),
+    ("place_in_group", 864.5),
+];
+const TWO_POSITIONS: &str = "SCORE-TEXT: rank 86.4 in the group, adjusted percentile 85.9.";
+
+/// Alex's file with the score of `value`, and the numbers of [`POSITION`] beside it.
+fn score_file(value: &Value) -> Value {
+    let mut facts = synthetic::alex_facts();
+    for f in facts["facts"].as_array_mut().into_iter().flatten() {
+        if f["category"] == "prs" {
+            f["summary"] = json!(TWO_POSITIONS);
+            f["confidence"]["level"] = json!("low");
+            for (k, v) in value.as_object().into_iter().flatten() {
+                f["value"][k] = v.clone();
+            }
+            for (k, v) in POSITION {
+                f["value"][k] = json!(v);
+            }
+        }
+    }
+    facts
+}
+
+fn score_of(findings: &[Value]) -> Value {
+    let score = findings.iter().find(|f| f["category"] == "prs");
+    score.cloned().unwrap_or_default()
+}
+
+/// A refused score tells no position: not under a key nobody listed, not as a word, not in the file's sentence. The
+/// list of withdrawn findings is a second way out.
+#[tokio::test]
+async fn a_refused_prs_tells_its_position_nowhere() -> R {
+    let known = json!({"condition": "coronary artery disease", "pgs_id": "PGS000018", "reference": "HGDP+1kGP"});
+    for (said, code) in [
+        (
+            json!({"matched_pct": 70.5, "most_similar_pop": "EUR", "evaluated_in": ["EUR"]}),
+            "low_variant_match",
+        ),
+        (
+            json!({"matched_pct": 97.2, "most_similar_pop": "EUR", "evaluated_in": ["EAS"]}),
+            "ancestry_outside_evaluation",
+        ),
+    ] {
+        let mut kept = known.clone();
+        for (k, v) in said.as_object().into_iter().flatten() {
+            kept[k] = v.clone();
+        }
+        // a second match rate stays beside the first one
+        kept["effect_matched_pct"] = json!(66.5);
+        let mut value = kept.clone();
+        value["phenotype"] = json!("High");
+        value["diplotype"] = json!("*4/*4");
+        value["activity_score"] = json!(0.5);
+
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let alex = e.profile("alex");
+        let mut file = score_file(&value);
+        for f in file["facts"].as_array_mut().into_iter().flatten() {
+            if f["category"] == "prs" {
+                f["condition"] = json!({"name": "coronary artery disease", "rank": 86.4});
+                f["drug_guidance"] = json!([{"drug": "atorvastatin", "source": "CPIC", "level": "A",
+                                             "phenotype": "High", "recommendation": "GUIDE-TEXT: rank 86.4."}]);
+            }
+        }
+        e.seed(&mut c, "alex", &file, &[]).await?;
+        let gate = Gate::new(true, false);
+        let f = score_of(&list_findings_typed(&mut c, alex, &gate, &e4()).await?.findings);
+        assert_eq!(f["prs"], json!({"status": "not_interpretable", "reason_code": code}));
+        assert_eq!(f["value"], kept, "{code}");
+        assert_eq!(f["title"], "prs · PGS000018", "{code}");
+        for k in [
+            "summary",
+            "phenotype",
+            "diplotype",
+            "activity_score",
+            "guidance_cpic_version",
+        ] {
+            assert_eq!(f[k], Value::Null, "{code} {k}");
+        }
+        assert_eq!((&f["drugs"], &f["drug_guidance"]), (&json!([]), &json!([])), "{code}");
+
+        let id = f["id"].as_str().unwrap_or_default().to_string();
+        withdraw(&mut c, alex, &id, "made up", None).await?;
+        let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
+        let w = score_of(&listed);
+        assert_eq!(w["prs"]["reason_code"], code);
+        assert_eq!(w["value"], kept, "{code}");
+        assert_eq!(
+            (&w["phenotype"], &w["diplotype"]),
+            (&Value::Null, &Value::Null),
+            "{code}"
+        );
+
+        for out in [&f, &w] {
+            assert_eq!(out["condition"], json!({"name": "coronary artery disease"}), "{code}");
+            let text = out.to_string();
+            for word in ["SCORE-TEXT", "GUIDE-TEXT", "High", "*4/*4", "atorvastatin"] {
+                assert!(!text.contains(word), "{code} {word}: {text}");
+            }
+            for (key, number) in POSITION {
+                assert!(
+                    !text.contains(&format!("\"{key}\"")) && !text.contains(&number.to_string()),
+                    "{code} {key}: {text}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The file's own words can quote the rank too: its limitations, and why it gives this evidence and this confidence. They
+/// stay away with the rest, whatever the reason of the refusal. The levels and the condition's name stay.
+#[tokio::test]
+async fn a_refused_prs_brings_no_words_of_the_file_on_its_rank() -> R {
+    let limits = json!([
+        "LIMIT-TEXT: rank 86.4 of the group.",
+        "LIMIT-TEXT: adjusted percentile 85.9."
+    ]);
+    let (basis, native) = ("BASIS-TEXT: rank 86.4.", "NATIVE-TEXT: percentile 85.9.");
+    for (matched, pop, evaluated, code) in [
+        (70.5, "EUR", "EUR", Some("low_variant_match")),
+        (97.2, "EUR", "EAS", Some("ancestry_outside_evaluation")),
+        (97.2, "reference", "reference", Some("ancestry_outside_evaluation")),
+        (97.2, "EUR", "EUR", None),
+    ] {
+        let mut file = score_file(&json!({
+            "matched_pct": matched, "most_similar_pop": pop, "evaluated_in": [evaluated]
+        }));
+        for f in file["facts"].as_array_mut().into_iter().flatten() {
+            if f["category"] == "prs" {
+                f["condition"] = json!({"name": "coronary artery disease"});
+                f["limitations"] = limits.clone();
+                f["confidence"]["basis"] = json!(basis);
+                f["evidence"]["native"] = json!(native);
+                // a cited variant brings the same words again, beside its ClinVar record
+                f["variants"] = json!([{
+                    "chrom": "chr1", "pos": 1_000_000, "ref": "C", "alt": "T", "rsid": "rs999000082",
+                    "clinvar_variation_id": 999082,
+                    "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"},
+                }]);
+            }
+        }
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        e.seed(&mut c, "alex", &file, &[]).await?;
+        let found = list_findings_typed(&mut c, e.profile("alex"), &Gate::new(true, false), &e4()).await?;
+        let f = score_of(&found.findings);
+        let at = format!("{matched} {pop} {evaluated}: {f}");
+        assert_eq!(f["prs"]["reason_code"], json!(code), "{at}");
+        assert_eq!(
+            (&f["evidence"], &f["confidence"]),
+            (&json!("E3"), &json!("low")),
+            "{at}"
+        );
+        assert_eq!(f["condition"]["name"], "coronary artery disease", "{at}");
+        assert_eq!(f["clinvar"]["variation_id"], 999082, "{at}");
+        if code.is_some() {
+            assert_eq!(f["limitations"], json!([]), "{at}");
+            for words in [&f["confidence_basis"], &f["evidence_native"], &f["clinvar"]["native"]] {
+                assert_eq!(words, &Value::Null, "{at}");
+            }
+            for quoted in ["LIMIT-TEXT", "BASIS-TEXT", "NATIVE-TEXT", "86.4", "85.9"] {
+                assert!(!f.to_string().contains(quoted), "{quoted} {at}");
+            }
+        } else {
+            let told: Vec<&Value> = f["limitations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| &l["text"])
+                .collect();
+            assert_eq!(json!(told), limits, "{at}");
+            assert_eq!(f["confidence_basis"], basis, "{at}");
+            assert_eq!(
+                (&f["evidence_native"], &f["clinvar"]["native"]),
+                (&json!(native), &json!(native)),
+                "{at}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// "reference" in place of a group says that the group is not known, so no evaluation covers it, even one that lists
+/// the same word. It never goes out as the name of a population. An empty name says no more.
+#[tokio::test]
+async fn a_prs_of_an_unknown_group_is_refused() -> R {
+    for (pop, evaluated) in [
+        ("reference", json!(["EUR"])),
+        ("reference", json!(["reference"])),
+        ("Reference", json!(["EUR", "Reference"])),
+        (" Reference ", json!([" Reference "])),
+        ("", json!(["EUR", ""])),
+        ("  ", json!(["  "])),
+    ] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let file = score_file(&json!({"most_similar_pop": pop, "evaluated_in": evaluated}));
+        e.seed(&mut c, "alex", &file, &[]).await?;
+        let found = list_findings_typed(&mut c, e.profile("alex"), &Gate::new(true, false), &e4()).await?;
+        let f = score_of(&found.findings);
+        assert_eq!(
+            f["prs"]["reason_code"], "ancestry_outside_evaluation",
+            "{pop} {evaluated}"
+        );
+        assert_eq!(f["title"], "prs · PGS000018", "{pop} {evaluated}");
+        assert_eq!(f["value"].get("most_similar_pop"), None, "{pop} {evaluated}");
+        assert_eq!(f["value"].get("percentile"), None, "{pop} {evaluated}");
+    }
+    Ok(())
+}
+
+/// A score that applies keeps everything its file says, with the confidence beside it.
+#[tokio::test]
+async fn an_interpretable_prs_keeps_every_value() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let file = score_file(&json!({"effect_matched_pct": 96.5}));
+    e.seed(&mut c, "alex", &file, &[]).await?;
+    let found = list_findings_typed(&mut c, e.profile("alex"), &Gate::new(true, false), &e4()).await?;
+    let f = score_of(&found.findings);
+    let stored = score_of(file["facts"].as_array().map_or(&[][..], Vec::as_slice));
+    assert_eq!(f["prs"], json!({"status": "interpretable", "reason_code": null}));
+    assert_eq!(f["value"], stored["value"]);
+    for (key, number) in POSITION {
+        assert_eq!(f["value"][key], number, "{key}");
+    }
+    assert_eq!(f["summary"]["text"], TWO_POSITIONS);
+    assert!(f["title"].as_str().is_some_and(|t| t.contains("86.4")), "{f}");
+    assert_eq!(f["confidence"], "low");
     Ok(())
 }
 

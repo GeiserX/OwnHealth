@@ -1319,3 +1319,273 @@ async fn a_scan_is_read_from_the_store_once_for_all_its_pages() -> anyhow::Resul
     assert_eq!(out["pages_read"], 3, "{out}");
     Ok(())
 }
+
+// ---------------------------------------------- the files of a page read again ----
+
+const TEXT_ONLY: ImportOptions = ImportOptions {
+    threshold: DEFAULT_THRESHOLD,
+    ocr: false,
+};
+
+/// The word layer files the pages of `doc` name, each once.
+async fn page_layers(c: &mut PgConnection, doc: Uuid) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select distinct encode(words_blob, 'hex') from document_page \
+         where document_id = $1 and words_blob is not null order by 1",
+    )
+    .bind(doc)
+    .fetch_all(c)
+    .await?)
+}
+
+/// Page 1 of `doc` as an earlier reading left it: it names a layer with other words. Returns that file.
+async fn read_before_with_other_words(e: &Env, c: &mut PgConnection, doc: Uuid) -> anyhow::Result<String> {
+    use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+    let layer = br#"{"engine": "earlier", "width": 595.0, "height": 842.0, "words": []}"#;
+    let sha = e.blobs.put_bytes(BlobOwner::Profile(e.fam.profile("alex")), layer)?;
+    let pages = sqlx::query("update document_page set words_blob = $2 where document_id = $1 and page_no = 1")
+        .bind(doc)
+        .bind(sha256_hex_to_bytes(&sha)?)
+        .execute(c)
+        .await?;
+    assert_eq!(pages.rows_affected(), 1);
+    Ok(sha)
+}
+
+/// How many files the store holds, the temporary ones left out.
+fn stored_files(e: &Env) -> anyhow::Result<usize> {
+    let root = e.settings.blobs_path();
+    let mut folders = vec![root.clone()];
+    let mut files = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                files += 1;
+            } else if entry.path() != root.join("tmp") {
+                folders.push(entry.path());
+            }
+        }
+    }
+    Ok(files)
+}
+
+async fn queued_removals(c: &mut PgConnection) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("select count(*) from job where kind = $1 and state = 'queued'")
+            .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+            .fetch_one(c)
+            .await?,
+    )
+}
+
+/// Run the due removals, as the worker does.
+async fn run_removals(e: &Env) -> anyhow::Result<()> {
+    ownhealth_auth::household::register();
+    let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
+    while ownhealth_core::jobs::run_one(&e.job_context(), "core", Some(&kinds))
+        .await?
+        .is_some()
+    {}
+    Ok(())
+}
+
+/// A scan's pages are stored without words first, and OCR then reads them: the first layers go.
+#[tokio::test]
+async fn a_scan_read_by_ocr_leaves_no_old_page_file_behind() -> anyhow::Result<()> {
+    use ownhealth_core::blobs::BlobOwner;
+    let _turn = TURN.lock().await;
+    let e = setup().await?;
+    let mut c = e.conn().await?;
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    reader_on(&pdf, 0.995);
+    let doc = e.store_pdf(&mut c, &scan(&pdf), "scan.pdf").await?;
+    let with_ocr = ImportOptions { ocr: true, ..TEXT_ONLY };
+    import_pdf_opts(&mut c, &e.blobs, doc, false, with_ocr).await?;
+    let first = page_layers(&mut c, doc).await?;
+    assert!(!first.is_empty(), "the scan's pages were stored without a layer");
+    run_ocr_queue(&e).await?;
+    use_reader(None);
+    let now = page_layers(&mut c, doc).await?;
+    assert!(now.iter().all(|sha| !first.contains(sha)), "OCR read no other words");
+    let files = stored_files(&e)?;
+    run_removals(&e).await?;
+    let owner = BlobOwner::Profile(e.fam.profile("alex"));
+    for sha in &first {
+        assert!(!e.blobs.exists(owner, sha), "an old page file stayed");
+    }
+    for sha in &now {
+        assert!(e.blobs.exists(owner, sha), "a page lost the file it names");
+    }
+    assert_eq!(stored_files(&e)?, files - first.len(), "only the old page files go");
+    Ok(())
+}
+
+/// Two scans whose pages have one size share one layer without words. OCR of the first queues nothing
+/// for it, as the second still names it. OCR of the second queues one removal, and the file goes.
+#[tokio::test]
+async fn the_last_scan_that_names_a_shared_page_file_queues_its_removal() -> anyhow::Result<()> {
+    use ownhealth_core::blobs::BlobOwner;
+    let _turn = TURN.lock().await;
+    let e = setup().await?;
+    let mut c = e.conn().await?;
+    let owner = BlobOwner::Profile(e.fam.profile("alex"));
+    let kinds = [ownhealth_core::arrive::OCR_JOB.to_string()];
+    let with_ocr = ImportOptions { ocr: true, ..TEXT_ONLY };
+    let (first, _) = generate::render(&generate::labnorte_3p(), None);
+    let (second, _) = generate::render(&generate::layouts()[0], None);
+    let mut docs = Vec::new();
+    for (pdf, name) in [(&first, "first.pdf"), (&second, "second.pdf")] {
+        let doc = e.store_pdf(&mut c, &scan(pdf), name).await?;
+        import_pdf_opts(&mut c, &e.blobs, doc, false, with_ocr).await?;
+        docs.push(doc);
+    }
+    let shared = page_layers(&mut c, docs[0]).await?;
+    assert_eq!(shared.len(), 1, "the first scan's pages have more than one size");
+    assert_eq!(page_layers(&mut c, docs[1]).await?, shared, "the scans share no layer");
+
+    for (pdf, doc, removals) in [(&first, docs[0], 0), (&second, docs[1], 1)] {
+        reader_on(pdf, 0.995);
+        let ran = ownhealth_core::jobs::run_one(&e.job_context(), "ocr", Some(&kinds)).await?;
+        assert!(ran.is_some(), "no OCR job was due");
+        assert_eq!(state(&mut c, doc).await?, "done");
+        assert!(
+            !page_layers(&mut c, doc).await?.contains(&shared[0]),
+            "OCR read no other words"
+        );
+        assert_eq!(queued_removals(&mut c).await?, removals);
+        assert!(
+            e.blobs.exists(owner, &shared[0]),
+            "the file went before its removal ran"
+        );
+    }
+    use_reader(None);
+    run_removals(&e).await?;
+    assert!(!e.blobs.exists(owner, &shared[0]), "the shared page file stayed");
+    for doc in docs {
+        for sha in page_layers(&mut c, doc).await? {
+            assert!(e.blobs.exists(owner, &sha), "a page lost the file it names");
+        }
+    }
+    Ok(())
+}
+
+/// The old file of a page read again stays while another row names it, and goes when none does. While
+/// another page names it, nothing is queued.
+#[tokio::test]
+async fn an_old_page_file_goes_only_when_no_row_names_it() -> anyhow::Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, sha256_hex_to_bytes};
+    let _turn = TURN.lock().await;
+    let e = setup().await?;
+    let mut c = e.conn().await?;
+    let owner = BlobOwner::Profile(e.fam.profile("alex"));
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    let doc = e.store_pdf(&mut c, &pdf, "report.pdf").await?;
+    import_pdf_opts(&mut c, &e.blobs, doc, false, TEXT_ONLY).await?;
+    let layers = page_layers(&mut c, doc).await?;
+    let other = e
+        .store_pdf(&mut c, b"%PDF-1.4 another synthetic report", "other.pdf")
+        .await?;
+    let run = "insert into ocr_run (document_id, page_no, engine, engine_version, models_sha256, status, words_blob) \
+               values ($1, 1, 'earlier', '1', 'test-models', 'done', $2)";
+    let page = "insert into document_page (document_id, page_no, width_pt, height_pt, text_layer_ok, words_blob) \
+                values ($1, 1, 595, 842, true, $2)";
+    for (names_it, on, forget, removals) in [
+        (Some(run), doc, "delete from ocr_run where document_id = $1", 1),
+        (Some(page), other, "delete from document_page where document_id = $1", 0),
+        (None, other, "", 1),
+    ] {
+        let old = read_before_with_other_words(&e, &mut c, doc).await?;
+        if let Some(sql) = names_it {
+            sqlx::query(sql)
+                .bind(on)
+                .bind(sha256_hex_to_bytes(&old)?)
+                .execute(&mut *c)
+                .await?;
+        }
+        import_pdf_opts(&mut c, &e.blobs, doc, true, TEXT_ONLY).await?;
+        assert_eq!(queued_removals(&mut c).await?, removals, "named by: {names_it:?}");
+        run_removals(&e).await?;
+        assert_eq!(page_layers(&mut c, doc).await?, layers, "the page was not read again");
+        assert_eq!(
+            e.blobs.exists(owner, &old),
+            names_it.is_some(),
+            "named by: {names_it:?}"
+        );
+        for sha in &layers {
+            assert!(e.blobs.exists(owner, sha), "a page lost the file it names");
+        }
+        if names_it.is_some() {
+            sqlx::query(forget).bind(on).execute(&mut *c).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A page read again with the same words names the same file: nothing is queued and every file stays.
+#[tokio::test]
+async fn a_page_read_again_with_the_same_words_keeps_its_file() -> anyhow::Result<()> {
+    let _turn = TURN.lock().await;
+    let e = setup().await?;
+    let mut c = e.conn().await?;
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    let doc = e.store_pdf(&mut c, &pdf, "report.pdf").await?;
+    import_pdf_opts(&mut c, &e.blobs, doc, false, TEXT_ONLY).await?;
+    let (layers, files) = (page_layers(&mut c, doc).await?, stored_files(&e)?);
+    assert!(!layers.is_empty());
+    import_pdf_opts(&mut c, &e.blobs, doc, true, TEXT_ONLY).await?;
+    assert_eq!(
+        queued_removals(&mut c).await?,
+        0,
+        "a file still in use was queued for removal"
+    );
+    run_removals(&e).await?;
+    assert_eq!(page_layers(&mut c, doc).await?, layers);
+    assert_eq!(stored_files(&e)?, files);
+    Ok(())
+}
+
+/// A reading that rolls back queues nothing and its page keeps the old file. While a backup copies the
+/// files the removal waits, and it runs after the copy.
+#[tokio::test]
+async fn an_old_page_file_survives_a_rollback_and_a_running_backup() -> anyhow::Result<()> {
+    use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, end_copy, hold_for_copy};
+    let _turn = TURN.lock().await;
+    let e = setup().await?;
+    let mut c = e.conn().await?;
+    let owner = BlobOwner::Profile(e.fam.profile("alex"));
+    let (pdf, _) = generate::render(&generate::labnorte_3p(), None);
+    let doc = e.store_pdf(&mut c, &pdf, "report.pdf").await?;
+    import_pdf_opts(&mut c, &e.blobs, doc, false, TEXT_ONLY).await?;
+    let old = read_before_with_other_words(&e, &mut c, doc).await?;
+
+    let mut tx = e.db.pool.begin().await?;
+    import_pdf_opts(&mut tx, &e.blobs, doc, true, TEXT_ONLY).await?;
+    assert_eq!(
+        queued_removals(&mut tx).await?,
+        1,
+        "the replaced file is queued with the new page"
+    );
+    tx.rollback().await?;
+    assert_eq!(queued_removals(&mut c).await?, 0, "the removal outlived its rollback");
+    run_removals(&e).await?;
+    assert!(page_layers(&mut c, doc).await?.contains(&old));
+    assert!(e.blobs.exists(owner, &old), "the page lost the file it names");
+
+    import_pdf_opts(&mut c, &e.blobs, doc, true, TEXT_ONLY).await?;
+    let mut backup = e.conn().await?;
+    hold_for_copy(&mut backup).await?;
+    let during = run_removals(&e).await;
+    let kept = e.blobs.exists(owner, &old);
+    end_copy(&mut backup).await?;
+    during?;
+    assert!(kept, "the file went while a backup copied");
+    assert_eq!(queued_removals(&mut c).await?, 1, "the removal does not run again");
+    sqlx::query("update job set run_after = now() where kind = $1")
+        .bind(REMOVE_UPLOAD_JOB)
+        .execute(&mut *c)
+        .await?;
+    run_removals(&e).await?;
+    assert!(!e.blobs.exists(owner, &old), "the file stayed after the backup");
+    Ok(())
+}

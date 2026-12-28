@@ -42,6 +42,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
 use crate::keys::{Dek, HEADER, Kek, KeyError, Keyring, RECORD, SealedReader, Sealer, Slot};
+use crate::storage::Volume;
 
 const CHUNK: usize = 1024 * 1024;
 
@@ -306,6 +307,22 @@ pub struct BlobStore {
     checked: Arc<Mutex<HashMap<String, Stamp>>>,
     /// Reuse a live link across readers of the same inode. The last reader still removes it.
     plain_links: Arc<Mutex<HashMap<PathBuf, Weak<CopyFile>>>>,
+    #[cfg(any(test, feature = "testing"))]
+    probe: Option<crate::storage::Probe>,
+    #[cfg(any(test, feature = "testing"))]
+    fault: Option<(Step, i32)>,
+}
+
+/// A step of the store that touches the disk, for a test that makes it fail
+/// (`BlobStore::failing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Bytes go into the tmp folder.
+    Stage,
+    /// A staged file goes to its place.
+    Land,
+    /// A stored file is opened.
+    Read,
 }
 
 /// What changes when a file is rewritten or replaced: device, inode, length, and the modification
@@ -1479,6 +1496,17 @@ impl Hold {
         .await?;
         Ok(())
     }
+
+    /// Bring this hold's time forward to now, once its writer gave up: its jobs remove what nobody holds
+    /// without waiting for the time they were given. A hold that was released stays so.
+    pub async fn give_up(&self, conn: &mut sqlx::PgConnection) -> crate::Result<()> {
+        sqlx::query("update job set run_after = now() where id = any($1) and kind = $2 and state = 'queued'")
+            .bind(&self.jobs)
+            .bind(HOLD_JOB)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
 }
 
 /// Hold `profile`'s copies of `shas` until `until`, committed before this returns, in a transaction of
@@ -1924,6 +1952,10 @@ impl BlobStore {
             keys: None,
             checked: Arc::default(),
             plain_links: Arc::default(),
+            #[cfg(any(test, feature = "testing"))]
+            probe: None,
+            #[cfg(any(test, feature = "testing"))]
+            fault: None,
         })
     }
 
@@ -1992,7 +2024,7 @@ impl BlobStore {
                 // never fall back to a plain write for a profile or an item when its key could not be had
                 let dek = keys
                     .dek_for(slot, true)?
-                    .ok_or_else(|| KeyError("no key to store the file under".into()))?;
+                    .ok_or_else(|| KeyError::new("no key to store the file under"))?;
                 Ok(Some((slot, dek)))
             }
             _ => Ok(None),
@@ -2074,6 +2106,67 @@ impl BlobStore {
         Ok(self.root.join("tmp").join(name))
     }
 
+    /// The free space where this store writes: its tmp folder, and the folder its files end in.
+    pub fn spaces(&self) -> io::Result<crate::storage::Spaces> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(probe) = &self.probe {
+            return Ok((probe.0)());
+        }
+        let sealed = self.root.join("enc");
+        let documents = if sealed.is_dir() {
+            sealed
+        } else {
+            self.root.join("sha256")
+        };
+        Ok(crate::storage::Spaces {
+            temporary: crate::storage::Space::of(&self.root.join("tmp"))?,
+            documents: crate::storage::Space::of(&documents)?,
+        })
+    }
+
+    /// Test support: this store with the free space `read` gives, whatever the disk has.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_spaces(mut self, read: impl Fn() -> crate::storage::Spaces + Send + Sync + 'static) -> BlobStore {
+        self.probe = Some(crate::storage::Probe(Arc::new(read)));
+        self
+    }
+
+    /// Test support: this store with every `step` failing as the system reports error `code`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn failing(mut self, step: Step, code: i32) -> BlobStore {
+        self.fault = Some((step, code));
+        self
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn fault(&self, step: Step) -> io::Result<()> {
+        match self.fault {
+            Some((failing, code)) if failing == step => Err(io::Error::from_raw_os_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    fn fault(&self, _step: Step) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// `error` of a write to this store, naming the disk that is full: `volume`, or the documents' disk
+    /// when it holds the temporary files too.
+    pub fn name_full(&self, volume: Volume, error: io::Error) -> io::Error {
+        if !crate::storage::Full::unnamed(&error) {
+            return error;
+        }
+        self.spaces().map_or(volume, |spaces| spaces.role(volume)).tag(error)
+    }
+
+    fn writing(&self, volume: Volume, error: BlobError) -> BlobError {
+        match error {
+            BlobError::Io(e) => BlobError::Io(self.name_full(volume, e)),
+            other => other,
+        }
+    }
+
     /// Where a reviewed approval announces the provisional file it publishes at `target`, in the
     /// store's tmp folder: backups never copy it and the spool sweep leaves it. While the marker is
     /// there, rollback cleanup may remove the file. An ordinary writer that reuses the file removes
@@ -2107,6 +2200,12 @@ impl BlobStore {
     /// before it can appear, and only a reviewed approval holding the profile's blob lock publishes
     /// one.
     fn land_at(&self, tmp: StagedTmp, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+        self.publish(tmp, target, provisional)
+            .map_err(|e| self.writing(Volume::Documents, e))
+    }
+
+    fn publish(&self, tmp: StagedTmp, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+        self.fault(Step::Land)?;
         // The tmp file is this call's from here on: any failure below removes it, and its lock holds
         // until the function returns, past the publication.
         let (mut tmp, _held) = tmp.into_parts();
@@ -2333,7 +2432,9 @@ impl BlobStore {
         reader: impl Read,
         expect: Option<&str>,
     ) -> Result<(String, u64), BlobError> {
-        let staged = self.stage_expecting(owner, reader, expect, None)?;
+        let staged = self
+            .stage_expecting(owner, reader, expect, None)
+            .map_err(|e| self.writing(Volume::Temporary, e))?;
         let out = (staged.sha.clone(), staged.size);
         staged.land(claim)?;
         Ok(out)
@@ -2341,7 +2442,7 @@ impl BlobStore {
 
     /// A request-owned, sweep-protected directory under `root/tmp` ([`SpoolDir`]).
     pub fn spool_dir(&self) -> io::Result<SpoolDir> {
-        SpoolDir::create(&self.root.join("tmp"))
+        SpoolDir::create(&self.root.join("tmp")).map_err(|e| self.name_full(Volume::Temporary, e))
     }
 
     /// Write `owner`'s bytes into the tmp folder and hash them, without putting them in place:
@@ -2350,12 +2451,14 @@ impl BlobStore {
     /// rows committing.
     pub fn stage(&self, owner: BlobOwner, reader: impl Read) -> Result<Staged, BlobError> {
         self.stage_expecting(owner, reader, None, None)
+            .map_err(|e| self.writing(Volume::Temporary, e))
     }
 
     /// Like [`BlobStore::stage`], but writes into `dir` and closes the file descriptor after
     /// `sync_all()` so large batches hold O(1) open descriptors while staying sweep-protected.
     pub fn stage_in(&self, dir: &SpoolDir, owner: BlobOwner, reader: impl Read) -> Result<Staged, BlobError> {
         self.stage_expecting(owner, reader, None, Some(dir))
+            .map_err(|e| self.writing(Volume::Temporary, e))
     }
 
     fn stage_expecting(
@@ -2365,6 +2468,7 @@ impl BlobStore {
         expect: Option<&str>,
         dir: Option<&SpoolDir>,
     ) -> Result<Staged, BlobError> {
+        self.fault(Step::Stage)?;
         let mismatch = |h: &str| {
             expect.is_some_and(|e| e != h).then(|| {
                 BlobError::Io(io::Error::new(
@@ -2472,7 +2576,14 @@ impl BlobStore {
     }
 
     /// The async twin of [`BlobStore::stage`], for request bodies.
-    pub async fn stage_async(&self, owner: BlobOwner, mut reader: impl AsyncRead + Unpin) -> Result<Staged, BlobError> {
+    pub async fn stage_async(&self, owner: BlobOwner, reader: impl AsyncRead + Unpin) -> Result<Staged, BlobError> {
+        self.stage_stream(owner, reader)
+            .await
+            .map_err(|e| self.writing(Volume::Temporary, e))
+    }
+
+    async fn stage_stream(&self, owner: BlobOwner, mut reader: impl AsyncRead + Unpin) -> Result<Staged, BlobError> {
+        self.fault(Step::Stage)?;
         let sealing = {
             let (store, owner) = (self.clone(), owner);
             // a key lookup may reach the database on a thread of its own
@@ -2550,6 +2661,7 @@ impl BlobStore {
 
     /// The bytes of `owner`'s blob as a reader that can seek.
     pub fn open_seek(&self, owner: BlobOwner, sha256: &str) -> Result<BlobReader, BlobError> {
+        self.fault(Step::Read)?;
         let open = |p: &Path| {
             File::open(p).map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound => BlobError::NotFound,
@@ -2632,6 +2744,11 @@ impl BlobStore {
     /// `owner`'s blob as a file on local disk, for readers that need a path. Prefer `open_seek`: a
     /// sealed blob is decrypted whole into a temporary file here.
     pub fn with_local_copy(&self, owner: BlobOwner, sha256: &str) -> Result<LocalCopy, BlobError> {
+        self.copy_locally(owner, sha256)
+            .map_err(|e| self.writing(Volume::Temporary, e))
+    }
+
+    fn copy_locally(&self, owner: BlobOwner, sha256: &str) -> Result<LocalCopy, BlobError> {
         for last in [false, true] {
             match self.find(owner, sha256)? {
                 None if !last => continue,
@@ -2680,6 +2797,8 @@ impl BlobStore {
             // `drop_plain` removes the stored path without waiting for readers, and the open file
             // keeps its bytes after that, so the copy never depends on the stored path.
             drop(links);
+            let bytes = file.metadata()?.len();
+            self.spaces()?.check(bytes, 0).map_err(io::Error::from)?;
             let mut reader = self.checked_plain(owner, sha256, file)?;
             let mut copy = CopyFile {
                 path: link,
@@ -4725,6 +4844,41 @@ mod tests {
         let path = copy.path().to_path_buf();
         drop(copy);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    /// A link takes no space, so it is made on a full disk. The copy in its place is checked before it starts.
+    #[test]
+    fn a_plain_copy_without_a_link_needs_the_space_before_it_starts() -> Result<(), BlobError> {
+        use crate::storage::{Full, HEADROOM, Space, Spaces};
+        let dir = tempfile::tempdir()?;
+        let store = sealing_store(dir.path())?;
+        let owner = BlobOwner::Profile(Uuid::new_v4());
+        let data = format!("Rivera legacy file on a full disk: {}", Uuid::new_v4());
+        let sha = store.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, data.as_bytes())?;
+        let left = |free: u64| {
+            store.clone().with_spaces(move || Spaces {
+                temporary: Space { volume: 1, free },
+                documents: Space {
+                    volume: 2,
+                    free: 1 << 40,
+                },
+            })
+        };
+        let needed = data.len() as u64 + HEADROOM;
+        drop(left(0).with_local_copy(owner, &sha)?);
+        NO_LINKS.with(|n| n.set(true));
+        let (short, enough) = (
+            left(needed - 1).with_local_copy(owner, &sha),
+            left(needed).with_local_copy(owner, &sha),
+        );
+        NO_LINKS.with(|n| n.set(false));
+        let full = crate::Error::from(short.expect_err("one byte is missing"));
+        assert_eq!(Full::of(&full).map(|f| f.volume), Some(Volume::Temporary), "{full:?}");
+        let copy = enough?;
+        assert_eq!(fs::read(copy.path())?, data.as_bytes());
+        // the refused copy left nothing behind: only the one that was made is there
+        assert_eq!(fs::read_dir(dir.path().join("tmp"))?.count(), 1);
         Ok(())
     }
 

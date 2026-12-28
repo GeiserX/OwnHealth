@@ -16,7 +16,7 @@ inbox/
 ```
 
 - A profile folder is read only for profiles the person who added the source manages (their own, or a child's they guard). A file in someone else's folder stays where it is, and the run says so: that person adds their own folder source, or the household's owner of that profile does.
-- A file goes to `.failed/` only when the file itself is the problem (a type OwnHealth does not import, a folder that is not a profile). If OwnHealth itself fails (the database restarts, the disk is full), the file stays in place and is tried again on the next poll.
+- A file goes to `.failed/` only when the file itself is the problem (a type OwnHealth does not import, a folder that is not a profile). If OwnHealth itself fails (the database restarts), the file stays in place and is tried again on the next poll. If the disk is full, the file stays in place too, and the files behind it wait with it. OwnHealth tries again every 30 to 60 minutes. Free space, or move that file out of the folder, to end the wait.
 
 - It looks every 60 seconds. It polls instead of waiting for change events, because those are unreliable on SMB and NFS shares.
 - A file is taken once nothing has written to it for 10 seconds, so a half-written scan is never read.

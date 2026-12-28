@@ -502,7 +502,7 @@ Lab PDFs, email bodies, Paperless documents, FHIR narratives and agent notes can
 - **Possible earlier edition.** When the intersection is at least half the union of trusted incoming analyte groups and the earlier report's stored result groups, rows for shared groups wait for review. Changed or provisional results go to amendment review. If both reports print different sample IDs, shared groups go to ordinary review as separate draws. A check on an ordinary result shows to people who may not read the sensitive ones, so ordinary results count here only when they reach that half without the sensitive ones. Sensitive results count when all results together reach it, and only people who may read them see those checks. When a row matches results of both kinds, the ordinary ones alone decide whether it is an amendment. Edition matching is provider-independent. The separate observation deduplication check compares providers.
 - **Ordered but missing:** a "pendiente", "folgt", "à suivre" or "pending" line becomes an `expected_test` row on the report, so "what is still pending?" has an answer.
 - **Re-extraction** after a template or engine upgrade: a new `extraction_run`, diffed against accepted rows. Only differences go to review. An accepted value is never overwritten.
-- **Delete** is soft with a reason. Hard purge of a document and its blob is a separate explicit action, logged in the audit table, as in [architecture.md section 7](architecture.md#7-blob-store).
+- **Delete** is soft with a reason. The blob stays until the whole profile is deleted. A hard purge of one document and its blob, logged in the audit table, is designed, not built yet; see [architecture.md section 7](architecture.md#7-blob-store).
 
 ### 11.1 Tables
 

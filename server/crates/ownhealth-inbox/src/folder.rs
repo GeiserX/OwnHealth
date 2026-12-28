@@ -31,6 +31,7 @@ use ownhealth_core::config::Settings;
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobError, enqueue, register_handler};
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
+use ownhealth_core::storage::Full;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -796,6 +797,8 @@ pub async fn poll_root(
                 }
                 continue;
             }
+            // no file goes in while the disk is full: the poll waits, and this file with it
+            Err(e) if Full::of(&e).is_some() => return Err(e),
             Err(e) if transient(&e) => {
                 out.seen += 1;
                 out.problems.push(RunProblem {
@@ -832,6 +835,9 @@ pub async fn poll_root(
         let (r, g) = (root.to_path_buf(), f.clone());
         let reason = failed.clone();
         if let Err(e) = blocking(move || file_away(&r, &g, reason.as_deref())).await {
+            if Full::of(&e).is_some() {
+                return Err(e);
+            }
             let n = stuck.as_ref().map_or(0, |(n, _)| *n);
             stuck = Some((n + 1, stuck.map_or_else(|| e.to_string(), |(_, first)| first)));
         }

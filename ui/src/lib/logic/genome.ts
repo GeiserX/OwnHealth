@@ -123,13 +123,15 @@ export function datasetsWithFiles<T extends { files: unknown[]; inputs: unknown[
 	return (datasets ?? []).filter((d) => d.files.length > 0 || d.inputs.length > 0);
 }
 
-/** The result cell of one finding. A refused PRS, and a finding whose site was not read, say so before anything the fact carries. */
-export function resultCell(f: ResultRow, t: T, tf: TF): string {
+/** The result cell of one finding. A refused PRS, and a finding whose site was not read, say so before anything the fact carries.
+ *  `num` writes the rank of a score, which can have a decimal, the way the language does. */
+export function resultCell(f: ResultRow, t: T, tf: TF, num: (n: number) => string = String): string {
 	const v = (k: string) => f.value?.[k] as string | number | boolean | string[] | undefined;
 	if (f.category === 'prs' && f.prs?.status === 'not_interpretable') return t('gen_prs_ni');
 	if (isUnread(f.call_state)) return [f.category === 'hla' ? v('marker') : null, t('gen_grid_not_assessed')].filter(Boolean).join(' · ');
 	if (f.diplotype || f.phenotype) return [f.diplotype, phenotypeText(f.phenotype, t)].filter(Boolean).join(' · ');
-	if (f.category === 'prs') return tf('i2_prs_pct', { p: String(v('percentile') ?? '—'), pop: String(v('most_similar_pop') ?? '') });
+	const rank = v('percentile');
+	if (f.category === 'prs') return tf('i2_prs_pct', { p: typeof rank === 'number' ? num(rank) : String(rank ?? '—'), pop: String(v('most_similar_pop') ?? '') });
 	if (f.category === 'hla') return `${(v('alleles') as string[] | undefined)?.join(' · ') ?? ''} · ${v('marker')} ${markerWord(v('present'), t)}`;
 	if (f.category === 'trait') return `${v('trait') ?? ''} ${v('call') ?? ''}`.trim();
 	return [f.zygosity ? t('i2_zyg_' + f.zygosity) : null, f.condition?.name].filter(Boolean).join(' · ');

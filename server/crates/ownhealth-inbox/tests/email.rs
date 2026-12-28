@@ -11,7 +11,7 @@ use email_support::mail::{LAB, Mail, TRUSTED, auth_pass, base64};
 use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::config::Settings;
 use ownhealth_core::demo::{Family, create_rivera_family};
-use ownhealth_core::jobs::JobContext;
+use ownhealth_core::jobs::{self, JobContext};
 use ownhealth_core::quarantine;
 use ownhealth_core::secrets::{self, SecretBox, SecretString};
 use ownhealth_core::sources::{self, NewSource, Source};
@@ -1106,6 +1106,94 @@ async fn a_poll_whose_mail_cannot_be_moved_fails_and_names_the_done_folder() -> 
     // what it imported is kept, and the next poll does not import it again
     assert_eq!(env.n("select count(*) from document").await?, 1);
     assert!(email::poll_mailbox(env.ctx.clone(), source).await.is_err());
+    assert_eq!(env.n("select count(*) from document").await?, 1);
+    Ok(())
+}
+
+/// The database's disk is full for every mail whose Message-ID holds `full`.
+async fn fill_the_disk(env: &Env) -> R {
+    sqlx::raw_sql(
+        "create function no_space() returns trigger language plpgsql as $$ begin \
+         if new.external_id like '%full%' then raise exception 'x' using errcode = '53100'; end if; \
+         return new; end $$; \
+         create trigger no_space before insert on source_item for each row execute function no_space()",
+    )
+    .execute(&env.db.pool)
+    .await?;
+    Ok(())
+}
+
+/// A full disk at the second message ends the poll there. The first message is moved, the job waits with
+/// its attempts, and the next run brings in each message once.
+#[tokio::test]
+async fn a_poll_without_space_waits_at_that_message_and_brings_the_rest_in_later() -> R {
+    let env = Env::new().await?;
+    let imap = FakeImap::start(IMAP_USER, IMAP_PASS, Mode::Plain).await?;
+    let source = env.mailbox(json!({"port": imap.addr.port()})).await?;
+    for (i, name) in ["space-1", "full-2", "space-3"].into_iter().enumerate() {
+        // a comment after the end of the file: three files that differ
+        let pdf = [slip(), format!("% {i}\n").into_bytes()].concat();
+        imap.deliver(lab_mail(&format!("{name}@labnorte.example"), pdf));
+    }
+    fill_the_disk(&env).await?;
+    sources::register();
+    email::register();
+    let kinds = [sources::POLL_JOB.to_string()];
+    let mut c = env.db.pool.acquire().await?;
+    sources::enqueue_poll(&mut c, source.id).await?;
+    let ran = jobs::run_one(&env.ctx, "core", Some(&kinds)).await?.expect("a poll");
+    let (state, attempts, error): (String, i32, String) =
+        sqlx::query_as("select state, attempts, last_error from job where id = $1")
+            .bind(ran.id)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!((state.as_str(), attempts), ("queued", 0), "{error}");
+    assert!(
+        error.starts_with("StorageFullError: not enough free space for the database. "),
+        "{error}"
+    );
+    // the third message was not tried, and the run names no failed message
+    assert_eq!((imap.count("INBOX"), imap.count(email::DEFAULT_DONE_FOLDER)), (2, 1));
+    assert_eq!(env.n("select count(*) from document").await?, 1);
+    let run = &sources::list_runs(&mut c, source.id, 1).await?[0];
+    assert_eq!(run.status, "error", "{run:?}");
+    assert!(!format!("{run:?}").contains("message_failed"), "{run:?}");
+
+    sqlx::raw_sql("drop trigger no_space on source_item")
+        .execute(&env.db.pool)
+        .await?;
+    sqlx::query("update job set run_after = now() where id = $1")
+        .bind(ran.id)
+        .execute(&env.db.pool)
+        .await?;
+    let again = jobs::run_one(&env.ctx, "core", Some(&kinds)).await?;
+    assert_eq!(again.map(|j| j.id), Some(ran.id));
+    assert_eq!((imap.count("INBOX"), imap.count(email::DEFAULT_DONE_FOLDER)), (0, 3));
+    assert_eq!(env.n("select count(*) from document").await?, 3);
+    assert_eq!(env.n("select count(*) from source_item").await?, 3);
+    let run = &sources::list_runs(&mut c, source.id, 1).await?[0];
+    assert_eq!(
+        (run.status.as_str(), run.items_seen, run.items_new),
+        ("ok", 2, 2),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// A full disk and a done folder that refuses the handled mail: the poll waits for the disk.
+#[tokio::test]
+async fn a_poll_without_space_waits_also_when_the_done_folder_refuses() -> R {
+    let env = Env::new().await?;
+    let imap = FakeImap::start(IMAP_USER, IMAP_PASS, Mode::Plain).await?;
+    imap.lock().refuse_done = true;
+    let source = env.mailbox(json!({"port": imap.addr.port()})).await?;
+    imap.deliver(lab_mail("space-1@labnorte.example", slip()));
+    imap.deliver(lab_mail("full-2@labnorte.example", slip()));
+    fill_the_disk(&env).await?;
+    let Err(e) = email::poll_mailbox(env.ctx.clone(), source).await else {
+        panic!("a poll without space must wait");
+    };
+    assert!(e.waits, "{}", e.text());
     assert_eq!(env.n("select count(*) from document").await?, 1);
     Ok(())
 }

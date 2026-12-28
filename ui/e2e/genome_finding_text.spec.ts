@@ -87,3 +87,52 @@ test('a locked finding shows no words of the file', async ({ page }) => {
 	await expect(page.locator('.lockline').first()).toBeVisible();
 	await expect(page.locator('.gsrc')).toHaveCount(0);
 });
+
+test('a low confidence shows beside the rank of a score, in the table and among the withdrawn', async ({ page }) => {
+	const score = {
+		category: 'prs', gene: null, rsid: null, hgvs: null, diplotype: null, phenotype: null, zygosity: null, call_state: null,
+		condition: null, evidence: 'E3', confidence: 'low', prs: { status: 'interpretable', reason_code: null },
+		value: { pgs_id: 'PGS000018', percentile: 86.4, most_similar_pop: 'EUR', evaluated_in: ['EUR'], matched_pct: 97.2 }
+	};
+	await page.route(isGenome, async (route) => {
+		const response = await route.fetch();
+		const view = await response.json();
+		view.findings = [{ ...view.findings[0], ...score, id: 'f_00000000000000b1', variants: [], summary: null, confidence_basis: null }];
+		await route.fulfill({ response, json: view });
+	});
+	await page.route((url) => url.pathname === '/api/profiles/alex/genome/withdrawn', (route) =>
+		route.fulfill({
+			json: {
+				items: [{ ...score, fact_id: 'f_00000000000000b2', withdrawal_id: '00000000-0000-4000-8000-0000000000b2', src: 'src_00000000000000b2', reason: 'A made-up reason', withdrawn_at: '2026-10-02T09:00:00Z' }],
+				withheld: 0
+			}
+		})
+	);
+	await page.goto('/genome?lang=en');
+	for (const row of [page.locator('[id="f-f_00000000000000b1"]'), page.locator('.wdlist li')]) {
+		await expect(row.getByText('Group rank: percentile 86.4 · EUR reference group')).toBeVisible();
+		await expect(row.getByText('low', { exact: true })).toBeVisible();
+	}
+});
+
+test('a refused score shows its reason and its confidence, with no empty heading for the words of the file', async ({ page }) => {
+	await page.route(isGenome, async (route) => {
+		const response = await route.fetch();
+		const view = await response.json();
+		view.findings = [{
+			...view.findings[0], id: 'f_00000000000000c1', category: 'prs', gene: null, rsid: null, hgvs: null, diplotype: null, phenotype: null,
+			zygosity: null, call_state: null, condition: null, clinvar: null, drugs: [], variants: [], evidence: 'E3', confidence: 'low',
+			prs: { status: 'not_interpretable', reason_code: 'ancestry_outside_evaluation' },
+			value: { pgs_id: 'PGS000018', most_similar_pop: 'EUR', evaluated_in: ['EAS'], matched_pct: 97.2 },
+			summary: null, confidence_basis: null, evidence_native: null, limitations: []
+		}];
+		await route.fulfill({ response, json: view });
+	});
+	await page.goto('/genome?lang=en');
+	const row = page.locator('[id="f-f_00000000000000c1"]');
+	await expect(row.getByText('not interpretable for this person')).toBeVisible();
+	await expect(row.getByText('low', { exact: true })).toBeVisible();
+	await expect(row.locator('.gsrc')).toHaveCount(0);
+	await expect(row).not.toContainText('Why this confidence');
+	await expect(row).not.toContainText('null');
+});

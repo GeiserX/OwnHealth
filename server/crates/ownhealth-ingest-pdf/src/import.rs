@@ -338,8 +338,7 @@ async fn import_locked(
         }
     }
     let date_order_flag = crate::date_order::flag(&ext.cls, unclear_on_page, doc.date_order);
-    let owner = BlobOwner::of_document(doc.profile_id, doc.id);
-    store_pages(&mut *conn, blobs, owner, document_id, &ext, ocr_in).await?;
+    store_pages(&mut *conn, blobs, &profile, document_id, &ext, ocr_in).await?;
     let near = if doc.reviewed_ingest {
         None
     } else {
@@ -961,15 +960,19 @@ async fn tokio_blocking_extract(data: Vec<u8>, pdf: bool, ocr: Option<Vec<PageMo
 
 // ------------------------------------------------------------------- pages ----
 
-/// Every page; with `ocr`, only the pages it read (`word_layer = 'ocr'`, `text_layer_ok` false).
+/// Every page; with `ocr`, only the pages it read (`word_layer = 'ocr'`, `text_layer_ok` false). A page
+/// read again with other words lets its old word layer go: once no page of the profile names it, its
+/// removal is queued in this transaction, and the job keeps a file that any row still names. The document
+/// row is locked, so the layers read here are the ones replaced.
 async fn store_pages(
     conn: &mut PgConnection,
     blobs: &BlobStore,
-    owner: BlobOwner,
+    profile: &Profile,
     document_id: Uuid,
     ext: &Extraction,
     ocr: Option<&OcrPages>,
 ) -> Result<()> {
+    let owner = BlobOwner::Profile(profile.id);
     let stored = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let cfg = fts_config(stored.language.as_deref());
     let mut layers = Vec::new();
@@ -1005,6 +1008,15 @@ async fn store_pages(
             "a removal of the same bytes holds a word layer's claim; the import runs again".into(),
         ));
     };
+    let page_nos: Vec<i32> = layers.iter().map(|(page, ..)| page.page_no).collect();
+    let before: Vec<String> = sqlx::query_scalar(
+        "select encode(words_blob, 'hex') from document_page \
+         where document_id = $1 and page_no = any($2) and words_blob is not null",
+    )
+    .bind(document_id)
+    .bind(&page_nos)
+    .fetch_all(&mut *conn)
+    .await?;
     for (page, is_ocr, layer_kind, bytes) in layers {
         let words_sha = blobs.write_bytes(&claim, owner, &bytes)?;
         sqlx::query(
@@ -1036,6 +1048,24 @@ async fn store_pages(
         .execute(&mut *conn)
         .await?;
     }
+    let replaced: Vec<String> = before.into_iter().filter(|sha| !shas.contains(sha)).collect();
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    // Scans with pages of one size share one layer without words. Only the reading that takes the last
+    // page of this profile off a layer queues its removal: a removal per scan would hold the layer's
+    // claim again and again, and each new scan would fail on it above. Two last readings that run at the
+    // same moment each still see the other's page, and then the file stays.
+    let unnamed: Vec<String> = sqlx::query_scalar(
+        "select r.sha from unnest($1::text[]) as r(sha) where not exists (select 1 from document_page p \
+         join document d on d.id = p.document_id where d.profile_id = $2 and p.words_blob = decode(r.sha, 'hex'))",
+    )
+    .bind(&replaced)
+    .bind(profile.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let removals = unnamed.into_iter().map(|sha| (profile.id, sha));
+    ownhealth_core::blobs::queue_removals(&mut *conn, profile.household_id, removals).await?;
     Ok(())
 }
 

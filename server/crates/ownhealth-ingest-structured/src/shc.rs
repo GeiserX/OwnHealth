@@ -670,9 +670,12 @@ fn fetch_failure(e: NetError) -> Fetch {
         NetError::Resolve(_) => Fetch::Failed("dns".into()),
         NetError::Timeout(_) => Fetch::Failed("timeout".into()),
         NetError::TooLarge(_) => Fetch::Failed("too_large".into()),
-        NetError::BadUrl | NetError::NotHttps | NetError::Http { .. } | NetError::Connect(_) | NetError::Write(_) => {
-            Fetch::Failed("connect".into())
-        }
+        NetError::BadUrl
+        | NetError::NotHttps
+        | NetError::Http { .. }
+        | NetError::Connect(_)
+        | NetError::Write(_)
+        | NetError::Full(_) => Fetch::Failed("connect".into()),
     }
 }
 

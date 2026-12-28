@@ -4,6 +4,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ownhealth_core::Error;
+use ownhealth_core::storage::{Full, NOTHING_CHANGED};
 use serde_json::{Map, Value, json};
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -49,6 +50,17 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(e: Error) -> ApiError {
+        // a disk of the server is full: the change rolled back whole, and the message names the disk by
+        // what it holds
+        if let Some(full) = Full::of(&e) {
+            tracing::error!(error = %full, "request failed");
+            full.log();
+            return ApiError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "storage_full",
+                format!("{full}. {NOTHING_CHANGED}"),
+            );
+        }
         match e {
             Error::AccessDenied { code, message, allowed } => {
                 let status = if code == "profile_not_granted" {
@@ -175,5 +187,31 @@ impl IntoResponse for ApiError {
             );
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ownhealth_core::storage::Volume;
+
+    use super::*;
+
+    /// A full disk answers with its own code, and names the disk by what it holds.
+    #[test]
+    fn a_full_disk_has_its_own_answer() {
+        let full = Volume::Documents.tag(std::io::ErrorKind::StorageFull.into());
+        let e = ApiError::from(Error::Io(full));
+        assert_eq!(e.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(e.code, "storage_full");
+        assert_eq!(
+            e.message,
+            "not enough free space for document storage. Nothing was changed. \
+             The same request works again once there is space"
+        );
+        let other = ApiError::from(Error::Io(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(
+            (other.code.as_str(), other.message.as_str()),
+            ("internal", "Internal error.")
+        );
     }
 }

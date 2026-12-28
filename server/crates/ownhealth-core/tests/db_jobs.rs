@@ -1268,3 +1268,315 @@ async fn a_late_import_does_not_cost_a_dead_job_its_item() -> R {
     assert!(late.is_err(), "the late import kept a job that ended");
     Ok(())
 }
+
+// ---------------------------------------------------------------- a full disk ----
+
+const WAITS_FOR_SPACE: &str = "StorageFullError: not enough free space for document storage. \
+                               The job runs again by itself and finishes once there is space";
+
+/// Marks a queued job as one that last waited for space, due now.
+async fn waited_for_space(pool: &PgPool, id: i64) -> R {
+    sqlx::query("update job set last_error = $2, run_after = now() where id = $1")
+        .bind(id)
+        .bind(WAITS_FOR_SPACE)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn no_space_when(pool: &PgPool, condition: &str) -> R {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "create or replace function no_space() returns trigger language plpgsql as $$ begin \
+         if {condition} then raise exception 'x' using errcode = 'disk_full'; end if; return new; end $$; \
+         create trigger no_space before update on job for each row execute function no_space()"
+    )))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// ENOSPC, EDQUOT and PostgreSQL's 53100 each make the job wait, by their type, whether or not the write
+/// named its disk. The same words in another error are a failure like any other.
+#[tokio::test]
+async fn each_error_of_a_full_disk_makes_the_job_wait_and_words_alone_do_not() -> R {
+    use ownhealth_core::storage::Volume;
+
+    fn full(code: i32) -> JobError {
+        let error = Volume::Temporary.tag(std::io::Error::from_raw_os_error(code));
+        ownhealth_core::Error::Io(error).into()
+    }
+    fn raw(code: i32) -> JobError {
+        ownhealth_core::Error::Io(std::io::Error::from_raw_os_error(code)).into()
+    }
+    register_handler("test.raw_enospc", |_ctx, _job| {
+        Box::pin(async { Err(raw(libc::ENOSPC)) })
+    });
+    register_handler("test.raw_edquot", |_ctx, _job| {
+        Box::pin(async { Err(raw(libc::EDQUOT)) })
+    });
+    register_handler("test.enospc", |_ctx, _job| Box::pin(async { Err(full(libc::ENOSPC)) }));
+    register_handler("test.edquot", |_ctx, _job| Box::pin(async { Err(full(libc::EDQUOT)) }));
+    register_handler("test.53100", |ctx, _job| {
+        Box::pin(async move {
+            sqlx::raw_sql("do $$ begin raise exception 'x' using errcode = '53100'; end $$")
+                .execute(&ctx.pool)
+                .await?;
+            Ok(None)
+        })
+    });
+    register_handler("test.words", |_ctx, _job| {
+        Box::pin(async {
+            let words = "StorageFullError: No space left on device, not enough free space for document storage";
+            let error = Volume::Temporary.tag(std::io::Error::other(words));
+            Err(ownhealth_core::Error::Io(error).into())
+        })
+    });
+    let (db, ctx, _dir) = setup().await?;
+    for (kind, attempts, start) in [
+        (
+            "test.enospc",
+            0,
+            "StorageFullError: not enough free space for temporary files. ",
+        ),
+        (
+            "test.edquot",
+            0,
+            "StorageFullError: not enough free space for temporary files. ",
+        ),
+        (
+            "test.raw_enospc",
+            0,
+            "StorageFullError: not enough free space for server storage. ",
+        ),
+        (
+            "test.raw_edquot",
+            0,
+            "StorageFullError: not enough free space for server storage. ",
+        ),
+        (
+            "test.53100",
+            0,
+            "StorageFullError: not enough free space for the database. ",
+        ),
+        ("test.words", 1, "OSError: "),
+    ] {
+        let id = add(&db.pool, kind, json!({}), EnqueueOptions::default())
+            .await?
+            .expect("queued");
+        run_one(&ctx, "core", Some(&only(kind))).await?;
+        let s = state(&db.pool, id).await?;
+        assert_eq!((s.state.as_str(), s.attempts), ("queued", attempts), "{kind} {s:?}");
+        assert!(s.last_error.is_some_and(|e| e.starts_with(start)), "{kind}");
+    }
+    Ok(())
+}
+
+/// Jobs that hit the full disk together wake in different minutes, within the promised hour, and the
+/// same job always takes the same time.
+#[tokio::test]
+async fn jobs_that_wait_for_space_do_not_all_wake_together() -> R {
+    register_handler("test.full", |_ctx, _job| {
+        Box::pin(async {
+            let full = ownhealth_core::storage::Full::unmeasured(ownhealth_core::storage::Volume::Documents);
+            Err(ownhealth_core::Error::from(full).into())
+        })
+    });
+    let (db, ctx, _dir) = setup().await?;
+    let mut minutes = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        let id = add(&db.pool, "test.full", json!({}), EnqueueOptions::default())
+            .await?
+            .expect("queued");
+        run_one(&ctx, "core", Some(&only("test.full"))).await?;
+        let seconds: f64 =
+            sqlx::query_scalar("select extract(epoch from run_after - now())::float8 from job where id = $1")
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await?;
+        let planned = jobs::storage_wait_seconds(id);
+        assert!(seconds <= planned && seconds > planned - 30.0, "{seconds} of {planned}");
+        minutes.insert(planned as i64 / 60);
+    }
+    assert_eq!(minutes.len(), 5, "{minutes:?}");
+    let all: Vec<f64> = (1..=60).map(jobs::storage_wait_seconds).collect();
+    assert!(
+        all.iter()
+            .all(|s| (jobs::WAIT_SECONDS / 2.0..=jobs::WAIT_SECONDS).contains(s))
+    );
+    Ok(())
+}
+
+/// An import that last waited for space starts only when there is some. A first run is not held back, and
+/// a job that removes files runs on a full disk.
+#[tokio::test]
+async fn an_import_that_waited_checks_the_space_before_its_handler() -> R {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ownhealth_core::storage::{Space, Spaces};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    for kind in ["import.test_space", "test.frees_space"] {
+        register_handler(kind, |_ctx, _job| {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(None) })
+        });
+    }
+    let (db, ctx, _dir) = setup().await?;
+    let mut low = ctx.clone();
+    low.blobs = ctx.blobs.clone().with_spaces(|| {
+        let space = Space {
+            volume: 1,
+            free: 1 << 20,
+        };
+        Spaces {
+            temporary: space,
+            documents: space,
+        }
+    });
+    let kind = only("import.test_space");
+    let first = add(&db.pool, "import.test_space", json!({}), EnqueueOptions::default())
+        .await?
+        .expect("queued");
+    run_one(&low, "core", Some(&kind)).await?;
+    assert_eq!(state(&db.pool, first).await?.state, "done");
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+    let id = add(&db.pool, "import.test_space", json!({}), EnqueueOptions::default())
+        .await?
+        .expect("queued");
+    for _ in 0..2 {
+        waited_for_space(&db.pool, id).await?;
+        assert!(run_one(&low, "core", Some(&kind)).await?.is_some());
+        let s = state(&db.pool, id).await?;
+        assert_eq!((s.state.as_str(), s.attempts, s.later), ("queued", 0, true), "{s:?}");
+        assert_eq!(s.last_error.as_deref(), Some(WAITS_FOR_SPACE));
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1, "the handler ran on a full disk");
+    }
+    ready(&db.pool, id).await?;
+    run_one(&ctx, "core", Some(&kind)).await?;
+    assert_eq!(state(&db.pool, id).await?.state, "done");
+    assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+
+    let frees = add(&db.pool, "test.frees_space", json!({}), EnqueueOptions::default())
+        .await?
+        .expect("queued");
+    waited_for_space(&db.pool, frees).await?;
+    run_one(&low, "core", Some(&only("test.frees_space"))).await?;
+    assert_eq!(state(&db.pool, frees).await?.state, "done");
+    Ok(())
+}
+
+/// An import waits for space until it is 30 days old. Then it ends as a failed import does: one item for
+/// the person, with the storage and what to do, and a run on a full disk no more. A job that brings
+/// nothing in keeps waiting.
+#[tokio::test]
+async fn an_import_does_not_wait_for_space_for_ever() -> R {
+    for kind in ["import.test_old", "test.old"] {
+        register_handler(kind, |_ctx, _job| {
+            Box::pin(async {
+                let full = ownhealth_core::storage::Full::unmeasured(ownhealth_core::storage::Volume::Documents);
+                Err(ownhealth_core::Error::from(full).into())
+            })
+        });
+    }
+    let (db, ctx, _dir) = setup().await?;
+    let days = jobs::STORAGE_WAIT_DAYS;
+    for (kind, age, expected) in [
+        ("import.test_old", days - 1, "queued"),
+        ("import.test_old", days + 1, "dead"),
+        ("test.old", days + 1, "queued"),
+    ] {
+        let id = add(&db.pool, kind, json!({}), EnqueueOptions::default())
+            .await?
+            .expect("queued");
+        sqlx::query("update job set created_at = now() - make_interval(days => $2) where id = $1")
+            .bind(id)
+            .bind(age)
+            .execute(&db.pool)
+            .await?;
+        run_one(&ctx, "core", Some(&only(kind))).await?;
+        let s = state(&db.pool, id).await?;
+        assert_eq!(s.state, expected, "{kind} after {age} days: {s:?}");
+        let items: Vec<String> = sqlx::query_scalar(
+            "select payload->>'error' from review_item where kind = 'job_failed' and payload->>'job_id' = $1",
+        )
+        .bind(id.to_string())
+        .fetch_all(&db.pool)
+        .await?;
+        if expected == "dead" {
+            let words = "StorageWaitError: not enough free space for document storage. \
+                         The import waited 30 days for space and ended. Import the file again once there is space";
+            assert_eq!(s.last_error.as_deref(), Some(words));
+            assert_eq!(items, [words]);
+        } else {
+            assert_eq!(s.last_error.as_deref(), Some(WAITS_FOR_SPACE));
+            assert_eq!(items, Vec::<String>::new());
+        }
+        // it is not claimed again in this test
+        sqlx::query("update job set run_after = now() + interval '1 day' where id = $1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// An import that waits for space stands in nobody's way: the jobs behind it run at once.
+#[tokio::test]
+async fn an_import_that_waits_for_space_holds_up_no_other_job() -> R {
+    register_handler("import.test_first", |_ctx, _job| {
+        Box::pin(async {
+            let full = ownhealth_core::storage::Full::unmeasured(ownhealth_core::storage::Volume::Documents);
+            Err(ownhealth_core::Error::from(full).into())
+        })
+    });
+    register_handler("import.test_second", |_ctx, _job| Box::pin(async { Ok(None) }));
+    let (db, ctx, _dir) = setup().await?;
+    let mut ids = Vec::new();
+    for kind in ["import.test_first", "import.test_second", "test.ok"] {
+        ids.extend(add(&db.pool, kind, json!({"n": 1}), EnqueueOptions::default()).await?);
+    }
+    for _ in 0..3 {
+        assert!(run_one(&ctx, "core", None).await?.is_some());
+    }
+    assert!(run_one(&ctx, "core", None).await?.is_none());
+    let mut states = Vec::new();
+    for id in ids {
+        states.push(state(&db.pool, id).await?.state);
+    }
+    assert_eq!(states, ["queued", "done", "done"]);
+    Ok(())
+}
+
+/// The database has no space even to record the wait. The lease runs out and the job runs again, which
+/// costs one attempt. (On the last attempt it ends the job: a known limit, docs/design/architecture.md.)
+#[tokio::test]
+async fn a_wait_the_database_cannot_record_comes_back_through_its_lease() -> R {
+    register_handler("test.lost_wait", |ctx, _job| {
+        Box::pin(async move {
+            sqlx::raw_sql(
+                "do $$ begin perform 1 from pg_trigger where tgname = 'no_space'; \
+                 if found then raise exception 'x' using errcode = '53100'; end if; end $$",
+            )
+            .execute(&ctx.pool)
+            .await?;
+            Ok(None)
+        })
+    });
+    let (db, ctx, _dir) = setup().await?;
+    let kind = only("test.lost_wait");
+    let id = add(&db.pool, "test.lost_wait", json!({}), EnqueueOptions::default())
+        .await?
+        .expect("queued");
+    no_space_when(&db.pool, "new.state = 'queued'").await?;
+    assert!(run_one(&ctx, "core", Some(&kind)).await.is_err());
+    sqlx::query("drop trigger no_space on job").execute(&db.pool).await?;
+    expire(&db.pool, id).await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    let s = state(&db.pool, id).await?;
+    assert_eq!((s.state.as_str(), s.attempts), ("queued", 1), "{s:?}");
+    ready(&db.pool, id).await?;
+    run_one(&ctx, "core", Some(&kind)).await?;
+    let s = state(&db.pool, id).await?;
+    assert_eq!((s.state.as_str(), s.attempts), ("done", 2), "{s:?}");
+    Ok(())
+}

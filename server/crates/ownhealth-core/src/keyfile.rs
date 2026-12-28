@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 use crate::config::Settings;
 use crate::keys::{Kek, KeyError, PROFILE_DELETED, WRAPPED_LEN};
+use crate::storage::Full;
 
 /// The file name in the keyring folder.
 pub const FILE: &str = "keyring.json";
@@ -132,7 +133,7 @@ pub fn owner_writes_only(path: &Path, folder: bool, what: &str) -> Result<bool, 
 }
 
 fn unreadable(path: &Path, why: &str) -> KeyError {
-    KeyError(format!(
+    KeyError::new(format!(
         "cannot read the keyring {}: {why}. Put back the newest copy you have; without it no backup \
          opens the files of the profiles it holds, see deploy/README.md",
         path.display()
@@ -142,7 +143,7 @@ fn unreadable(path: &Path, why: &str) -> KeyError {
 /// A keyring refused for where it sits or who may write it: its mode or path is the fix, never an
 /// older copy of the file.
 fn refused(path: &Path, why: &str) -> KeyError {
-    KeyError(format!(
+    KeyError::new(format!(
         "cannot read the keyring {}: {why}. Make the file and its folder plain ones that only its owner \
          may write (no symlink, no group or world write), or set OWNHEALTH_KEYRING_DIR to such a folder, \
          see deploy/README.md",
@@ -188,7 +189,7 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
 /// Whether `path` lies in `parent`, including when their final directories have yet to be made.
 pub fn inside(path: &Path, parent: &Path) -> Result<bool, KeyError> {
     let resolve =
-        |p: &Path| resolved(p).map_err(|e| KeyError(format!("cannot resolve the folder {}: {e}", p.display())));
+        |p: &Path| resolved(p).map_err(|e| KeyError::new(format!("cannot resolve the folder {}: {e}", p.display())));
     Ok(resolve(path)?.starts_with(resolve(parent)?))
 }
 
@@ -234,7 +235,7 @@ pub fn read_for_install(settings: &Settings) -> Result<Option<KeyringFile>, KeyE
 }
 
 fn foreign(file: &Path) -> KeyError {
-    KeyError(format!(
+    KeyError::new(format!(
         "the keyring {} was made under another OWNHEALTH_SECRETS_KEY: put back this install's \
          keyring.json, see deploy/README.md",
         file.display()
@@ -261,7 +262,7 @@ pub struct KeyringLock {
 pub async fn lock(settings: &Settings) -> Result<KeyringLock, KeyError> {
     let file = open_lock_file(settings)?;
     let dir = settings.keyring_path();
-    let io_error = |e| KeyError(format!("cannot lock the keyring in {}: {e}", dir.display()));
+    let io_error = |e| KeyError::new(format!("cannot lock the keyring in {}: {e}", dir.display()));
     #[cfg(any(test, feature = "testing"))]
     let mut waiting = false;
     loop {
@@ -291,7 +292,10 @@ fn open_lock_file(settings: &Settings) -> Result<fs::File, KeyError> {
         } else {
             String::new()
         };
-        KeyError(format!("cannot lock the keyring in {}: {e}.{fix}", dir.display()))
+        KeyError(
+            format!("cannot lock the keyring in {}: {e}.{fix}", dir.display()),
+            Full::find(&e),
+        )
     };
     if !owner_writes_only(&dir, true, "keyring").map_err(|why| refused(&path(settings), &why))? {
         ensure_dir(&dir).map_err(io_error)?;
@@ -343,11 +347,8 @@ pub fn check_ready(settings: &Settings) -> Result<(), KeyError> {
         opts.mode(0o600);
     }
     let write_error = |e: io::Error| {
-        KeyError(format!(
-            "cannot write the keyring in {}: {e}. {}",
-            dir.display(),
-            owner_fix()
-        ))
+        let text = format!("cannot write the keyring in {}: {e}. {}", dir.display(), owner_fix());
+        KeyError(text, Full::find(&e))
     };
     let mut file = opts.open(&probe).map_err(write_error)?;
     // A full disk or a quota can allow creation but reject data or fail at sync time.
@@ -475,7 +476,10 @@ pub fn write(dir: &Path, k: &KeyringFile) -> Result<(), KeyError> {
     })();
     written.map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        KeyError(format!("cannot write the keyring in {}: {e}", dir.display()))
+        KeyError(
+            format!("cannot write the keyring in {}: {e}", dir.display()),
+            Full::find(&e),
+        )
     })
 }
 
@@ -487,19 +491,20 @@ fn remove_leftovers(dir: &Path) -> Result<(), KeyError> {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(KeyError(format!(
+            return Err(KeyError::new(format!(
                 "cannot list the keyring folder {}: {e}",
                 dir.display()
             )));
         }
     };
     for entry in entries {
-        let entry = entry.map_err(|e| KeyError(format!("cannot list the keyring folder {}: {e}", dir.display())))?;
+        let entry =
+            entry.map_err(|e| KeyError::new(format!("cannot list the keyring folder {}: {e}", dir.display())))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(&format!(".{FILE}.")) && name.ends_with(".tmp") {
             fs::remove_file(entry.path()).map_err(|e| {
-                KeyError(format!(
+                KeyError::new(format!(
                     "cannot remove the leftover copy {} of the keyring: {e}",
                     entry.path().display()
                 ))
@@ -520,7 +525,7 @@ pub fn live_key(file: &Path, kek: &Kek, profile: Uuid) -> Result<Option<Vec<u8>>
         return Ok(None);
     };
     if ring.shredded.contains(&profile) && !ring.shredded_keys.contains_key(&profile) {
-        return Err(KeyError(PROFILE_DELETED.into()));
+        return Err(KeyError::new(PROFILE_DELETED));
     }
     let Some(wrapped) = ring.profiles.get(&profile) else {
         return Ok(None);
@@ -530,7 +535,7 @@ pub fn live_key(file: &Path, kek: &Kek, profile: Uuid) -> Result<Option<Vec<u8>>
         return Err(foreign(file));
     }
     let dek = kek.unwrap(profile, &fingerprint, wrapped).map_err(|_| {
-        KeyError(format!(
+        KeyError::new(format!(
             "the keyring {} holds a damaged key for profile {profile}: it does not open with \
              OWNHEALTH_SECRETS_KEY. Put back an undamaged copy of this install's keyring.json, see \
              deploy/README.md",
@@ -547,7 +552,7 @@ pub fn live_key(file: &Path, kek: &Kek, profile: Uuid) -> Result<Option<Vec<u8>>
 pub fn check_folder(settings: &Settings) -> Result<(), KeyError> {
     let dir = settings.keyring_path();
     if crate::blobs::in_blob_folder(settings, &dir)? {
-        return Err(KeyError(format!(
+        return Err(KeyError::new(format!(
             "the keyring folder {} is inside the blob folder, so every backup would copy it: set \
              OWNHEALTH_KEYRING_DIR to a folder of its own, see deploy/README.md",
             dir.display()
@@ -622,7 +627,7 @@ pub async fn rewrite(conn: &mut PgConnection, settings: &Settings) -> Result<Key
 /// Restoring an older dump can bring a tombstoned profile's records back. Keep its accepted losses
 /// until the profile row actually goes, including on a second delete.
 async fn prune_restore_losses(conn: &mut PgConnection, settings: &Settings) -> Result<(), KeyError> {
-    let mut losses = crate::blobs::read_restore_losses(settings).map_err(|e| KeyError(e.to_string()))?;
+    let mut losses = crate::blobs::read_restore_losses(settings).map_err(|e| KeyError::new(e.to_string()))?;
     if losses.is_empty() {
         return Ok(());
     }
@@ -633,7 +638,7 @@ async fn prune_restore_losses(conn: &mut PgConnection, settings: &Settings) -> R
         .await?;
     if present.len() < ids.len() {
         losses.retain(|id, _| present.contains(id));
-        crate::blobs::write_restore_losses(settings, &losses).map_err(|e| KeyError(e.to_string()))?;
+        crate::blobs::write_restore_losses(settings, &losses).map_err(|e| KeyError(e.to_string(), Full::find(&e)))?;
     }
     Ok(())
 }

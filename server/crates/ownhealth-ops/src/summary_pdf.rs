@@ -410,7 +410,7 @@ impl Sheet<'_> {
             .map(|g| {
                 let drugs: Vec<&str> = arr(g, "drugs").iter().filter_map(Value::as_str).collect();
                 vec![
-                    join(&[st(g, "title"), st(g, "note")], " · "),
+                    join(&[st(g, "title"), st(g, "confidence"), st(g, "note")], " · "),
                     drugs.join(", "),
                     st(g, "evidence").into(),
                     self.cite(&srcs(g)),
