@@ -1,6 +1,7 @@
 // Pure helpers for the Connections screen (slice 55). No Svelte, no fetch: tests/connections.test.ts
 // runs them under node. The rows are GET /api/inboxes/health; the routes are routes/connectors.rs.
 import { sourceStatus } from './inbox.ts';
+import type { Recovery } from './connection_recovery.ts';
 
 /** The source kinds that are connections, not inboxes (core::sources::CONNECTOR_KINDS). */
 export const CONNECTOR_KINDS = ['smart', 'bluebutton', 'dexcom', 'openwearables', 'brands'] as const;
@@ -45,6 +46,8 @@ export interface ConnectionRow {
 	open_gaps?: number;
 	/** The server the connection talks to (SMART: the FHIR base URL); null for an inbox. */
 	server?: string | null;
+	/** Which period the connection is known to have read; absent for the provider directory. */
+	recovery?: Recovery;
 	/** Distinct Medicare claims received in the latest claim pull. */
 	claim_count?: number;
 	/** Whether visits that only a claim shows are listed as gaps; Blue Button only, off until turned on. */

@@ -1,0 +1,3 @@
+### Added
+
+- **The restore test says how old the backup is.** `restore-test.sh` passed on a snapshot of any age, so a green run could hide that the nightly backups had stopped. It now reads the snapshot's own time from restic and logs it apart from the time the restore took. Set `OWNHEALTH_BACKUP_MAX_AGE_HOURS` in the cron line, for example 26 for a nightly backup: a restore that works from an older snapshot then exits 3 and says `NOT CURRENT`. Without it a restore that works still exits 0, and the run does not call the backup current. The result of the last run is in `/data/backups/restore-test.json`. An id of a snapshot that OwnHealth did not make is now refused ([deploy/README.md](deploy/README.md#restore-test)).

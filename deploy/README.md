@@ -11,7 +11,7 @@ This folder holds the homelab setup and the backup recipe. For a first look on o
 | [env.homelab.example](env.homelab.example) | The `.env` for the homelab compose |
 | [restic.env.example](restic.env.example) | The `restic.env`: the backup repository and its keys, read by the `admin` service only |
 | [restic/backup.sh](restic/backup.sh) | Nightly backup into a restic repository, with retention |
-| [restic/restore-test.sh](restic/restore-test.sh) | Restores a snapshot into a scratch database and checks it |
+| [restic/restore-test.sh](restic/restore-test.sh) | Restores a snapshot into a scratch database, checks it and reports how old it is |
 | [restic/restore.sh](restic/restore.sh) | Restores a snapshot into a fresh stack |
 
 ## Homelab setup
@@ -153,6 +153,8 @@ Setup turns off providers outside OwnHealth's allowlist. OwnHealth pulls each al
 
 **Sync-gap alerts.** OwnHealth puts a sync-gap alert in the review queue of the profile when a vendor's connection ends in Open Wearables, or when its last sync is older than 20 hours for Polar or 36 hours for Oura, WHOOP and Withings. A vendor that has never synced counts from the first time OwnHealth saw its connection. OwnHealth also puts one there when it cannot read a vendor's new days from Open Wearables for that vendor's window, even while Open Wearables reports a recent sync, and when its own pulls from Open Wearables fail for longer than the poll interval, the retry included. While Open Wearables does not answer, the alert asks you to check that service, not to reconnect a vendor. Only the people who manage the profile see the alert. It closes by itself when sync comes back, or when you switch off or delete the connection. If you remove a vendor's connection in Open Wearables while that vendor is in a gap, its alert stays open until you dismiss it. A vendor you remove while it syncs raises no alert.
 
+Health Auto Export gets the same kind of alert only when you set an interval on it, and it then brings no new readings for longer than that: [When readings stop](https://github.com/GeiserX/OwnHealth/blob/main/docs/recipes/health-auto-export.md#when-readings-stop). A push that arrives without new readings does not count.
+
 **A cleanup Open Wearables refuses.** If Open Wearables refuses the stored key when OwnHealth deletes the user of a deleted profile, OwnHealth stops trying. This happens when the key was revoked, or after a restore. A failed-job item names the user. Make a new key with the script above, without `new-user`, and delete the user with it:
 
 ```sh
@@ -290,7 +292,7 @@ groups:
         for: 3m                           # three runs of a mailbox polled every minute
 ```
 
-A push inbox has no schedule, so OwnHealth never marks it stale; the second rule alerts on silence instead. Pick the hours to match how often the sender pushes.
+A push inbox has no schedule, so OwnHealth never marks it stale; the second rule alerts on silence instead. Pick the hours to match how often the sender pushes. The rule reads the last successful push, with or without readings; the review queue also tells you when Health Auto Export keeps pushing and brings nothing new.
 
 ## Backups
 
@@ -330,8 +332,10 @@ Run it from cron or a systemd timer:
 
 ```cron
 15 3 * * *  cd /opt/ownhealth && ./deploy/restic/backup.sh >> backup.log 2>&1
-45 4 * * 0  cd /opt/ownhealth && ./deploy/restic/restore-test.sh >> backup.log 2>&1
+45 4 * * 0  cd /opt/ownhealth && OWNHEALTH_BACKUP_MAX_AGE_HOURS=26 ./deploy/restic/restore-test.sh >> backup.log 2>&1
 ```
+
+`OWNHEALTH_BACKUP_MAX_AGE_HOURS` is the oldest a backup may be when the restore test runs. 26 fits a nightly backup: one day, and two hours for a slow night.
 
 If you want an external off-site copy of your encrypted backup archives, longitudinal health exports and lab PDFs outside the built-in restic job (the default OwnHealth image ships `restic` without `rclone`, so sync encrypted archives from the host or use an `rclone`-enabled custom image if targeting `rclone:pcloud:<path>`), **[pCloud](https://partner.pcloud.com/r/159820)** provides cloud storage with lifetime and annual plans.
 
@@ -361,7 +365,39 @@ It prints a JSON report and exits 1 on any difference.
 }
 ```
 
-`tables` lists only the tables whose counts differ. Pass a snapshot id to test an older one: `./deploy/restic/restore-test.sh 4be1a2c3`. It only reads the live database and blobs.
+`tables` lists only the tables whose counts differ. Pass a snapshot id to test an older one: `./deploy/restic/restore-test.sh 4be1a2c3`. The script only reads the live database and blobs.
+
+A restore that works does not show how much you would lose: the snapshot can be weeks old. So the script reads the time of the snapshot from restic and reports its age, in whole seconds, apart from the time the restore took. It looks up which snapshot is the latest once, at the start, so a backup that lands meanwhile changes nothing. Set `OWNHEALTH_BACKUP_MAX_AGE_HOURS` to a whole number of hours (1 to 999999, without leading zeros) in the shell or the cron line, not in `.env`:
+
+| `state` | Exit code | What it means |
+|---|---|---|
+| `current` | 0 | The restore works, and the snapshot is within the maximum age. Only this state says that your backup is current |
+| `no_schedule` | 0 | The restore works. No maximum age is set, so the script reports the age and does not judge it |
+| `overdue` | 3 | The restore works, but the snapshot is older than the maximum age. An older snapshot that you name yourself counts too |
+| `future` | 3, or 0 with no maximum age set | The restore works, but the time of the snapshot is in the future, so its age is unknown. Check the clock of the machine that makes the backups |
+| `missing` | 1 | There is no snapshot with host `ownhealth` and tag `ownhealth`, or the id you gave is not one. restic also answers this way when it opens the repository but cannot read the list: its warning is in the log |
+| `failed` | 1, or the exit code of restic or docker (their 3 becomes 1) | restic could not list or restore the snapshot, the check found a difference, the clock was set back during the check, or the maximum age is not a whole number of hours |
+
+The log says `restore test passed` with exit code 0, `restore test NOT CURRENT` with exit code 3, and `restore test FAILED` when the run stops at an error it can name.
+
+The last run also writes its result to `/data/backups/restore-test.json` on the data volume. Read it with `docker compose run --rm -T admin cat /data/backups/restore-test.json`:
+
+```json
+{
+  "run": "run-1794113109-4242",
+  "state": "current",
+  "verified": true,
+  "checked_at": "2026-11-08T04:45:09Z",
+  "snapshot_id": "4be1a2c3…",
+  "snapshot_time": "2026-11-08T03:15:21Z",
+  "snapshot_age_seconds": 5388,
+  "max_age_hours": 26,
+  "restore_finished_at": "2026-11-08T04:46:31Z",
+  "restore_seconds": 82
+}
+```
+
+`verified` is true only when the restore works. `state` and `snapshot_age_seconds` were true at `checked_at`: to know the age now, count from `snapshot_time`. `restore_seconds` covers the download, the load into the scratch database and the check. A value that a run did not reach is `null`: a run that verified nothing has no `restore_finished_at`. Each run first replaces the file with `"state": "running"` and `"verified": false`, so a run that fails, or that something stops, never leaves the good result of an older run. When two runs overlap, the file belongs to the one that started last, also when that one fails or is stopped; the other one says so in its log. The start time in `run` decides, and in the same second the higher process number. So the machine needs a clock that is not set back while a check runs. After such a change, run the check again when the clock is right. On a machine without `flock` (`OWNHEALTH_RUN=""` on macOS), do not run two checks at the same time. The script cannot replace the file when the containers do not start, the folder cannot be written, or another run keeps it locked for a minute: it then stops with an error, and the old file stays. So after a run that failed, trust the file only if `checked_at` is not older than that run. A run that finds no older file goes on without one, and a run that cannot write its result at the end leaves `running`.
 
 ## Restore
 

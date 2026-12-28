@@ -53,6 +53,20 @@ const SOURCES: &[(&str, Source)] = &[
     ("wearables_left_out", |_| {
         Box::pin(async { Ok(vec![ownhealth_ingest_structured::wearables::phrases()]) })
     }),
+    ("wearables_partial_day", |_| {
+        Box::pin(async {
+            Ok(vec![json!([
+                ownhealth_ingest_structured::partial_days::PARTIAL_DAY_SENTENCE
+            ])])
+        })
+    }),
+    ("silent_feeds", |_| {
+        Box::pin(async {
+            let mut words = dict_words("pf_")?;
+            words.push(ownhealth_core::feeds::phrases());
+            Ok(words)
+        })
+    }),
     ("clinvar_alerts", |_| Box::pin(clinvar_alerts())),
     ("due", |s| Box::pin(due(s))),
     ("calculators", |s| Box::pin(calculators(s))),
@@ -121,6 +135,7 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async { dict_words("i2_transfer_") })
     }),
     ("derived_wearables", |_| Box::pin(async { dict_words("wd_") })),
+    ("cgm_outside_range", |_| Box::pin(async { dict_words("h1_cgm_out_") })),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
     ("search_suggestions", |_| Box::pin(async { dict_words("sg_") })),

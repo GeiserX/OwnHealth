@@ -68,6 +68,10 @@ test('a person connects a record, sees a short grant, reconnects after the vendo
 	await expect(card).toContainText(fake);
 	await expect(card).toContainText('Alex Rivera');
 	await expect(card).toContainText('renewed by itself');
+	// the first pull ended ok: the record is read as of that pull, and the account is said apart from it
+	const read = card.getByRole('region', { name: 'What has been read' });
+	await expect(read.locator('[data-line=con_rec_account]')).toHaveText('connected');
+	await expect(read.locator('[data-line=con_rec_covered]')).toContainText('the whole record, as the server held it on');
 	const reconnectButton = card.getByRole('button', { name: 'Reconnect' });
 	await expect(reconnectButton).toHaveClass(/\bpri\b/); // a short grant makes Reconnect the main button
 
@@ -77,6 +81,8 @@ test('a person connects a record, sees a short grant, reconnects after the vendo
 	await expect(card).toHaveAttribute('data-state', 'reconsent');
 	await expect(card.locator('.pill')).toHaveText('Out');
 	await expect(card).toContainText('The vendor no longer accepts this connection.');
+	await expect(read.locator('[data-line=con_rec_account]')).toHaveText('not connected');
+	await expect(read.locator('[data-line=con_rec_covered]')).toContainText('the whole record, as the server held it on');
 	await expect(page.locator('.tiles .ib').nth(1).locator('.c')).toHaveText('1');
 	await expect(reconnectButton).toHaveClass(/\bpri\b/);
 	// the refresh token is refused, so the access token left is not renewed by itself

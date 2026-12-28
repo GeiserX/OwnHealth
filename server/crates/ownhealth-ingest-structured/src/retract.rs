@@ -6,7 +6,9 @@
 //! `document_id` (0200); child documents (an export's ECGs) carry `flags.parent_document` and are
 //! retracted with it. The facts are retracted (kept, out of the current view); samples have no
 //! lifecycle, so they are deleted and the rollups they fed rebuilt. The document's import flags are
-//! cleared, so importing it again runs the import instead of returning the old summary.
+//! cleared, so importing it again runs the import instead of returning the old summary. The Low and High
+//! marks of a CGM export (`cgm_marker`) are its own rows: they go with it, and with the flag that says
+//! they are stored.
 //!
 //! Samples another still-active export also holds belong to whichever export brought them first
 //! (Apple Health, CGM and Garmin exports) or last (Gadgetbridge, whose exports are cumulative); they
@@ -293,9 +295,13 @@ pub fn retract_locked_document_facts<'c>(
             wearables::recompute_rollups(&mut samples, profile_id, Some(&metrics), Some(&sources)).await?;
         }
         samples.commit().await?;
+        sqlx::query("delete from cgm_marker where document_id = $1")
+            .bind(document_id)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query(
-            "update document set flags = flags - array['import', 'apple_health', 'fhir_issuer', 'fhir_bundles']
-             where id = $1",
+            "update document set flags = (flags - array['import', 'apple_health', 'fhir_issuer', 'fhir_bundles'])
+               #- '{cgm_csv,markers}' where id = $1",
         )
         .bind(document_id)
         .execute(&mut *conn)

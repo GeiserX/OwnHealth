@@ -275,6 +275,11 @@ impl Permission {
         self.user_id
     }
 
+    /// Whether an access token asks, whose person chose its scopes.
+    pub fn is_token(&self) -> bool {
+        self.principal_kind == PrincipalKind::Token
+    }
+
     /// Whether this permission reads `scope`, or the data a read key ([`CYCLE_DATA`]) names.
     pub fn has(&self, scope: &str) -> bool {
         if scope == CYCLE_DATA {

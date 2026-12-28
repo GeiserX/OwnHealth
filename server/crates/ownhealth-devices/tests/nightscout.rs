@@ -30,6 +30,17 @@ struct Fake {
     entries: Vec<(i64, f64, &'static str)>,
     requests: Vec<String>,
     repeat_page: bool,
+    /// How many more pages of entries are served before one answers 503; later ones read again.
+    fail_after_pages: Option<usize>,
+}
+
+impl Fake {
+    /// Whether this page of entries is the one that fails.
+    fn fails_now(&mut self) -> bool {
+        let fails = self.fail_after_pages == Some(0);
+        self.fail_after_pages = self.fail_after_pages.and_then(|n| n.checked_sub(1));
+        fails
+    }
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -47,6 +58,9 @@ async fn v1(State(s): State<Shared>, Query(q): Query<Vec<(String, String)>>) -> 
     f.requests.push(format!("v1 {q:?}"));
     if !q.iter().any(|(k, v)| k == "token" && v == TOKEN) {
         return (StatusCode::UNAUTHORIZED, Json(json!({"status": 401}))).into_response();
+    }
+    if f.fails_now() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let gt = param(&q, "find[date][$gt]").unwrap_or(i64::MIN);
     let lt = param(&q, "find[date][$lt]").unwrap_or(i64::MAX);
@@ -86,6 +100,9 @@ async fn v3(State(s): State<Shared>, headers: HeaderMap, Query(q): Query<Vec<(St
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {JWT}")) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if f.fails_now() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let gt = param(&q, "date$gt").unwrap_or(i64::MIN);
     let gte = param(&q, "date$gte").unwrap_or(i64::MIN);
     let limit = param(&q, "limit").unwrap_or(10) as usize;
@@ -122,6 +139,7 @@ fn fake_with(readings: &[(DateTime<Utc>, f64)], device: &'static str) -> Shared 
             .collect(),
         requests: Vec::new(),
         repeat_page: false,
+        fail_after_pages: None,
     }))
 }
 
@@ -683,6 +701,49 @@ async fn a_reading_that_shares_a_page_boundary_date_with_a_status_code_is_kept()
                 .fetch_one(&env.db.pool)
                 .await?;
         assert_eq!(at_t, 1, "{api}: the reading at the boundary date is stored");
+    }
+    Ok(())
+}
+
+/// The site stops answering between two pages. Nothing of that run is stored and the cursor stays, so
+/// the next run reads the whole range again and stores each reading once.
+#[tokio::test]
+async fn a_run_stopped_between_pages_stores_nothing_and_the_next_reads_it_all() -> R {
+    for api in ["v1", "v3"] {
+        let env = Env::new().await?;
+        let lucia = env.fam.profile("lucia");
+        let readings = nightscout::PAGE as i64 + 10;
+        let start = Utc::now().duration_trunc(Duration::minutes(1))? - Duration::days(2);
+        let fake = fake_with(&minutes(start, readings, 120.0), "xDrip-DexcomG6");
+        fake.lock().unwrap_or_else(|e| e.into_inner()).fail_after_pages = Some(1);
+        let base = serve(fake.clone()).await?;
+        let source = ns_source(&env, &base, api, Some(TOKEN), true).await?;
+        let stored = "select count(*) from wearable_sample where profile_id = $1";
+        let run = poll(&env, source.id).await?;
+        assert_eq!(run["status"], "error", "{api}: {run}");
+        assert_eq!(
+            fake.lock().unwrap_or_else(|e| e.into_inner()).fail_after_pages,
+            None,
+            "{api}: the second page was never asked for"
+        );
+        assert_eq!(env.count(stored, lucia).await?, 0, "{api}");
+        let cursor: Option<Value> = sqlx::query_scalar("select cursor from source where id = $1")
+            .bind(source.id)
+            .fetch_one(&env.db.pool)
+            .await?;
+        assert_eq!(cursor, None, "{api}");
+        let run = poll(&env, source.id).await?;
+        assert_eq!(
+            (run["status"].as_str(), run["items_new"].as_i64()),
+            (Some("ok"), Some(readings)),
+            "{api}: {run}"
+        );
+        assert_eq!(poll(&env, source.id).await?["items_new"], 0, "{api}");
+        assert_eq!(
+            env.count(stored, lucia).await?,
+            readings,
+            "{api}: a reading was stored twice"
+        );
     }
     Ok(())
 }

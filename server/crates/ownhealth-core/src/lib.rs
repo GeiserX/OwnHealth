@@ -27,6 +27,7 @@ pub mod documents;
 pub mod error;
 pub mod family;
 pub mod features;
+pub mod feeds;
 pub mod fhir;
 pub mod gedcom;
 pub mod genome_raw;

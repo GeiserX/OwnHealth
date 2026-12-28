@@ -3,7 +3,8 @@
 // registry language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CGM_REASONS, cgmDoc, cgmLines, tileIds, wearShown } from '../src/lib/logic/cgm_import.ts';
+import { readFileSync } from 'node:fs';
+import { CGM_REASONS, cgmCounted, cgmDoc, cgmLines, cgmMarked, tileIds, wearShown } from '../src/lib/logic/cgm_import.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
 
@@ -68,12 +69,15 @@ test('every CGM line has its text, singular and plural, in every registry langua
 	keys.push('i2_cgm_replaced', 'i2_cgm_replaced_one', 'i2_cgm_held', 'i2_cgm_held_one', 'i2_cgm_devices', 'i2_cgm_devices_one');
 	keys.push('i2_doc_cgm', 'i2_doc_cgm_rows', 'i2_dt_cgm', ...CGM_ERRORS);
 	keys.push('i2_cgm_date_day_first', 'i2_cgm_date_month_first', 'h1_cgm_wear', 'h1_cgm_bad_insufficient_wear');
+	const counted = ['h1_cgm_n', 'h1_cgm_out_low', 'h1_cgm_out_high', 'h1_cgm_out_unknown', 'i2_cgm_markers_untimed'];
+	keys.push('h1_cgm_out_none', ...counted.flatMap((k) => [k, k + '_one']));
 	for (const l of LANGS) {
 		const table = l.table as Record<string, string>;
 		for (const k of keys) assert.ok(table[k]?.trim(), `${l.code}: ${k}`);
 		// the placeholders each line fills
 		assert.match(table.i2_cgm_imported, /\{n\}/, l.code);
 		assert.match(table.i2_cgm_r_other, /\{code\}/, l.code);
+		for (const k of counted) assert.match(table[k], /\{n\}/, `${l.code}: ${k}`);
 		assert.match(table.i2_cgm_unknown_cols, /\{cols\}/, l.code);
 		assert.match(table.i2_cgm_tz, /\{tz\}/, l.code);
 		assert.match(table.i2_cgm_replaced, /\{n\}.*\{tz\}|\{tz\}.*\{n\}/, l.code);
@@ -155,4 +159,36 @@ test('time with readings under 70 % never rounds up to 70 %', () => {
 	assert.deepEqual(wearShown({ wear_fraction: 0.70015, valid: true, invalid_reason: null }), { pct: 70, below: false });
 	assert.deepEqual(wearShown({ wear_fraction: 0.64, valid: false, invalid_reason: 'insufficient_wear' }), { pct: 64, below: false });
 	assert.deepEqual(wearShown({ wear_fraction: 0.995, valid: false, invalid_reason: 'short_window' }), { pct: 100, below: false });
+});
+
+test('the CGM card says how many readings it counts and how many Low and High marks it leaves out', () => {
+	const out = (below: number | null, above: number | null, exports_not_counted = 0) =>
+		cgmCounted({ readings: 1244, outside_range: { below, above, exports_not_counted } });
+	const n = { key: 'h1_cgm_n', n: 1244 };
+	assert.deepEqual(out(96, 4), [n, { key: 'h1_cgm_out_low', n: 96 }, { key: 'h1_cgm_out_high', n: 4 }]);
+	assert.deepEqual(out(96, 0), [n, { key: 'h1_cgm_out_low', n: 96 }, { key: 'h1_cgm_out_high', n: 0 }]);
+	assert.deepEqual(out(0, 0), [n, { key: 'h1_cgm_out_none' }]);
+	// not known is never shown as none or as 0
+	assert.deepEqual(out(null, null, 2), [n, { key: 'h1_cgm_out_unknown', n: 2 }]);
+	assert.deepEqual(out(96, null, 1), [n, { key: 'h1_cgm_out_low', n: 96 }, { key: 'h1_cgm_out_unknown', n: 1 }]);
+	assert.deepEqual(cgmCounted({ readings: 1244, outside_range: null }), [n]);
+	// days with marks and no number still show the marks
+	assert.equal(cgmMarked({ readings: 0, outside_range: { below: 3, above: 0, exports_not_counted: 0 } }), true);
+	assert.equal(cgmMarked({ readings: 0, outside_range: { below: null, above: null, exports_not_counted: 1 } }), false);
+});
+
+test('the CGM card shows those lines with its figures, and with marks alone', () => {
+	const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /\{#each cgmCounted\(g\) as l \(l\.key\)\}/);
+	assert.match(page, /\{@render counted\(g\)\}/);
+	assert.match(page, /\{:else if cgmShown && cgmMarked\(cgmShown\)\}[\s\S]*?\{@render counted\(cgmShown\)\}/);
+});
+
+test('an import says how many Low and High marks have no usable time', () => {
+	const line = (untimed: number) =>
+		(cgmLines({ ...clarity, cgm_csv: { ...clarity.cgm_csv, markers: { below: 1, above: 0, untimed } } }) ?? []).filter(
+			(l) => l.key === 'i2_cgm_markers_untimed'
+		);
+	assert.deepEqual(line(1), [{ key: 'i2_cgm_markers_untimed', n: 1 }]);
+	assert.deepEqual(line(0), []);
 });

@@ -395,7 +395,7 @@ pub async fn follow_rederivation(conn: &mut PgConnection, profile_id: Uuid) -> s
 }
 
 /// Reserved by `sources::enqueue_grant_poll` for the previous poll of a reconnected source.
-pub(crate) const PREVIOUS_POLL_SUFFIX: &str = ":previous";
+pub const PREVIOUS_POLL_SUFFIX: &str = ":previous";
 
 /// Claim the next ready job on `queue` (optionally only these kinds) with SKIP LOCKED. A source
 /// poll that follows a previous job waits through any retries of that job. A process older than the

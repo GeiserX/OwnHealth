@@ -10,6 +10,7 @@ pub mod demo;
 pub mod fhir;
 pub mod jobs;
 pub mod manual;
+pub mod partial_days;
 pub mod py;
 pub mod retract;
 pub mod shc;

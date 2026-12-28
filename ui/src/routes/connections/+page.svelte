@@ -13,6 +13,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
+	import PushFeeds from '#lib/components/PushFeeds.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { ago, day } from '#lib/components/pages2/fmt';
 	import { dict } from '#lib/i18n/dict';
@@ -43,6 +44,7 @@
 	} from '#lib/logic/connections';
 	import { manageable } from '#lib/logic/inbox';
 	import { app, setProfile } from '#lib/state/app.svelte';
+	import RecoveryState from './RecoveryState.svelte';
 
 	// One clock for every date on the screen: it moves on each minute and on each load, so a grant that
 	// ends while the page is open reads ended, and an access token past its time reads none.
@@ -322,6 +324,7 @@
 						<dd>{#if r.access_expires_at && new Date(r.access_expires_at) > now}{tf(renewsItself(s) ? 'con_access_until' : 'con_access_until_kept', { time: time(r.access_expires_at) })}{:else}<span class="dim">{t('con_access_none')}</span>{/if}</dd>
 					{/if}
 				</dl>
+				{#if r.recovery}<RecoveryState recovery={r.recovery} {vendorName} />{/if}
 				{#if line}<div class="note state" role="status" style="color:{line.tone}">{line.text}</div>{/if}
 				{#if (run === 'out' || r.last_run_status === 'error') && r.last_error}
 					<div class="err" role="status">⚠ {tp('fu_failed_n', r.consecutive_failures)} {afterColon(lastErr, i18n.lang)}</div>
@@ -365,6 +368,8 @@
 		{/each}
 	</div>
 {/if}
+
+<PushFeeds />
 
 <style>
 	.tiles {
