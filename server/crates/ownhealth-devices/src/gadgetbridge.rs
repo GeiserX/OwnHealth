@@ -48,6 +48,7 @@ use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::storage::{Full, Volume};
 use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::document_of_type;
 use rusqlite::{Connection, OpenFlags};
@@ -158,14 +159,18 @@ fn columns(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
 }
 
 fn sql_err(e: rusqlite::Error) -> Error {
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        return Full::unmeasured(Volume::Temporary).into();
+    }
     not_gadgetbridge(&e.to_string())
 }
 
 /// Read a Gadgetbridge database file. Blocking: call it from `spawn_blocking`.
 pub fn read_db(path: &Path) -> Result<Read> {
-    let dir = tempfile::tempdir()?;
+    let copied = |e| Volume::Temporary.tag(e);
+    let dir = tempfile::tempdir().map_err(copied)?;
     let copy = dir.path().join("gadgetbridge.db");
-    std::fs::copy(path, &copy)?;
+    std::fs::copy(path, &copy).map_err(copied)?;
     let db = Connection::open_with_flags(
         &copy,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

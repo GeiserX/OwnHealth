@@ -4,7 +4,7 @@ import { i18n, t } from '#lib/i18n/index.svelte';
 import { dict } from '#lib/i18n/dict';
 import { latestRunner } from '#lib/logic/loader';
 import { pluralKey } from '#lib/logic/plural';
-import { browserErrorCode, errKey, stripErrorName } from '#lib/logic/errors';
+import { browserErrorCode, errKey, storageFull, stripErrorName } from '#lib/logic/errors';
 
 export { unitLabel } from '#lib/logic/format';
 
@@ -57,6 +57,8 @@ export function errRaw(e: unknown): string {
 export function errText(e: unknown): string {
 	const code = e instanceof ApiError ? e.code : e instanceof Error ? browserErrorCode(e.name) : null;
 	const raw = errRaw(e);
+	const full = storageFull(raw, code);
+	if (full) return `${t(`err_storage_${full.disk}`)} ${t(`err_storage_${full.then}`)}`;
 	const key = errKey(code, raw, (k) => k in dict.en);
 	if (e instanceof ApiError && (key === 'err_cycle_replaced_day' || key === 'err_cycle_replaced_period')) {
 		return typeof e.detail.date === 'string' ? tf(key, { date: e.detail.date }) : raw;

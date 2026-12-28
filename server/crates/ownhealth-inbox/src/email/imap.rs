@@ -4,6 +4,7 @@
 //! until it is handled), ingest it in its own transaction, then flag the handled ones `\Seen` and move
 //! them to the done folder (`MOVE`, or `COPY` + `\Deleted` + `EXPUNGE`). A message that fails stays in
 //! the folder and is tried again on the next poll; one handled before is recognised by its Message-ID.
+//! A full disk ends the poll at that message: the poll's job waits and runs again.
 //!
 //! Errors carry the server's answer and never the password. IDLE is not used: the poll interval
 //! (60 s by default) already meets the two-minute target.
@@ -254,6 +255,7 @@ async fn poll_session(
     .await?;
     let sb = SecretBox::from_settings(&ctx.settings).ok();
     let mut handled = Vec::new();
+    let mut waiting = None;
     for uid in uids {
         run.seen += 1;
         let size = sizes.get(&uid).copied().unwrap_or(0);
@@ -263,16 +265,28 @@ async fn poll_session(
                 run.problems.extend(super::problems(&m));
                 handled.push(uid);
             }
+            // no message goes in while the disk is full: the poll waits, and this message with it
+            Err(e) if e.waits => {
+                waiting = Some(e);
+                break;
+            }
             Err(e) => run.problems.push(RunProblem {
                 code: "message_failed".into(),
                 message: e.text(),
             }),
         }
     }
+    let moved = move_done(session, cfg, &handled, has_move, has_uidplus).await;
+    if let Some(wait) = waiting {
+        if let Err(e) = moved {
+            tracing::warn!(source = %source.id, error = %e.text(), "handled mail could not be moved before the poll waits");
+        }
+        return Err(wait);
+    }
     // Handled mail that stays in the folder is read again on every poll: the run fails, so the source
     // shows red and names the folder, instead of a quiet partial success. What it imported is
     // committed, and the Message-ID stops a second import.
-    if let Err(e) = move_done(session, cfg, &handled, has_move, has_uidplus).await {
+    if let Err(e) = moved {
         return Err(imap_err(
             &format!(
                 "{} handled message(s) could not be moved to the done folder {:?}",

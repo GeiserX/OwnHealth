@@ -120,6 +120,7 @@ pub async fn lock_profile_then_document_with_limit(
     }
 }
 
+use crate::apple_health::RecordingHold;
 use crate::py;
 
 fn uuid_field(payload: &Value, key: &str) -> Result<Uuid, JobError> {
@@ -296,6 +297,17 @@ async fn finish_apple_health_job(
 }
 
 pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
+    let mut recordings = RecordingHold::new(&ctx.pool);
+    let result = run_apple_health_job(&ctx, &job, &mut recordings).await;
+    recordings.end().await;
+    result
+}
+
+async fn run_apple_health_job(
+    ctx: &JobContext,
+    job: &Job,
+    recordings: &mut RecordingHold<'_>,
+) -> Result<Option<Value>, JobError> {
     if job.attempts > 1
         && let Some(done) = apple_health_result(&ctx.pool, job.id).await?
     {
@@ -309,7 +321,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
             .get("profile_id")
             .map(|_| uuid_field(&job.payload, "profile_id"))
             .transpose()?;
-        if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
+        if let Some(done) = lock_apple_health_job(&mut tx, job).await? {
             return Ok(Some(done));
         }
         let mut apply = tx.begin().await?;
@@ -322,7 +334,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         } else {
             apply.rollback().await?;
         }
-        return finish_apple_health_job(&ctx, &job, tx, result).await;
+        return finish_apple_health_job(ctx, job, tx, result).await;
     }
     let household = uuid_field(&job.payload, "household_id")?;
     let profile_id = uuid_field(&job.payload, "profile_id")?;
@@ -353,6 +365,12 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         } else {
             None
         };
+        if let Some(Ok(parsed)) = &parsed {
+            recordings
+                .cover(household, profile_id, parsed)
+                .await
+                .map_err(map_apple_health_err)?;
+        }
         let mut tx = ctx.pool.begin().await?;
         // an export whose clinical records hold a relative may publish shared family history: the
         // history head before the profile then (#305 review round 4)
@@ -362,7 +380,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
             ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
         }
         // A different lease may have committed while this worker was staging, even if staging failed.
-        if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
+        if let Some(done) = lock_apple_health_job(&mut tx, job).await? {
             return Ok(Some(done));
         }
         let saved = saved_apple_health_import(&mut tx, household, profile_id, &hash).await?;
@@ -376,11 +394,17 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
                 let parsed = parsed?;
                 let mut apply = tx.begin().await?;
                 let doc = document_for(&mut apply, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-                let result =
-                    crate::apple_health::import_apple_health_parsed(&mut apply, &ctx.blobs, doc, profile_id, parsed)
-                        .await
-                        .map(|summary| summary.to_value())
-                        .map_err(map_apple_health_err);
+                let result = crate::apple_health::import_apple_health_parsed(
+                    &mut apply,
+                    &ctx.blobs,
+                    doc,
+                    profile_id,
+                    parsed,
+                    recordings.held(),
+                )
+                .await
+                .map(|summary| summary.to_value())
+                .map_err(map_apple_health_err);
                 if result.is_ok() {
                     apply.commit().await?;
                 } else {
@@ -395,7 +419,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
                 continue;
             }
         };
-        return finish_apple_health_job(&ctx, &job, tx, result).await;
+        return finish_apple_health_job(ctx, job, tx, result).await;
     }
 }
 

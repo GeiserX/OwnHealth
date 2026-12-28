@@ -539,7 +539,7 @@ async fn a_newer_state_saved_during_an_ips_export_is_kept() -> R {
 }
 
 /// Only a newer stored state lets a print drop its write: any other failure of the store fails the
-/// request, and nothing is sent or logged.
+/// request, and nothing is sent or logged. Here the database disk is full, so the answer is 507.
 #[tokio::test]
 async fn a_failed_state_store_fails_the_request() -> R {
     let env = env().await?;
@@ -565,7 +565,7 @@ async fn a_failed_state_store_fails_the_request() -> R {
             .execute(env.pool())
             .await?;
         let r = alex.post(path, &body).await?;
-        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{tool}: {:?}", r.json);
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{tool}: {:?}", r.json);
         assert!(
             !r.bytes.starts_with(b"%PDF-") && !String::from_utf8_lossy(&r.bytes).contains("\"Bundle\""),
             "{tool}: nothing is sent"

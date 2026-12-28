@@ -396,7 +396,8 @@ fn decision(m: &Map<String, Value>, l: &Map<String, Value>, as_of: NaiveDate) ->
 
 /// Genome rows: actionable PGx, and sensitive findings when the gate let them through; none whose site was
 /// not read. The title
-/// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term.
+/// names the phenotype in the reader's language (`phenotype::words`); the finding keeps the term. The rank of a
+/// polygenic score has its confidence beside it; a level without a template prints nothing.
 fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Value> {
     findings
         .get("findings")
@@ -435,11 +436,17 @@ fn genome_rows(findings: &Value, l: &Map<String, Value>, lang: &str) -> Vec<Valu
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
             let sensitive = f.get("sensitive").is_some_and(truthy);
+            let ranked = str_of(f, "category") == Some("prs")
+                && f.get("prs").and_then(|p| p.get("status")).and_then(Value::as_str) == Some("interpretable");
+            let confidence = str_of(f, "confidence")
+                .filter(|_| ranked)
+                .and_then(|c| l.get(&format!("score_confidence.{c}")));
             json!({
                 "title": title,
                 "category": f.get("category"),
                 "drugs": drugs,
                 "evidence": f.get("evidence"),
+                "confidence": confidence,
                 "sensitive": sensitive,
                 "note": if sensitive { json!(label(l, "sensitive")) } else { Value::Null },
                 "src": f.get("src"),
@@ -1040,6 +1047,42 @@ mod tests {
             genome_rows(&findings, &l, "en")[0]["title"],
             "CYP2C19 *1/*17 Rapid Metabolizer"
         );
+    }
+
+    /// Scores only: a gene result and a score without a rank print as before, and so does a level nobody translated.
+    #[test]
+    fn a_ranked_score_prints_with_its_confidence_in_every_language() {
+        let finding = |category: &str, status: Option<&str>, level: &str| {
+            json!({"category": category, "title": "prs · PGS000018 · group rank: percentile 86.4", "sensitive": true,
+                   "confidence": level, "evidence": "E2", "src": "src_g1",
+                   "prs": status.map(|s| json!({"status": s, "reason_code": null}))})
+        };
+        let findings = json!({"findings": [
+            finding("prs", Some("interpretable"), "low"),
+            finding("prs", Some("interpretable"), "unconfirmed"),
+            finding("prs", Some("not_interpretable"), "low"),
+            finding("risk_marker", None, "low"),
+            finding("prs", Some("interpretable"), "certain"),
+        ]});
+        let said = [
+            ("en", "Confidence: low", "Confidence: unconfirmed"),
+            ("es", "Confianza: baja", "Confianza: sin confirmar"),
+            ("de", "Sicherheit: niedrig", "Sicherheit: unbestätigt"),
+            ("fr", "Confiance : faible", "Confiance : non confirmé"),
+            ("ca", "Confiança: baixa", "Confiança: sense confirmar"),
+            ("it", "Affidabilità: bassa", "Affidabilità: non confermato"),
+            ("pt", "Confiança: baixa", "Confiança: não confirmado"),
+        ];
+        assert_eq!(said.len(), LANGS.len());
+        for (lang, low, unconfirmed) in said {
+            let l = labels(&data().expect("templates").templates, lang);
+            let rows = genome_rows(&findings, &l, lang);
+            let told: Vec<&Value> = rows.iter().map(|r| &r["confidence"]).collect();
+            assert_eq!(json!(told), json!([low, unconfirmed, null, null, null]), "{lang}");
+            for level in ownhealth_genome::CONFIDENCE {
+                assert!(l.contains_key(&format!("score_confidence.{level}")), "{lang} {level}");
+            }
+        }
     }
 
     #[test]

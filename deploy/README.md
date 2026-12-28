@@ -75,6 +75,8 @@ Since 0.3.0, documents and device data can arrive without an upload: a mailbox, 
 
 **The watched folder** is `./inbox` next to `compose.yaml`, mounted as `/inbox`. A subfolder per profile slug (`inbox/alex/`) sends files to that person. The app runs as user 10001 and moves imported files to `inbox/.done/`, so the folder must be writable by that user.
 
+**When the disk is full,** a watched folder, Paperless or mailbox source stops at the first item that does not fit. That item and the items behind it wait, also smaller ones. Nothing is lost: they stay in the source, and OwnHealth tries again every 30 to 60 minutes. To end the wait, free space on the server or take that item out of the source: move the file out of the folder, remove the health tag in Paperless, or move the mail to another mail folder.
+
 **OCR for scans and photos** is the `ocr` profile. Add two lines to `.env`:
 
 ```sh
@@ -293,6 +295,31 @@ groups:
 ```
 
 A push inbox has no schedule, so OwnHealth never marks it stale; the second rule alerts on silence instead. Pick the hours to match how often the sender pushes. The rule reads the last successful push, with or without readings; the review queue also tells you when Health Auto Export keeps pushing and brings nothing new.
+
+## Checking the job queue
+
+Imports, OCR, connector polls and re-derivations run as jobs in the background. `/readyz` says that the app is up, not that its jobs get done. This command does:
+
+```sh
+docker compose exec -T app ownhealth queue-health          # a table
+docker compose exec -T app ownhealth queue-health --json   # the same as JSON
+```
+
+It reads the job table once, changes nothing and sends nothing. It prints one row per queue and job kind. A row holds counts, ages and a state, never a person, a file or an error text. A kind this version does not know counts as `other`. The first line is the most urgent state of all rows. It exits 1 when that is `failed` or `stalled`, or when the check itself fails, so cron or a monitor can use it. Every few minutes is often enough: finished jobs stay in the table, so the check takes longer as the history grows.
+
+When several states apply to a kind, the one highest in this table wins.
+
+| State | What it means | What to do |
+|---|---|---|
+| `stalled` | A worker stopped renewing its job's lease (`expired`), or a job has been due for over 5 minutes while its queue runs nothing | Run the check again after 2 minutes: a free worker takes an expired job back within about a minute, and a busy one does it after its job. If it stays, look at the logs of `app`, or of the `ocr` worker for the queue `ocr`. Check that the container runs, that `OWNHEALTH_RUN_JOBS` is not off, and that every container has the version that last migrated the database. Then restart that container. A job that was running starts again |
+| `failed` | A job gave up, and its review item is still open (`dead open`) | Open the review queue. The item "Import failed" gives the error. Fix the cause and import again if needed, then dismiss the item: the state clears. A job of the server itself, such as a cleanup, has no item there: it counts for one day, and the log of the worker has the error |
+| `delayed` | A job has been due for over 5 minutes, and its queue is busy with others | Wait. The queue is slow, not stuck. Large imports can run one after the other, so the second one waits for hours behind the first, even when a worker is free. Check again later: `oldest due` falls once the long jobs end. If it happens often, raise `OWNHEALTH_JOB_WORKERS` |
+| `retrying` | A job failed and runs again by itself after 1 minute, then 2, 4 and so on | Wait. If it does not recover it becomes `failed`. The log of the worker has the error |
+| `waiting` | A job needs something that is not ready, such as the [split of the samples table](#large-wearable-histories), free disk space, a backup that is copying files, or the previous poll of the same source. It has not failed and spends no attempt | It tries again within the hour. If it still waits after two hours, look for `StorageFullError` in the log of the worker: the line says which storage is full. Free some space there, and the job goes on by itself. If imports of wearable data wait for more than a day, run `ownhealth partition` |
+| `working` | Jobs run, or became due a moment ago. A long import stays here for as long as its worker renews the lease | Nothing |
+| `idle` | Nothing is due. This is healthy however long ago the last job ran. Jobs planned for later (`scheduled`) do not change it | Nothing |
+
+Three things the table cannot show. It does not record when a running job started, so a job that hangs while its worker lives looks like a long one: if `running` stays the same for hours and `done 1h` stays 0, look at the log. It does not count the failed attempts of a period. And a job that failed before and now waits, for anything but the samples table or disk space, shows as `retrying`.
 
 ## Backups
 

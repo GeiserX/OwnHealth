@@ -1,9 +1,11 @@
 // The Genome screen's PGx gene grid and its chip note, in both languages.
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
 import { findingTexts, groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (lang: 'en' | 'es') => (k: string) => (dict[lang] as Record<string, string>)[k] ?? k;
@@ -83,6 +85,43 @@ test('a refused PRS reads not interpretable even when its fact carries a phenoty
 	assert.ok(resultCell(ok, en, tf).includes('91'));
 	const pgx = { category: 'pgx', diplotype: '*1/*2', phenotype: 'Intermediate Metabolizer', value: {} };
 	assert.equal(resultCell(pgx, en, tf), '*1/*2 · Intermediate Metabolizer');
+});
+
+test('the rank of a score names its group and takes a decimal in every language', () => {
+	const score = (pop: string, prs: { status: string; reason_code: string | null }) => ({ category: 'prs', diplotype: null, phenotype: null, value: { percentile: 86.4, most_similar_pop: pop }, prs });
+	const words: Record<string, string> = {
+		en: 'Group rank: percentile 86.4 · EUR reference group',
+		es: 'Rango en el grupo: percentil 86,4 · grupo de referencia EUR',
+		ca: 'Rang dins del grup: percentil 86,4 · grup de referència EUR',
+		de: 'Rang in der Gruppe: Perzentil 86,4 · Referenzgruppe EUR',
+		fr: 'Rang dans le groupe : percentile 86,4 · groupe de référence EUR',
+		it: 'Posizione nel gruppo: percentile 86,4 · gruppo di riferimento EUR',
+		pt: 'Posição no grupo: percentil 86,4 · grupo de referência EUR'
+	};
+	assert.deepEqual(LANGS.map((l) => l.code).sort(), Object.keys(words).sort());
+	for (const l of LANGS) {
+		const t = (k: string) => (l.table as unknown as Record<string, string>)[k] ?? k;
+		const tf = (k: string, vars: Record<string, string>) => Object.entries(vars).reduce((s, [a, b]) => s.replace(`{${a}}`, b), t(k));
+		const num = (n: number) => new Intl.NumberFormat(l.code, { maximumFractionDigits: 2 }).format(n);
+		assert.equal(resultCell(score('EUR', { status: 'interpretable', reason_code: null }), t, tf, num), words[l.code], l.code);
+		// a group the file does not know is refused by the server, and its word is never a population here
+		assert.equal(resultCell(score('reference', { status: 'not_interpretable', reason_code: 'ancestry_outside_evaluation' }), t, tf, num), t('gen_prs_ni'), l.code);
+	}
+});
+
+test('the doctor report names the confidence of a score in the words of this page', () => {
+	const sheet = readFileSync(new URL('../../data/summary/templates.yaml', import.meta.url), 'utf8').split('\n');
+	const from = sheet.indexOf('  score_confidence:');
+	assert.ok(from > 0, 'the report has the words');
+	for (const [i, level] of ['high', 'medium', 'low', 'unconfirmed'].entries()) {
+		const line = sheet[from + 1 + i];
+		assert.ok(line.startsWith(`    ${level}: `), line);
+		for (const l of LANGS) {
+			const words = l.table as unknown as Record<string, string>;
+			const colon = l.code === 'fr' ? ' : ' : ': ';
+			assert.ok(line.includes(`${l.code}: "${words.i2_confidence}${colon}${words['i2_conf_' + level]}"`), `${l.code} ${level}: ${line}`);
+		}
+	}
 });
 
 test('a dataset whose only call sits below the table level still shows the grid, not the import card', () => {

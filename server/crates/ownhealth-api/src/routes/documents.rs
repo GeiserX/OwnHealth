@@ -1093,7 +1093,7 @@ pub async fn restore_studies(
 
 /// Soft delete with a reason: the document leaves the vault, its values are retracted, its open
 /// review items dismissed, and an imaging study whose report it is retracted with it. The blob stays
-/// until an explicit purge.
+/// until the whole profile is deleted.
 async fn retract(
     State(rt): State<Runtime>,
     Caller(principal): Caller,

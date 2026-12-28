@@ -31,11 +31,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::documents::import_transfer::review_details;
 use ownhealth_core::documents::{
     StoredFile, dispatch_archive_upload, dispatch_classified_upload_in_zone, dispatch_classified_upload_rereading_zone,
 };
 use ownhealth_core::pyjson::row_to_json;
+use ownhealth_core::storage::Volume;
 use ownhealth_core::{Error, Runtime, ids};
 pub use ownhealth_devices::WEARABLE_JOBS;
 use ownhealth_mcp::review_shown::{JobReader, job_reader};
@@ -133,12 +135,17 @@ async fn read_capped(field: &mut axum::extract::multipart::Field<'_>) -> R<Vec<u
     Ok(buf)
 }
 
-async fn spool(field: &mut axum::extract::multipart::Field<'_>, mut out: tokio::fs::File) -> R<()> {
+pub(super) async fn spool(
+    blobs: &BlobStore,
+    field: &mut axum::extract::multipart::Field<'_>,
+    mut out: tokio::fs::File,
+) -> R<()> {
+    let full = |e| Error::from(blobs.name_full(Volume::Temporary, e));
     // the upload is plaintext until the store takes it: readable by this user only (SpoolDir)
     while let Some(chunk) = field.chunk().await.map_err(|_| bad_body())? {
-        out.write_all(&chunk).await.map_err(Error::from)?;
+        out.write_all(&chunk).await.map_err(full)?;
     }
-    out.flush().await.map_err(Error::from)?;
+    out.flush().await.map_err(full)?;
     Ok(())
 }
 
@@ -187,8 +194,8 @@ async fn upload(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                         .to_string();
                     let (path, out) = spool_dir
                         .create_async_file(&format!("part-{file_parts}-{}", ids::token_hex(8)))
-                        .map_err(Error::from)?;
-                    spool(&mut field, out).await?;
+                        .map_err(|e| Error::from(rt.blobs.name_full(Volume::Temporary, e)))?;
+                    spool(&rt.blobs, &mut field, out).await?;
                     files.push(Spool { filename, path });
                 }
                 _ if !is_file => {

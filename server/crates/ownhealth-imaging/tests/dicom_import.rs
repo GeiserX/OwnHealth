@@ -2138,3 +2138,64 @@ async fn a_report_whose_pdf_does_not_extract_is_read_once() -> R {
     assert_eq!(reads(&e), 1, "the report that does not extract was downloaded again");
     Ok(())
 }
+
+/// The database runs full at the second study of a disc: the first one is on the record, the import waits
+/// with its attempts, and the next run adds the second and sends nothing of the first again.
+#[tokio::test]
+async fn a_disc_that_runs_out_of_space_at_its_second_study_goes_on_later() -> R {
+    let e = env().await?;
+    let first = Study {
+        series: 1,
+        per_series: 1,
+        ..Study::new(U1, ALEX)
+    };
+    let second = Study {
+        uid: U2.into(),
+        ..first.clone()
+    };
+    let up = e.upload("alex", &hospital_cd(&[first, second])).await?;
+    sqlx::raw_sql(
+        "create function no_space() returns trigger language plpgsql as $$ begin \
+         if exists (select 1 from imaging_study) then \
+         raise exception 'x' using errcode = 'disk_full'; end if; return new; end $$; \
+         create trigger no_space before insert on imaging_study for each row execute function no_space()",
+    )
+    .execute(&e.rt.pool)
+    .await?;
+    e.run().await?;
+    let (state, _, error) = e.job(up.job_id).await?;
+    let error = error.unwrap_or_default();
+    assert_eq!(state, "queued", "{error}");
+    assert!(
+        error.starts_with("StorageFullError: not enough free space for the database. "),
+        "{error}"
+    );
+    let attempts: i32 = sqlx::query_scalar("select attempts from job where id = $1")
+        .bind(up.job_id)
+        .fetch_one(&e.rt.pool)
+        .await?;
+    assert_eq!(attempts, 0, "the wait spent an attempt");
+    let sent = |uid: &str| e.orthanc.held().sent.iter().filter(|u| *u == uid).count();
+    let recorded = "select study_instance_uid from imaging_study";
+    let studies: Vec<String> = sqlx::query_scalar(recorded).fetch_all(&e.rt.pool).await?;
+    let [done] = &studies[..] else {
+        panic!("not one study on the record: {studies:?}")
+    };
+    let open = if done == U1 { U2 } else { U1 };
+    assert_eq!((sent(done), sent(open)), (1, 1));
+    sqlx::query("drop trigger no_space on imaging_study")
+        .execute(&e.rt.pool)
+        .await?;
+    e.retry_now(up.job_id).await?;
+    let (state, result, error) = e.job(up.job_id).await?;
+    assert_eq!(state, "done", "{result} {error:?}");
+    let studies: Vec<String> = sqlx::query_scalar(recorded).fetch_all(&e.rt.pool).await?;
+    assert_eq!(
+        (studies.len(), &result["studies"]),
+        (2, &serde_json::json!(2)),
+        "{result}"
+    );
+    // the study on the record is not sent again; the open one is, for its rows were never written
+    assert_eq!((sent(done), sent(open)), (1, 2));
+    Ok(())
+}

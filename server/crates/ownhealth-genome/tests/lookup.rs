@@ -833,6 +833,44 @@ async fn a_fact_reaching_into_a_withheld_gene_shapes_no_lookup() -> R {
     Ok(())
 }
 
+/// A lookup quotes the words of a finding that cites the variant beside the ClinVar record. The words on a score that
+/// does not apply to the person can quote its position, so they stay away; the record and its stars stay.
+#[tokio::test]
+async fn a_lookup_quotes_no_words_on_a_score_that_does_not_apply() -> R {
+    const WORDS: &str = "NATIVE-TEXT: rank 86.4 of the group.";
+    for (matched, said) in [(70.5, Value::Null), (97.2, json!(WORDS))] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        load_ref_sites(&mut c, &[site("rs999000082", "chr1", 1_000_000, "C")], "test").await?;
+        let mut doc = facts("PL-01", "wgs", &"2".repeat(37));
+        let score = json!({
+            "id": ownhealth_genome::fact_id("prs", "", "PGS000018"),
+            "category": "prs",
+            "variants": [{"chrom": "chr1", "pos": 1_000_000, "ref": "C", "alt": "T", "rsid": "rs999000082",
+                          "clinvar_variation_id": 999082,
+                          "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}],
+            "value": {"pgs_id": "PGS000018", "percentile": 86.4, "matched_pct": matched,
+                      "most_similar_pop": "EUR", "evaluated_in": ["EUR"]},
+            "summary": "A synthetic score.",
+            "evidence": {"level": "E3", "native": WORDS, "clinvar_stars": 2},
+            "confidence": {"level": "low", "basis": "synthetic"},
+            "sensitivity": {"level": "normal"},
+        });
+        if let Some(list) = doc["facts"].as_array_mut() {
+            list.push(score);
+        }
+        e.seed(&mut c, "carmen", &doc, &[]).await?;
+        let out = look(&e, &mut c, e.profile("carmen"), &open(), rsid("rs999000082")).await?;
+        assert_eq!(
+            out["annotations"]["clinvar"],
+            json!({"variation_id": 999082, "stars": 2, "native": said}),
+            "{matched}: {out}"
+        );
+        assert_eq!(out.to_string().contains("86.4"), !said.is_null(), "{matched}: {out}");
+    }
+    Ok(())
+}
+
 /// Seed `slug` with a WGS facts file and these raw files.
 async fn seed_raw(
     e: &Env,

@@ -273,7 +273,7 @@ Profile Alex Rivera, sample `AR-01`, 30x WGS. Every value is invented for illust
       "summary": "Higher than 86% of the EUR reference group for this score.",
       "evidence": { "level": "E3", "native": "PGS Catalog score with published evaluation" },
       "confidence": { "level": "medium", "basis": "matched 97% of variants; ancestry inside evaluation set" },
-      "limitations": ["Percentile is relative to the EUR reference group of HGDP+1kGP after pgsc_calc ancestry normalisation; it is not an absolute risk and is not valid for ancestries outside the evaluation set."],
+      "limitations": ["Percentile is the rank among the unrelated EUR samples of HGDP+1kGP in the same pgsc_calc run, without an adjustment for ancestry components; it is not an absolute risk and is not valid for ancestries outside the evaluation set."],
       "sensitivity": { "level": "normal" } },
     { "id": "f_8192031425364a5b", "category": "trait", "gene": "MTHFR",
       "variants": [ { "chrom": "chr1", "pos": 11796321, "ref": "G", "alt": "A", "rsid": "rs1801133", "vrs_id": "ga4gh:VA.…", "genotype": { "call_state": "alt", "gt": "0/1" } } ],
@@ -536,7 +536,8 @@ Each relative's genome stays in their own profile. Nothing crosses profiles with
 - Show an E4 claim (MTHFR "methylation", diet panels, CYP1A2 heart risk, education PRS) without its evidence badge and the reason it is not supported. They are hidden by default.
 - Run genome engines in the app: no variant calling, imputation, PharmCAT, HLA typing or PRS computation.
 - Upload genotypes anywhere. Imputation servers stay an opt-in inside OwnGenome; remote rsID lookups are off.
-- Show a percentile for a PRS whose coverage is below 75% or whose ancestry is outside the evaluation set: the answer is "not interpretable for this person".
+- Show a percentile for a PRS whose coverage is below 75% or whose ancestry is outside the evaluation set: the answer is "not interpretable for this person". Of its value, the answer gives only the score, the groups it was compared with and evaluated in, and its match rates. That is a list of what stays, each key only in its own form (a group is a code of two or three capitals, a match rate a number, a name a text of 200 characters at most), so a position under a new key, or inside a known one, stays out too. The condition keeps its name, its MONDO id and its inheritance. The file's own words on it (summary, limitations, drug_guidance, evidence.native, confidence.basis) stay out as well, because they can quote the rank; the levels of evidence and confidence stay. A `most_similar_pop` of `reference`, or an empty one, means that the group is not known, so such a score is refused, and the word is never shown as a population.
+- Turn a `z_norm2` into a percentile. `percentile` is the rank among the reference samples of the most similar group, and `z_norm2` is the score adjusted through the ancestry components: two different statements. The page calls the first one a group rank, with the group and the confidence beside it, and the printed doctor summary shows the confidence beside the rank too.
 - Use chip HLA tags for prescribing, or read a negative chip as reassurance.
 - Read health meaning into haplogroups, or use SNPedia text (CC BY-NC-SA).
 - Offer Beacon or htsget endpoints; a family has no use for them and they add attack surface.

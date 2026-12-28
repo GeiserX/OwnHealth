@@ -494,7 +494,7 @@ async fn fields_told(a: &Agent, f: &Fields) -> anyhow::Result<Vec<(String, Value
             )
             .await?;
         let score = of_category(&r, "prs", "synthetic score", false);
-        let title = format!("prs · {} · 86th percentile", f.pgs);
+        let title = format!("prs · {} · group rank: percentile 86", f.pgs);
         add("title of a score", &score["title"], &title);
     }
     let r = a.call("lookup_variant", json!({"rsid": "rs999000559"})).await?;

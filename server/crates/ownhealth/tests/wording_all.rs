@@ -67,6 +67,9 @@ const SOURCES: &[(&str, Source)] = &[
             Ok(words)
         })
     }),
+    ("queue_health", |_| {
+        Box::pin(async { Ok(vec![ownhealth_core::queue_health::phrases()]) })
+    }),
     ("clinvar_alerts", |_| Box::pin(clinvar_alerts())),
     ("due", |s| Box::pin(due(s))),
     ("calculators", |s| Box::pin(calculators(s))),
@@ -138,6 +141,17 @@ const SOURCES: &[(&str, Source)] = &[
     ("cgm_outside_range", |_| Box::pin(async { dict_words("h1_cgm_out_") })),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
+    ("storage_full", |_| {
+        Box::pin(async {
+            use ownhealth_core::storage::{Full, GAVE_UP, NOTHING_CHANGED, RUNS_AGAIN, Volume};
+            let mut words = dict_words("err_storage_")?;
+            words.extend([json!(NOTHING_CHANGED), json!(RUNS_AGAIN), json!(GAVE_UP)]);
+            for volume in [Volume::Temporary, Volume::Documents, Volume::Database, Volume::Server] {
+                words.push(json!(Full::unmeasured(volume).to_string()));
+            }
+            Ok(words)
+        })
+    }),
     ("search_suggestions", |_| Box::pin(async { dict_words("sg_") })),
     ("trend_text", |_| Box::pin(async { dict_words("tt_") })),
     ("review_select_all_scope", |_| {

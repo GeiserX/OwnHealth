@@ -8,12 +8,13 @@
 //! downloads each vendor's file to a temporary file, parses the whole file with typed serde, cuts every
 //! organisation to (name, endpoint, state), and replaces that vendor's entries in one transaction, only
 //! when the file gave at least the vendor's minimum. A truncated or spliced body, an error answer or a
-//! file far smaller than usual keeps the old copy, and the run names the vendor as a problem. A facility
-//! linked to its parent by `partOf` carries the parent's endpoint. The file is deleted when the run
-//! ends, also on an error: we keep no vendor file (Epic allows distribution by link only, Oracle's
-//! list has no licence). If the process stops in the middle of a download, the file stays in the
-//! staging folder until the next run of the source, or until the sweep of staging files older than an
-//! hour (at start-up and every 10 minutes) removes it.
+//! file far smaller than usual keeps the old copy, and the run names the vendor as a problem. A full
+//! disk ends the run, and its job waits and runs again. A facility linked to its parent by `partOf`
+//! carries the parent's endpoint. The file is deleted when the run ends, also on an error: we keep no
+//! vendor file (Epic allows distribution by link only, Oracle's list has no licence). If the process
+//! stops in the middle of a download, the file stays in the staging folder until the next run of the
+//! source, or until the sweep of staging files older than an hour (at start-up and every 10 minutes)
+//! removes it.
 //!
 //! Nothing here runs on its own. There is no default-sources hook: the source exists only after a
 //! person first opens the US connection wizard ([`ensure_source`]), so an install that never connects
@@ -30,9 +31,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use ownhealth_core::Error;
 use ownhealth_core::jobs::{JobContext, JobError};
-use ownhealth_core::net::{self, Egress};
+use ownhealth_core::net::{self, Egress, NetError};
 use ownhealth_core::sources::{self, NewSource, RunOutcome, RunProblem, STALE_INTERVALS, Source};
+use ownhealth_core::storage::Volume;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -480,14 +483,33 @@ fn problem(vendor: &str, code: &str, message: impl std::fmt::Display) -> RunProb
     }
 }
 
+/// Why a vendor file was not stored.
+enum Miss {
+    /// No file goes in while a disk is full: the run waits.
+    Wait(JobError),
+    /// The vendor keeps its old copy.
+    Vendor(RunProblem),
+}
+
+impl From<RunProblem> for Miss {
+    fn from(p: RunProblem) -> Miss {
+        Miss::Vendor(p)
+    }
+}
+
+/// A failed write of `vendor`'s entries.
+fn not_stored(vendor: &str, error: Error) -> Miss {
+    let kept = problem(vendor, "store", &error);
+    let told = JobError::from(error);
+    if told.waits {
+        Miss::Wait(told)
+    } else {
+        Miss::Vendor(kept)
+    }
+}
+
 /// Fetches, parses and stores one vendor file; the number of entries it gave.
-async fn refresh(
-    ctx: &JobContext,
-    source: &Source,
-    cfg: &Config,
-    bundle: Bundle,
-    url: &str,
-) -> Result<usize, RunProblem> {
+async fn refresh(ctx: &JobContext, source: &Source, cfg: &Config, bundle: Bundle, url: &str) -> Result<usize, Miss> {
     let vendor = bundle.vendor;
     let dest = ctx
         .blobs
@@ -500,8 +522,14 @@ async fn refresh(
     };
     match net::download(url, &egress, &dest).await {
         Ok((200, _)) => {}
-        Ok((status, _)) => return Err(problem(vendor, "http_status", format!("the server answered {status}"))),
-        Err(e) => return Err(problem(vendor, "unreachable", e)),
+        Ok((status, _)) => {
+            return Err(problem(vendor, "http_status", format!("the server answered {status}")).into());
+        }
+        Err(NetError::Full(full)) => {
+            let named = ctx.blobs.name_full(Volume::Temporary, full.into());
+            return Err(Miss::Wait(Error::Io(named).into()));
+        }
+        Err(e) => return Err(problem(vendor, "unreachable", e).into()),
     }
     let path = dest.clone();
     let brands = tokio::task::spawn_blocking(move || parse_file(&path))
@@ -509,17 +537,18 @@ async fn refresh(
         .map_err(|e| problem(vendor, "unreadable", e))?
         .map_err(|e| problem(vendor, "unreadable", e))?;
     check_count(&bundle, &brands).map_err(|e| problem(vendor, "too_few", e))?;
-    let mut tx = ctx.pool.begin().await.map_err(|e| problem(vendor, "store", e))?;
+    let mut tx = ctx.pool.begin().await.map_err(|e| not_stored(vendor, e.into()))?;
     replace(&mut tx, source.id, vendor, &brands)
         .await
-        .map_err(|e| problem(vendor, "store", e))?;
-    tx.commit().await.map_err(|e| problem(vendor, "store", e))?;
+        .map_err(|e| not_stored(vendor, e))?;
+    tx.commit().await.map_err(|e| not_stored(vendor, e.into()))?;
     Ok(brands.len())
 }
 
 /// The `brands` poller. Each vendor file is one item: `new` when its entries were replaced, a problem
 /// when the old copy stays. A run where every file failed is an error, so the scheduler tries again
-/// within hours instead of a week. The two fixed entries are written on every run.
+/// within hours instead of a week. A full disk ends the run at that file, and the run waits. The two
+/// fixed entries are written on every run that gets past the files.
 pub async fn poll_brands(ctx: JobContext, source: Source) -> Result<RunOutcome, JobError> {
     check_config(&source.config).map_err(JobError::permanent)?;
     let cfg = parse_config(&source.config).map_err(JobError::permanent)?;
@@ -528,7 +557,8 @@ pub async fn poll_brands(ctx: JobContext, source: Source) -> Result<RunOutcome, 
         out.seen += 1;
         match refresh(&ctx, &source, &cfg, bundle, &url).await {
             Ok(_) => out.new += 1,
-            Err(p) => out.problems.push(p),
+            Err(Miss::Wait(e)) => return Err(e),
+            Err(Miss::Vendor(p)) => out.problems.push(p),
         }
     }
     for (vendor, name, endpoint) in SINGLES {

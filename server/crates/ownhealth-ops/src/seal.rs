@@ -715,7 +715,7 @@ pub async fn seal_legacy(pool: &PgPool, blobs: &BlobStore, sb: &SecretBox, dry_r
             "removed": t.removed,
             "kept": {"ownerless": t.ownerless, "unnamed": t.unnamed},
             // the first files of each kind: ownerless = reference data, or an inbox record from before
-            // 1.0 that the job cannot give a profile; unnamed = no record names it (left for clean-up)
+            // 1.0 that the job cannot give a profile; unnamed = no record names it (left on disk)
             "kept_files": {"ownerless": t.kept_ownerless, "unnamed": t.kept_unnamed},
             "failed": t.failed,
         },

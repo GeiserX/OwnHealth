@@ -18,8 +18,9 @@
 use std::path::{Path, PathBuf};
 
 use ownhealth_core::jobs::{JobContext, JobError};
-use ownhealth_core::net::{self, Egress};
+use ownhealth_core::net::{self, Egress, NetError};
 use ownhealth_core::sources::{RunOutcome, RunProblem, Source};
+use ownhealth_core::storage::Volume;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -128,6 +129,10 @@ pub async fn poll_clinvar(ctx: JobContext, source: Source) -> Result<RunOutcome,
             match net::download(url, &Egress::reference_file(cfg.allow_private), &dest).await {
                 Ok((200, _)) => {}
                 Ok((status, _)) => return Err(JobError::retry(format!("clinvar: the server answered {status}"))),
+                Err(NetError::Full(full)) => {
+                    let named = ctx.blobs.name_full(Volume::Temporary, full.into());
+                    return Err(ownhealth_core::Error::Io(named).into());
+                }
                 Err(e) => return Err(JobError::retry(format!("clinvar: {e}"))),
             }
             (dest, Some(guard))

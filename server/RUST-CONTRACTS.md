@@ -141,6 +141,7 @@ BlobStore::for_settings(&settings) / ::new(root) (plain) / ::with_keys(root, Arc
         .write_bytes(&claim, owner, &[u8]) -> String .write_reader / .write_async / .write_file -> (String, u64)
         // tests (feature testing): .put_bytes(owner, &[u8]) and the rest without the claim, .rekey(from, to, sha)
         .open_seek / .open_async / .with_local_copy / .get_bytes / .exists / .size (owner, sha)
+        .spaces() -> storage::Spaces   // free space of tmp and of the stored files; .check(temporary, documents), .role(Volume)
         .rekey_claimed(&claim, from, to, sha) .delete(owner, sha) .forget_profile(id) .forget_pending(item)
         .sweep_unkeyed(conn)   // removes enc/ and pending/ folders whose key row is gone or a tombstone
         .forget_settled(conn, slot)   // a settled item's or deleted profile's folder, unless a backup copies
@@ -213,6 +214,7 @@ write_audit(conn, &AuditEvent) -> i64; hash_arg(value) -> "h:<12 hex>"; list_aud
 // jobs
 enqueue(conn, kind, &payload, EnqueueOptions { queue, dedupe_key, priority, run_after, max_attempts }) -> Option<i64>
 register_handler(kind, Handler); claim / complete / fail / reap_expired / run_one / drain / start_workers
+queue_health::check(conn) -> QueueHealth { checked_at, kinds }; .state() / .ok() / .json() / .text()   // read only; check_at(conn, now, kinds) takes the clock
 JobError::retry(msg) / ::permanent(msg) / ::typed(type_name, msg)    // last_error = "<Type>: <msg>"[:500]
 // ingest, text, demo
 ImportSummary { document_id, accepted, queued, skipped, reasons }; .count(&RouteResult)
@@ -349,7 +351,7 @@ failed attempt (`RuntimeError: handler panicked: ...`), never a dead worker.
 | secret | `secret.ciphertext` version 1 = `1` + nonce12 + AES-256-GCM(secrets key, aad = secret uuid 16 bytes + purpose); version 2, for `connector_refresh_token` = `2` + profile uuid 16 bytes + nonce12 + AES-256-GCM(HKDF-SHA256(ikm DEK, no salt, info `"ownhealth profile secret v1"`), aad = secret uuid 16 bytes + purpose + profile uuid 16 bytes). A read takes both; a write of a profile's refresh token makes version 2. Client secrets are household-wide and stay version 1 |
 | src id | `^src_[a-z0-9_]+$`, `src_` + 8 random chars from the core alphabet |
 | state_hash | `sha256:` + hex sha256 of RFC 8785 canonical JSON of the body without `state_hash` |
-| job | kinds in `jobs::JOB_KINDS`; backoff 2^attempts x 30 s; lease 300 s, heartbeat 60 s, reaper every 60 s; `last_error` `"<Type>: <message>"` cut at 500 chars; a dead job files one `job_failed` review item |
+| job | kinds in `jobs::JOB_KINDS`; backoff 2^attempts x 30 s; lease 300 s, heartbeat 60 s, reaper every 60 s; `last_error` `"<Type>: <message>"` cut at 500 chars; a dead job files one `job_failed` review item; a full disk (`storage::Full::of`: a `Full`, ENOSPC or EDQUOT anywhere in the error's chain, or PostgreSQL 53100; a write that names no disk is `Volume::Server`) waits `storage_wait_seconds(id)` (30 to 60 minutes, by job id) and spends no attempt; an `import.*` job that last waited for space is checked for `storage::HEADROOM` before its handler runs, and one older than `STORAGE_WAIT_DAYS` ends `dead` with a `StorageWaitError` instead of waiting |
 | audit | one `audit_event` row per read; free-text arguments only as `hash_arg` |
 | JSON numbers | Decimal columns print as FastAPI did (`pyjson::decimal_json`: integer when the scale is 0, else float); real (float4) columns with the shortest repr |
 | JSON datetimes | as the Python route sent them, field by field: a datetime object returned from a route annotated `-> dict` went through pydantic's JSON mode, `Z` for UTC (`pyjson::pydantic_datetime`, `validate::pydantic_datetimes`); one from an unannotated route, or a string Python built with `isoformat()`, is `+00:00` (`pyjson::py_isoformat`). Micros only when non-zero. The contract goldens record which field is which |

@@ -923,6 +923,59 @@ async fn a_recorded_decision_prints_beside_its_medicine_without_its_reason() -> 
     Ok(())
 }
 
+/// A confidence level OwnHealth has no words for prints nothing, never the name of a template.
+#[tokio::test]
+async fn a_printed_score_with_an_unknown_confidence_shows_no_template_name() -> R {
+    let s = seeded().await?;
+    let mut rows = s.findings("alex");
+    rows.push(json!({
+        "category": "prs", "title": "prs · PGS000018 · group rank: percentile 86.4", "evidence": "E2",
+        "confidence": "zz-level", "sensitive": true, "prs": {"status": "interpretable", "reason_code": null},
+        "src": rows[0]["src"],
+    }));
+    s.set_findings("alex", rows);
+    let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    let text = check_sheet(&m, "en").join(" ");
+    assert!(text.contains("86.4"), "{text}");
+    assert!(
+        !text.contains("score_confidence") && !text.contains("zz-level"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// A sensitive score somebody ticked prints its rank with the confidence beside it, in every language.
+#[tokio::test]
+async fn a_printed_score_shows_its_confidence_beside_its_rank() -> R {
+    let s = seeded().await?;
+    let mut rows = s.findings("alex");
+    rows.push(json!({
+        "category": "prs", "title": "prs · PGS000018 · group rank: percentile 86.4", "evidence": "E2",
+        "confidence": "low", "sensitive": true, "prs": {"status": "interpretable", "reason_code": null},
+        "src": rows[0]["src"],
+    }));
+    s.set_findings("alex", rows);
+    for lang in LANGS {
+        let said = tpl(&["score_confidence", "low"], lang);
+        assert!(!said.is_empty(), "{lang}: no score_confidence template");
+        let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", lang)).await?;
+        let row = m["genome"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|g| g["category"] == "prs")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{lang}: no score row"))?;
+        assert_eq!(row["confidence"], said, "{lang}");
+        // the cell wraps, so its words are read across the lines
+        let text = check_sheet(&m, lang).join(" ");
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert!(words.contains(&"86.4"), "{lang}: {text}");
+        assert!(said.split_whitespace().all(|w| words.contains(&w)), "{lang}: {text}");
+    }
+    Ok(())
+}
+
 /// A medicine or a supplement whose start nobody recorded prints the sheet's own word for an unknown
 /// start in the Since column, in every language, never an empty cell.
 #[tokio::test]

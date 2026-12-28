@@ -2,7 +2,7 @@
 # themselves, in English and Spanish. Placeholders in braces are filled by the server ({n}, {date},
 # {page}, ...). Information, never advice: the wording lint reads each string, and the PDF's text
 # layer is linted again in the tests.
-version: "summary-templates 0.3.0"
+version: "summary-templates 0.4.0"
 templates:
   title: {en: Doctor summary, es: Resumen para el médico, de: "Arztzusammenfassung", fr: "Résumé pour le médecin", ca: "Resum per al metge", it: "Riepilogo per il medico", pt: "Resumo para o médico"}
   subtitle: {en: "Data as of {as_of}", es: "Datos a {as_of}", de: "Daten, Stand {as_of}", fr: "Données au {as_of}", ca: "Dades a {as_of}", it: "Dati al {as_of}", pt: "Dados à data de {as_of}"}
@@ -100,6 +100,12 @@ templates:
     overdue: {en: overdue, es: vencido, de: "überfällig", fr: "en retard", ca: "vençut", it: "scaduto", pt: "vencido"}
     due: {en: due, es: pendiente, de: "fällig", fr: "à faire", ca: "pendent", it: "da fare", pt: "pendente"}
     upcoming: {en: coming up, es: próximo, de: "demnächst", fr: "bientôt", ca: "proper", it: "in arrivo", pt: "próximo"}
+  # the confidence of a polygenic score, printed beside its rank in the words of the Genome page
+  score_confidence:
+    high: {en: "Confidence: high", es: "Confianza: alta", de: "Sicherheit: hoch", fr: "Confiance : élevée", ca: "Confiança: alta", it: "Affidabilità: alta", pt: "Confiança: alta"}
+    medium: {en: "Confidence: medium", es: "Confianza: media", de: "Sicherheit: mittel", fr: "Confiance : moyenne", ca: "Confiança: mitjana", it: "Affidabilità: media", pt: "Confiança: média"}
+    low: {en: "Confidence: low", es: "Confianza: baja", de: "Sicherheit: niedrig", fr: "Confiance : faible", ca: "Confiança: baixa", it: "Affidabilità: bassa", pt: "Confiança: baixa"}
+    unconfirmed: {en: "Confidence: unconfirmed", es: "Confianza: sin confirmar", de: "Sicherheit: unbestätigt", fr: "Confiance : non confirmé", ca: "Confiança: sense confirmar", it: "Affidabilità: non confermato", pt: "Confiança: não confirmado"}
   sensitive: {en: "sensitive, printed because it was ticked for this print", es: "sensible, impreso porque se marcó para esta impresión", de: "sensibel, gedruckt, weil es für diesen Ausdruck angekreuzt wurde", fr: "sensible, imprimé car coché pour cette impression", ca: "sensible, imprès perquè es va marcar per a aquesta impressió", it: "sensibile, stampato perché spuntato per questa stampa", pt: "sensível, impresso porque foi assinalado para esta impressão"}
   withheld:
     labs: {en: "Lab values and calculated values: not shown, this account cannot read them.", es: "Valores de laboratorio y valores calculados: no se muestran, esta cuenta no puede leerlos.", de: "Laborwerte und berechnete Werte: nicht gezeigt, dieses Konto kann sie nicht lesen.", fr: "Résultats d'analyses et valeurs calculées : non affichés, ce compte ne peut pas les lire.", ca: "Valors de laboratori i valors calculats: no es mostren, aquest compte no els pot llegir.", it: "Valori di laboratorio e valori calcolati: non mostrati, questo account non può leggerli.", pt: "Valores laboratoriais e valores calculados: não são mostrados, esta conta não os pode ler."}

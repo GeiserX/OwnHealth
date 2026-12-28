@@ -92,3 +92,25 @@ test('the German singular of a withheld count names what is withheld (#490)', ()
 	assert.match(de.gap_withheld_one, /^\{n\} weiterer Eintrag braucht \{scopes\}/);
 	assert.match(de.gap_withheld, /^\{n\} weitere brauchen \{scopes\}/);
 });
+
+/** Whether a text of any registry language names a purge of one item. OwnHealth has none. */
+const namesPurge = (s: string) => /purg/i.test(s);
+/** The same for the "clean-up" some languages used for it, checked only in the retract text. */
+const namesCleanUp = (s: string) => /clean-?up|limpieza|neteja|bereinigung|nettoyage|pulizia|limpeza/i.test(s);
+
+test('the retract text says the file stays until the profile is deleted, and no text promises a purge', () => {
+	assert.ok(LANGS.length >= 7, `${LANGS.length} languages`);
+	for (const l of LANGS) {
+		const table = l.table as Record<string, string>;
+		assert.deepEqual(Object.keys(table).filter((k) => namesPurge(table[k])), [], l.code);
+		const text = table.i2_retract_d;
+		assert.ok(text?.trim(), `${l.code}: i2_retract_d`);
+		assert.ok(!namesCleanUp(text), `${l.code}: ${text}`);
+		assert.match(text, /profil|perfil/i, `${l.code}: ${text}`);
+	}
+});
+
+test('control: the texts that promised a purge or a clean-up are caught', () => {
+	assert.ok(namesPurge('the file stays until a purge.') && namesPurge('se guarda hasta una purga.'));
+	assert.ok(namesCleanUp('bis zu einer Bereinigung.') && namesCleanUp('fino a una pulizia.') && namesCleanUp('até uma limpeza.'));
+});

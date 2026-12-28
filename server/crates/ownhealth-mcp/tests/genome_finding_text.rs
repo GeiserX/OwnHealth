@@ -297,6 +297,95 @@ async fn a_refused_score_brings_no_summary() -> R {
     Ok(())
 }
 
+/// An agent gets every number of a score that applies, with a low confidence beside it, and none of a refused one,
+/// also under a key this version does not know.
+#[tokio::test]
+async fn an_agent_reads_the_position_of_a_score_only_when_it_applies() -> R {
+    let position = [("percentile", 86.4), ("z_norm2", 1.0793), ("percentile_adjusted", 85.9)];
+    for (matched, pop, evaluated, applies) in [
+        (97.2, "EUR", "EUR", true),
+        (70.5, "EUR", "EUR", false),
+        (97.2, "EUR", "EAS", false),
+        (97.2, "reference", "reference", false),
+    ] {
+        let w = world().await?;
+        let mut facts = synthetic::alex_facts();
+        for f in facts["facts"].as_array_mut().into_iter().flatten() {
+            if f["category"] == "prs" {
+                f["value"]["matched_pct"] = json!(matched);
+                f["value"]["most_similar_pop"] = json!(pop);
+                f["value"]["evaluated_in"] = json!([evaluated]);
+                f["value"]["effect_matched_pct"] = json!(66.5);
+                for (k, v) in position {
+                    f["value"][k] = json!(v);
+                }
+                f["summary"] = json!("SCORE-TEXT: rank 86.4 in the group, adjusted percentile 85.9.");
+                f["confidence"] = json!({"level": "low", "basis": "BASIS-TEXT: rank 86.4."});
+                f["evidence"]["native"] = json!("NATIVE-TEXT: rank 86.4.");
+                f["limitations"] = json!(["LIMIT-TEXT: rank 86.4 of the group."]);
+            }
+        }
+        let mut c = w.conn().await?;
+        synthetic::seed_genome(
+            &mut c,
+            &w.rt.blobs,
+            w.family.household_id,
+            w.pid("alex"),
+            &facts,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+        drop(c);
+        let c = w.connect_real(&w.tok().await?).await?;
+        for detail in ["summary", "full"] {
+            let r = c
+                .call_tool(
+                    "get_genome_findings",
+                    json!({"profile": "alex", "category": "prs", "min_evidence": "E4", "detail": detail}),
+                )
+                .await?;
+            let f = finding_of(&r.ok(), "prs");
+            let at = format!("{matched} {pop} {evaluated} {detail}: {f}");
+            assert_eq!(f["confidence"], "low", "{at}");
+            // no words of the file on a refused score: null, as when a file has none, never an empty wrapper
+            assert_eq!(f["confidence_basis"].is_null(), !applies, "{at}");
+            assert_eq!(r.text.contains("BASIS-TEXT"), applies, "{}", r.text);
+            for marker in ["NATIVE-TEXT", "LIMIT-TEXT"] {
+                assert_eq!(
+                    r.text.contains(marker),
+                    applies && detail == "full",
+                    "{marker} {}",
+                    r.text
+                );
+            }
+            assert_eq!(f["prs"]["status"] == "interpretable", applies, "{at}");
+            assert_eq!(f["summary"].is_null(), !applies, "{at}");
+            // only the full form has a title
+            assert_eq!(f.get("title").is_some(), detail == "full", "{at}");
+            assert_eq!(
+                f["title"].to_string().contains("86.4"),
+                applies && detail == "full",
+                "{at}"
+            );
+            for (key, number) in position {
+                let told = f.to_string().contains(&number.to_string());
+                // the short form has the summary, not the title or the value
+                let expected = applies && (detail == "full" || key != "z_norm2");
+                assert_eq!(told, expected, "{key} {at}");
+                assert_eq!(r.text.contains(&number.to_string()), expected, "{key} {}", r.text);
+            }
+            if detail == "full" {
+                assert!(f.to_string().contains("effect_matched_pct"), "{at}");
+                assert_eq!(f["evidence_native"].is_null(), !applies, "{at}");
+                assert_eq!(f["limitations"] == json!([]), !applies, "{at}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A file may leave either text out: the finding still answers, with null, never an empty wrapper.
 #[tokio::test]
 async fn a_finding_without_the_texts_still_answers() -> R {

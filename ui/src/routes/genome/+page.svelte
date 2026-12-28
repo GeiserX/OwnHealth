@@ -17,7 +17,7 @@
 	import HlaFileText from '#lib/components/HlaFileText.svelte';
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
-	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
+	import { fmtNum, i18n, t, type Key } from '#lib/i18n/index.svelte';
 	import { dataSize, datasetsWithFiles, draftAfterSubmit, findingTexts, genomeEmpty, genomeQuery, gridCall, groupHla, hlaConditions, hlaFileNotes, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
@@ -175,7 +175,7 @@
 		const ids = f.variants?.length ? f.variants.map((x) => x.rsid).filter(Boolean) : [f.rsid];
 		return [ids.join(', '), f.hgvs].filter(Boolean).join(' · ');
 	}
-	const resultCell = (f: GenomeFindingFull) => resultCellOf(f, t, tf);
+	const resultCell = (f: GenomeFindingFull) => resultCellOf(f, t, tf, fmtNum);
 	// One table row per HLA gene: OwnGenome writes one finding per tested allele with the same typing.
 	const rows = $derived(groupHla(g?.findings ?? []));
 	const rowResult = (f: GenomeFindingFull & { hla_markers?: HlaMarker[] }) =>
@@ -469,7 +469,8 @@
 				<li>
 					<span class="chip" title={w.category}>{catLabel(w.category)}</span>
 					<b>{w.gene ?? '—'}</b>
-					<span class="muted">{resultCellOf(w, t, tf)}</span>
+					<span class="muted">{resultCellOf(w, t, tf, fmtNum)}</span>
+					{#if w.category === 'prs' && w.confidence}<span class="pill {conf(w.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + w.confidence)}</span>{/if}
 					<span class="dim">· {tf('gen_wd_on', { date: day(w.withdrawn_at) })}</span>
 					<div class="wdreason">{w.reason}</div>
 					{#if canWrite}<button class="btn sm" onclick={() => restore(w)}>{t('gen_wd_restore')}</button>{/if}

@@ -34,9 +34,6 @@ url.workspace = true
 uuid.workspace = true
 zip.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
-
 [dev-dependencies]
 # corrects a profile as the identity route does (tests/common)
 ownhealth-auth.workspace = true

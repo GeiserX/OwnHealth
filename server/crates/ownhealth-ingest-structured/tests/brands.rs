@@ -507,6 +507,57 @@ async fn a_truncated_or_spliced_body_keeps_the_old_index() -> R {
     Ok(())
 }
 
+/// A full disk is not a vendor's problem: the run ends at that file and waits, and the next run fills the
+/// directory once.
+#[tokio::test]
+async fn a_run_without_space_waits_and_fills_the_directory_later() -> R {
+    let f = fx().await?;
+    let v = Vendors::start(good_files("v1")).await?;
+    let s = f.source(&v).await?;
+    sqlx::raw_sql(
+        "create function no_space() returns trigger language plpgsql as $$ begin \
+         if new.vendor = 'oracle' then raise exception 'x' using errcode = '53100'; end if; \
+         return new; end $$; \
+         create trigger no_space before insert on fhir_brand_feed for each row execute function no_space()",
+    )
+    .execute(&f.e.db.pool)
+    .await?;
+    let Err(e) = brands::poll_brands(f.ctx.clone(), s.clone()).await else {
+        panic!("a run without space must wait");
+    };
+    assert!(e.waits, "{}", e.text());
+    // epic is stored, oracle is not, and the two files after it were not asked for
+    assert_eq!((f.rows("epic").await?.len(), f.rows("oracle").await?.len()), (600, 0));
+    assert_eq!(v.total_hits(), 2);
+
+    sqlx::raw_sql("drop trigger no_space on fhir_brand_feed")
+        .execute(&f.e.db.pool)
+        .await?;
+    let o = f.poll(&s).await?;
+    assert_eq!((o.new, o.problems.len()), (4, 0), "{o:?}");
+    assert_eq!((f.rows("epic").await?.len(), f.rows("oracle").await?.len()), (600, 250));
+    Ok(())
+}
+
+/// The same for the temporary file a vendor's answer goes to. `/dev/full` refuses every byte.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_without_space_makes_the_run_wait() -> R {
+    let f = fx().await?;
+    let v = Vendors::start(good_files("v1")).await?;
+    let s = f.source(&v).await?;
+    let file = f.ctx.blobs.staging_path(&format!("brands-{}-epic.json", s.id))?;
+    std::os::unix::fs::symlink("/dev/full", &file)?;
+    let Err(e) = brands::poll_brands(f.ctx.clone(), s.clone()).await else {
+        panic!("a run without space must wait");
+    };
+    assert!(e.waits, "{}", e.text());
+    // the link went with the failed run, so the next one writes a file
+    let o = f.poll(&s).await?;
+    assert_eq!((o.new, o.problems.len()), (4, 0), "{o:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_fresh_install_makes_no_request_to_any_vendor_host() -> R {
     let f = fx().await?;

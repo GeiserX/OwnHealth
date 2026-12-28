@@ -3,11 +3,17 @@
 use std::fs::File;
 use std::time::Duration;
 
+use ownhealth_core::Error;
+use ownhealth_core::blobs::BlobStore;
+use ownhealth_core::jobs::JobError;
 use ownhealth_core::orthanc::OrthancConfig;
+use ownhealth_core::storage::Volume;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
+
+use crate::import::retry;
 
 /// What went wrong talking to Orthanc. Every one of them is worth a retry of the job, except a file
 /// Orthanc refused ([`Stored::Refused`]), which is not an error.
@@ -192,38 +198,45 @@ impl Orthanc {
         Ok(n == size && &digest.finalize()[..] == sha256)
     }
 
-    /// Download the retained file to an unlinked spool while bounding its size.
-    pub(crate) async fn download_instance(&self, id: &str, file: File, limit: u64) -> Result<File, OrthancError> {
+    /// Download the retained file to `file`, an unlinked spool in the tmp folder of `blobs`, while
+    /// bounding its size.
+    pub(crate) async fn download_instance(
+        &self,
+        blobs: &BlobStore,
+        id: &str,
+        file: File,
+        limit: u64,
+    ) -> Result<File, JobError> {
+        let spooled = |e| JobError::from(Error::from(blobs.name_full(Volume::Temporary, e)));
         if !is_orthanc_id(id) {
-            return Err(OrthancError("not an Orthanc id".into()));
+            return Err(retry(OrthancError("not an Orthanc id".into())));
         }
         let mut res = self
             .send(self.http.get(self.url(&format!("/instances/{id}/file"))))
-            .await?;
+            .await
+            .map_err(retry)?;
         if !res.status().is_success() {
-            return Err(OrthancError(format!(
+            return Err(retry(OrthancError(format!(
                 "Orthanc answered {} to an instance read",
                 res.status()
-            )));
+            ))));
         }
         let mut out = tokio::fs::File::from_std(file);
         let mut size = 0;
         while let Some(chunk) = res
             .chunk()
             .await
-            .map_err(|_| OrthancError("Orthanc's instance read broke off".into()))?
+            .map_err(|_| retry(OrthancError("Orthanc's instance read broke off".into())))?
         {
             size += chunk.len() as u64;
             if size > limit {
-                return Err(OrthancError("Orthanc's retained report instance is too large".into()));
+                return Err(retry(OrthancError(
+                    "Orthanc's retained report instance is too large".into(),
+                )));
             }
-            out.write_all(&chunk)
-                .await
-                .map_err(|e| OrthancError(format!("staging an Orthanc report: {e}")))?;
+            out.write_all(&chunk).await.map_err(spooled)?;
         }
-        out.flush()
-            .await
-            .map_err(|e| OrthancError(format!("staging an Orthanc report: {e}")))?;
+        out.flush().await.map_err(spooled)?;
         Ok(out.into_std().await)
     }
 

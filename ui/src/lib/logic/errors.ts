@@ -118,6 +118,31 @@ export function errKey(code: string | null | undefined, message: string, has: (k
 	return null;
 }
 
+/** The type names the server puts before the error of a job about space (ownhealth-core jobs.rs). */
+const STORAGE_JOB: Record<string, 'again' | 'over'> = { StorageFullError: 'again', StorageWaitError: 'over' };
+
+/** A disk of the server without enough space. */
+export interface StorageFull {
+	disk: 'documents' | 'temporary' | 'database' | 'server';
+	/** What happens next: a job runs `again` by itself, its wait is `over`, or a refused request changed `nothing`. */
+	then: 'again' | 'over' | 'nothing';
+}
+
+/** The names of the server's disks (ownhealth-core storage.rs `Volume`). */
+const DISKS: [string, StorageFull['disk']][] = [
+	['document storage', 'documents'],
+	['temporary files', 'temporary'],
+	['the database', 'database'],
+	['server storage', 'server']
+];
+
+/** The full disk an error is about, by the type name of a job's error or the code of an answer, or null. */
+export function storageFull(message: string, code?: string | null): StorageFull | null {
+	const then = STORAGE_JOB[errorName(message) ?? ''] ?? (code === 'storage_full' ? 'nothing' : null);
+	const disk = DISKS.find(([name]) => message.includes(name));
+	return then && disk ? { disk: disk[1], then } : null;
+}
+
 /**
  * The code and message of a validation answer, `{"detail": [{"loc": [...], "msg": "..."}]}`: the last
  * part of the place that failed, then what is wrong ('password: String should have at least 12 characters').
