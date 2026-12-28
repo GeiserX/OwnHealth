@@ -365,7 +365,7 @@ async fn beside_a_hidden_row(a: &App, hidden: Option<Hidden>) -> anyhow::Result<
         let day = json!({"day": "2026-08-01"});
         let earlier = lane_i::item(a, "carmen", "candidate_row", None, day).await?;
         let mut tx = a.rt.pool.begin().await?;
-        let old = review::accept(&mut tx, earlier, a.family.user("carmen"), None).await?[0];
+        let old = review::accept(&mut tx, earlier, a.family.user("alex"), None).await?[0];
         sqlx::query("set local session_replication_role = replica")
             .execute(&mut *tx)
             .await?;
