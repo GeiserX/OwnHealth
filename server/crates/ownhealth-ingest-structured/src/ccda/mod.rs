@@ -95,7 +95,7 @@ pub async fn import_ccda(conn: &mut PgConnection, blobs: &BlobStore, document_id
         return Ok(summary);
     }
     if let Some(done) = flags.get("import").filter(|d| truthy(Some(d))) {
-        return Ok(crate::fhir::summary_from(done)); // the job ran before
+        return Ok(crate::fhir::repeat_of(done)); // imported before
     }
     let profile_id =
         profile_id.ok_or_else(|| Error::Invalid("assign the document to a profile before importing it".into()))?;
@@ -266,11 +266,16 @@ pub async fn import_ccda_job(ctx: JobContext, job: Job) -> std::result::Result<O
     if let Some(pid) = crate::jobs::blob_job_profile_id(&job.payload) {
         ownhealth_core::access::lock_profile_for_update(&mut tx, pid).await?;
     }
+    // under the lock and before the document, as in `import_fhir_job`
+    if let Some(done) = crate::jobs::saved_result(&mut *tx, job.id, &job.kind).await? {
+        return Ok(Some(done));
+    }
     let doc = crate::jobs::document_for(&mut tx, &ctx.blobs, &job.payload, MIME, "ccda").await?;
     let summary = import_ccda(&mut tx, &ctx.blobs, doc).await.map_err(|e| match e {
         Error::Invalid(m) => JobError::permanent(format!("not a readable C-CDA document: {m}")),
         other => JobError::from(other),
     })?;
+    let result = crate::jobs::keep_result(&mut tx, &job, summary).await?;
     tx.commit().await?;
-    Ok(Some(summary.to_value()))
+    Ok(Some(result))
 }

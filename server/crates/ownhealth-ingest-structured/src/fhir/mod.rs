@@ -345,6 +345,17 @@ pub(crate) fn summary_from(v: &Value) -> ImportSummary {
     }
 }
 
+/// The reason of an import that saved nothing because the file was imported before.
+pub(crate) const ALREADY_IMPORTED: &str = "already_imported";
+
+/// The answer for a file that was imported before: the counts of that import, marked as a repeat. A
+/// retry of the job that saved the entries never shows it ([`crate::jobs::keep_result`]).
+pub(crate) fn repeat_of(done: &Value) -> ImportSummary {
+    let mut summary = summary_from(done);
+    summary.reasons.insert(ALREADY_IMPORTED.into(), 1);
+    summary
+}
+
 /// A FHIR/IPS bundle (json or ndjson) already stored as a blob.
 pub async fn import_fhir(conn: &mut PgConnection, blobs: &BlobStore, document_id: Uuid) -> Result<ImportSummary> {
     import_fhir_for_profile(conn, blobs, document_id, None).await
@@ -399,7 +410,7 @@ pub(crate) async fn import_fhir_for_profile(
         return Ok(summary);
     }
     if let Some(done) = flags.get("import").filter(|d| truthy(Some(d))) {
-        return Ok(summary_from(done)); // the job ran before (a retry, or the same bytes uploaded again)
+        return Ok(repeat_of(done)); // the same bytes uploaded again, or another run of this import
     }
     if approved_profile.is_some() {
         ownhealth_core::documents::mark_reviewed_ingest(&mut *conn, document_id).await?;

@@ -1,6 +1,7 @@
 // A decision on a review row whose request broke off: the page looks at the server first, says what it
 // found and leads back to the row, which takes the decision. Synthetic rows; every answer about them is routed.
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { mark, marked, noSession, signIn } from './sign_in';
 
 const docId = '7a0c1d52-3b1e-4c58-9a55-0f6f3e6b7a01';
 const itemId = '7a0c1d52-3b1e-4c58-9a55-0f6f3e6b7a02';
@@ -55,7 +56,6 @@ async function open(page: Page, onAccept: (route: Route, n: number) => Promise<v
 	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
 	return t;
 }
-const noSession = { status: 401, json: { detail: { code: 'unauthenticated', message: 'Log in first.' } } };
 /** The same row as a value that replaces a stored result of its day. */
 const replacing = (item: Row): Row => ({
 	...item, kind: 'amended_report',
@@ -82,7 +82,7 @@ const sodium: Row = {
 	payload: { page_no: 1, checks: [], observation: { printed_name: 'Synthetic sodium', printed_value: '140', printed_unit: 'mmol/L', value_num: '140', effective_at: '2025-11-04T00:00:00+00:00' } }
 };
 const changedRow = { status: 409, json: { detail: { code: 'review_item_changed', message: 'refused' } } };
-const body = (kind: string, edits: unknown = { value_num: typed }) => ({ edits, kind, day, seen: 'v1:card' });
+const body = (kind: string, edits: unknown = { value_num: typed }) => ({ edits, kind, day, seen: 'v1:card', as: expect.any(String) });
 
 test('a row found accepted keeps the correction on screen to compare', async ({ page }) => {
 	const t: Opened = await open(page, async (route) => {
@@ -559,29 +559,6 @@ test('a clear refusal stays in the row, with the form open and no draft', async 
 	await expect(t.panel).toHaveCount(0);
 });
 
-/** The sign-in screen with a password and a recovery code. Gives how often each was used. */
-async function signIn(page: Page) {
-	const used = { password: 0, recovery: 0 };
-	await page.route('**/api/auth/state', (route) =>
-		route.fulfill({ json: { setup_needed: false, passkeys_possible: false, password_allowed: true, oidc: { enabled: false, label: null }, user: null, method: null, auth_kind: null } }));
-	await page.route('**/api/auth/password/login', (route) => {
-		used.password++;
-		return route.fulfill({ json: { user_id: 'synthetic' } });
-	});
-	await page.route('**/api/auth/recovery', (route) => {
-		used.recovery++;
-		return route.fulfill({ json: { user_id: 'synthetic', recovery_codes_left: 7 } });
-	});
-	const form = page.locator('.login form');
-	return {
-		used, form,
-		async submit() {
-			await form.locator('input[autocomplete="username"]').fill('Synthetic person');
-			await form.locator('input[type="password"]').fill('synthetic-password');
-			await form.locator('button[type="submit"]').click();
-		}
-	};
-}
 /** Counts each time the panel draws the correction. */
 async function watchPanel(page: Page) {
 	const seen = { drawn: 0 };
@@ -594,10 +571,6 @@ async function watchPanel(page: Page) {
 	}, typed);
 	return seen;
 }
-/** A mark that a new page does not have. */
-const mark = (page: Page) => page.evaluate(() => void ((window as unknown as { samePage?: boolean }).samePage = true));
-const marked = (page: Page) => page.evaluate(() => (window as unknown as { samePage?: boolean }).samePage === true);
-
 for (const who of ['the same person', 'somebody else'] as const) {
 	test(`a session that ended, then a sign-in of ${who}`, async ({ page }) => {
 		const seen = await watchPanel(page);

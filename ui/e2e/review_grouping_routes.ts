@@ -1,7 +1,7 @@
 // A review queue in memory that answers for the server, for the synthetic 20-row task (tests/fixtures/review_grouping.ts).
 // It refuses what the server refuses: another kind or day than the row has, and a unit that it cannot read. It does not
 // judge a value, so whether a unit fits its test is for the score.
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import { paperSvg, TASK_UNITS, type Decision, type Task, type TaskItem } from '../tests/fixtures/review_grouping';
 
 /** What an accept sends. */
@@ -10,6 +10,10 @@ export interface AcceptBody {
 	kind?: string;
 	day?: string | null;
 	seen?: string | null;
+	/** The row has to be the only open one of its report for its test and time. */
+	alone?: boolean;
+	/** The account that the page shows. */
+	as?: string | null;
 }
 
 export interface TaskServer {
@@ -24,6 +28,11 @@ export interface TaskServer {
 	accepts: { id: string; body: AcceptBody }[];
 	/** The answer to the accept of a row in place of the usual one. `lost`: the row is taken and no answer comes. */
 	answers: Map<string, { status: number; code: string } | 'lost'>;
+	/** The rows that the accept of all ready rows leaves open, and its refusal. */
+	leftOut: Set<string>;
+	bulkRefusal: { status: number; code: string } | null;
+	/** The account that is signed in now, when it is another one than the page shows: no decision of the page is taken. */
+	account: string | null;
 	/** How often a report was read, and the flags that each one has. */
 	docReads: number;
 	flags: Record<string, unknown>;
@@ -39,7 +48,7 @@ export interface TaskServer {
 export async function routeTask(page: Page, ...tasks: Task[]): Promise<TaskServer> {
 	const server: TaskServer = {
 		rows: new Map(tasks.flatMap((task) => task.rows.map((r) => [r.item.id, r.item]))), decisions: [], lastDecision: 0,
-		reads: [], accepts: [], answers: new Map(), docReads: 0, flags: {}, notListed: 0, listFails: 0, hold: {}
+		reads: [], accepts: [], answers: new Map(), leftOut: new Set(), bulkRefusal: null, account: null, docReads: 0, flags: {}, notListed: 0, listFails: 0, hold: {}
 	};
 	const idOf = (url: string) => new URL(url).pathname.split('/')[3];
 	const refusal = (status: number, code: string) => ({ status, json: { detail: { code, message: 'Synthetic refusal' } } });
@@ -52,6 +61,8 @@ export async function routeTask(page: Page, ...tasks: Task[]): Promise<TaskServe
 		server.decisions.push({ id, action, edits });
 		server.lastDecision = Date.now();
 	};
+	/** A decision from the page of another account than the one signed in now. */
+	const another = (route: Route) => server.account !== null && (route.request().postDataJSON() as AcceptBody).as !== server.account;
 	const summary = (task: Task) => ({
 		id: task.documentId, filename: `Synthetic report ${task.form}.svg`, status: 'active', doc_type: 'lab_report', mime: 'image/svg+xml',
 		flags: server.flags, pages: 0, open_review: open().filter((i) => i.document_id === task.documentId).length + server.notListed
@@ -77,8 +88,12 @@ export async function routeTask(page: Page, ...tasks: Task[]): Promise<TaskServe
 		return route.fulfill({ json: { items, open: items.length } });
 	});
 	await page.route('**/api/review/bulk-accept', (route) => {
-		const { min_row_conf: least } = route.request().postDataJSON() as { min_row_conf: number };
-		const ready = open().filter((i) => !i.reasons.length && i.row_conf >= least).map((i) => i.id);
+		if (another(route)) return route.fulfill(refusal(409, 'another_account'));
+		if (server.bulkRefusal) return route.fulfill(refusal(server.bulkRefusal.status, server.bulkRefusal.code));
+		const { min_row_conf: least, collected_on: day } = route.request().postDataJSON() as { min_row_conf: number; collected_on?: string };
+		// a picked day also takes the rows that wait only for their dates
+		const waits = (i: TaskItem) => i.reasons.some((r) => !day || r !== 'date_invalid');
+		const ready = open().filter((i) => !waits(i) && i.row_conf >= least && !server.leftOut.has(i.id)).map((i) => i.id);
 		for (const id of ready) decide(id, 'accept');
 		return route.fulfill({ json: { accepted: ready } });
 	});
@@ -87,6 +102,7 @@ export async function routeTask(page: Page, ...tasks: Task[]): Promise<TaskServe
 		const body = route.request().postDataJSON() as AcceptBody;
 		server.accepts.push({ id, body });
 		await server.hold.accept;
+		if (another(route)) return route.fulfill(refusal(409, 'another_account'));
 		const row = server.rows.get(id);
 		if (!row || !isOpen(id)) return route.fulfill(notOpen(id));
 		const answer = server.answers.get(id);
@@ -105,6 +121,7 @@ export async function routeTask(page: Page, ...tasks: Task[]): Promise<TaskServe
 	for (const [path, action, status] of [['reject', 'reject', 'rejected'], ['dismiss', 'dismiss', 'dismissed']] as const)
 		await page.route(`**/api/review/*/${path}`, (route) => {
 			const id = idOf(route.request().url());
+			if (another(route)) return route.fulfill(refusal(409, 'another_account'));
 			if (!isOpen(id)) return route.fulfill(notOpen(id));
 			decide(id, action);
 			return route.fulfill({ json: { id, status } });

@@ -1101,6 +1101,8 @@ export interface Gaps {
 	hidden?: GapItem[];
 	withheld: number;
 	withheld_scopes: string[];
+	/** A claims file this caller may open could not be read, so visits can be missing; absent otherwise. */
+	claims_unread?: true;
 	/** Absent for a caller without read:records. */
 	gaps_hash?: string;
 }

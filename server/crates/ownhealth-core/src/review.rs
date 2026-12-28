@@ -891,11 +891,15 @@ pub struct ResultValue {
     pub unit_ucum: Option<String>,
 }
 
-/// A value, and the code of its unit that a source or a person gave, when the printed unit does not say the same.
+/// A value with its codes: the one of a result in words, and the one of the unit that a source or a person gave, when
+/// the printed unit does not say the same.
 #[derive(sqlx::FromRow)]
 struct GivenValue {
     #[sqlx(flatten)]
     value: ResultValue,
+    /// The code of a result in words. A person can correct it and nothing else. A derivation keeps it. The card does
+    /// not show it with the earlier value, so it is not in [`ResultValue`].
+    value_code: Option<String>,
     /// `ref_basis.carried_ucum`. An archive approval can change it and nothing else of the value.
     given_ucum: Option<String>,
     /// Whether the result says how it was read (`ref_basis`). One stored or queued before that was kept does not name
@@ -915,6 +919,21 @@ impl GivenValue {
             || now.value_num != then.value_num
             || now.value_cmp != then.value_cmp
             || now.value_text != then.value_text
+            || other_code(
+                &now.printed_value,
+                self.value_code.as_deref(),
+                read.value_code.as_deref(),
+            )
+    }
+}
+
+/// Whether a result in words, printed as `printed` in both versions, has another code than the one it was read with. An
+/// import can store such a result without a code, and a correction by hand reads one from the printed value. So that very
+/// code beside no code is no correction: nobody changed the value. Any other code beside none is one.
+fn other_code(printed: &str, now: Option<&str>, then: Option<&str>) -> bool {
+    match (now, then) {
+        (Some(code), None) | (None, Some(code)) => crate::titre::manual_text_code(printed) != Some(code),
+        (now, then) => now != then,
     }
 }
 
@@ -950,7 +969,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
            union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
          select o.id, o.profile_id, o.document_id, o.candidate_row_id, \
            coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
-           o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
+           o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.value_code, o.unit_ucum, \
            o.ref_basis->>'carried_ucum' as given_ucum, o.ref_basis is not null as has_basis \
          from line join observation o on o.id = line.id \
          order by o.status in ('current', 'provisional') desc, line.depth limit 1",
@@ -1002,11 +1021,13 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
     // one of another shape counts as not there: it must not take the whole review list with it
     let reviewed = reviewed.and_then(|read: Value| {
         let given_ucum = read["ref_basis"]["carried_ucum"].as_str().map(str::to_string);
+        let value_code = read["value_code"].as_str().map(str::to_string);
         // a report's row has only the code that a person gave it, so none is named when there is none
         let has_basis = from_report || read["ref_basis"].is_object();
         let value = serde_json::from_value(read).ok()?;
         Some(GivenValue {
             value,
+            value_code,
             given_ucum,
             has_basis,
         })
@@ -1021,7 +1042,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
                    union all select earlier.id, line.depth + 1 from line join observation o on o.id = line.id \
                      join observation earlier on earlier.id = o.supersedes \
                        and earlier.candidate_row_id is not distinct from o.candidate_row_id) \
-                 select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.unit_ucum, \
+                 select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.value_code, o.unit_ucum, \
                    o.ref_basis->>'carried_ucum' as given_ucum, o.ref_basis is not null as has_basis \
                  from line join observation o on o.id = line.id order by line.depth desc limit 1",
             )

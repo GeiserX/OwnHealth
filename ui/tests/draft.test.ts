@@ -432,12 +432,12 @@ function draftOf(seen: Draft['seen']): Draft {
 const src = (file: string) => readFileSync(join(import.meta.dirname, '..', 'src', file), 'utf8');
 
 test('the draft is written nowhere but in memory', () => {
-	for (const file of ['lib/logic/draft.ts', 'lib/state/draft.svelte.ts', 'lib/components/pages2/DraftRecovery.svelte'])
+	for (const file of ['lib/logic/draft.ts', 'lib/state/draft.svelte.ts', 'lib/components/pages2/DraftRecovery.svelte', 'lib/logic/accept_results.ts', 'lib/state/accept_results.svelte.ts'])
 		assert.doesNotMatch(src(file), /localStorage|sessionStorage|indexedDB|lib\/storage|history\.|console\.|goto\(|pushState|replaceState|document\.cookie/, file);
 });
 
-test('a sign-out drops the draft before its request', () => {
-	assert.match(src('routes/settings/+page.svelte'), /async function signOut\(\) \{\s*drafts\.drop\(\);\s*await logout\(\)/);
+test('a sign-out ends the session of the page and drops the draft and the results before its request', () => {
+	assert.match(src('routes/settings/+page.svelte'), /async function signOut\(\) \{\s*(?:\/\/.*\s*)?newSession\(\);\s*acceptResults\.drop\(\);\s*drafts\.drop\(\);\s*await logout\(\)/);
 });
 
 test('a stored result that was corrected meanwhile makes a changed value another one', () => {

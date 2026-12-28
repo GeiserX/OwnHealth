@@ -102,6 +102,23 @@ test('zeros of a run that did not read the file are no count', () => {
 	assert.deepEqual([at(1), at(0)], ['review', 'unseen']);
 });
 
+for (const kind of ['fhir_bundle', 'ccda', 'apple_health'])
+	test(`a file of the kind ${kind} that was imported before is a repeated file, and a retry of its first job is not`, () => {
+		// the server answers a repeat with the counts of the first import and its marker
+		const again = job(2, kind, summary(6, 2, 4, { duplicate: 4, already_imported: 1 }));
+		const repeat = adds([row('again', again, { doc: 'd1', open: 0 })]);
+		assert.deepEqual([repeat.rows[0].outcome, repeat.rows[0].entries, repeat.rows[0].note, repeat.rows[0].next], ['repeated', null, null, { key: 'rc_open', href: '?doc=d1' }]);
+		assert.deepEqual([repeat.files.repeated, repeat.files.imported, repeat.entries.total, repeat.unknown], [1, 0, 0, 0]);
+		// what still waits from the first import is said first
+		assert.equal(adds([row('again', again, { doc: 'd1', open: 2 })]).rows[0].outcome, 'review');
+		// beside a new file only the new file counts
+		const both = adds([row('new', job(3, kind, summary(5, 0, 1)), { doc: 'd2', open: 0 }), row('again', again, { doc: 'd1', open: 0 })]);
+		assert.deepEqual([both.files.imported, both.files.repeated, both.entries.imported, both.entries.total], [1, 1, 5, 6]);
+		// a retry of the job that saved the entries gives its own counts and no marker
+		const retry = adds([row('first', job(1, kind, summary(6, 2, 4, { duplicate: 4 })), { doc: 'd1', open: 0 })]);
+		assert.deepEqual([retry.rows[0].outcome, retry.entries.imported, retry.entries.total], ['imported', 6, 12]);
+	});
+
 test('the text pages of a PDF keep their count while its scanned pages are read by another job', () => {
 	const pdf = (accepted: number, queued: number, skipped: number) => job(1, 'pdf', summary(accepted, queued, skipped, { ocr_queued: 1 }));
 	const mixed = adds([row('mixed.pdf', pdf(9, 1, 0), { doc: 'd1' })]);

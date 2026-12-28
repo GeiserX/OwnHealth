@@ -261,7 +261,12 @@ async fn a_tagged_relative_from_a_file_becomes_one_shared_ancestor() -> R {
 
     // the same document again: nothing new
     let again = import_fhir(&mut tx, &env.blobs, doc).await?;
-    assert_eq!(again, summary, "a retry returns the stored summary");
+    let mut repeat = summary.clone();
+    repeat.reasons.insert("already_imported".into(), 1);
+    assert_eq!(
+        again, repeat,
+        "the same file returns the stored counts, marked as a repeat"
+    );
     assert_eq!(count(&mut tx, "select count(*) from family_publication").await?, 1);
 
     // a copy of the file as a new document: a second citation of the same version

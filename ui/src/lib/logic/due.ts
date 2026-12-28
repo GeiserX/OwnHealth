@@ -75,6 +75,8 @@ export interface DueDoc {
 	withheld: number;
 	/** The scopes the withheld items need. */
 	withheld_scopes?: string[];
+	/** A claims file this caller may open could not be read, so visits can be missing; absent otherwise. */
+	claims_unread?: true;
 	/** Absent for a caller without read:records. */
 	prevention_hash?: string;
 	lang: string;

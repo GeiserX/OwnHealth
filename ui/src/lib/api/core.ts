@@ -4,7 +4,7 @@ import { acceptBody, type Shown } from '#lib/logic/accept_body';
 import { bulkAcceptBody } from '#lib/logic/date_problems';
 import { validationDetail } from '#lib/logic/errors';
 import { jobQueries } from '#lib/logic/poll';
-import { sessionGuard } from '#lib/state/app.svelte';
+import { app, newSession, sessionGuard } from '#lib/state/app.svelte';
 import type { DateOrder, DateOrderChange, FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, ReviewRecheck, SourceDetail, SourcePrinted, Uuid } from './types';
 
 export class ApiError extends Error {
@@ -63,6 +63,11 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		}
 		// A session that ended mid-use: the layout shows the sign-in screen instead of a broken page.
 		if (res.status === 401 && !path.startsWith('/auth/')) sessionEnded();
+		// Somebody else signed in meanwhile, in another tab: a run of this page sends nothing more, and nothing on it is theirs.
+		if (code === 'another_account') {
+			newSession();
+			location.reload();
+		}
 		throw new ApiError(res.status, code, message, allowed, fix, detail);
 	}
 	return res;
@@ -103,21 +108,24 @@ export const recheckReview = (id: Uuid) => post<ReviewRecheck>(`/review/${id}/re
 /** A shared-relative item (#305): the fields it would change, or the values a conflict asks to choose between. */
 export const getFamilyPreview = (id: Uuid, ancestorId?: Uuid) =>
 	get<FamilyPreview>(`/review/${id}/family-preview${ancestorId ? `?ancestor_id=${encodeURIComponent(ancestorId)}` : ''}`);
+/** Sends a decision on review items with the account that this page shows. The server refuses it when another one is signed in by now. */
+const decide = <T>(path: string, body?: Record<string, unknown>) => post<T>(`/review/${path}`, { ...body, as: app.me?.user.id ?? null });
 /** `saw` and `day` (`YYYY-MM-DD`, null for a row that shows none): the kind and the day of the row as the page shows it.
- *  The server refuses the accept when the row has another one by now (#647), and when the card of `item` is another one. */
-export const acceptReview = (item: Shown, edits?: Record<string, unknown>, saw?: string, day?: string | null) =>
+ *  The server refuses the accept when the row has another one by now (#647), and when the card of `item` is another one.
+ *  `alone`: it also refuses a row that is not the only open one of its report for its test and time, as a group needs. */
+export const acceptReview = (item: Shown, edits?: Record<string, unknown>, saw?: string, day?: string | null, alone?: true) =>
 	// `dropped_edges`: an adoption's answer only, the parent links it dropped
-	post<{ id: Uuid; status: 'accepted'; result_ids: Uuid[]; dropped_edges?: Uuid[] }>(`/review/${item.id}/accept`, acceptBody(item, edits, saw, day));
-export const rejectReview = (id: Uuid, reason: string) => post<{ id: Uuid; status: 'rejected' }>(`/review/${id}/reject`, { reason });
+	decide<{ id: Uuid; status: 'accepted'; result_ids: Uuid[]; dropped_edges?: Uuid[] }>(`${item.id}/accept`, acceptBody(item, edits, saw, day, alone));
+export const rejectReview = (id: Uuid, reason: string) => decide<{ id: Uuid; status: 'rejected' }>(`${id}/reject`, { reason });
 export const reopenReview = (id: Uuid) => post<{ id: Uuid; status: 'open' }>(`/review/${id}/reopen`);
 export const dismissReview = (id: Uuid, reason?: string) =>
-	post<{ id: Uuid; status: 'dismissed' }>(`/review/${id}/dismiss`, reason ? { reason } : undefined);
+	decide<{ id: Uuid; status: 'dismissed' }>(`${id}/dismiss`, reason ? { reason } : undefined);
 /** `collectedOn` (`YYYY-MM-DD`): the collection day picked for a document held for its dates; rows held only for their dates are accepted on it too (#453). */
 export const bulkAccept = (documentId: Uuid, minRowConf: number, collectedOn?: string) =>
-	post<{ accepted: Uuid[] }>('/review/bulk-accept', bulkAcceptBody(documentId, minRowConf, collectedOn));
+	decide<{ accepted: Uuid[] }>('bulk-accept', bulkAcceptBody(documentId, minRowConf, collectedOn));
 /** Choose the order of a lab PDF's printed dates; its rows held only for their dates are accepted (#438). */
 export const setDateOrder = (documentId: Uuid, order: DateOrder) =>
-	post<DateOrderChange>('/review/date-order', { document_id: documentId, order });
+	decide<DateOrderChange>('date-order', { document_id: documentId, order });
 
 /** The browser's IANA time zone ('Europe/Madrid'), or '' when it names none. */
 export function browserZone(): string {

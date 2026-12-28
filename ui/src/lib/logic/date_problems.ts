@@ -25,6 +25,11 @@ export interface DatePick {
 	rows: number;
 }
 
+type Held = { reasons: readonly string[]; row_conf?: number | null };
+/** The rows that an accept on the picked day takes: those held only for their dates, and clean ones. The server asks the same. */
+export const dayRows = <T extends Held>(rows: readonly T[], minRowConf: number): T[] =>
+	rows.filter((r) => r.reasons.every((x) => x === 'date_invalid') && (r.row_conf ?? 0) >= minRowConf);
+
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
@@ -36,7 +41,7 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
  */
 export function datePick(
 	flags: Record<string, unknown> | null | undefined,
-	rows: readonly { reasons: readonly string[]; row_conf?: number | null }[],
+	rows: readonly Held[],
 	minRowConf: number,
 	orderChoiceShown: boolean
 ): DatePick | null {
@@ -45,8 +50,7 @@ export function datePick(
 	const problems = DATE_PROBLEMS.filter((p) => (d.problems as unknown[]).includes(p));
 	if (!problems.length || (orderChoiceShown && problems.includes('date_order_unclear'))) return null;
 	if (!rows.some((r) => r.reasons.includes('date_invalid'))) return null;
-	const n = rows.filter((r) => r.reasons.every((x) => x === 'date_invalid') && (r.row_conf ?? 0) >= minRowConf).length;
-	return { problems, chosen: typeof d.chosen === 'string' && DAY.test(d.chosen) ? d.chosen : '', rows: n };
+	return { problems, chosen: typeof d.chosen === 'string' && DAY.test(d.chosen) ? d.chosen : '', rows: dayRows(rows, minRowConf).length };
 }
 
 /**

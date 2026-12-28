@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
+import { latestRunner, type LoadState } from '../src/lib/logic/loader.ts';
 import {
 	GRANT_SOON_DAYS,
 	mayManageConnections,
@@ -20,6 +21,7 @@ import {
 	latestReviewTotal,
 	refreshUntilFirstPull,
 	renewsItself,
+	rowsAfterSave,
 	runWords,
 	shownConnections,
 	statusWord,
@@ -462,5 +464,65 @@ test('the claim prompts are a labelled checkbox on an enabled Blue Button card, 
 	assert.match(page, /id="con-cp-\{r\.id\}">\{t\('con_claim_prompts_d'\)\}/);
 	// a refused change puts the box back to what the server holds
 	assert.match(page, /box\.checked = !!r\.claim_prompts;/);
-	for (const { code, table } of LANGS) for (const k of ['con_claim_prompts', 'con_claim_prompts_d'] as const) assert.ok(table[k]?.trim(), `${code} ${k}`);
+	// a poll can replace the row while the change is saved, so the rows are read again before the box can be used
+	const save = page.slice(page.indexOf('async function claimPrompts('), page.indexOf('async function hide('));
+	assert.match(save, /await rows\.run\(\(\) =>\s*rowsAfterSave\(read, \(\) => rows\.data, r\.id, \{ claim_prompts \}[\s\S]*finally \{\s*busy = null;\s*\}[\s\S]*box\.focus\(\);/);
+	assert.equal(save.match(/busy = null;/g)?.length, 1);
+	for (const { code, table } of LANGS) for (const k of ['con_claim_prompts', 'con_claim_prompts_d', 'con_saved_not_read'] as const) assert.ok(table[k]?.trim(), `${code} ${k}`);
+});
+
+test('a saved change stays on the rows when they cannot be read again, and a read that works gives its own', async () => {
+	const shown = [conn({ id: 'a', claim_prompts: false }), conn({ id: 'b', claim_prompts: false })];
+	const after = (read: () => Promise<ConnectionRow[]>) => rowsAfterSave(read, () => shown, 'b', { claim_prompts: true });
+	const kept = await after(() => Promise.reject(new Error('offline')));
+	assert.deepEqual(kept.map((r) => [r.id, r.claim_prompts]), [['a', false], ['b', true]]);
+	const fresh = [conn({ id: 'b', claim_prompts: true })];
+	assert.equal(await after(async () => fresh), fresh);
+});
+
+test('a saved change with no rows on the screen and a failed read is an error to retry, not an empty list', async () => {
+	const s: LoadState<ConnectionRow[]> = { data: [conn({ id: 'b', claim_prompts: false })], error: null, loading: false };
+	const run = latestRunner(s);
+	// a poll of the first pull fails while the change is saved
+	await run(() => Promise.reject(new Error('poll')));
+	assert.equal(s.data, null);
+	const offline = new Error('offline');
+	await run(() => rowsAfterSave(() => Promise.reject(offline), () => s.data, 'b', { claim_prompts: true }));
+	assert.equal(s.data, null, 'the screen would say that there are no connections');
+	assert.equal(s.error, offline);
+});
+
+test('the word that the rows could not be read again goes with the next read, and never comes after a newer one', async () => {
+	const s: LoadState<ConnectionRow[]> = { data: [conn({ id: 'a' }), conn({ id: 'b', claim_prompts: false })], error: null, loading: false };
+	const run = latestRunner(s);
+	const offline = new Error('offline');
+	const told = () => s.data?.map((r) => r.not_read);
+	const fresh = () => [conn({ id: 'a' }), conn({ id: 'b', claim_prompts: true })];
+	const save = (read: () => Promise<ConnectionRow[]>) => run(() => rowsAfterSave(read, () => s.data, 'b', { claim_prompts: true }));
+
+	// an older read that ends later is dropped, so the word stays
+	let older = (_: ConnectionRow[]) => {};
+	const slow = run(() => new Promise((done) => (older = done)));
+	await save(() => Promise.reject(offline));
+	assert.deepEqual(told(), [undefined, offline], 'the changed row does not say that it was not read again');
+	older(fresh());
+	await slow;
+	assert.deepEqual(told(), [undefined, offline]);
+	await run(async () => fresh());
+	assert.deepEqual(told(), [undefined, undefined], 'the word outlived a read that worked');
+
+	// the read after the save fails when a newer one has already worked
+	let fail = (_: unknown) => {};
+	const saving = save(() => new Promise((_, no) => (fail = no)));
+	const newer = fresh();
+	await run(async () => newer);
+	fail(offline);
+	await saving;
+	assert.equal(s.data, newer);
+	assert.deepEqual(told(), [undefined, undefined]);
+
+	// the screen takes the word from the row and keeps it nowhere else
+	const page = read('../src/routes/connections/+page.svelte');
+	assert.match(page, /\{:else if r\.not_read && busy !== r\.id\}<div class="p2err" role="alert"[^>]*>\{t\('con_saved_not_read'\)\}/);
+	assert.equal(page.match(/con_saved_not_read/g)?.length, 1);
 });

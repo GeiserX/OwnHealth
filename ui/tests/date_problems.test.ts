@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { DATE_PROBLEMS, bulkAcceptBody, dayAccept, datePick, pickableDay, utcDay } from '../src/lib/logic/date_problems.ts';
+import { DATE_PROBLEMS, bulkAcceptBody, dayAccept, datePick, dayRows, pickableDay, utcDay } from '../src/lib/logic/date_problems.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const held = { reasons: ['date_invalid'], row_conf: 0.95 };
@@ -70,8 +70,8 @@ test('Import & review reads today again, reloads the document after a dated acce
 	const page = readFileSync(new URL('../src/routes/import-review/+page.svelte', import.meta.url), 'utf8');
 	assert.ok(!/const todayUtc\s*=/.test(page), 'todayUtc is not fixed at page load');
 	assert.match(page, /let todayUtc = \$state\(utcDay\(\)\)/);
-	assert.match(page, /todayUtc = utcDay\(\);\s*\/\/[^\n]*\n\s*if \(id && pickableDay\(day, todayUtc\)\)/);
-	assert.match(page, /await bulkAccept\(id, THRESHOLD, day\);\s*reloadDoc\(\);/);
+	assert.match(page, /todayUtc = utcDay\(\);\s*if \(id && pickableDay\(day, todayUtc\)\) acceptOnDay\(id, day\);/);
+	assert.match(page, /await bulkAccept\(id, THRESHOLD, day\);\s*reloadDoc\(\);\s*return taken;/);
 	assert.match(page, /dayAccept\(dayPick, notLoaded\)/);
 	assert.match(page, /dayOffer\.n == null \? t\('i2_dp_accept_doc'\) : tf\('i2_dp_accept', \{ n: dayOffer\.n \}\)/);
 });
@@ -83,6 +83,12 @@ test('only a real day up to today can be sent', () => {
 	assert.ok(!pickableDay('2026-02-30', '2026-12-21'));
 	assert.ok(!pickableDay('', '2026-12-21'));
 	assert.ok(!pickableDay('03/09/2026', '2026-12-21'));
+});
+
+test('an accept on the picked day takes the rows held only for their dates, and the clean ones', () => {
+	const row = (reasons: string[], row_conf: number | null) => ({ reasons, row_conf });
+	const taken = [row(['date_invalid'], 0.95), row([], 1)];
+	assert.deepEqual(dayRows([...taken, row(['date_invalid', 'loinc_unmapped'], 1), row(['date_invalid'], 0.94), row([], null)], 0.95), taken);
 });
 
 test('bulk accept sends the picked day only when there is one', () => {

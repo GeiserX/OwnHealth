@@ -890,9 +890,9 @@ pub(crate) async fn import_apple_health_for_profile(
                 .as_ref()
                 .and_then(|f| f.get("import"))
                 .filter(|d| crate::py::truthy(Some(d)))
-                .map_or_else(|| not_assigned_or_retracted(document_id), fhir::summary_from));
+                .map_or_else(|| not_assigned_or_retracted(document_id), fhir::repeat_of));
         }
-        return Ok(fhir::summary_from(done));
+        return Ok(fhir::repeat_of(done));
     }
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
     let parsed = match parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await {
@@ -961,7 +961,7 @@ pub(crate) async fn import_apple_health_parsed(
         return Ok(not_assigned_or_retracted(document_id));
     }
     if let Some(done) = cur_flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
-        return Ok(fhir::summary_from(done));
+        return Ok(fhir::repeat_of(done));
     }
     let profile = get_profile(&mut *conn, locked_profile_id)
         .await?

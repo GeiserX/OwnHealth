@@ -71,7 +71,7 @@
 				</div>
 			</div>
 		{:else}
-			{#if !d.hidden?.length}<div class="dim" style="font-size:12px">{d.withheld ? '' : t('gap_none')}</div>{/if}
+			{#if !d.hidden?.length}<div class="dim" style="font-size:12px">{d.withheld || d.claims_unread ? '' : t('gap_none')}</div>{/if}
 		{/each}
 		{#each d.hidden ?? [] as g (g.key)}
 			<div class="due gap decided">
@@ -82,6 +82,7 @@
 				</div>
 			</div>
 		{/each}
+		{#if d.claims_unread}<div class="note" style="margin-top:6px">{t('gap_claims_unread')}</div>{/if}
 		{#if d.withheld}<div class="note" style="margin-top:6px">{tp('gap_withheld', d.withheld, { scopes: d.withheld_scopes.join(', ') })}</div>{/if}
 		{#if d.items.length || d.hidden?.length}<div class="dim" style="font-size:11.5px;margin-top:6px"><a href="/due">{t('gap_due_link')}</a></div>{/if}
 	{/if}

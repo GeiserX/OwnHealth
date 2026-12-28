@@ -1106,6 +1106,11 @@ async fn reviewer_permission(
     Ok(permission)
 }
 
+/// Whether `reviewer` may approve this upload: the check that [`prepare_approval`] starts with, alone.
+pub async fn may_approve(conn: &mut PgConnection, reviewer: &Principal, item: &ReviewItem) -> Result<()> {
+    reviewer_permission(conn, reviewer, item, false).await.map(|_| ())
+}
+
 async fn proposer_permission(
     conn: &mut PgConnection,
     item: &ReviewItem,

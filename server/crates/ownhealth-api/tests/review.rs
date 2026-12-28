@@ -12255,6 +12255,106 @@ async fn a_code_that_a_person_gave_is_a_correction() -> R {
     Ok(())
 }
 
+/// The code of a result in words is part of its value: the card of an amendment says that the earlier result was
+/// corrected when a person changed only that code.
+#[tokio::test]
+async fn a_changed_code_of_the_value_is_a_correction() -> R {
+    let (a, item, old) = amendment_for(&LAB_READER).await?;
+    let corrected = async || -> anyhow::Result<Value> {
+        let (card, _) = card_seen(&a, item).await?;
+        assert!(card["payload"]["old_value"].get("value_code").is_none(), "{card}");
+        Ok(card["payload"]["old_corrected"].clone())
+    };
+    // a version that changes nothing is no correction
+    let mut tx = editing_stored(&a).await?;
+    let same = next_version(&mut tx, old, json!({})).await?;
+    tx.commit().await?;
+    assert_eq!(corrected().await?, json!(false));
+    let mut tx = editing_stored(&a).await?;
+    next_version(&mut tx, same, json!({"value_code": "260385009"})).await?;
+    tx.commit().await?;
+    assert_eq!(corrected().await?, json!(true));
+    Ok(())
+}
+
+/// A source can send a result in words without a code. The server reads one from the printed value when a person
+/// corrects anything else of the result, such as its range. The value is the same, so the card tells of no correction.
+#[tokio::test]
+async fn a_code_read_from_the_printed_value_is_no_correction() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    // a result as a FHIR `valueString` stores it, and the changed value of a later report
+    let amended = async |name: &str, code: Option<&str>| -> anyhow::Result<(Uuid, Uuid)> {
+        let words = |value: &str, code: Option<&str>| {
+            let fields = json!({"printed_name": name, "alias_group": name, "value_text": value, "value_code": code,
+                "value_num": null, "printed_unit": null, "unit_ucum": null, "value_canonical": null,
+                "unit_canonical": null, "printed_ref_range": null, "ref_high": null, "loinc": null});
+            lane_i::obs(alex, value, fields)
+        };
+        let mut tx = a.rt.pool.begin().await?;
+        let (doc, _) = lab_document(&mut tx, &a, "alex").await?;
+        let src = SrcRef::New(SrcIn {
+            profile_id: Some(alex),
+            import_ref: Some(format!("fhir:Observation/{name}")),
+            ..SrcIn::new("fhir_import")
+        });
+        let old = commit_observation(&mut tx, &words("Negativo", code), &src, CommitOptions::new("import")).await?;
+        let item = ReviewItemIn {
+            kind: "amended_report".into(),
+            household_id: Some(a.family.household_id),
+            profile_id: Some(alex),
+            document_id: Some(doc),
+            payload: json!({"observation": words("Positivo", None), "old_observation_id": old.id}),
+            ..ReviewItemIn::default()
+        };
+        let item = create_item(&mut tx, &item).await?;
+        tx.commit().await?;
+        Ok((item, old.id))
+    };
+    let corrected = async |item: Uuid| -> anyhow::Result<Value> {
+        let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(s, StatusCode::OK, "{card}");
+        Ok(card["payload"]["old_corrected"].clone())
+    };
+
+    let (item, old) = amended("synthetic_words", None).await?;
+    let body = json!({"name": "synthetic_words", "value": "Negativo", "ref_text": "Negativo",
+        "effective_at": "2026-09-14T08:00:00+00:00", "corrects": old, "reason": "typo"});
+    let (s, v) = a.post("alex", "/profiles/alex/manual-observations", Some(body)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let stored: (Option<String>, Option<String>) =
+        sqlx::query_as("select value_code, printed_ref_range from observation where supersedes = $1")
+            .bind(old)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(stored, (Some("negative".into()), Some("Negativo".into())));
+    assert_eq!(corrected(item).await?, json!(false));
+
+    // in both directions, for the code of these very words and no other, and never between two codes
+    let cases = [
+        (None, Some("negative"), false),
+        (Some("negative"), None, false),
+        (None, Some("positive"), true),
+        (Some("positive"), None, true),
+        (None, Some("not_detected"), true),
+        (Some("trace"), None, true),
+        (None, Some("260385009"), true),
+        (Some("260385009"), None, true),
+        (Some("negative"), Some("positive"), true),
+        (Some("260385009"), Some("negative"), true),
+    ];
+    for (n, (then, now, expected)) in cases.into_iter().enumerate() {
+        let (item, old) = amended(&format!("synthetic_words_{n}"), then).await?;
+        let mut tx = editing_stored(&a).await?;
+        next_version(&mut tx, old, json!({"value_code": now})).await?;
+        tx.commit().await?;
+        assert_eq!(corrected(item).await?, json!(expected), "{then:?} to {now:?}");
+    }
+    Ok(())
+}
+
 /// #650: the review that accepted the earlier result can hold a reading of another shape. It counts as not there, and
 /// the list still answers.
 #[tokio::test]
