@@ -5,6 +5,7 @@
 	import { tick } from 'svelte';
 	import { day } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
+	import { passkeyClosed } from '#lib/components/pages2/webauthn';
 	import { tf } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
@@ -114,7 +115,7 @@
 			await tick();
 			ready?.focus();
 		} catch (e) {
-			if (!mounted || (e instanceof ApiError && e.code === 'step_up_required')) return;
+			if (!mounted || (e instanceof ApiError && e.code === 'step_up_required') || passkeyClosed(e)) return;
 			if (e instanceof ApiError && e.code === 'ice_picks') await readOptions();
 			problem = errorKey(e);
 			// too long: the list where records can be left out

@@ -7,6 +7,7 @@
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { errText, Loader, tf } from '#lib/components/pages1/util.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
+	import { passkeyClosed } from '#lib/components/pages2/webauthn';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale, LANGS, type Lang } from '#lib/i18n/langs';
 	import { sheetKey, stillListed } from './selection';
@@ -44,7 +45,7 @@
 	async function refused(e: unknown) {
 		const code = e instanceof ApiError ? e.code : '';
 		// a cancelled "confirm it is you" is not a failure: the preview stays, and nothing is said
-		if (code === 'step_up_required') return;
+		if (code === 'step_up_required' || passkeyClosed(e)) return;
 		if (code === 'visit_questions_changed') {
 			dropPdf();
 			preview = null;

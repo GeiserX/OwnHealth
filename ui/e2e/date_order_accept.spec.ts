@@ -342,7 +342,7 @@ test('an open archive correction stays on screen when the answer changes what th
 	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [archived], open: 1 } }));
 	await page.route(`**/api/review/${itemId}`, (route) => route.fulfill({ json: archived }));
 	await page.route('**/api/review/date-order', (route) => {
-		expect(route.request().postDataJSON()).toEqual({ document_id: docId, order: 'month_first' });
+		expect(route.request().postDataJSON()).toEqual({ document_id: docId, order: 'month_first', as: expect.any(String) });
 		answered = true;
 		return route.fulfill({ json: {} });
 	});
@@ -583,7 +583,7 @@ for (const [document, link] of [[null, 0], [docId, 1]] as const) {
 		}
 		// no report asks for a date order, so the value can be decided here
 		await row.getByRole('button', { name: 'Accept', exact: true }).click();
-		await expect.poll(() => sent).toEqual([{ edits: null, kind: 'amended_report', day: '2025-03-11', seen: 'v1:card' }]);
+		await expect.poll(() => sent).toEqual([{ edits: null, kind: 'amended_report', day: '2025-03-11', seen: 'v1:card', as: expect.any(String) }]);
 	});
 }
 
@@ -627,9 +627,9 @@ test('each selected row is accepted with the day it shows', async ({ page }) => 
 	await page.getByRole('checkbox', { name: 'Select every row' }).check();
 	await page.getByRole('button', { name: 'Accept selected (2)' }).click();
 	await expect.poll(() => sent).toEqual([
-		{ edits: null, kind: 'candidate_row', day: '2025-03-11', seen: 'v1:first' },
+		{ edits: null, kind: 'candidate_row', day: '2025-03-11', seen: 'v1:first', as: expect.any(String) },
 		// a card without a token says so, and the server then refuses the accept
-		{ edits: null, kind: 'candidate_row', day: null, seen: null }
+		{ edits: null, kind: 'candidate_row', day: null, seen: null, as: expect.any(String) }
 	]);
 });
 

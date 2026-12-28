@@ -56,7 +56,12 @@ async fn pull(a: &App, source: Uuid, claims: &[Value]) -> anyhow::Result<Uuid> {
 /// [`pull`], with the mark of its arrival: None when the claim search failed.
 async fn pull_marked(a: &App, source: Uuid, claims: &[Value], mark: Option<&str>) -> anyhow::Result<Uuid> {
     let entry: Vec<Value> = claims.iter().map(|c| json!({"resource": c})).collect();
-    let bytes = json!({"resourceType": "Bundle", "type": "collection", "entry": entry}).to_string();
+    let bundle = json!({"resourceType": "Bundle", "type": "collection", "entry": entry});
+    pull_file(a, source, &bundle.to_string(), mark).await
+}
+
+/// [`pull_marked`], with the file as it is.
+async fn pull_file(a: &App, source: Uuid, bytes: &str, mark: Option<&str>) -> anyhow::Result<Uuid> {
     let pid = a.family.profile("alex");
     let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(pid), bytes.as_bytes())?;
     let mut c = a.conn().await?;
@@ -278,6 +283,65 @@ async fn a_reader_who_may_not_open_the_claims_sees_no_trace_of_them() -> R {
     grant_sam(&a, &[&plain[..], &["read:sensitive"]].concat()).await?;
     assert_eq!(gaps(&a, "sam").await?["hidden"][0]["key"], KEY[4..]);
     assert_eq!(undo(&a, "sam").await?, StatusCode::OK);
+    Ok(())
+}
+
+/// A claims file that cannot be read is told to who may open it. Everybody else gets the answer they had
+/// before the switch, also when their right ends while the file is read.
+#[tokio::test]
+async fn a_claims_file_that_does_not_read_is_told_only_to_who_may_open_it() -> R {
+    let mut a = app().await?;
+    let source = connection(&a).await?;
+    pull_file(&a, source, r#"{"entry": 3}"#, Some(CLAIMS_ANSWERED)).await?;
+    let plain = ["read:summary", "read:labs", "read:records"];
+    let all = [&plain[..], &["read:sensitive"]].concat();
+    grant_sam(&a, &plain).await?;
+    let sam_before = (gaps(&a, "sam").await?, due(&a, "sam").await?);
+    let before = (gaps(&a, "alex").await?, due(&a, "alex").await?);
+    assert!(before.0.get("claims_unread").is_none() && before.1.get("claims_unread").is_none());
+
+    turn(&a, "alex", source, true).await?;
+    for (mut doc, before) in [
+        (gaps(&a, "alex").await?, &before.0),
+        (due(&a, "alex").await?, &before.1),
+    ] {
+        assert_eq!(doc["claims_unread"], true, "{doc}");
+        // it is all that differs
+        if let Some(m) = doc.as_object_mut() {
+            m.shift_remove("claims_unread");
+        }
+        assert_eq!(&doc, before);
+    }
+    assert_eq!((gaps(&a, "sam").await?, due(&a, "sam").await?), sam_before);
+    grant_sam(&a, &all).await?;
+    assert_eq!(gaps(&a, "sam").await?["claims_unread"], true, "the reverse");
+
+    // a file that does read, and the switch off
+    pull(&a, source, &[claim("a", json!({}))]).await?;
+    assert!(gaps(&a, "alex").await?.get("claims_unread").is_none());
+    assert_eq!(listed(&a, "items").await?, (1, 1));
+    pull_file(&a, source, r#"{"entry": 3}"#, Some(CLAIMS_ANSWERED)).await?;
+    assert_eq!(due(&a, "alex").await?["claims_unread"], true);
+    turn(&a, "alex", source, false).await?;
+    assert!(due(&a, "alex").await?.get("claims_unread").is_none());
+
+    // the right ends while the file is read
+    turn(&a, "alex", source, true).await?;
+    a.on_one_connection().await?;
+    for uri in ["/profiles/alex/gaps?lang=en", "/profiles/alex/due?lang=en"] {
+        for (left, told) in [(&all[..], true), (&plain[..], false)] {
+            grant_sam(&a, &all).await?;
+            let turn = ONE_FILE.acquire().await?;
+            let mut request = std::pin::pin!(a.get("sam", uri));
+            let early = tokio::time::timeout(std::time::Duration::from_secs(2), request.as_mut()).await;
+            assert!(early.is_err(), "{uri} did not wait for its turn");
+            grant_sam(&a, left).await?;
+            drop(turn);
+            let (s, doc) = request.await?;
+            assert_eq!(s, StatusCode::OK, "{doc}");
+            assert_eq!(doc.get("claims_unread").is_some(), told, "{uri}: {doc}");
+        }
+    }
     Ok(())
 }
 

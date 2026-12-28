@@ -2,7 +2,8 @@
 // stay out and why, and what an accept sends. The rows come from the synthetic 20-row task and its answer key.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { acceptConfirmed, becomes, confirmUnit, decisionGroups, heldForUnit, OPEN_LIMIT, printedRow, rowLabel, rowsOnHold, stillConfirmed } from '../src/lib/logic/decision_groups.ts';
+import { readFileSync } from 'node:fs';
+import { acceptConfirmed, acceptReadyRows, acceptRows, becomes, confirmUnit, decisionGroups, everyRow, heldForUnit, notSent, OPEN_LIMIT, printedRow, rowLabel, rowsOnHold, sameResult, stillConfirmed, type RowOutcome } from '../src/lib/logic/decision_groups.ts';
 import { shownDay } from '../src/lib/logic/date_order.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { buildTask, paperSvg, scoreTask, TASK_UNITS, type Decision, type Form, type Role, type TaskItem } from './fixtures/review_grouping.ts';
@@ -124,7 +125,7 @@ test('two rows are for the same time when it is the same instant, or the same da
 		return !decisionGroups([at(first, ...one), second, third, other], CONF)[0].rows.some((r) => r.id === first.id);
 	};
 	for (const kind of ['candidate_row', 'amended_report'] as const) {
-		for (const same of ['2026-03-11T08:00:00+00:00', '2026-03-11T08:00:00.000Z', '2026-03-11T10:00:00+02:00', '2026-03-11 08:00:00+00:00'])
+		for (const same of ['2026-03-11T08:00:00+00:00', '2026-03-11T08:00:00.000Z', '2026-03-11T10:00:00+02:00'])
 			assert.ok(twice(['2026-03-11T08:00:00Z'], [same], kind), `${kind} ${same}`);
 		assert.ok(!twice(['2026-03-11T08:00:00Z'], ['2026-03-11T09:00:00Z'], kind), 'another hour is another result');
 	}
@@ -300,6 +301,69 @@ test('the run is over when the session ended, at the read and at the accept', as
 	assert.deepEqual([accept.results, accept.sent.length], [['unsent', 'unsent', 'unsent'], 1]);
 });
 
+/** Runs the accept of selected rows. `answer` is what the server does with each. */
+async function runPicked(rows: TaskItem[], answer: (id: string) => void, live: () => boolean = () => true) {
+	const sent: string[] = [];
+	const outcomes = await acceptRows(rows, async (row) => { sent.push(row.id); answer(row.id); }, live);
+	assert.deepEqual(outcomes.map((o) => [o.id, o.name]), rows.map((r) => [r.id, rowLabel(r)]), 'every row has its one outcome');
+	return { sent, outcomes, results: outcomes.map((o) => o.result) };
+}
+
+test('a selected row that the server refuses does not stop the ones after it', async () => {
+	const rows = items('A').slice(0, 5);
+	const [, refused, changed, silent] = rows;
+	const refusal = fail(409, 'conflict');
+	const { sent, outcomes, results } = await runPicked(rows, (id) => {
+		if (id === refused.id) throw refusal;
+		if (id === changed.id) throw fail(409, 'review_item_changed');
+		if (id === silent.id) throw fail();
+	});
+	assert.deepEqual(results, ['accepted', 'refused', 'changed', 'unknown', 'accepted']);
+	assert.equal(outcomes[1].error, refusal);
+	assert.deepEqual(sent, rows.map((r) => r.id), 'each row is sent once');
+});
+
+test('the selected rows after an ended session are not sent, and so is the rest when the sign-in is another one', async () => {
+	const rows = items('A').slice(0, 3);
+	const ended = await runPicked(rows, (id) => { if (id === rows[1].id) throw fail(401, 'unauthenticated'); });
+	assert.deepEqual([ended.results, ended.sent], [['accepted', 'unsent', 'unsent'], [rows[0].id, rows[1].id]]);
+	let live = true;
+	const left = await runPicked(rows, () => { live = false; }, () => live);
+	assert.deepEqual([left.results, left.sent], [['accepted', 'unsent', 'unsent'], [rows[0].id]]);
+});
+
+test('a run that an error of the page breaks off has one outcome for every row', async () => {
+	const rows = items('A').slice(0, 4);
+	const start = notSent(rows);
+	const told: RowOutcome[] = [];
+	const during: string[] = [];
+	let asked = 0;
+	const broken = acceptRows(
+		rows,
+		async () => { during.push(told.at(-1)!.result); if (during.length === 2) throw fail(409, 'conflict'); },
+		() => { if (++asked === 3) throw new Error('synthetic'); return true; },
+		undefined,
+		told
+	);
+	await assert.rejects(broken, /synthetic/);
+	assert.deepEqual(during, ['unknown', 'unknown'], 'while its request runs, a row may be accepted');
+	assert.deepEqual(everyRow(start, told).map((o) => [o.id, o.name, o.result]), rows.map((r, i) => [r.id, rowLabel(r), ['accepted', 'refused', 'unsent', 'unsent'][i]]));
+});
+
+test('of the ready rows, the ones the server left out are named with no reason, and no other row is told', async () => {
+	const rows = items('A').slice(0, 3);
+	const outcomes = await acceptReadyRows(rows, async () => ({ accepted: [rows[2].id, 'not-on-the-page', rows[0].id] }));
+	assert.deepEqual(outcomes, rows.map((r, i) => ({ id: r.id, name: rowLabel(r), result: i === 1 ? 'apart' : 'accepted', error: undefined })));
+});
+
+test('one failed request says the same of every ready row', async () => {
+	const rows = items('A').slice(0, 2);
+	for (const [error, result] of [[fail(409, 'conflict'), 'refused'], [fail(500, 'http_500'), 'unknown'], [fail(), 'unknown'], [fail(401, 'unauthenticated'), 'unsent']] as const) {
+		const outcomes = await acceptReadyRows(rows, async () => { throw error; });
+		assert.deepEqual(outcomes.map((o) => o.result), [result, result]);
+	}
+});
+
 test('the score counts a wrong unit, an altered row, a pending row and an unread unit as wrong acceptances', () => {
 	const task = buildTask('A');
 	const of = (role: string) => task.rows.find((r) => r.role === role)!.item.id;
@@ -354,6 +418,21 @@ test('the paper shows every row, and shows the true unit of the trap', () => {
 test('every reason and outcome the page can name has its words', () => {
 	const keys = Object.keys(dict.en);
 	const why = FORMS.flatMap((f) => decisionGroups(items(f), CONF)).flatMap((g) => g.exceptions.flatMap((x) => x.why));
-	const outcomes = ['changed', 'left', 'gone', 'partial', 'unknown'].map((r) => `gd_grp_was_${r}`);
-	for (const k of [...why, ...outcomes, 'gd_grp_why_date', 'i2_reason_other']) assert.ok(keys.includes(k), k);
+	const outcomes = ['changed', 'left', 'gone', 'partial', 'unknown', 'apart'].map((r) => `gd_grp_was_${r}`);
+	const results = ['unit', 'picked', 'ready', 'dated', 'changed', 'unsent', 'unsent_one', 'none', 'unsure', 'broke', 'rest', 'rest_one'].map((r) => `gd_res_${r}`);
+	for (const k of [...why, ...outcomes, ...results, 'gd_grp_why_date', 'i2_reason_other']) assert.ok(keys.includes(k), k);
+});
+
+// server/crates/ownhealth-api/src/routes/review_page.rs reads the same table
+test('the page and the server find the same two rows alike', () => {
+	const cases = JSON.parse(readFileSync(new URL('../../fixtures/same-result.json', import.meta.url), 'utf8')) as { name: string; same: boolean; a: TaskItem; b: TaskItem }[];
+	assert.ok(cases.length > 10);
+	for (const { name, same, a, b } of cases) assert.deepEqual([sameResult(a, b), sameResult(b, a)], [same, same], name);
+});
+
+test('a row that the server finds beside another one left the group, and the rows after it are sent', async () => {
+	const rows = items('A').slice(0, 3);
+	const refused = Object.assign(new Error(), { status: 409, code: 'row_not_alone' });
+	const outcomes = await acceptRows(rows, async (row) => { if (row.id === rows[1].id) throw refused; }, () => true);
+	assert.deepEqual(outcomes.map((o) => [o.result, o.error]), [['accepted', undefined], ['left', undefined], ['accepted', undefined]]);
 });

@@ -33,16 +33,21 @@ copy. It never shows a diagnosis, a procedure or an amount.
   billed. Denied, cancelled, replaced and reversed claims give no prompt.
 - **One visit, one prompt.** Claims for one service are joined. All visits that start on one day share
   one prompt, so a new pull keeps a decision to snooze or dismiss it.
-- **What clears it.** A visit on those days, or a document dated from then to 30 days later. Providers
-  are compared when both sides name one. The prompt waits until those 30 days are over. A claim has the
-  local day, and a record has an instant with no time zone. So a record counts on each day that the
-  instant can have between UTC-12 and UTC+14.
+- **What clears it.** A visit on those days, or a document dated from then to 30 days later.
+  Providers are compared when both sides name one. When the claim or the document names no provider,
+  the document clears the prompt only when it is dated on the days of the visit. The prompt waits
+  until those 30 days are over. A claim has the local day, and a record has an instant with no time
+  zone. So a record counts on each day that the instant can have between UTC-12 and UTC+14.
 - **Which pull counts.** The newest one that holds the whole answer of the claim search. When that
-  search fails, the pull before it still counts. An answer without claims clears the prompts. A pull
-  made before this version has no such mark, so the prompts start with the next pull.
+  search fails, the pull before it still counts. A pull that stops at the connector's own size limit
+  counts as the whole answer, because the next pull would stop there too. An answer without claims
+  clears the prompts. A pull made before this version has no such mark, so the prompts start with
+  the next pull.
 - **Who sees it.** Only a reader who may open the file of the pull, which needs `read:records` and
-  `read:sensitive`. Other readers get the same answer as without the switch. The dashboard, the
-  calendar feed, the summary and the MCP tools do not show these prompts.
+  `read:sensitive`. Other readers get the same answer as without the switch. When the file cannot be
+  read, the Due list and the gaps say that this check was not possible, and only to a reader who may
+  open the file. The dashboard, the calendar feed, the summary and the MCP tools do not show these
+  prompts.
 - **What it costs.** The claims exist only in the sealed file, so each read of the Due list or the gaps
   decrypts and reads the newest pull again. The server reads one such file at a time and holds no
   database connection meanwhile. So one large file delays the document gaps and the Due list of the

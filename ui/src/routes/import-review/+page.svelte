@@ -37,9 +37,10 @@
 	import { reviewTotal, settleDecision } from '#lib/logic/review_reload';
 	import type { Draft } from '#lib/logic/draft';
 	import { amendedAsks, amendedValue, earlierFields } from '#lib/logic/amended_report';
-	import { acceptConfirmed, decisionGroups, OPEN_LIMIT, type ConfirmedUnit, type GroupResult } from '#lib/logic/decision_groups';
+	import { acceptConfirmed, acceptReadyRows, acceptRows, decisionGroups, everyRow, notSent, OPEN_LIMIT, type ConfirmedUnit, type RowOutcome } from '#lib/logic/decision_groups';
+	import type { AcceptKind } from '#lib/logic/accept_results';
 	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate, shownDay } from '#lib/logic/date_order';
-	import { dayAccept, datePick, pickableDay, utcDay } from '#lib/logic/date_problems';
+	import { dayAccept, datePick, dayRows, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -69,7 +70,8 @@
 	import ManualEntry from '#lib/components/ManualEntry.svelte';
 	import { day, fileSize, plain } from '#lib/components/pages2/fmt';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
-	import { app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { app, currentProfile, sameSession, setProfile } from '#lib/state/app.svelte';
+	import { acceptResults } from '#lib/state/accept_results.svelte';
 	import { drafts } from '#lib/state/draft.svelte';
 
 	const THRESHOLD = 0.95;
@@ -365,7 +367,7 @@
 	const bulkable = $derived(bulkRows.length);
 	const picked = $derived(rows.filter((i) => checked[i.id]));
 	// The header box: every row that can be ticked (quarantined rows cannot), all or none.
-	const tickable = $derived(selectableRows(rows));
+	const tickable = $derived(selectableRows(rows).filter((id) => !stale.includes(id)));
 	const allPicked = $derived(tickable.length > 0 && tickable.every((id) => checked[id]));
 	function pickAll(on: boolean) {
 		for (const id of tickable) checked[id] = on;
@@ -571,58 +573,99 @@
 			.catch(() => undefined);
 	}
 	const acceptPicked = () =>
-		anyWaits(picked) ? toDateQuestion() : act(async () => { for (const row of picked) await acceptReview(row, undefined, row.kind, shownDay(row.payload)); });
-	const acceptReady = () => (anyWaits(bulkRows) ? toDateQuestion() : docId && act(() => bulkAccept(docId, THRESHOLD)));
+		anyWaits(picked)
+			? toDateQuestion()
+			: acceptSeveral('picked', picked, (list, _, told) => acceptRows(list, (row) => acceptReview(row, undefined, row.kind, shownDay(row.payload)), sameSession(), undefined, told));
+	const acceptReady = () =>
+		anyWaits(bulkRows) ? toDateQuestion() : acceptSeveral('ready', bulkRows, (list, at) => acceptReadyRows(list, () => bulkAccept(at, THRESHOLD)));
+	/** The accept of the rows held only for their dates, on the day that the person picked. The day is the collection date of the document then, so its header is read again, as after the order choice. */
+	function acceptOnDay(id: string, day: string) {
+		const send = async () => {
+			const taken = await bulkAccept(id, THRESHOLD, day);
+			reloadDoc();
+			return taken;
+		};
+		const list = dayRows(rows, THRESHOLD);
+		// only rows that the page has not loaded can be taken then, so it has none to name
+		return list.length ? acceptSeveral('dated', list, () => acceptReadyRows(list, send)) : act(send);
+	}
 	const rowAct = (fn: (here: () => boolean) => Promise<unknown>) => act(fn, true);
 	// Rows of one report that share a misread unit (logic/decision_groups.ts). While a unit is confirmed for them, the
 	// accepts that send no confirmed unit leave them alone.
 	let onHold = $state.raw<string[]>([]);
-	// The rows of the last group accept, until the queue is read again: what the page has of them is old, so no accept
-	// takes them. A failed read clears the queue, which ends this too.
+	// The rows of an accept of several rows, from its begin until the queue is read again after its end: no accept takes
+	// them. The accept can be one that this person began before they left this page and came back. What the page has of
+	// the rows is old after the end. A failed read clears the queue, which ends this too.
 	let ran = $state.raw<{ ids: string[]; queue: unknown } | null>(null);
-	const stale = $derived(ran && ran.queue === queue.data ? ran.ids : []);
+	const old = $derived(ran && ran.queue === queue.data ? ran.ids : []);
+	const stale = $derived([...acceptResults.sending, ...old]);
+	const readAgain = (ids: string[]) => void (ran = { ids: [...old, ...ids], queue: queue.data });
 	const noAccept = $derived([...onHold, ...stale]);
-	// What each group accept did, newest first. It is kept here and not in the list, so that a refresh, an empty queue
-	// or a failed reload leaves it on screen until the person closes it.
-	let groupResults = $state.raw<GroupResult[]>([]);
-	const shownResults = $derived(groupResults.filter((r) => r.reader === app.me?.user.id && r.profile === prof?.slug));
+	// What each accept of several rows did, newest first. It is kept outside the page, so that a refresh, an empty queue,
+	// a failed reload, a way through another page or a sign-in of the same person leaves it until the person closes it.
+	const shownResults = $derived(acceptResults.shown);
 	/** The pressed button goes away with its result, so the focus moves to the next result, or to the page. */
 	function closeResult(id: number) {
 		const next = shownResults[shownResults.findIndex((r) => r.id === id) + 1];
-		groupResults = groupResults.filter((r) => r.id !== id);
+		acceptResults.close(id);
 		document.getElementById(next ? `grp-result-${next.id}` : 'main')?.focus({ preventScroll: !next });
 	}
-	let groupRuns = 0;
-	async function acceptGroup(list: ReviewItem[], reading: ConfirmedUnit, live: () => boolean) {
-		const reader = app.me?.user.id;
-		const profile = prof?.slug;
+	// a run from before a return to this page ended: the lists here can be older than its answer
+	let late = acceptResults.late.length;
+	$effect(() => {
+		const ended = acceptResults.late.slice(late);
+		if (!ended.length) return;
+		late += ended.length;
+		untrack(() => {
+			readAgain(ended.flat());
+			void load();
+			reloadDoc();
+			refreshReviewTotal();
+		});
+	});
+	/** One accept of several rows of the open report. `send` says what became of each, and the page shows it as a result. */
+	async function acceptSeveral(kind: AcceptKind, list: ReviewItem[], send: (list: ReviewItem[], report: string, told: RowOutcome[]) => Promise<RowOutcome[]>) {
 		const at = docId;
-		if (!reader || !profile || !at) return;
-		const id = ++groupRuns;
-		const report = docName(at);
-		for (const r of list) checked[r.id] = false;
+		if (!at) return;
+		const [ids, start, told]: [string[], RowOutcome[], RowOutcome[]] = [list.map((r) => r.id), notSent(list), []];
+		const run = acceptResults.begin(kind, docName(at), ids);
+		if (!run) return;
+		let ended = false;
+		const end = (outcomes: RowOutcome[], broke?: unknown) => {
+			if (ended) return;
+			ended = true;
+			acceptResults.end(run, outcomes, left, broke);
+			readAgain(ids);
+		};
 		try {
+			for (const id of ids) checked[id] = false;
 			await rowAct(async (here) => {
-				const outcomes = await acceptConfirmed(list, reading, {
-					open: async () => (await listReview({ status: 'open', profile, document_id: at, limit: OPEN_LIMIT })).items,
-					groups: (open) => decisionGroups(open, THRESHOLD, (row) => waiting.has(row)),
-					accept: acceptReview
-				}, live);
-				groupResults = [{ id, reader, profile, report, outcomes }, ...groupResults];
-				ran = { ids: list.map((r) => r.id), queue: queue.data };
-				if (live()) {
+				const outcomes = await send(list, at, told);
+				end(outcomes);
+				if (here()) {
 					await tick();
-					document.getElementById(`grp-result-${id}`)?.focus();
+					document.getElementById(`grp-result-${run}`)?.focus();
 				}
 				// the page brings up the question about the date order when the server asks for it
 				const asks = outcomes.find((o) => asksDateOrder(o.error));
 				if (asks) throw asks.error;
 				if (here() && outcomes.some((o) => o.result === 'changed')) reloadDoc();
 			});
-		} catch {
-			// the row and its refusal are in the result
+		} catch (e) {
+			// After the end, the row and its refusal are in the result. Before it, the page itself failed: the run ends
+			// all the same, and its result says so.
+			end(everyRow(start, told), e);
 		}
 	}
+	const acceptGroup = (group: ReviewItem[], reading: ConfirmedUnit, live: () => boolean) =>
+		acceptSeveral('unit', group, (list, at, told) => {
+			const same = sameSession();
+			return acceptConfirmed(list, reading, {
+				open: async () => (await listReview({ status: 'open', profile: prof?.slug, document_id: at, limit: OPEN_LIMIT })).items,
+				groups: (open) => decisionGroups(open, THRESHOLD, (row) => waiting.has(row)),
+				accept: (row, edits, saw, day) => acceptReview(row, edits, saw, day, true)
+			}, () => live() && same(), told);
+		});
 	async function rejectDoc() {
 		const id = docId;
 		if (!id) return;
@@ -906,25 +949,33 @@
 	<DraftRecovery {held} {busy} ready={(report) => !report || report !== docId || orderKnown} onrow={toRow}
 		ondiscard={(d) => rowOf[d.id]?.withdraw(d.edits)} onlooked={() => { void load(); reloadDoc(); refreshReviewTotal(); }} />
 {/each}
-{#each shownResults as r (r.id)}
+{#each shownResults as r, n (r.id)}
 	{@const accepted = r.outcomes.filter((o) => o.result === 'accepted').length}
 	{@const unsent = r.outcomes.filter((o) => o.result === 'unsent')}
-	{@const stayed = r.outcomes.filter((o) => o.result !== 'accepted' && o.result !== 'unsent')}
+	<!-- one request for all rows that the server refused: nothing was accepted, and its sentence is said once -->
+	{@const none = r.kind === 'ready' || r.kind === 'dated' ? r.outcomes.find((o) => o.result === 'refused') : undefined}
+	<!-- a row without a clear answer can be accepted, so with no other one the heading claims nothing -->
+	{@const unsure = !accepted && r.outcomes.some((o) => o.result === 'unknown')}
+	{@const about = t('gd_res_' + r.kind) + (r.report ? ` · ${r.report}` : '')}
+	{@const stayed = none ? [] : r.outcomes.filter((o) => o.result !== 'accepted' && o.result !== 'unsent')}
 	<div class="banner grpres" id="grp-result-{r.id}" role="status" tabindex="-1" data-testid="unit-group-result">
 		<div class="p2row">
-			<b>{tp('gd_grp_done', accepted)}</b>{#if r.report}<span class="dim">{r.report}</span>{/if}
-			<button class="btn sm" style="margin-left:auto" onclick={() => closeResult(r.id)}>{t('h1_close')}</button>
+			<b>{none ? t('gd_res_none') : unsure ? t('gd_res_unsure') : tp('gd_grp_done', accepted)}</b>
+			<span class="dim">{about}</span>
+			<button class="btn sm" style="margin-left:auto" onclick={() => closeResult(r.id)} aria-label={shownResults.length > 1 ? `${t('h1_close')} ${n + 1}: ${about}` : undefined}>{t('h1_close')}</button>
 		</div>
+		{#if r.broke}<div title={errRaw(r.broke)}>{t('gd_res_broke')}</div>{/if}
+		{#if none}<div title={errRaw(none.error)}>{errText(none.error)}</div>{/if}
 		{#if stayed.length}
 			<div>{tp('gd_grp_stayed', stayed.length)}</div>
 			<ul>
 				{#each stayed as o (o.id)}
-					<li title={o.error ? errRaw(o.error) : undefined}><b>{o.name}</b>: {o.result === 'refused' ? errText(o.error) : t('gd_grp_was_' + o.result)}</li>
+					<li title={o.error ? errRaw(o.error) : undefined}><b>{o.name}</b>: {o.result === 'refused' ? errText(o.error) : t(o.result === 'changed' && r.kind !== 'unit' ? 'gd_res_changed' : 'gd_grp_was_' + o.result)}</li>
 				{/each}
 			</ul>
 		{/if}
 		{#if unsent.length}
-			<div>{tp('gd_grp_unsent', unsent.length)}</div>
+			<div>{tp(r.broke ? 'gd_res_rest' : r.kind === 'unit' ? 'gd_grp_unsent' : 'gd_res_unsent', unsent.length)}</div>
 			<ul>{#each unsent as o (o.id)}<li><b>{o.name}</b></li>{/each}</ul>
 		{/if}
 	</div>
@@ -1092,12 +1143,7 @@
 									const day = dayValue;
 									const id = docId;
 									todayUtc = utcDay();
-									// The day sets the document's collection date: its header is read again, as after the order choice.
-									if (id && pickableDay(day, todayUtc))
-										act(async () => {
-											await bulkAccept(id, THRESHOLD, day);
-											reloadDoc();
-										});
+									if (id && pickableDay(day, todayUtc)) acceptOnDay(id, day);
 								}}>{dayOffer.n == null ? t('i2_dp_accept_doc') : tf('i2_dp_accept', { n: dayOffer.n })}</button
 							>
 						</span>
@@ -1125,6 +1171,7 @@
 					item={it}
 					threshold={THRESHOLD}
 					selected={selected === it.id}
+					noPick={stale.includes(it.id)}
 					checked={!!checked[it.id]}
 					oncheck={(on) => (checked[it.id] = on)}
 					busy={busy || drafts.busy || stale.includes(it.id)}

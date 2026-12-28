@@ -23,13 +23,22 @@ use crate::extract::Caller;
 /// One file is decrypted and parsed at a time, whoever asks. A request that waits holds no connection.
 pub static ONE_FILE: Semaphore = Semaphore::const_new(1);
 
-/// The claims of the pulls one caller may open, by the document they came from.
+/// The claims of the pulls one caller may open, by the document they came from. None when the file did
+/// not open or did not read.
 #[derive(Default)]
-pub struct Read(Vec<(Uuid, Vec<Claim>)>);
+pub struct Read(Vec<(Uuid, Option<Vec<Claim>>)>);
+
+/// What one caller is told of the claims.
+#[derive(Default)]
+pub struct Own {
+    pub items: Vec<Value>,
+    /// A file that this caller may open could not be read, so visits can be missing from `items`.
+    pub unread: bool,
+}
 
 /// Read the claims for the route that then asks for `scope` and `action`, which fail here as they do
-/// there. An action reads with the caller's own grant alone. Empty when the prompts are off, when the
-/// caller may not open the claims, and when a file cannot be read.
+/// there. An action reads with the caller's own grant alone. Empty when the prompts are off and when the
+/// caller may not open the claims.
 pub async fn read(
     rt: &Runtime,
     principal: &Principal,
@@ -66,29 +75,35 @@ pub async fn read(
         })
         .await
         .map_err(|e| Error::Other(e.into()))?;
-        match claims {
-            Some(claims) => found.push((document, claims)),
+        if claims.is_none() {
             // the message of a parse error can quote the file, so only the document is named
-            None => tracing::warn!(document = %document, "the claims of a pull could not be read"),
+            tracing::warn!(document = %document, "the claims of a pull could not be read");
         }
+        found.push((document, claims));
     }
     Ok(Read(found))
 }
 
 impl Read {
     /// The items to add to the gaps document or the Due list. A pull that this caller may no longer
-    /// open, or that is no longer the one that counts, adds none.
-    pub async fn items(&self, conn: &mut PgConnection, perm: &Permission, as_of: NaiveDate) -> Result<Vec<Value>> {
+    /// open, or that is no longer the one that counts, adds none and is not told as unread.
+    pub async fn items(&self, conn: &mut PgConnection, perm: &Permission, as_of: NaiveDate) -> Result<Own> {
         if self.0.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Own::default());
         }
         let open = claims::pulls(&mut *conn, perm).await?;
-        let claims: Vec<Claim> = self
-            .0
-            .iter()
-            .filter(|(document, _)| open.iter().any(|pull| pull.document == *document))
-            .flat_map(|(_, claims)| claims.iter().cloned())
-            .collect();
-        claims::items(conn, perm, claims, as_of).await
+        let mut own = Own::default();
+        let mut claims: Vec<Claim> = Vec::new();
+        for (document, read) in &self.0 {
+            if !open.iter().any(|pull| pull.document == *document) {
+                continue;
+            }
+            match read {
+                Some(read) => claims.extend(read.iter().cloned()),
+                None => own.unread = true,
+            }
+        }
+        own.items = claims::items(conn, perm, claims, as_of).await?;
+        Ok(own)
     }
 }

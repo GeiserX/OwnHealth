@@ -524,7 +524,10 @@ async fn blob_backed_apple_health_fresh_upload_records_document_source_even_when
     let second = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx.clone(), second_job.clone())
         .await?
         .expect("second import summary");
-    assert_eq!(second["document_id"], first["document_id"]);
+    assert!(first["reasons"]["already_imported"].is_null(), "{first}");
+    let mut repeat = first.clone();
+    repeat["reasons"]["already_imported"] = json!(1);
+    assert_eq!(second, repeat, "the first counts, marked as a repeat");
     let after: i64 = sqlx::query_scalar("select count(*) from document_source where document_id = $1")
         .bind(doc_id)
         .fetch_one(&env.db.pool)
@@ -547,6 +550,202 @@ async fn blob_backed_apple_health_fresh_upload_records_document_source_even_when
         after_retry, 2,
         "retrying the second job must not record another arrival"
     );
+    Ok(())
+}
+
+/// One FHIR and one C-CDA file, each with the kind of its import job.
+fn record_files() -> [(&'static str, &'static [u8]); 2] {
+    [
+        (
+            "import.fhir_bundle",
+            include_bytes!("../../../../fixtures/fhir/ips-alex.json"),
+        ),
+        (
+            ownhealth_ingest_structured::ccda::JOB,
+            include_bytes!("../../../../fixtures/ccda/ccd-2.xml"),
+        ),
+    ]
+}
+
+async fn run_record_job(ctx: &JobContext, job: &Job) -> anyhow::Result<Value> {
+    let out = if job.kind == ownhealth_ingest_structured::ccda::JOB {
+        ownhealth_ingest_structured::ccda::import_ccda_job(ctx.clone(), job.clone()).await?
+    } else {
+        import_fhir_job(ctx.clone(), job.clone()).await?
+    };
+    Ok(out.expect("import summary"))
+}
+
+async fn record_job(env: &Env, fam: &ownhealth_core::demo::Family, kind: &str, bytes: &[u8]) -> anyhow::Result<Job> {
+    let alex = fam.profile("alex");
+    let sha = env
+        .blobs
+        .put_bytes(ownhealth_core::blobs::BlobOwner::Profile(alex), bytes)?;
+    let payload = json!({
+        "household_id": fam.household_id.to_string(),
+        "profile_id": alex.to_string(),
+        "blob_sha256": sha,
+        "filename": "record",
+    });
+    let mut c = env.db.pool.acquire().await?;
+    let id = enqueue(&mut c, kind, &payload, EnqueueOptions::default())
+        .await?
+        .expect("no dedupe key");
+    Ok(Job {
+        id,
+        kind: kind.into(),
+        ..job(payload)
+    })
+}
+
+#[tokio::test]
+async fn a_record_file_sent_again_is_a_repeat_and_a_retry_of_its_import_is_not() -> R {
+    for (kind, bytes) in record_files() {
+        let env = Env::new().await?;
+        let mut tx = env.db.pool.begin().await?;
+        let fam = common::family(&mut tx).await?;
+        tx.commit().await?;
+        let settings = Arc::new(env.db.settings(env.dir.path())?);
+        let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+        let first_job = record_job(&env, &fam, kind, bytes).await?;
+        let second_job = record_job(&env, &fam, kind, bytes).await?;
+
+        let first = run_record_job(&ctx, &first_job).await?;
+        let counted = ["accepted", "queued"].map(|k| first[k].as_i64().unwrap_or(0));
+        assert!(counted.iter().sum::<i64>() > 0, "{kind}: {first}");
+        assert!(first["reasons"]["already_imported"].is_null(), "{kind}: {first}");
+
+        // the job that saved the entries, by a second worker at once and by a later attempt
+        for attempts in [1, 2] {
+            let retry = Job {
+                attempts,
+                ..first_job.clone()
+            };
+            assert_eq!(run_record_job(&ctx, &retry).await?, first, "{kind}: attempt {attempts}");
+        }
+
+        let mut repeat = first.clone();
+        repeat["reasons"]["already_imported"] = json!(1);
+        assert_eq!(run_record_job(&ctx, &second_job).await?, repeat, "{kind}");
+        let retry = Job {
+            attempts: 2,
+            ..second_job
+        };
+        assert_eq!(
+            run_record_job(&ctx, &retry).await?,
+            repeat,
+            "{kind}: a repeat stays one"
+        );
+        let stored: Value = sqlx::query_scalar("select flags->'import' from document")
+            .fetch_one(&env.db.pool)
+            .await?;
+        assert_eq!(stored, first, "{kind}: the document keeps the counts of its import");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_after_the_import_committed_does_not_bring_a_removed_file_back() -> R {
+    for (kind, bytes) in record_files() {
+        let env = Env::new().await?;
+        let mut tx = env.db.pool.begin().await?;
+        let fam = common::family(&mut tx).await?;
+        tx.commit().await?;
+        let settings = Arc::new(env.db.settings(env.dir.path())?);
+        let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+        let first_job = record_job(&env, &fam, kind, bytes).await?;
+        let first = run_record_job(&ctx, &first_job).await?;
+        sqlx::query("update document set status = 'retracted', flags = flags - 'import'")
+            .execute(&env.db.pool)
+            .await?;
+        let retry = Job {
+            attempts: 2,
+            ..first_job
+        };
+        assert_eq!(run_record_job(&ctx, &retry).await?, first, "{kind}");
+        let status: String = sqlx::query_scalar("select status from document")
+            .fetch_one(&env.db.pool)
+            .await?;
+        assert_eq!(status, "retracted", "{kind}");
+    }
+    Ok(())
+}
+
+/// The lease ran out while the first worker still held the profile, so a second one waits for it. The
+/// import is saved and its file removed before the second worker goes on.
+#[tokio::test]
+async fn a_worker_that_waited_for_the_import_does_not_bring_a_removed_file_back() -> R {
+    for (kind, bytes) in record_files() {
+        let env = Env::new().await?;
+        let mut tx = env.db.pool.begin().await?;
+        let fam = common::family(&mut tx).await?;
+        tx.commit().await?;
+        let settings = Arc::new(env.db.settings(env.dir.path())?);
+        let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+        let first_job = record_job(&env, &fam, kind, bytes).await?;
+        let first = run_record_job(&ctx, &first_job).await?;
+
+        // the state before the first worker's commit: the profile is locked, the job has no answer
+        sqlx::query("update job set result = null where id = $1")
+            .bind(first_job.id)
+            .execute(&env.db.pool)
+            .await?;
+        let mut held = env.db.pool.begin().await?;
+        ownhealth_ingest_structured::jobs::lock_history_then_profile(&mut held, fam.profile("alex")).await?;
+        let second = Job {
+            attempts: 2,
+            ..first_job.clone()
+        };
+        let waiting = tokio::spawn(async move { run_record_job(&ctx, &second).await });
+        wait_for_blocked_lock(&env.db.pool).await?;
+        sqlx::query("update job set result = $2 where id = $1")
+            .bind(first_job.id)
+            .bind(&first)
+            .execute(&mut *held)
+            .await?;
+        sqlx::query("update document set status = 'retracted', flags = flags - 'import'")
+            .execute(&mut *held)
+            .await?;
+        held.commit().await?;
+
+        assert_eq!(waiting.await??, first, "{kind}");
+        let status: String = sqlx::query_scalar("select status from document")
+            .fetch_one(&env.db.pool)
+            .await?;
+        assert_eq!(status, "retracted", "{kind}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_apple_health_import_writes_its_answer_on_no_job_of_another_kind() -> R {
+    let (env, ctx, job) = apple_health_export_on_final_attempt(true).await?;
+    sqlx::query("update job set kind = 'import.fhir_bundle' where id = $1")
+        .bind(job.id)
+        .execute(&env.db.pool)
+        .await?;
+    let done = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job.clone()).await?;
+    assert!(done.is_some_and(|d| d["document_id"].is_string()));
+    let result: Option<Value> = sqlx::query_scalar("select result from job where id = $1")
+        .bind(job.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(result, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_queued_apple_health_document_that_was_imported_before_is_a_repeat() -> R {
+    let (env, ctx, first_job) = apple_health_export_on_final_attempt(true).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let second_job = apple_health_job(&mut c, first_job.payload.clone()).await?;
+    drop(c);
+    let run = ownhealth_ingest_structured::jobs::import_apple_health_job;
+    let first = run(ctx.clone(), first_job).await?.expect("first import summary");
+    assert!(first["reasons"]["already_imported"].is_null(), "{first}");
+    let mut repeat = first;
+    repeat["reasons"]["already_imported"] = json!(1);
+    assert_eq!(run(ctx, second_job).await?, Some(repeat));
     Ok(())
 }
 

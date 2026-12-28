@@ -2882,6 +2882,87 @@ async fn single_review_needs_the_ordinary_scope_of_the_source_document() -> R {
     Ok(())
 }
 
+/// An open row of the report `doc` for the test and time of [`candidate`], with `change` over its observation.
+async fn second_row(b: &Bg, doc: Uuid, change: Value, src: Value) -> anyhow::Result<Uuid> {
+    let mut observation = serde_json::to_value(lab(b.alex_id(), "98", false)?)?;
+    if let (Value::Object(observation), Value::Object(change)) = (&mut observation, change) {
+        observation.extend(change);
+    }
+    let mut conn = b.env.pool().acquire().await?;
+    Ok(create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(b.env.fam().household_id),
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            kind: "candidate_row".into(),
+            payload: json!({"observation": observation, "src": src}),
+            ..Default::default()
+        },
+    )
+    .await?)
+}
+
+/// An accept can ask that its row is the only one for its test and time. Emergency access only reads, so a second row
+/// that only it shows refuses nothing, and no use of it is recorded. On the own grant the same row refuses the accept.
+#[tokio::test]
+async fn a_second_row_that_only_break_glass_shows_does_not_refuse_an_accept() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary", "read:labs"]).await?;
+    let doc = lab_document(&b).await?;
+    let row = candidate(&b, Some(doc)).await?;
+    let src = json!({"kind": "manual", "profile_id": b.alex_id()});
+    let second = second_row(&b, doc, json!({"category": "activity"}), src).await?;
+    let mut sam = b.sam().await?;
+    let id = b
+        .open_for(b.env.user("sam"), &mut sam, json!(["read:wearables"]))
+        .await?;
+    let list = sam.get(&format!("/api/review?document_id={doc}")).await?;
+    assert_eq!(list.json["open"], 2, "the request shows it: {:?}", list.json);
+
+    let before = record_uses(&b, id).await?;
+    let alone = json!({"alone": true});
+    let r = sam.post(&format!("/api/review/{row}/accept"), &alone).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(record_uses(&b, id).await?, before);
+    let status = "select status from review_item where id = $1";
+    assert_eq!(b.text(status, second).await?, "open");
+
+    b.grant_sam("guardian", &["read:summary", "read:labs", "read:wearables"])
+        .await?;
+    let row = candidate(&b, Some(doc)).await?;
+    let r = sam.post(&format!("/api/review/{row}/accept"), &alone).await?;
+    assert_eq!((r.status.as_u16(), r.code()), (409, "row_not_alone"), "{:?}", r.json);
+    assert_eq!(b.text(status, row).await?, "open");
+    Ok(())
+}
+
+/// The issuer of a row can need another right than the row. A second row that is not shown at all, emergency access or
+/// not, is not read either: the accept records no use for its issuer.
+#[tokio::test]
+async fn the_issuer_of_a_hidden_second_row_records_no_use() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary", "read:labs"]).await?;
+    let doc = lab_document(&b).await?;
+    let row = candidate(&b, Some(doc)).await?;
+    let letter = issued_document(&b, "discharge", "GenLab", "2025-09-14").await?;
+    let src = json!({"kind": "document_region", "profile_id": b.alex_id(), "document_id": letter,
+        "label": "GenLab · 2025-09-14 · p1"});
+    let second = second_row(&b, doc, json!({"sensitivity": ["sexual_health"]}), src).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let r = sam.get(&format!("/api/review/{second}")).await?;
+    assert_eq!(r.status, 404, "{:?}", r.json);
+
+    let before = record_uses(&b, id).await?;
+    let r = sam
+        .post(&format!("/api/review/{row}/accept"), &json!({"alone": true}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(record_uses(&b, id).await?, before);
+    Ok(())
+}
+
 /// The review counts (`review_open` on `/api/me`, `open` in the list) hold only what the list shows: a
 /// lab row is left out for a reviewer without read:labs, and counted once an open request adds it.
 #[tokio::test]

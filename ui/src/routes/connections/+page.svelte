@@ -30,6 +30,7 @@
 		connectorErrorKey,
 		daysLeft,
 		grantSoon,
+		rowsAfterSave,
 		runState,
 		refreshUntilFirstPull,
 		renewsItself,
@@ -56,12 +57,12 @@
 	});
 
 	const rows = new Loader<ConnectionRow[]>();
-	const load = () =>
-		rows.run(async () => {
-			const list = shownConnections(await listSourceHealth());
-			now = new Date();
-			return list;
-		});
+	const read = async () => {
+		const list = shownConnections(await listSourceHealth());
+		now = new Date();
+		return list;
+	};
+	const load = () => rows.run(read);
 	$effect(() => {
 		load();
 	});
@@ -174,7 +175,9 @@
 		busy = r.id;
 		card = null;
 		try {
-			r.claim_prompts = (await setClaimPrompts(r.id, box.checked)).claim_prompts;
+			const { claim_prompts } = await setClaimPrompts(r.id, box.checked);
+			// the rows are read again until a first pull ends, so another row can stand here by now
+			await rows.run(() => rowsAfterSave(read, () => rows.data, r.id, { claim_prompts }));
 		} catch (e) {
 			// the box shows what the server holds
 			box.checked = !!r.claim_prompts;
@@ -182,7 +185,7 @@
 		} finally {
 			busy = null;
 		}
-		// the box was disabled while the change was saved, which drops the keyboard focus
+		// the box was disabled until the rows were read again, which drops the keyboard focus
 		await tick();
 		box.focus();
 	}
@@ -358,7 +361,8 @@
 				{#if confirming === r.id}
 					<ConfirmRow text={tf('con_disconnect_d', { label: r.label })} confirmLabel={t('con_disconnect_yes')} busy={busy === r.id} onconfirm={() => disconnect(r)} oncancel={() => (confirming = null)} />
 				{/if}
-				{#if card?.id === r.id && card.error}<div class="p2err" role="alert" title={card.error.raw}>{card.error.text}</div>{/if}
+				{#if card?.id === r.id && card.error}<div class="p2err" role="alert" title={card.error.raw}>{card.error.text}</div>
+				{:else if r.not_read && busy !== r.id}<div class="p2err" role="alert" title={errRaw(r.not_read)}>{t('con_saved_not_read')}</div>{/if}
 				{#if card?.id === r.id && card.done}
 					<div class={card.done.revocation === 'revoked' || card.done.revocation === 'no_token' ? 'p2ok' : 'note'} role="status" style="font-size:12px;{card.done.revocation === 'failed' || card.done.revocation === 'not_offered' ? 'color:var(--watch)' : ''}">
 						{revocationText(r, card.done)}

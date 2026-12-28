@@ -43,7 +43,8 @@
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import { countryName } from '#lib/logic/country';
 	import { around, deletedNoteKeys, exportGap, identityNameProblem, lastSignIn, nameTaken, todayIso } from '#lib/logic/people';
-	import { app, setProfile } from '#lib/state/app.svelte';
+	import { app, newSession, setProfile } from '#lib/state/app.svelte';
+	import { acceptResults } from '#lib/state/accept_results.svelte';
 	import { drafts } from '#lib/state/draft.svelte';
 
 	const LOCKABLE: Scope[] = ['read:labs', 'read:vitals', 'read:wearables', 'read:records', 'read:genome', 'read:genome_raw', 'read:sensitive', 'read:documents_text'];
@@ -93,6 +94,9 @@
 			codesEl?.focus();
 		}, false);
 	async function signOut() {
+		// an accept of several rows that still runs sends nothing more, also before the server answers
+		newSession();
+		acceptResults.drop();
 		drafts.drop();
 		await logout().catch(() => null);
 		location.href = '/';

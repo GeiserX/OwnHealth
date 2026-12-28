@@ -60,6 +60,14 @@ test('a pedigree parent-link conflict is said in the reader language, not in Eng
 	for (const l of LANGS) assert.ok((l.table as Record<string, string>).err_parent_link_changed?.trim(), l.code);
 });
 
+test('a claims file that did not read is said on both lists, and the card then claims no complete record', () => {
+	const card = src('lib/components/GapsCard.svelte');
+	assert.match(card, /\{#if d\.claims_unread\}[^\n]*t\('gap_claims_unread'\)/);
+	assert.match(card, /d\.withheld \|\| d\.claims_unread \? '' : t\('gap_none'\)/);
+	assert.match(src('routes/due/+page.svelte'), /\{#if d\.claims_unread\}[^\n]*t\('gap_claims_unread'\)/);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).gap_claims_unread?.trim(), l.code);
+});
+
 const COUNTS: [string, string][] = [
 	['i2_minor_rule', 'routes/genome/+page.svelte'],
 	['due_withheld', 'routes/due/+page.svelte'],

@@ -10,9 +10,10 @@ const RESULT_KINDS: string[] = ['candidate_row', 'amended_report', 'agent_propos
 /**
  * An item of these kinds always sends `seen`, the token of the card on screen, and null when the page has none: the
  * server then refuses the accept, while a field left out would have it compare nothing. An item of another kind sends no `seen`.
+ * `alone`: take the row only while no other open row of its report is for the same test and time.
  */
-export function acceptBody(item: Pick<Shown, 'kind' | 'seen'>, edits?: Record<string, unknown>, saw?: string, day?: string | null): Record<string, unknown> {
-	const body: Record<string, unknown> = { edits: edits ?? null, kind: saw, day };
+export function acceptBody(item: Pick<Shown, 'kind' | 'seen'>, edits?: Record<string, unknown>, saw?: string, day?: string | null, alone?: true): Record<string, unknown> {
+	const body: Record<string, unknown> = { edits: edits ?? null, kind: saw, day, alone };
 	if (RESULT_KINDS.includes(item.kind)) body.seen = item.seen ?? null;
 	return body;
 }

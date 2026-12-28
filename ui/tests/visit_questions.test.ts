@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { QuestionSource } from '../src/lib/api/visit-questions.ts';
+import { PasskeyCancelled, passkeyClosed } from '../src/lib/components/pages2/webauthn.ts';
 import { sheetKey, stillListed } from '../src/routes/care-plans/questions/selection.ts';
 
 const source = (kind: QuestionSource['kind'], id: string, ...lines: number[]): QuestionSource => ({
@@ -29,6 +30,15 @@ test('only the questions the list still has stay ticked', () => {
 	const picked = ['note:b:1', 'appointment:a:2', 'note:a:3', 'appointment:a:3', 'note:gone:1'];
 	assert.deepEqual(stillListed(picked, sources), ['note:b:1', 'appointment:a:3']);
 	assert.deepEqual(stillListed(['appointment:a:1'], []), []);
+});
+
+test('a passkey prompt that was closed is no failure, and another error is one', () => {
+	assert.equal(passkeyClosed(new PasskeyCancelled()), true);
+	assert.equal(passkeyClosed(new DOMException('refused', 'NotAllowedError')), true);
+	assert.equal(passkeyClosed(new DOMException('refused', 'SecurityError')), false);
+	assert.equal(passkeyClosed(new Error('failed to fetch')), false);
+	const page = readFileSync(new URL('../src/routes/care-plans/questions/VisitQuestions.svelte', import.meta.url), 'utf8');
+	assert.match(page, /if \(code === 'step_up_required' \|\| passkeyClosed\(e\)\) return;/);
 });
 
 test('the page sends ids and keeps the ticks out of storage and the address', () => {

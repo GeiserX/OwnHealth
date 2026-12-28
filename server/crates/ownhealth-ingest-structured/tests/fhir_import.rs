@@ -221,8 +221,10 @@ async fn same_bundle_twice_and_reexport_do_not_double_count() -> R {
     let data = fhir_file("ips-alex.json");
     let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &data, "ips.json", JSON).await?;
     let first = import_fhir(&mut tx, &env.blobs, doc).await?;
-    let again = import_fhir(&mut tx, &env.blobs, doc).await?; // a job retry: the stored summary, no new rows
-    assert_eq!(again, first);
+    let again = import_fhir(&mut tx, &env.blobs, doc).await?; // the stored counts, marked as a repeat, no new rows
+    let mut repeat = first.clone();
+    repeat.reasons.insert("already_imported".into(), 1);
+    assert_eq!(again, repeat);
     // a new export of the same record (new Bundle.id, new bytes): every resource is a duplicate
     let mut bundle: Value = serde_json::from_slice(&data)?;
     bundle["id"] = json!("ips-alex-2026-b");

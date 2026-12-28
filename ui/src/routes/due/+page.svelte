@@ -245,6 +245,7 @@
 		</details>
 	{/if}
 	{#if items.length && d.withheld}<div class="note" style="margin-bottom:10px">{withheldText(d)}</div>{/if}
+	{#if d.claims_unread}<div class="note" style="margin-bottom:10px">{t('gap_claims_unread')}</div>{/if}
 	{#if d.unmatched?.length}
 		<div class="note" style="margin-bottom:10px">
 			{t('due_unmatched')}

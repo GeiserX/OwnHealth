@@ -32,6 +32,10 @@ pub struct SummaryPdf {
     pub cut: usize,
     /// The src ids the printed rows cite, in print order (what the audit row names).
     pub printed: Vec<String>,
+    /// The printed records, each as `<src id>/<record id>`. Only for a source that nothing but rows of
+    /// single records cite: a flag, a calculated value or a rule row does not say which record it read,
+    /// so its source stands for all of its records.
+    pub records: Vec<String>,
 }
 
 /// How many rows of each section print.
@@ -201,6 +205,10 @@ struct Sheet<'a> {
     w: Writer,
     /// src ids in the order the rows printed them, for the appendix.
     printed: Vec<String>,
+    /// (src id, record id) of the printed rows that show one record.
+    records: Vec<(String, String)>,
+    /// The src ids that a printed row without a record id cites.
+    whole: Vec<String>,
     /// The citations of the printed slot rows, in print order: (source · cite, the row ids citing it).
     cites: Vec<(String, Vec<String>)>,
 }
@@ -211,6 +219,23 @@ impl Sheet<'_> {
     }
 
     fn cite(&mut self, ids: &[String]) -> String {
+        self.whole.extend_from_slice(ids);
+        self.print_ids(ids)
+    }
+
+    /// The source cell of a row that shows one record.
+    fn cite_record(&mut self, row: &Value) -> String {
+        let ids = srcs(row);
+        match row["id"].as_str() {
+            Some(record) => self
+                .records
+                .extend(ids.iter().map(|id| (id.clone(), record.to_string()))),
+            None => self.whole.extend_from_slice(&ids),
+        }
+        self.print_ids(&ids)
+    }
+
+    fn print_ids(&mut self, ids: &[String]) -> String {
         for id in ids {
             if !self.printed.contains(id) {
                 self.printed.push(id.clone());
@@ -319,7 +344,7 @@ impl Sheet<'_> {
                     vec![
                         join(&[st(c, "name"), st(c, "status"), st(c, "verification")], " · "),
                         st(c, "since").into(),
-                        self.cite(&srcs(c)),
+                        self.cite_record(c),
                     ]
                 })
                 .collect();
@@ -340,7 +365,7 @@ impl Sheet<'_> {
                         join(&[st(a, "substance"), st(a, "verification")], " · "),
                         st(a, "criticality").into(),
                         st(a, "reaction").into(),
-                        self.cite(&srcs(a)),
+                        self.cite_record(a),
                     ]
                 })
                 .collect();
@@ -372,7 +397,7 @@ impl Sheet<'_> {
                     if decided {
                         row.push(st(x, "decision").into());
                     }
-                    row.push(self.cite(&srcs(x)));
+                    row.push(self.cite_record(x));
                     row
                 })
                 .collect();
@@ -469,8 +494,7 @@ impl Sheet<'_> {
                 // the previous value names its unit only when the unit changed
                 let prev = &r["previous"];
                 let before = if prev.is_object() {
-                    let ids = srcs(prev);
-                    let id = self.cite(&ids);
+                    let id = self.cite_record(prev);
                     let unit = Some(st(prev, "unit"))
                         .filter(|u| *u != st(r, "unit"))
                         .unwrap_or_default();
@@ -484,7 +508,7 @@ impl Sheet<'_> {
                     st(r, "range").into(),
                     st(r, "date").into(),
                     st(r, "status_text").into(),
-                    self.cite(&srcs(r)),
+                    self.cite_record(r),
                     before,
                 ]
             })
@@ -523,7 +547,7 @@ impl Sheet<'_> {
                     .filter(|d| !d.is_null())
                     .map(Value::to_string)
                     .unwrap_or_default();
-                vec![st(v, "vaccine").into(), st(v, "date").into(), dose, self.cite(&srcs(v))]
+                vec![st(v, "vaccine").into(), st(v, "date").into(), dose, self.cite_record(v)]
             })
             .collect();
         let n = rows.len();
@@ -546,7 +570,7 @@ impl Sheet<'_> {
         let rows: Vec<Vec<String>> = all
             .iter()
             .take(keep)
-            .map(|p| vec![st(p, "procedure").into(), st(p, "date").into(), self.cite(&srcs(p))])
+            .map(|p| vec![st(p, "procedure").into(), st(p, "date").into(), self.cite_record(p)])
             .collect();
         let n = rows.len();
         if n > 0 {
@@ -712,7 +736,7 @@ impl Sheet<'_> {
     }
 }
 
-fn draw(model: &Value, keep: Keep, total: usize) -> (Rendered, usize, Vec<String>) {
+fn draw(model: &Value, keep: Keep, total: usize) -> (Rendered, usize, Vec<String>, Vec<String>) {
     let empty = Map::new();
     let l = model.get("labels").and_then(Value::as_object).unwrap_or(&empty);
     let hash = st(model, "state_hash");
@@ -751,6 +775,8 @@ fn draw(model: &Value, keep: Keep, total: usize) -> (Rendered, usize, Vec<String
         l,
         w,
         printed: Vec::new(),
+        records: Vec::new(),
+        whole: Vec::new(),
         cites: Vec::new(),
     };
     sheet.header();
@@ -766,8 +792,14 @@ fn draw(model: &Value, keep: Keep, total: usize) -> (Rendered, usize, Vec<String
     sheet.appendix();
     sheet.cites_appendix();
     let printed = std::mem::take(&mut sheet.printed);
+    let whole = std::mem::take(&mut sheet.whole);
+    let records = std::mem::take(&mut sheet.records)
+        .into_iter()
+        .filter(|(src, _)| !whole.contains(src))
+        .map(|(src, record)| format!("{src}/{record}"))
+        .collect();
     let out = sheet.w.finish();
-    (out, pages.get().max(1), printed)
+    (out, pages.get().max(1), printed, records)
 }
 
 /// The summary on at most two pages (rows cut by rank when it would not fit), byte-stable.
@@ -814,11 +846,12 @@ pub fn render(model: &Value) -> SummaryPdf {
         pages = draw(model, keep, 0).1;
     }
     // the footer's "page x/n" needs n: draw once more with it (the layout does not change)
-    let (out, pages, printed) = draw(model, keep, pages);
+    let (out, pages, printed, records) = draw(model, keep, pages);
     SummaryPdf {
         pdf: out.pdf,
         pages,
         cut: full.rows() - keep.rows(),
         printed,
+        records,
     }
 }

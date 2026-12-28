@@ -10,6 +10,8 @@
 //! row (`via = export`) names the state hash and every src id printed. The answer's header
 //! `x-ownhealth-summary` refers to that row, for the check in `summary_check.rs`.
 
+use std::collections::HashMap;
+
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, header};
@@ -95,7 +97,7 @@ async fn summary_pdf(
     let (model, state) = summary::read_for(&mut tx, Some(&p), perm.profile.id, &perm.scopes, &opts).await?;
     // what was already corrected behind a cited source, from the same snapshot as the sheet
     let cited = ownhealth_mcp::envelope::collect_src_ids(&model);
-    let moved = summary_check::moved(&mut tx, &p, &perm, &gate, &cited).await?;
+    let moved = summary_check::moved(&mut tx, &p, &perm, &gate, &cited, &HashMap::new()).await?;
     ownhealth_rules::commit_read(tx, perm.profile.id, &state).await?;
     let mut sheet = ownhealth_ops::summary_pdf::render(&model);
     // the ids the paper shows, not those of rows cut to fit two pages
@@ -104,7 +106,9 @@ async fn summary_pdf(
     e.via = "export".into();
     e.action = "export".into();
     e.resource_type = Some("summary".into());
-    e.resource_ids = Some(vec![model["state_hash"].as_str().unwrap_or_default().to_string()]);
+    let state = model["state_hash"].as_str().unwrap_or_default().to_string();
+    // the printed records beside it: `summary_check` compares no other record of their sources
+    e.resource_ids = Some([vec![state], std::mem::take(&mut sheet.records)].concat());
     e.rows_out = Some(i32::try_from(srcs.len()).unwrap_or(i32::MAX));
     e.src_ids = Some(srcs.clone());
     e.bytes_out = Some(i32::try_from(sheet.pdf.len()).unwrap_or(i32::MAX));

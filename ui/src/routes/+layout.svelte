@@ -21,6 +21,7 @@
 	import { saved } from '#lib/storage';
 	import { todayIso } from '#lib/logic/people';
 	import { AVATAR_COLORS, app, currentProfile, newSession, setProfile } from '#lib/state/app.svelte';
+	import { acceptResults } from '#lib/state/accept_results.svelte';
 	import { drafts } from '#lib/state/draft.svelte';
 	import type { Me } from '#lib/api/types';
 
@@ -56,17 +57,23 @@
 		}
 	}
 
-	// A decision whose request broke off waits in memory only, and a reload would lose it. So the person who made
-	// it goes on in this page; everybody else gets a new one, and nothing of the earlier person is drawn.
+	// A decision whose request broke off, and what an accept of several rows did, wait in memory only, and a reload
+	// would lose them. So the person who made them goes on in this page; everybody else gets a new one, and nothing
+	// of the earlier person is drawn.
 	async function signedIn() {
 		newSession();
-		if (drafts.waiting) {
+		if (drafts.waiting || acceptResults.waiting) {
 			const me = await getMe();
-			if (drafts.signedIn(me)) return show(me);
+			// both are asked: each drops what is not of this person
+			const kept = [drafts.signedIn(me), acceptResults.signedIn(me)];
+			if (kept.includes(true)) return show(me);
 		}
 		location.reload();
 	}
-	$effect.pre(() => drafts.keep());
+	$effect.pre(() => {
+		drafts.keep();
+		acceptResults.keep();
+	});
 
 	// No session, found by this load or by any call of a page (api/core.ts): the next login opens the
 	// unread notices again.

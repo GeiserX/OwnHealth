@@ -23,6 +23,7 @@
 		selected = false,
 		checked = false,
 		oncheck,
+		noPick = false,
 		busy = false,
 		threshold = 0.95,
 		onselect,
@@ -40,6 +41,8 @@
 		selected?: boolean;
 		checked?: boolean;
 		oncheck: (on: boolean) => void;
+		/** An accept of several rows has this one: it cannot be ticked. */
+		noPick?: boolean;
 		busy?: boolean;
 		threshold?: number;
 		onselect: () => void;
@@ -185,7 +188,7 @@
 </script>
 
 <div class="xr {tone}" class:sel={selected} role="group" aria-labelledby="{id}-n" data-row={item.id} bind:this={root}>
-	<input type="checkbox" {checked} onchange={(e) => oncheck(e.currentTarget.checked)} aria-label="{t('i2_select')} {obs.printed_name}" disabled={quarantined} />
+	<input type="checkbox" {checked} onchange={(e) => oncheck(e.currentTarget.checked)} aria-label="{t('i2_select')} {obs.printed_name}" disabled={quarantined || noPick} />
 	<div class="c-nm">
 		<button class="nm" id="{id}-n" onclick={onselect} aria-pressed={selected} title={t('i2_show_on_page')}>{obs.printed_name}</button>
 		<div style="font-size:10.5px" class="dim">{t('i2_range')} {obs.printed_ref_range || '—'}</div>

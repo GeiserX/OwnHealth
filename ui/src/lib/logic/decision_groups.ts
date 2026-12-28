@@ -69,18 +69,33 @@ export function becomes(row: Pick<Row, 'payload'>, unit: string): string {
 	return `${value} ${unit}`.trim();
 }
 
-const testOf = (row: Row) => text(observation(row).alias_group) || text(observation(row).printed_name).toLowerCase();
+const testOf = (row: Pick<Row, 'payload'>) => text(observation(row).alias_group) || text(observation(row).printed_name).toLowerCase();
 
-/** Whether two rows are for the same time: the same instant however it is written, or the same day where one has only a day. */
-function sameTime(a: Row, b: Row): boolean {
-	const [x, y] = [a, b].map((r) => text(observation(r).effective_at));
-	const onlyDay = (r: Row, at: string) => r.payload.effective_precision === 'date' || /^\d{4}-\d{2}-\d{2}$/.test(at);
-	if (onlyDay(a, x) || onlyDay(b, y)) return shownDay(a.payload) === shownDay(b.payload);
-	return x === y || Date.parse(x) === Date.parse(y);
+/**
+ * A time as the server writes it: RFC 3339 with `Z` or an offset with a colon, and no second 60. The server has the same
+ * pattern (`TIME` in routes/review_page.rs). Each side's own parser takes more than that, and not the same.
+ */
+const TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$/;
+
+/** In milliseconds. NaN for a text that is no such time, or for a day that no month has: `Date.parse` takes 30 February as 2 March. */
+function instant(at: string): number {
+	const day = Date.parse(at.slice(0, 10));
+	return TIME.test(at) && !Number.isNaN(day) && at.startsWith(new Date(day).toISOString().slice(0, 10)) ? Date.parse(at) : NaN;
 }
 
-/** Two open rows with the same test and time cannot both be right without a look. */
-const sameResult = (a: Row, b: Row) => a.document_id === b.document_id && testOf(a) === testOf(b) && sameTime(a, b);
+/** Whether two rows are for the same time: the same instant however it is written, or the same day where one has only a day. */
+function sameTime(a: Pick<Row, 'payload'>, b: Pick<Row, 'payload'>): boolean {
+	const [x, y] = [a, b].map((r) => text(observation(r).effective_at));
+	const onlyDay = (r: Pick<Row, 'payload'>, at: string) => r.payload.effective_precision === 'date' || /^\d{4}-\d{2}-\d{2}$/.test(at);
+	if (onlyDay(a, x) || onlyDay(b, y)) return shownDay(a.payload) === shownDay(b.payload);
+	return x === y || instant(x) === instant(y);
+}
+
+/**
+ * Two open rows with the same test and time cannot both be right without a look. The server asks the same of a row that
+ * a group sends (`same_result` in routes/review_page.rs), and fixtures/same-result.json holds both to one rule.
+ */
+export const sameResult = (a: Pick<Row, 'document_id' | 'payload'>, b: Pick<Row, 'document_id' | 'payload'>) => a.document_id === b.document_id && testOf(a) === testOf(b) && sameTime(a, b);
 
 /**
  * Why a row needs its own decision, as dictionary keys; empty when only its unit waits. While a unit cannot be read, the
@@ -175,34 +190,83 @@ export const OPEN_LIMIT = 500;
 /**
  * What happened to one row. `changed`, `left`, `gone` and `partial`: not sent, as its content is another one now, it is
  * no longer in the group, it is not among the open items, or the report has more of them than one answer holds.
- * `changed` is also the server's own refusal of another kind or day. `refused`: the server said no. `unknown`: no clear
- * answer came, so the row may be accepted. `unsent`: the run was over before this row.
+ * `changed` is also the server's own refusal of another card, kind or day, and `left` its refusal of a row that is not alone any more. `apart`: the server took other rows of the
+ * request and not this one, and gives no reason. `refused`: the server said no. `unknown`: no clear answer came, so the
+ * row may be accepted. `unsent`: the run was over before this row.
  */
 export interface RowOutcome {
 	id: string;
 	/** {@link rowLabel} */
 	name: string;
-	result: 'accepted' | 'changed' | 'left' | 'gone' | 'partial' | 'refused' | 'unknown' | 'unsent';
+	result: 'accepted' | 'changed' | 'left' | 'gone' | 'partial' | 'apart' | 'refused' | 'unknown' | 'unsent';
 	error?: unknown;
 }
 
-/** The answer to one group accept, for the person, the profile and the report it was made for. Page memory only. */
-export interface GroupResult {
-	id: number;
-	reader: string;
-	profile: string;
-	report: string;
-	outcomes: RowOutcome[];
+const status = (e: unknown) => (e as { status?: unknown } | null)?.status;
+const said = (row: Row, result: RowOutcome['result'], error?: unknown): RowOutcome => ({ id: row.id, name: rowLabel(row), result, error });
+/** What a failed request means for its row. A session that ended (401) took nothing. */
+const failed = (row: Row, error: unknown) => (status(error) === 401 ? said(row, 'unsent') : said(row, interrupted(error) ? 'unknown' : 'refused', error));
+
+/** The refusals of the server that say what became of the row, by their code. */
+const REFUSED: Record<string, RowOutcome['result'] | undefined> = { review_item_changed: 'changed', row_not_alone: 'left' };
+
+/** What a run says of its rows before its first request. */
+export const notSent = (rows: readonly Row[]): RowOutcome[] => rows.map((r) => said(r, 'unsent'));
+/** The one outcome of every row of a run that broke off: `told` has those that it came to, `start` the others ({@link notSent}). */
+export const everyRow = (start: readonly RowOutcome[], told: readonly RowOutcome[]): RowOutcome[] => start.map((o) => told.find((x) => x.id === o.id) ?? o);
+
+/**
+ * Accept rows one by one and say what became of each. A failure of one row neither stops nor hides the others. The run
+ * is over when `live` says no, and when the session ended (401): the rows after that are not sent. `keptBack` names a
+ * row that is not sent, by its outcome. Nothing is sent a second time. `told` takes each outcome as it comes, and
+ * `unknown` while the request of a row runs: when an error of the page breaks the run off, it says how far that came.
+ */
+export async function acceptRows<T extends Row>(
+	rows: readonly T[],
+	send: (row: T) => Promise<unknown>,
+	live: () => boolean,
+	keptBack: (row: T) => RowOutcome['result'] | null = () => null,
+	told: RowOutcome[] = []
+): Promise<RowOutcome[]> {
+	let ended = false;
+	for (const row of rows) {
+		const why = ended || !live() ? 'unsent' : keptBack(row);
+		if (why) {
+			told.push(said(row, why));
+			continue;
+		}
+		const at = told.push(said(row, 'unknown')) - 1;
+		try {
+			await send(row);
+			told[at] = said(row, 'accepted');
+		} catch (error) {
+			ended = status(error) === 401;
+			const refused = REFUSED[String((error as { code?: unknown } | null)?.code)];
+			told[at] = refused ? said(row, refused) : failed(row, error);
+		}
+	}
+	return told;
 }
 
-const status = (e: unknown) => (e as { status?: unknown } | null)?.status;
+/**
+ * Accept the rows that pass every check, in one request that the server takes or refuses as a whole. It answers with the
+ * ids it accepted. Only `rows`, the ones on the page, are named: a row that it left out has no reason, and an id that is
+ * not on the page is not told.
+ */
+export async function acceptReadyRows(rows: readonly Row[], send: () => Promise<{ accepted: string[] }>): Promise<RowOutcome[]> {
+	try {
+		const taken = new Set((await send()).accepted);
+		return rows.map((r) => said(r, taken.has(r.id) ? 'accepted' : 'apart'));
+	} catch (error) {
+		return rows.map((r) => failed(r, error));
+	}
+}
 
 /**
  * Accept the confirmed rows one by one with the confirmed unit. `open` reads the open items of the report once, up to
  * {@link OPEN_LIMIT}, and `groups` builds the groups from them again: only a confirmed row that is in one, with the same
  * content, is sent, and no other row ever is. After that the server compares the card, the kind, the day and the open
- * state of each row. A failure of one row neither stops nor hides the others. The run is over when `live` says that the group it
- * belongs to is gone, and when the session ended (401).
+ * state of each row, and that no other open row is for its test and time. The rest is as in {@link acceptRows}: `live` says no when the group of the rows is gone.
  */
 export async function acceptConfirmed<T extends Row>(
 	rows: readonly T[],
@@ -212,9 +276,9 @@ export async function acceptConfirmed<T extends Row>(
 		groups: (rows: readonly T[]) => DecisionGroup<T>[];
 		accept: (row: T, edits: Record<string, unknown>, saw: string, day: string | null) => Promise<unknown>;
 	},
-	live: () => boolean
+	live: () => boolean,
+	told?: RowOutcome[]
 ): Promise<RowOutcome[]> {
-	const said = (row: T, result: RowOutcome['result'], error?: unknown): RowOutcome => ({ id: row.id, name: rowLabel(row), result, error });
 	let now: T[];
 	try {
 		now = await api.open();
@@ -224,24 +288,11 @@ export async function acceptConfirmed<T extends Row>(
 	if (now.length >= OPEN_LIMIT) return rows.map((r) => said(r, live() ? 'partial' : 'unsent'));
 	const open = new Map(now.map((r) => [r.id, r]));
 	const grouped = new Set(api.groups(now).flatMap((g) => g.rows.map((r) => r.id)));
-	const out: RowOutcome[] = [];
-	let ended = false;
-	for (const row of rows) {
+	const keptBack = (row: T) => {
 		const found = open.get(row.id);
-		if (ended || !live()) out.push(said(row, 'unsent'));
-		else if (!found) out.push(said(row, 'gone'));
-		else if (rowSeen(found) !== confirmed.seen[row.id]) out.push(said(row, 'changed'));
-		else if (!grouped.has(row.id)) out.push(said(row, 'left'));
-		else
-			try {
-				await api.accept(row, { unit_ucum: confirmed.unit }, row.kind, shownDay(row.payload));
-				out.push(said(row, 'accepted'));
-			} catch (error) {
-				ended = status(error) === 401;
-				if (ended) out.push(said(row, 'unsent'));
-				else if ((error as { code?: unknown } | null)?.code === 'review_item_changed') out.push(said(row, 'changed'));
-				else out.push(said(row, interrupted(error) ? 'unknown' : 'refused', error));
-			}
-	}
-	return out;
+		if (!found) return 'gone';
+		if (rowSeen(found) !== confirmed.seen[row.id]) return 'changed';
+		return grouped.has(row.id) ? null : 'left';
+	};
+	return acceptRows(rows, (row) => api.accept(row, { unit_ucum: confirmed.unit }, row.kind, shownDay(row.payload)), live, keptBack, told);
 }

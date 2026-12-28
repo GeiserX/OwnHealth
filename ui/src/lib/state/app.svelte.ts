@@ -13,7 +13,7 @@ export const app = $state<{
 }>({ me: null, profile: browser ? saved.getItem('oh.profile') : null, loading: true, error: null, unauthenticated: false });
 
 let signIns = 0;
-/** A sign-in was completed: a 401 to a request from before it says nothing about the session now. */
+/** A sign-in was completed, or a sign-out begins: a 401 to a request from before it says nothing about the session now. */
 export function newSession(): void {
 	signIns++;
 }
@@ -23,6 +23,12 @@ export function sessionGuard(): () => void {
 	return () => {
 		if (at === signIns) app.unauthenticated = true;
 	};
+}
+
+/** Call it when something begins, and what it gives says whether the sign-in of that moment still goes on. */
+export function sameSession(): () => boolean {
+	const at = signIns;
+	return () => at === signIns && !app.unauthenticated;
 }
 
 export function setProfile(slug: string): void {

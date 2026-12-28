@@ -104,7 +104,8 @@ pub async fn due(
     Ok(out)
 }
 
-/// The document with the claim gaps this caller may see.
+/// The document with the claim gaps this caller may see, and `claims_unread: true` when a claims file
+/// they may open could not be read.
 async fn with_claims(
     claims: &claim_gaps::Read,
     conn: &mut PgConnection,
@@ -116,7 +117,11 @@ async fn with_claims(
         return Ok(doc);
     }
     let own = claims.items(conn, perm, as_of).await?;
-    prevention::add_claims(conn, doc, perm.profile.id, own, as_of).await
+    let mut doc = prevention::add_claims(conn, doc, perm.profile.id, own.items, as_of).await?;
+    if own.unread {
+        doc["claims_unread"] = json!(true);
+    }
+    Ok(doc)
 }
 
 async fn get_due(

@@ -6,13 +6,15 @@
 //!
 //! A printed summary is a PDF made at one moment. The answer to `POST summary.pdf` carries an opaque
 //! reference in the header [`HEADER`], and this route takes it back. The reference names the audit row
-//! that the print writes anyway, with the source ids on the sheet, so nothing new is stored. Only the
-//! person who made the print can use it, on the same profile.
+//! that the print writes anyway, with the source ids and the records on the sheet. Only the person who
+//! made the print can use it, on the same profile.
 //!
 //! `may_be_outdated` is true when a value printed on that sheet was corrected or withdrawn after the
 //! print. A new record is not a correction and does not count. The answer covers only the records that
 //! the caller's own grant opens now, each with every later version of it. For any other record the answer
-//! is the same as for one with no correction. Records that share a source are judged one by one.
+//! is the same as for one with no correction. Records that share a source are judged one by one, and one
+//! that the sheet does not show does not count. A flag, a calculated value or a rule row names its source
+//! and no record, so there every record of that source counts.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -60,15 +62,25 @@ const MARK: usize = 8;
 /// One source can stand behind several records, so a sheet can print a source that is already in this
 /// list. The print keeps those marks in its reference, and the check counts only marks that are new.
 /// A mark goes away when the caller loses access to the newest version, and that says nothing.
+///
+/// `only` names the printed records of a source ([`printed_records`]). The print leaves it empty: a mark
+/// more in its reference changes no answer.
 pub(super) async fn moved(
     conn: &mut PgConnection,
     principal: &Principal,
     perm: &Permission,
     genome: &Gate,
     src_ids: &[String],
+    only: &HashMap<&str, HashSet<&str>>,
 ) -> Result<HashMap<String, BTreeSet<String>>> {
     let cited: Vec<&str> = src_ids.iter().map(String::as_str).collect();
-    let found = moved_records(&mut *conn, &cited).await?;
+    let mut found = moved_records(&mut *conn, &cited).await?;
+    found.retain(|id, records| {
+        if let Some(printed) = only.get(id.as_str()) {
+            records.retain(|r| printed.contains(r.id.as_str()));
+        }
+        !records.is_empty()
+    });
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
     if !found.is_empty() {
         let asked: BTreeSet<&str> = found
@@ -213,6 +225,16 @@ fn parse(reference: &str) -> Option<(i64, HashSet<&str>)> {
     Some((audit_id.parse().ok()?, known))
 }
 
+/// The records that a sheet shows of each source, from the ids of its audit row (`SummaryPdf::records`). A
+/// source without an entry stands for all of its records, as on every print from before these were kept.
+fn printed_records(resource_ids: &[String]) -> HashMap<&str, HashSet<&str>> {
+    let mut out: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (src, record) in resource_ids.iter().filter_map(|id| id.split_once('/')) {
+        out.entry(src).or_default().insert(record);
+    }
+    out
+}
+
 /// A malformed reference, another person's print and another profile's print all get this answer.
 fn unknown() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown summary.")
@@ -231,9 +253,10 @@ async fn check(State(rt): State<Runtime>, Caller(p): Caller, Path((profile, prin
         "Emergency access cannot check a printed summary.",
     )?;
     let (audit_id, known) = parse(&print).ok_or_else(unknown)?;
-    let printed: Option<Option<Vec<String>>> = sqlx::query_scalar(
-        "select src_ids from audit_event where id = $1 and actor_kind = $2 and actor_id = $3 and profile_id = $4 \
-         and action = 'export' and tool = $5",
+    type Print = (Option<Vec<String>>, Option<Vec<String>>);
+    let row: Option<Print> = sqlx::query_as(
+        "select src_ids, resource_ids from audit_event where id = $1 and actor_kind = $2 and actor_id = $3 \
+         and profile_id = $4 and action = 'export' and tool = $5",
     )
     .bind(audit_id)
     .bind(p.actor_kind())
@@ -242,10 +265,11 @@ async fn check(State(rt): State<Runtime>, Caller(p): Caller, Path((profile, prin
     .bind(PRINT)
     .fetch_optional(&mut *tx)
     .await?;
-    let printed = printed.ok_or_else(unknown)?.unwrap_or_default();
+    let (printed, records) = row.ok_or_else(unknown)?;
+    let (printed, records) = (printed.unwrap_or_default(), records.unwrap_or_default());
     let age = majority(&mut tx, perm.profile.household_id).await?;
     let genome = gate_for(&perm, "ui", today_utc(), age)?;
-    let moved = moved(&mut tx, &p, &perm, &genome, &printed).await?;
+    let moved = moved(&mut tx, &p, &perm, &genome, &printed, &printed_records(&records)).await?;
     tx.commit().await?;
     let outdated = marks(&printed, &moved).iter().any(|mark| !known.contains(mark));
     let mut e = event(&p, perm.profile.id, CHECK);

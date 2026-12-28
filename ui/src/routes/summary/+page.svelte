@@ -11,6 +11,7 @@
 	import { ApiError, checkSummary, exportIps, printSummary, SUMMARY_SPECIALTIES, type SummarySpecialty } from '#lib/api';
 	import IceCard from './IceCard.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
+	import { passkeyClosed } from '#lib/components/pages2/webauthn';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
@@ -95,7 +96,7 @@
 			if (print) check.hold({ slug, print });
 		} catch (e) {
 			// a cancelled "confirm it is you" is not a failure: the page stays as it was
-			if (!(e instanceof ApiError && e.code === 'step_up_required')) error = e;
+			if (!((e instanceof ApiError && e.code === 'step_up_required') || passkeyClosed(e))) error = e;
 		} finally {
 			busy = false;
 		}
@@ -134,7 +135,7 @@
 			setTimeout(() => URL.revokeObjectURL(url), 1000);
 			ipsNote = 'done';
 		} catch (e) {
-			if (!(e instanceof ApiError && e.code === 'step_up_required')) ipsNote = 'failed';
+			if (!((e instanceof ApiError && e.code === 'step_up_required') || passkeyClosed(e))) ipsNote = 'failed';
 		} finally {
 			ipsBusy = false;
 		}

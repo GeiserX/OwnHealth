@@ -634,24 +634,29 @@ async fn a_result_beside_a_closed_one_counts_for_who_reads_results() -> R {
     let shared = Shared::add(&env, &["Synthetic nickel"]).await?;
     let result = |value: &str, day: &str, labels: &[&str]| {
         ObservationIn::from_json(json!({
-            "profile_id": env.profile("alex"), "printed_name": "Sodium", "printed_value": value,
-            "printed_unit": "mmol/L", "value_num": value, "loinc": "2951-2", "alias_group": "sodium", "unit_ucum": "mmol/L",
-            "value_canonical": value, "unit_canonical": "mmol/L", "derivation_version": "test",
+            "profile_id": env.profile("alex"), "printed_name": "Glucose", "printed_value": value,
+            "printed_unit": "mg/dL", "value_num": value, "loinc": "2345-7", "alias_group": "glucose", "unit_ucum": "mg/dL",
+            "value_canonical": value, "unit_canonical": "mg/dL", "derivation_version": "test",
             "effective_at": format!("{day}T08:00:00+00:00"), "sensitivity": labels,
         }))
     };
     let src = SrcRef::Id(shared.src.clone());
     let mut c = env.pool().acquire().await?;
     let mut ids = Vec::new();
-    for (value, day) in [("140", "2026-09-14"), ("141", "2026-09-15")] {
+    for (value, day) in [("87", "2026-09-14"), ("88", "2026-09-15")] {
         let made = commit_observation(&mut c, &result(value, day, &[])?, &src, CommitOptions::new("person")).await?;
         ids.push(made.id);
     }
     sam_reads(&env, &["read:summary", "read:records", "read:labs"]).await?;
     let his = print(&mut sam, "alex").await?;
     assert!(his.text.contains("Synthetic nickel"));
+    assert!(
+        his.text.contains("87 mg/dL") || his.text.contains("88 mg/dL"),
+        "{}",
+        his.text
+    );
 
-    let private = result("142", "2026-09-14", &["mental_health"])?;
+    let private = result("89", "2026-09-14", &["mental_health"])?;
     let new = SrcRef::New(shared.by_hand());
     supersede_observation(&mut c, ids[0], &private, &new, "person", "typing error", None).await?;
     assert!(!outdated(&mut sam, "alex", &his).await?, "that one is closed to Sam");
@@ -662,6 +667,53 @@ async fn a_result_beside_a_closed_one_counts_for_who_reads_results() -> R {
     assert!(!outdated(&mut sam, "alex", &his).await?, "a result needs read:labs");
     shared.withdraw(0).await?;
     assert!(outdated(&mut sam, "alex", &his).await?, "an allergy does not");
+    Ok(())
+}
+
+/// Only the records on the sheet count: another one of the same source does not, though it was corrected
+/// after the print.
+#[tokio::test]
+async fn a_record_that_was_not_printed_says_nothing_though_it_shares_a_printed_source() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let mut shared = Shared::add(&env, &["Synthetic pollen", "Synthetic latex"]).await?;
+    let same = SrcRef::Id(shared.src.clone());
+    let over = json!({"substance": "Synthetic pollen", "clinical_status": "resolved"});
+    shared.replace(0, over, same).await?;
+    let sheet = print(&mut alex, "alex").await?;
+    assert!(!sheet.text.contains("Synthetic pollen") && sheet.text.contains("Synthetic latex"));
+    let kept: Vec<String> = sqlx::query_scalar("select resource_ids[2:] from audit_event where action = 'export'")
+        .fetch_one(env.pool())
+        .await?;
+    assert!(kept.contains(&format!("{}/{}", shared.src, shared.ids[1])), "{kept:?}");
+    assert!(
+        !kept.iter().any(|id| id.contains(&shared.ids[0].to_string())),
+        "{kept:?}"
+    );
+
+    shared
+        .correct(
+            0,
+            json!({"substance": "Synthetic birch", "clinical_status": "resolved"}),
+        )
+        .await?;
+    assert!(
+        !outdated(&mut alex, "alex", &sheet).await?,
+        "that one is not on the sheet"
+    );
+    // a print from before the records were kept: every record of the source counts
+    let older = "update audit_event set resource_ids = resource_ids[1:1] where action = 'export'";
+    let mut tx = env.pool().begin().await?;
+    sqlx::query("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(older).execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert!(outdated(&mut alex, "alex", &sheet).await?);
+
+    let again = print(&mut alex, "alex").await?;
+    shared.correct(1, json!({"substance": "Synthetic nickel"})).await?;
+    assert!(outdated(&mut alex, "alex", &again).await?, "the printed one");
     Ok(())
 }
 

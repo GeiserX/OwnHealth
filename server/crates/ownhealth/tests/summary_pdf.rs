@@ -1383,6 +1383,75 @@ async fn long_record_lists_are_cut_too_and_only_printed_ids_are_reported() -> R 
     Ok(())
 }
 
+/// A row of one record names it. A source that a flag cites too stands for all of its records.
+#[tokio::test]
+async fn the_printed_records_are_named_and_a_flagged_source_stands_for_all_of_its_own() -> R {
+    let s = seeded().await?;
+    let mut m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    for list in [
+        "conditions",
+        "past_conditions",
+        "medications",
+        "genome",
+        "markers",
+        "vaccines",
+        "procedures",
+    ] {
+        m[list] = json!([]);
+    }
+    m["slots"] = json!({"calculators": [], "due": [], "family": []});
+    m["allergies"] = json!([
+        {"id": "row_1", "substance": "Substance 1", "src": "src_fake_a"},
+        {"id": "row_2", "substance": "Substance 2", "src": "src_fake_a"},
+        {"id": "row_3", "substance": "Substance 3", "src": "src_fake_b"},
+        {"substance": "Substance 4", "src": "src_fake_c"},
+    ]);
+    m["flags"] = json!([{"rank": 1, "text": "A flag", "src": ["src_fake_b"]}]);
+    let sheet = render(&m);
+    assert_eq!(sheet.printed, ["src_fake_a", "src_fake_b", "src_fake_c"]);
+    assert_eq!(sheet.records, ["src_fake_a/row_1", "src_fake_a/row_2"]);
+    Ok(())
+}
+
+/// The check after a print compares the named records only. So a row names the one record it shows, and
+/// "watch", which rests on earlier results too, never stands without the flag that cites all of them.
+#[tokio::test]
+async fn a_row_shows_one_record_and_names_it_and_a_watched_result_has_its_flag() -> R {
+    let s = seeded().await?;
+    let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    let rows = |k: &str| m[k].as_array().cloned().unwrap_or_default();
+    let measured: Vec<Value> = rows("markers")
+        .into_iter()
+        .filter(|r| r.get("not_measured").is_none())
+        .collect();
+    let before: Vec<Value> = measured
+        .iter()
+        .map(|r| r["previous"].clone())
+        .filter(Value::is_object)
+        .collect();
+    let watched: Vec<&Value> = measured.iter().filter(|r| r["status"] == "watch").collect();
+    assert!(!before.is_empty() && !watched.is_empty(), "{measured:#?}");
+    for row in watched {
+        assert!(row["flag_rank"].is_i64(), "{row}");
+    }
+    let mut shown = [measured, before].concat();
+    for list in [
+        "conditions",
+        "past_conditions",
+        "allergies",
+        "medications",
+        "vaccines",
+        "procedures",
+    ] {
+        shown.extend(rows(list));
+    }
+    for row in &shown {
+        let one = |k: &str| row[k].as_str().is_some_and(|v| !v.is_empty());
+        assert!(one("id") && one("src"), "{row}");
+    }
+    Ok(())
+}
+
 async fn five_year_profile(s: &Seeded) -> anyhow::Result<Uuid> {
     let mut groups: Vec<(String, Option<String>)> = load_pack()?
         .analytes

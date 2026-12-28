@@ -34,6 +34,12 @@
 //! POST /api/review/{id}/recheck        current FHIR Observation checks; no approval
 //! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0, "collected_on": "YYYY-MM-DD" | null}
 //! POST /api/review/date-order          {"document_id": uuid, "order": "day_first" | "month_first"}
+//!      accept, reject, dismiss, bulk-accept and date-order also take "as": the id of the account the page shows
+//!      (routes/review_page.rs). 409 `another_account` when somebody else is signed in now, and for any other value,
+//!      null included. Without it nothing is compared
+//!      accept also takes "alone": true for a `candidate_row` or `amended_report` that the caller takes as the only row
+//!      of its report for that test and time. 409 `row_not_alone` when their own rights show them another open one now.
+//!      Emergency access does not count
 //! ```
 //!
 //! An item on a profile the caller cannot review, whose held values the caller's scopes would not
@@ -68,6 +74,7 @@ use uuid::Uuid;
 use crate::Caller;
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
+use crate::routes::review_page::{self, refuse_another_account};
 use crate::routes::review_seen;
 use crate::validate::{Errors, Params, body_str, json_object, param, pydantic_datetimes, uuid_path};
 
@@ -344,7 +351,8 @@ async fn item_out(
 
 /// Refuses the accept of a card that shows its caller something else now than when they read it. `seen` is what they
 /// sent. Call it under the locks of the decision, with the newest version of the earlier result held. The card is
-/// made with the same rights as the list, emergency access included, and records the use of it as the list does.
+/// made with the same rights as the list, emergency access included. Only an accept that then succeeds records the use
+/// of it: a refused answer records none.
 async fn refuse_another_card(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem, seen: &Value) -> R<()> {
     let perms = accessible_profiles(&mut *conn, principal).await?;
     let card = item_out(
@@ -360,6 +368,64 @@ async fn refuse_another_card(conn: &mut PgConnection, principal: &Principal, ite
         (Some(seen), Some(now)) if seen == now => Ok(()),
         _ => Err(review_seen::refused().into()),
     }
+}
+
+/// Refuses the accept of a row when the caller's list has another open one of the same report for the same test and
+/// time. Both are compared as the caller is shown them. A row that they may not see is not compared, not counted, not
+/// locked and not named: a refusal for it would tell of it.
+///
+/// Emergency access only reads, so it does not count here: a row that only it shows refuses nothing, and no use of it
+/// is recorded.
+///
+/// Call it under the locks of the decision. It is one read, so it sees every row that was committed before it. An import,
+/// a page that is read later and an answer about the date order wait for those locks. A `reopen` does not: one that
+/// commits after this read is as if the accept came first and the row was reopened after it.
+async fn refuse_beside_another(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem) -> R<()> {
+    const RESULTS: [&str; 2] = ["candidate_row", "amended_report"];
+    let (Some(document_id), Some(profile_id)) = (item.document_id, item.profile_id) else {
+        return Ok(());
+    };
+    if !RESULTS.contains(&item.kind.as_str()) {
+        return Ok(());
+    }
+    let others: Vec<ReviewItem> = sqlx::query_as(
+        "select * from review_item where document_id = $1 and profile_id = $2 and status = 'open' \
+         and kind = any($3) and id <> $4 order by created_at, id",
+    )
+    .bind(document_id)
+    .bind(profile_id)
+    .bind(RESULTS.map(String::from).to_vec())
+    .bind(item.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    let perms = accessible_profiles(&mut *conn, principal).await?;
+    let perms: Vec<Permission> = perms.iter().map(Permission::own_only).collect();
+    let by_profile: HashMap<Uuid, &Permission> = perms.iter().map(|p| (p.profile.id, p)).collect();
+    let cycle = ReviewBatch::read(&mut *conn, &others).await?;
+    let row = compared(&mut *conn, &perms, item).await?;
+    for other in &others {
+        // nothing is read of a row before the list has it. `counted` is about items of no profile, and these have one
+        if listed(&mut *conn, &by_profile, &[], other, &cycle).await?
+            && review_page::same_result(&row, &compared(&mut *conn, &perms, other).await?)
+        {
+            return Err(review_page::not_alone().into());
+        }
+    }
+    Ok(())
+}
+
+/// What [`review_page::same_result`] compares of an item. Of these fields a card changes only the group, which can name
+/// an issuer.
+///
+/// With the caller's own rights only, two rows can have another group here than on a page that emergency access opens.
+/// That is accepted: to read the issuer with emergency access would record a use of it.
+async fn compared(conn: &mut PgConnection, perms: &[Permission], item: &ReviewItem) -> R<Value> {
+    let mut payload = item.payload.clone();
+    shown_payload_issuer(conn, perms, item, &mut payload).await?;
+    Ok(json!({"document_id": item.document_id, "payload": payload}))
 }
 
 /// Whether `newest`, the version held of the earlier result that `item` names as `named`, was only derived again and
@@ -908,6 +974,28 @@ async fn audit(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem
     Ok(())
 }
 
+/// Whether the review list has `item` for the caller: its own content, then the document it names, then what it cites of
+/// the cycle history. `by_profile` has every profile of the caller, and `counted` the ones whose items they review.
+async fn listed(
+    conn: &mut PgConnection,
+    by_profile: &HashMap<Uuid, &Permission>,
+    counted: &[&Permission],
+    item: &ReviewItem,
+    cycle: &ReviewBatch,
+) -> R<bool> {
+    let perm = item.profile_id.and_then(|pid| by_profile.get(&pid).copied());
+    let show = match (item.profile_id, perm) {
+        (None, _) => household_item_shows(item, shows_household_items(counted.iter().copied())),
+        (Some(_), Some(p)) => visible(item, p) && opens_document_in(&mut *conn, item, p, cycle).await?,
+        (Some(_), None) => false,
+    };
+    if !show {
+        return Ok(false);
+    }
+    let reads = perm.is_some_and(ownhealth_core::cycle_reach::reads);
+    Ok(cycle.review_item(conn, reads, item).await?.is_some())
+}
+
 async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>) -> R<Json<Value>> {
     let principal = &caller.0;
     let mut e = Errors::new();
@@ -942,10 +1030,9 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     };
     // A page holds only items the caller sees: the query is read in batches inside one snapshot,
     // `offset` skips visible items only, and reading stops once the page is full or the query has
-    // no more rows. Each item passes its visibility checks (`visible`, `opens_document_in`, and
-    // `cycle.review_item`) before `offset` is counted, so skipped rows never run `item_out`'s
-    // result-id filter, hidden items never consume page slots, and the audit names the exact items
-    // returned.
+    // no more rows. Each item passes its visibility checks ([`listed`]) before `offset` is counted,
+    // so skipped rows never run `item_out`'s result-id filter, hidden items never consume page
+    // slots, and the audit names the exact items returned.
     let mut shown_ids: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
     let mut page: Vec<(usize, ReviewItem)> = Vec::new();
@@ -978,21 +1065,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             if (page.len() as i64) >= limit {
                 break;
             }
-            let show = match i.profile_id {
-                None => household_item_shows(&i, shows_household_items(counted.iter().copied())),
-                Some(pid) => match by_profile.get(&pid) {
-                    Some(p) => visible(&i, p) && opens_document_in(&mut tx, &i, p, &cycle).await?,
-                    None => false,
-                },
-            };
-            if !show {
-                continue;
-            }
-            let reads = i
-                .profile_id
-                .and_then(|pid| by_profile.get(&pid).copied())
-                .is_some_and(ownhealth_core::cycle_reach::reads);
-            if cycle.review_item(&mut tx, reads, &i).await?.is_none() {
+            if !listed(&mut tx, &by_profile, &counted, &i, &cycle).await? {
                 continue;
             }
             if skipped < offset {
@@ -1173,6 +1246,16 @@ async fn accept(
             .await?;
             return Err(review_seen::refused().into());
         }
+        if let Err(another) = refuse_another_account(principal, &body) {
+            // the same rights as the preparation asks for first, so that the answer without them is the same
+            return Err(
+                match import_transfer::may_approve(&mut *rt.pool.acquire().await?, principal, item).await {
+                    Ok(()) => another.into(),
+                    Err(Error::NotFound(_)) => no_item(),
+                    Err(error) => error.into(),
+                },
+            );
+        }
         // The preparation takes its own connections: it holds none while it waits for another
         // approval's verification of the same proposal.
         let result = match import_transfer::prepare_approval(&rt.pool, &rt.blobs, principal, item, edits.as_ref()).await
@@ -1344,6 +1427,7 @@ async fn accept(
     };
     let item = check(&mut tx, principal, found, ReviewAccess::Accept).await?;
     if item.kind == review::MCP_CHANGE_KIND {
+        refuse_another_account(principal, &body)?;
         if seen.is_some() {
             return Err(review_seen::refused().into());
         }
@@ -1388,6 +1472,8 @@ async fn accept(
             }
         }
     }
+    // after every check of the caller's rights, those of the document and of its destination too
+    refuse_another_account(principal, &body)?;
     if review::archive_pdf(&item) {
         return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
     }
@@ -1395,6 +1481,9 @@ async fn accept(
     ownhealth_ingest_pdf::date_order::refuse_another_day(&item, saw_day)?;
     if let Some(seen) = seen {
         refuse_another_card(&mut tx, principal, &item, seen).await?;
+    }
+    if review_page::takes_it_alone(&body) {
+        refuse_beside_another(&mut tx, principal, &item).await?;
     }
     // the version of the earlier result that the caller knows: the one on their card, or one that shows them no other
     // result than the version the item names. The card of an update does not show that result, so its token does not
@@ -1533,6 +1622,7 @@ async fn reject(
     let reason = reason.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    refuse_another_account(principal, &body)?;
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
@@ -1560,17 +1650,20 @@ async fn dismiss(
 ) -> R<Json<Value>> {
     let principal = &caller.0;
     let item_id = uuid_path("item_id", &item_id)?;
-    let reason = match json_object(&headers, &bytes, false)? {
-        None => None,
-        Some(body) => {
-            let mut e = Errors::new();
-            let r = body_str(&mut e, &body, "reason");
-            e.done()?;
-            r
+    let body = json_object(&headers, &bytes, false)?;
+    let mut e = Errors::new();
+    let reason = match &body {
+        // a body gives the reason, unless it only names the account of the page
+        Some(body) if body.contains_key("reason") || !body.contains_key(review_page::AS) => {
+            body_str(&mut e, body, "reason")
         }
+        _ => None,
     };
+    e.done()?;
+    let body = body.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    refuse_another_account(principal, &body)?;
     review::dismiss(
         &mut tx,
         item_id,
@@ -1746,6 +1839,7 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
         return Err(cannot_review(&doc.perm));
     }
     doc.may_change("review", "review on this profile")?;
+    refuse_another_account(principal, &body)?;
     let own = doc.perm.own_only();
     let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     let change = ownhealth_ingest_pdf::date_order::set_date_order(
@@ -1834,6 +1928,7 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         return Err(cannot_review(&doc.perm));
     }
     doc.may_change("review", "review on this profile")?;
+    refuse_another_account(principal, &body)?;
     let own = doc.perm.own_only();
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
     let items = review::lock_bulk_candidates(

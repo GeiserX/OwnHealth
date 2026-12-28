@@ -41,6 +41,7 @@ pub mod private_records;
 pub mod records;
 mod recovery;
 pub mod review;
+mod review_page;
 mod review_seen;
 pub mod session_report;
 pub mod shc;

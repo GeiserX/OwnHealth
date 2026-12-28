@@ -7,8 +7,8 @@ const task = buildTask('A');
 const other = buildTask('B');
 const idOf = (name: string) => task.rows.find((r) => (r.item.payload.observation as { printed_name: string }).printed_name === name)!.item.id;
 const url = `/import-review?profile=alex&lang=en&doc=${task.documentId}`;
-/** What each accept of the group has to send: the confirmed unit, and the token, the kind and the day that the page showed. */
-const wire = (...names: string[]) => names.map((name) => ({ id: idOf(name), body: { edits: { unit_ucum: 'mg/dL' }, kind: 'candidate_row', day: '2026-03-11', seen: task.rows.find((r) => r.item.id === idOf(name))!.item.seen } }));
+/** What each accept of the group has to send: the confirmed unit, that no other row is for its test and time, and the token, the kind and the day that the page showed. */
+const wire = (...names: string[]) => names.map((name) => ({ id: idOf(name), body: { edits: { unit_ucum: 'mg/dL' }, kind: 'candidate_row', day: '2026-03-11', seen: task.rows.find((r) => r.item.id === idOf(name))!.item.seen, alone: true, as: expect.any(String) } }));
 
 const groupOf = (page: Page, printed: string) => page.getByTestId('unit-group').filter({ hasText: `“${printed}”` });
 const results = (page: Page) => page.getByTestId('unit-group-result');
@@ -165,15 +165,15 @@ test('a quick second click sends nothing, the old rows take no accept, and a sec
 	// the list on screen is still the old one, and it offers no second accept of the same rows
 	await expect(group).toContainText('6 rows of this report');
 	await expect(group.getByRole('button', { name: /^Accept / })).toHaveCount(0);
-	// the rows of the run left the selection, and picked again they take no accept before the list is new
+	// the rows of the run left the selection, and they can be neither picked nor accepted before the list is new
 	await expect(box).not.toBeChecked();
-	await box.check();
-	for (const button of [selected, bulk, own(page, 'Uric acid')]) await expect(button).toBeDisabled();
+	for (const control of [box, bulk, own(page, 'Uric acid')]) await expect(control).toBeDisabled();
 	await expect(own(page, 'ALT')).toBeEnabled();
 	await settled(page);
 	expect(server.accepts).toEqual(wire('Glucose', 'Creatinine', 'Uric acid', 'Calcium', 'Urea'));
 	reload.release();
 	await expect(row(page, 'Glucose')).toHaveCount(0);
+	await box.check();
 	for (const button of [selected, bulk, own(page, 'Uric acid')]) await expect(button).toBeEnabled();
 
 	const second = await confirmUnit(page, 'U/I', 'U/L');
@@ -305,6 +305,20 @@ test('a row that changed makes the page read its report again, and a failed refr
 	server.listFails = 0;
 	await retry.click();
 	await expect(own(page, 'Glucose')).toBeEnabled();
+});
+
+test('a row that the server finds beside another one is named as out of the group, and the others are accepted', async ({ page }) => {
+	const server = await routeTask(page, task);
+	await page.goto(url);
+	const group = await confirmUnit(page, 'mg/dI', 'mg/dL', ['Albumin']);
+	server.answers.set(idOf('Glucose'), { status: 409, code: 'row_not_alone' });
+	await group.getByRole('button', { name: 'Accept 5 values' }).click();
+	await expect(results(page)).toContainText('4 rows accepted');
+	await expect(results(page).getByRole('listitem')).toHaveCount(1);
+	await expect(results(page).getByRole('listitem')).toContainText('Glucose');
+	await expect(results(page).getByRole('listitem')).toContainText('no longer in the group');
+	expect(server.accepts).toHaveLength(5);
+	expect(server.accepts.every((sent) => sent.body.alone)).toBe(true);
 });
 
 const profile = (page: Page, name: string) => page.getByRole('button', { name, exact: true }).click();

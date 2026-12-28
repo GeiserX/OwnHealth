@@ -18,3 +18,11 @@ test('summary: the IPS (FHIR) button asks the export for the IPS in the language
 	assert.match(manage, /\{ fmt: 'ips', lang \}/);
 	assert.match(manage, /SUMMARY_SPECIALTIES = \[[^\]]*'ips'\]/);
 });
+
+test('summary: a passkey prompt that was closed leaves the page as it was, for the sheet, the IPS file and the emergency card', () => {
+	const card = readFileSync(new URL('../src/routes/summary/IceCard.svelte', import.meta.url), 'utf8');
+	const cancelled = String.raw`\(e instanceof ApiError && e\.code === 'step_up_required'\) \|\| passkeyClosed\(e\)`;
+	assert.match(page, new RegExp(String.raw`if \(!\(${cancelled}\)\) error = e;`));
+	assert.match(page, new RegExp(String.raw`if \(!\(${cancelled}\)\) ipsNote = 'failed';`));
+	assert.match(card, new RegExp(String.raw`if \(!mounted \|\| ${cancelled}\) return;`));
+});

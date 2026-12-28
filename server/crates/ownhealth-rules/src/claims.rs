@@ -182,12 +182,64 @@ fn cents(v: &Value) -> Option<i64> {
     v["value"].as_f64().map(|x| (x * 100.0).round() as i64)
 }
 
-fn denied(e: &Eob) -> bool {
-    let said = e.disposition.as_str().unwrap_or_default().to_lowercase();
-    let words: Vec<&str> = said.split(|c: char| !c.is_alphanumeric()).collect();
-    if words.iter().any(|w| ["denied", "rejected"].contains(w))
-        && !words.iter().any(|w| ["not", "partial", "partially"].contains(w))
+/// Whether a disposition says that the whole claim was denied. A "not" or a "partially" counts only when it
+/// is said of the denial: "Not denied", "Partially denied" and "Denied in part" are none, "Denied: service
+/// not covered" is one. "Denied in Part B" names a part of Medicare, so it is one too.
+fn says_denied(said: &str) -> bool {
+    // what can stand between the two, as in "has not yet been denied"
+    const BETWEEN: [&str; 10] = [
+        "be",
+        "been",
+        "being",
+        "yet",
+        "fully",
+        "completely",
+        "entirely",
+        "or",
+        "denied",
+        "rejected",
+    ];
+    let (mut found, mut limited) = (false, false);
+    for clause in said
+        .to_lowercase()
+        .split(['.', ',', ';', ':', '!', '?', '(', ')', '\n'])
     {
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        // the last word so far that is not one of those
+        let mut before = "";
+        for (i, word) in words.iter().copied().enumerate() {
+            if !BETWEEN.contains(&word) {
+                before = word;
+            }
+            if !["denied", "rejected"].contains(&word) {
+                continue;
+            }
+            found = true;
+            limited |= ["not", "partial", "partially", "partly"].contains(&before)
+                || match &words[i + 1..] {
+                    ["in", "part", "a" | "b" | "c" | "d", ..] => false,
+                    ["in", "part", ..] | ["partially" | "partly", ..] => true,
+                    _ => false,
+                };
+        }
+    }
+    found && !limited
+}
+
+fn denied(e: &Eob) -> bool {
+    // The payment status of the CARIN profile speaks for the whole claim. A denial reason speaks only for an
+    // amount, and the free text can be about one line ("Paid; line 2 denied"): both count only without it.
+    let status = &e.payment["type"];
+    if has_code(status, &["denied"]) {
+        return true;
+    }
+    if has_code(status, &["paid", "partiallypaid"]) {
+        return false;
+    }
+    if says_denied(e.disposition.as_str().unwrap_or_default()) {
         return true;
     }
     let refused = |a: &Value| list(a).any(|x| has_code(&x["category"], &["denialreason"]));
@@ -785,6 +837,10 @@ mod tests {
     #[test]
     fn a_withdrawn_claim_is_no_prompt() {
         let refused = json!([{"category": {"coding": [{"code": "denialreason"}]}}]);
+        let payment = |code: &str| {
+            let system = "http://hl7.org/fhir/us/carin-bb/CodeSystem/C4BBPayerClaimPaymentStatusCode";
+            json!({"type": {"coding": [{"system": system, "code": code}]}})
+        };
         let gone = [
             json!({"status": "cancelled"}),
             json!({"status": "entered-in-error"}),
@@ -792,6 +848,17 @@ mod tests {
             json!({"use": "preauthorization"}),
             json!({"outcome": "error"}),
             json!({"disposition": "Claim denied."}),
+            json!({"disposition": "Claim denied. Do not bill the patient."}),
+            json!({"disposition": "Denied: service not covered"}),
+            json!({"disposition": "Service not covered, claim denied"}),
+            json!({"disposition": "Denied, no partial payment"}),
+            json!({"disposition": "Denied in full"}),
+            json!({"disposition": "Claim denied in Part B"}),
+            json!({"payment": payment("denied")}),
+            json!({"payment": payment("denied"), "disposition": "Partially denied"}),
+            json!({"payment": payment("another"), "disposition": "Claim denied."}),
+            json!({"payment": payment("paid"), "status": "cancelled"}),
+            // the controls of the two paid claims with a denial reason below
             json!({"adjudication": refused}),
             json!({"item": [{"adjudication": refused}, {"adjudication": refused}]}),
             json!({"total": total(-120.5)}),
@@ -807,6 +874,21 @@ mod tests {
             json!({"use": null}),
             json!({"outcome": "partial"}),
             json!({"disposition": "Partially denied"}),
+            json!({"disposition": "Claim denied partially"}),
+            json!({"disposition": "Denied in part"}),
+            json!({"disposition": "Claim denied in part"}),
+            json!({"disposition": "Partly denied"}),
+            json!({"disposition": "Claim denied partly"}),
+            json!({"disposition": "Not denied"}),
+            json!({"disposition": "Not completely denied"}),
+            json!({"disposition": "Not entirely denied"}),
+            json!({"disposition": "The claim has not yet been denied or rejected."}),
+            json!({"payment": payment("paid")}),
+            json!({"payment": payment("partiallypaid")}),
+            json!({"payment": payment("paid"), "disposition": "Paid; line 2 denied"}),
+            json!({"payment": payment("partiallypaid"), "disposition": "Partially paid, 1 line denied"}),
+            json!({"payment": payment("partiallypaid"), "adjudication": refused}),
+            json!({"payment": payment("paid"), "item": [{"adjudication": refused}, {"adjudication": refused}]}),
             json!({"item": [{"adjudication": refused}, {"adjudication": []}]}),
             // a deductible above the payment, not a reversal
             json!({"payment": {"amount": {"value": -80}}}),
@@ -816,6 +898,18 @@ mod tests {
         for changes in live {
             assert_eq!(prompts(&[eob("a", changes.clone())]).len(), 1, "{changes}");
         }
+    }
+
+    /// A search back to the start for each "denied" takes far longer: 3,200 million steps for each text.
+    /// The limit is wide because a busy runner can hold one pass up for seconds.
+    #[test]
+    fn a_long_row_of_denials_is_read_in_one_pass() {
+        let said = "denied ".repeat(80_000);
+        let start = std::time::Instant::now();
+        assert!(says_denied(&said));
+        assert!(!says_denied(&format!("not {said}")));
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(15), "{took:?}");
     }
 
     #[test]

@@ -30,6 +30,7 @@ chrono.workspace = true
 futures.workspace = true
 http.workspace = true
 ipnet.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
@@ -55,7 +56,6 @@ image.workspace = true
 # signs the SMART Health Cards a test link carries
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 proc-macro2 = "1"
-regex.workspace = true
 rxing.workspace = true
 # lowers the open-file limit of the batch upload test (`tests/imports_open_files.rs`)
 rustix = { workspace = true, features = ["process"] }

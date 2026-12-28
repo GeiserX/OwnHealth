@@ -4131,7 +4131,9 @@ async fn reviewed_fhir_duplicate_leaves_the_ordinary_reupload_policy_intact() ->
         .bind(reviewed.id)
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(result, original);
+    let mut repeat = original.clone();
+    repeat["reasons"]["already_imported"] = json!(1);
+    assert_eq!(result, repeat, "the approved file was imported before");
 
     let (code, response) = a
         .post(

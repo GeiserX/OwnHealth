@@ -4,6 +4,7 @@
 use ownhealth_core::Error;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
+use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{Job, JobContext, JobError};
 use ownhealth_core::lock_set::{RowMode, lock_document};
 use serde_json::Value;
@@ -190,6 +191,34 @@ pub async fn document_of_type(
     Ok(doc.id)
 }
 
+/// The answer an earlier attempt of this job left, read before a retry does anything. It belongs to
+/// the job, even when its document has moved or was removed since.
+async fn kept_result(pool: &sqlx::PgPool, job: &Job) -> Result<Option<Value>, JobError> {
+    if job.attempts <= 1 {
+        return Ok(None);
+    }
+    saved_result(pool, job.id, &job.kind).await
+}
+
+/// Puts the import's answer on its job, in the transaction that saves the entries: a worker can die
+/// after the commit and before the job is marked done. When another worker took the job meanwhile, this
+/// one finds the file imported. It gives the answer the job has then, because the file is no repeat.
+pub(crate) async fn keep_result(conn: &mut PgConnection, job: &Job, summary: ImportSummary) -> Result<Value, JobError> {
+    if summary.reasons.contains_key(crate::fhir::ALREADY_IMPORTED)
+        && let Some(done) = saved_result(&mut *conn, job.id, &job.kind).await?
+    {
+        return Ok(done);
+    }
+    let result = summary.to_value();
+    sqlx::query("update job set result = $3 where id = $1 and kind = $2")
+        .bind(job.id)
+        .bind(&job.kind)
+        .bind(&result)
+        .execute(conn)
+        .await?;
+    Ok(result)
+}
+
 pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
     let ndjson = job.payload.get("format").and_then(Value::as_str) == Some("ndjson");
     let mime = if ndjson {
@@ -220,6 +249,11 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
         // point that imports them takes it (#305 review round 4)
         lock_history_then_profile(&mut tx, pid).await?;
     }
+    // another worker may have finished this job while this one waited for the lock, and the document
+    // may be gone since: to look later would bring it back
+    if let Some(done) = saved_result(&mut *tx, job.id, &job.kind).await? {
+        return Ok(Some(done));
+    }
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, mime, "fhir").await?;
     let reviewed = approved_profile.map(|profile| (profile, ndjson));
     let summary = crate::fhir::import_fhir_for_profile(&mut tx, &ctx.blobs, doc, reviewed)
@@ -229,8 +263,9 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
             Error::Invalid(m) => JobError::permanent(format!("not a readable FHIR file: {m}")),
             other => JobError::from(other),
         })?;
+    let result = keep_result(&mut tx, &job, summary).await?;
     tx.commit().await?;
-    Ok(Some(summary.to_value()))
+    Ok(Some(result))
 }
 
 fn map_apple_health_err(e: Error) -> JobError {
@@ -242,14 +277,18 @@ fn map_apple_health_err(e: Error) -> JobError {
 }
 
 /// A committed result belongs to the job even after its document moves or is removed.
-async fn apple_health_result<'c>(executor: impl sqlx::PgExecutor<'c>, job_id: i64) -> Result<Option<Value>, JobError> {
-    Ok(sqlx::query_scalar(
-        "select result from job where id = $1 and kind = 'import.apple_health' \
-         and result->>'document_id' is not null",
+pub(crate) async fn saved_result<'c>(
+    executor: impl sqlx::PgExecutor<'c>,
+    job_id: i64,
+    kind: &str,
+) -> Result<Option<Value>, JobError> {
+    Ok(
+        sqlx::query_scalar("select result from job where id = $1 and kind = $2 and result->>'document_id' is not null")
+            .bind(job_id)
+            .bind(kind)
+            .fetch_optional(executor)
+            .await?,
     )
-    .bind(job_id)
-    .fetch_optional(executor)
-    .await?)
 }
 
 /// Hold the job row through apply so the receipt or a partition wait settles before the reaper.
@@ -279,7 +318,7 @@ async fn finish_apple_health_job(
 ) -> Result<Option<Value>, JobError> {
     match result {
         Ok(summary) => {
-            sqlx::query("update job set result = $2 where id = $1")
+            sqlx::query("update job set result = $2 where id = $1 and kind = 'import.apple_health'")
                 .bind(job.id)
                 .bind(&summary)
                 .execute(&mut *tx)
@@ -308,9 +347,7 @@ async fn run_apple_health_job(
     job: &Job,
     recordings: &mut RecordingHold<'_>,
 ) -> Result<Option<Value>, JobError> {
-    if job.attempts > 1
-        && let Some(done) = apple_health_result(&ctx.pool, job.id).await?
-    {
+    if let Some(done) = kept_result(&ctx.pool, job).await? {
         return Ok(Some(done));
     }
     if py::truthy(job.payload.get("document_id")) {
@@ -388,7 +425,7 @@ async fn run_apple_health_job(
             (Some(done), _) => {
                 // A fresh job records an arrival even when the document is already imported.
                 document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-                Ok(done)
+                Ok(crate::fhir::repeat_of(&done).to_value())
             }
             (None, Some(parsed)) => {
                 let parsed = parsed?;

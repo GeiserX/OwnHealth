@@ -104,7 +104,7 @@ for (const mime of ['application/pdf', 'image/png']) {
 			items: accepted ? [] : [candidate], open: Number(!accepted)
 		} }));
 		await page.route(`**/api/review/${itemId}/accept`, route => {
-			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' }, seen: 'v1:synthetic' });
+			expect(route.request().postDataJSON()).toEqual({ kind: 'candidate_row', day: null, edits: { value_num: '94.5' }, seen: 'v1:synthetic', as: expect.any(String) });
 			accepted = true;
 			return route.fulfill({ json: { id: itemId, status: 'accepted', result_ids: [] } });
 		});
@@ -526,7 +526,7 @@ test('agent proposals remain actionable alongside archive review at phone width'
 	await page.route(`**/api/documents/${docId}/archive`, route => route.fulfill({ json: { version: 'preview', facts: {}, rows: [] } }));
 	await page.route('**/api/review?**', route => route.fulfill({ json: { items: accepted ? [] : [proposal], open: Number(!accepted) } }));
 	await page.route(`**/api/review/${id}/accept`, route => {
-		expect(route.request().postDataJSON()).toEqual({ edits: { rows: [0] }, seen: 'v1:card' });
+		expect(route.request().postDataJSON()).toEqual({ edits: { rows: [0] }, seen: 'v1:card', as: expect.any(String) });
 		accepted = true;
 		return route.fulfill({ json: { id, status: 'accepted', result_ids: [] } });
 	});
