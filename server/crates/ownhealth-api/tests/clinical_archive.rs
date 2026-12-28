@@ -111,6 +111,60 @@ async fn pdf_dry_run_and_approval_corroborate_a_date_only_manual_fact() -> R {
     Ok(())
 }
 
+/// The cookie can be of another account than the one the page shows, after a sign-in in another tab. No approval of that
+/// page is stored in the other name, whatever its preview says, and a page that lost its account is refused the same way.
+#[tokio::test]
+async fn an_approval_from_the_page_of_another_account_stores_nothing() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (original, _) = original(&app).await?;
+    let doc = original["document_id"].as_str().unwrap_or_default();
+    let path = format!("/documents/{doc}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["outcome"], "exact", "{preview}");
+    let (batch, stale) = (json!({"version": preview["version"]}), json!({"version": "stale"}));
+    let one = json!({"version": preview["version"], "key": row["key"], "target": row["matches"][0]["id"]});
+    let named = |body: &Value, shown: &Value| {
+        let mut body = body.clone();
+        body["as"] = shown.clone();
+        Some(body)
+    };
+    let stored = "select count(*) from audit_event where action = 'archive_approve'";
+    let other = json!(app.family.user("carmen"));
+    for body in [&batch, &one, &stale] {
+        for shown in [&other, &Value::Null, &json!(""), &json!("alex"), &json!(7), &json!([])] {
+            let (status, answer) = app.post("alex", &path, named(body, shown)).await?;
+            assert_eq!(
+                (status, &answer["detail"]["code"]),
+                (StatusCode::CONFLICT, &json!("another_account")),
+                "{body} {shown}: {answer}"
+            );
+        }
+    }
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    assert_eq!(app.count(stored).await?, 0);
+    // who may not review the document gets one answer, with an account and without
+    let grant = "insert into profile_grant (profile_id, user_id, role, categories) values ($1, $2, 'viewer', array['read:records', 'read:labs'])
+         on conflict (profile_id, user_id) do update set role = excluded.role, categories = excluded.categories";
+    sqlx::query(grant)
+        .bind(app.family.profile("alex"))
+        .bind(app.family.user("sam"))
+        .execute(&app.rt.pool)
+        .await?;
+    let none = app.post("sam", &path, Some(batch.clone())).await?;
+    assert_eq!(none.0, StatusCode::NOT_FOUND, "{}", none.1);
+    assert_eq!(app.post("sam", &path, named(&batch, &other)).await?, none);
+    // the page of the caller stores it
+    let mine = json!(app.family.user("alex"));
+    assert_eq!(
+        app.post("alex", &path, named(&batch, &mine)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count(stored).await?, 1);
+    Ok(())
+}
+
 /// An archive row that cites a result typed by hand did not give it its value: the result is not called corrected
 /// because the report prints the number another way.
 #[tokio::test]
@@ -2974,6 +3028,74 @@ async fn an_undated_pdf_reading_cannot_be_edited_or_saved_on_the_import_day() ->
         app.count("select count(*) from observation where document_id is not null")
             .await?,
         0
+    );
+    Ok(())
+}
+
+/// #648: the archive skips a row without a date. An answer about the date order can give it one, and then it is offered
+/// like any other row.
+#[tokio::test]
+async fn an_undated_archive_row_is_offered_once_an_answer_dates_it() -> R {
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("", "70 - 110")).await?;
+    let read = |day: Option<&str>| json!({"birth": null, "collected": day, "reported": null});
+    sqlx::query("update document set flags = flags || $2 where id = $1")
+        .bind(id)
+        .bind(json!({"date_order": {
+            "printed": read(Some("14/09/2026")), "short_year": false, "unclear": true,
+            "read_as": "month_first", "chosen": null,
+            "readings": {"day_first": read(Some("2026-09-14")), "month_first": read(None)},
+        }}))
+        .execute(&app.rt.pool)
+        .await?;
+    let path = format!("/documents/{id}/archive");
+    let first_row = async || -> anyhow::Result<Value> { Ok(app.get("alex", &path).await?.1["rows"][0].clone()) };
+    let row = first_row().await?;
+    assert_eq!(
+        (&row["outcome"], &row["can_edit"]),
+        (&json!("skipped"), &json!(false)),
+        "{row}"
+    );
+    // `14/09/2026` reads day first only: month first leaves the row without a date
+    for (order, offered) in [("day_first", true), ("month_first", false), ("day_first", true)] {
+        let body = json!({"document_id": id, "order": order});
+        let (status, answer) = app.post("alex", "/review/date-order", Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let row = first_row().await?;
+        assert_eq!(row["outcome"] != "skipped", offered, "{order}: {row}");
+        assert_eq!(row["can_edit"], json!(offered), "{order}: {row}");
+        if offered {
+            assert_eq!(row["date"], "2026-09-14", "{row}");
+        }
+    }
+    // an earlier version of the app dated the row and left its timing as the import wrote it
+    sqlx::query(
+        "update review_item set payload = payload || '{\"archive_timing\": \"undated\"}' where document_id = $1",
+    )
+    .bind(id)
+    .execute(&app.rt.pool)
+    .await?;
+    let row = first_row().await?;
+    assert_ne!(row["outcome"], "skipped", "{row}");
+    assert_eq!(
+        (&row["can_edit"], &row["date"]),
+        (&json!(true), &json!("2026-09-14")),
+        "{row}"
+    );
+    // the import had dated the row: an order that reads no day takes the date away, and the timing with it
+    sqlx::query("update review_item set payload = payload || '{\"archive_timing\": \"date\"}' where document_id = $1")
+        .bind(id)
+        .execute(&app.rt.pool)
+        .await?;
+    let body = json!({"document_id": id, "order": "month_first"});
+    let (status, answer) = app.post("alex", "/review/date-order", Some(body)).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let row = first_row().await?;
+    assert_eq!(
+        (&row["outcome"], &row["can_edit"]),
+        (&json!("skipped"), &json!(false)),
+        "{row}"
     );
     Ok(())
 }

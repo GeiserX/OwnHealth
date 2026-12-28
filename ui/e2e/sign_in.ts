@@ -30,3 +30,15 @@ export async function signIn(page: Page) {
 /** A mark that a new page does not have. */
 export const mark = (page: Page) => page.evaluate(() => void ((window as unknown as { samePage?: boolean }).samePage = true));
 export const marked = (page: Page) => page.evaluate(() => (window as unknown as { samePage?: boolean }).samePage === true);
+/**
+ * The page notes how many elements it shows for each selector, now and at each change. Playwright gets no answer from a
+ * page while its next load is held, so a test reads the note after that load. Call it before the load is asked for.
+ */
+export async function noteShown(page: Page, css: Record<string, string>) {
+	await page.evaluate((css) => {
+		const note = () => sessionStorage.setItem('shown', JSON.stringify(Object.fromEntries(Object.entries(css).map(([name, one]) => [name, document.querySelectorAll(one).length]))));
+		note();
+		new MutationObserver(note).observe(document, { attributes: true, childList: true, subtree: true });
+	}, css);
+	return () => page.evaluate(() => JSON.parse(sessionStorage.getItem('shown') ?? 'null') as Record<string, number> | null);
+}

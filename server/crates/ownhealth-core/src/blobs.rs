@@ -488,6 +488,20 @@ fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// A folder of the store and the folders that lead to it, where they are missing: other users never may write
+/// them, whatever the umask, because a restore refuses a store that others may write ([`check_loss_dir`]). A
+/// folder that exists keeps its mode.
+fn make_folder(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(dir)
+}
+
 /// Whether a name exists, a broken link included.
 fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
@@ -1944,8 +1958,8 @@ impl BlobStore {
     /// tools. The app builds its store with [`BlobStore::with_keys`].
     pub fn new(root: impl Into<PathBuf>) -> io::Result<BlobStore> {
         let root = root.into();
-        fs::create_dir_all(root.join("tmp"))?;
-        fs::create_dir_all(root.join("sha256"))?;
+        make_folder(&root.join("tmp"))?;
+        make_folder(&root.join("sha256"))?;
         flush_store_names(&root)?;
         Ok(BlobStore {
             root,
@@ -3547,7 +3561,7 @@ pub fn write_restore_losses(settings: &crate::config::Settings, losses: &Restore
     let dir = settings.blobs_path();
     let staged = dir.join(staged_loss_record());
     let write = || -> io::Result<()> {
-        fs::create_dir_all(&dir)?;
+        make_folder(&dir)?;
         check_loss_dir(&dir)?;
         let mut f = create_private(&staged)?;
         serde_json::to_writer(&mut f, losses)?;
@@ -5393,6 +5407,93 @@ mod tests {
         // a filter that matched no test would pass too
         assert!(said.contains("1 passed"), "{said}");
         assert!(dir.path().join("data").join("blobs").join("sha256").is_dir(), "{said}");
+        Ok(())
+    }
+
+    /// Set in the child process of a test on the umask ([`again_under_open_umasks`]).
+    #[cfg(unix)]
+    const UMASK_CHILD: &str = "OWNHEALTH_TEST_UMASK_CHILD";
+
+    /// Runs the test `name` of this binary again under each umask that lets others write. The umask belongs to
+    /// the whole process, so the shell that starts the child sets it, never a test.
+    #[cfg(unix)]
+    fn again_under_open_umasks(name: &str) -> anyhow::Result<()> {
+        for umask in ["002", "000"] {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"umask "$1" && shift && exec "$@""#, "sh", umask])
+                .arg(std::env::current_exe()?)
+                .args(["--exact", &format!("blobs::tests::{name}"), "--test-threads=1"])
+                .env(UMASK_CHILD, "1")
+                .output()?;
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // indented: the summary of the child is not one of this run
+            let said = said.replace('\n', "\n    ");
+            assert!(out.status.success(), "umask {umask}: {said}");
+            // a filter that matched no test would pass too
+            assert!(said.contains("1 passed"), "umask {umask}: {said}");
+        }
+        Ok(())
+    }
+
+    /// Whether other users may write `path`.
+    #[cfg(unix)]
+    fn others_may_write(path: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(fs::metadata(path)?.permissions().mode() & 0o022 != 0)
+    }
+
+    /// The settings of an install with no data folder yet, in a child whose umask lets others write.
+    #[cfg(unix)]
+    fn fresh_install(dir: &Path) -> io::Result<crate::config::Settings> {
+        let plain = dir.join("plain");
+        fs::create_dir(&plain)?;
+        assert!(others_may_write(&plain)?, "the umask of this child changes nothing");
+        Ok(crate::config::Settings {
+            data_dir: dir.join("data"),
+            ..Default::default()
+        })
+    }
+
+    /// One accepted omission of a restore.
+    #[cfg(unix)]
+    fn one_loss() -> RestoreLosses {
+        RestoreLosses::from([(Uuid::nil(), BTreeSet::from(["a".repeat(64)]))])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_store_is_closed_to_other_writers_whatever_the_umask() -> anyhow::Result<()> {
+        if std::env::var_os(UMASK_CHILD).is_none() {
+            return again_under_open_umasks("a_new_store_is_closed_to_other_writers_whatever_the_umask");
+        }
+        let dir = tempfile::tempdir()?;
+        let settings = fresh_install(dir.path())?;
+        let root = settings.blobs_path();
+        BlobStore::new(root.clone())?;
+        for folder in [&settings.data_dir, &root, &root.join("tmp"), &root.join("sha256")] {
+            assert!(!others_may_write(folder)?, "others may write {}", folder.display());
+        }
+        record_restore_losses(&settings, &one_loss())?;
+        assert_eq!(read_restore_losses(&settings)?, one_loss());
+        Ok(())
+    }
+
+    /// A restore writes its loss record before it opens the store, so the record's folder is the new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_makes_a_blob_folder_it_accepts_whatever_the_umask() -> anyhow::Result<()> {
+        if std::env::var_os(UMASK_CHILD).is_none() {
+            return again_under_open_umasks("a_restore_makes_a_blob_folder_it_accepts_whatever_the_umask");
+        }
+        let dir = tempfile::tempdir()?;
+        let settings = fresh_install(dir.path())?;
+        record_restore_losses(&settings, &one_loss())?;
+        assert!(!others_may_write(&settings.blobs_path())?);
+        assert_eq!(read_restore_losses(&settings)?, one_loss());
         Ok(())
     }
 

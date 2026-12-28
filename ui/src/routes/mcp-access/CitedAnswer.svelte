@@ -11,12 +11,12 @@
 	import SourcePanel from '#lib/components/pages1/SourcePanel.svelte';
 	import { openSource } from '#lib/components/pages1/source.svelte';
 	import { t } from '#lib/i18n/index.svelte';
-	import { compareAll, isSourceId, readDate, type Answer, type FieldResult, type PrintedValue, type Verdict } from '#lib/logic/cited';
+	import { compareAll, isSourceId, readDate, type Answer, type Comparison, type FieldResult, type PrintedValue, type Verdict } from '#lib/logic/cited';
 
 	type Shown =
 		| { kind: 'unavailable' }
 		| { kind: 'error'; error: unknown }
-		| { kind: 'found'; src: string; state: SourcePrinted['state']; rows: ReturnType<typeof compareAll>; inUse: SourcePrinted['in_use'] };
+		| { kind: 'found'; src: string; rows: { file: SourcePrinted['printed'][number]; result: Comparison; inUse: SourcePrinted['in_use'] }[] };
 
 	let src = $state('');
 	let value = $state('');
@@ -70,7 +70,9 @@
 		try {
 			const found = await getSourcePrinted(id);
 			if (mine !== turn) return;
-			shown = { kind: 'found', src: id, state: found.state, rows: compareAll(answer, found.printed), inUse: found.in_use };
+			// each result with the version in use of that very result: the source can stand behind others
+			const rows = compareAll(answer, found.printed).map((row) => ({ ...row, inUse: found.in_use.filter((now) => found.printed[now.replaces] === row.file) }));
+			shown = { kind: 'found', src: id, rows };
 		} catch (error) {
 			if (mine !== turn) return;
 			shown = error instanceof ApiError && error.status === 404 ? { kind: 'unavailable' } : { kind: 'error', error };
@@ -131,7 +133,6 @@
 				<p class="note">{t('cc_none_d')}</p>
 			{:else}
 				<p class="head"><span class="pill {PILL[shown.rows[0].result.verdict]}"><i aria-hidden="true"></i>{t('cc_v_' + shown.rows[0].result.verdict)}</span></p>
-				{#if shown.state}<p class="state">{t('cc_s_' + shown.state)}</p>{/if}
 				{#each shown.rows as row, i (i)}
 					<div class="tscroll">
 						<table class="t stack">
@@ -149,19 +150,20 @@
 							</tbody>
 						</table>
 					</div>
-				{/each}
-				{#if shown.state === 'corrected'}
-					{#if shown.inUse.length}
-						<h4>{t('cc_now')}</h4>
-						<ul>
-							{#each shown.inUse as now, i (i)}
-								<li>{now.name}: <b>{now.value}{now.unit ? ' ' + now.unit : ''}</b> · {when(now)} · <SourceChip label={now.src_id} src={now.src_id} onopen={openSource} /></li>
-							{/each}
-						</ul>
-					{:else}
-						<p class="note">{t('cc_now_none')}</p>
+					<p class="state">{t('cc_s_' + row.file.state)}</p>
+					{#if row.file.state === 'corrected'}
+						{#if row.inUse.length}
+							<h4>{t('cc_now')}</h4>
+							<ul>
+								{#each row.inUse as now, i (i)}
+									<li>{now.name}: <b>{now.value}{now.unit ? ' ' + now.unit : ''}</b> · {when(now)} · <SourceChip label={now.src_id} src={now.src_id} onopen={openSource} /></li>
+								{/each}
+							</ul>
+						{:else}
+							<p class="note">{t('cc_now_none')}</p>
+						{/if}
 					{/if}
-				{/if}
+				{/each}
 				<p class="note">{t('cc_scope')}</p>
 			{/if}
 			<SourceChip label={shown.src} src={shown.src} onopen={openSource} />

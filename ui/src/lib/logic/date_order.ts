@@ -79,6 +79,11 @@ export function rowDate(payload: Record<string, unknown>): RowDate | null {
 	return { day: typeof at === 'string' ? at.slice(0, 10) : '', failed: dates.ok === false, readIn: read === 'clear' || isOrder(read) ? read : null };
 }
 
+/** The day a document gives its rows in one order: its collection date, or its report date where that one does not read. */
+function dayIn(f: Partial<DateOrderFlag>, o: DateOrder): string | null {
+	return f.readings?.[o]?.collected ?? f.readings?.[o]?.reported ?? null;
+}
+
 /**
  * Whether the server would refuse to store the date of a row, because it is only one reading of the printed
  * dates (#647). The rule is the server's own, `guessed_day` in ownhealth-core/src/review.rs: change both.
@@ -86,19 +91,39 @@ export function rowDate(payload: Record<string, unknown>): RowDate | null {
 export function dateWaits(flags: Record<string, unknown> | null | undefined, row: RowDate | null): boolean {
 	const f = flags?.date_order as Partial<DateOrderFlag> | undefined;
 	if (!row || !f || typeof f !== 'object') return false;
-	const dayIn = (o: DateOrder) => f.readings?.[o]?.collected ?? f.readings?.[o]?.reported ?? null;
 	const settled = f.chosen ?? (f.unclear === false ? f.read_as : null);
 	if (isOrder(settled)) {
-		const day = dayIn(settled);
+		const day = dayIn(f, settled);
 		if (!day || day === row.day) return false;
 		if (row.failed) return true;
 		if (row.readIn === 'clear') return false;
 		if (f.chosen && row.readIn) return row.readIn !== settled;
-		return dayIn(settled === 'day_first' ? 'month_first' : 'day_first') === row.day;
+		return dayIn(f, settled === 'day_first' ? 'month_first' : 'day_first') === row.day;
 	}
 	if (!row.failed || f.unclear !== true) return false;
-	const read = DATE_ORDERS.map(dayIn).filter((day) => day != null);
+	const read = DATE_ORDERS.map((o) => dayIn(f, o)).filter((day) => day != null);
 	return !read.length || read.some((day) => day !== row.day);
+}
+
+/**
+ * Whether the chosen order, given once more, takes a changed value off a result that was withdrawn. A row whose page
+ * prints a clear date stays as it is, unless the document gives it that same day in either order: only the birth or
+ * the report date reads two ways then. An order that reads no day changes no row. The rule is the server's own, `keeps_its_day` in
+ * ownhealth-ingest-pdf/src/date_order.rs, which also compares the time: change both.
+ */
+export function sameAnswerFrees(flags: Record<string, unknown> | null | undefined, row: RowDate | null): boolean {
+	const f = flags?.date_order as Partial<DateOrderFlag> | undefined;
+	if (!row || !f || !isOrder(f.chosen) || !dayIn(f, f.chosen)) return false;
+	if (row.failed || row.readIn !== 'clear') return true;
+	const other = dayIn(f, f.chosen === 'day_first' ? 'month_first' : 'day_first');
+	return dayIn(f, f.chosen) === row.day && (!other || other === row.day);
+}
+
+/** Whether a person chose the order that reads no day of the document, while the other order reads one (#648). */
+export function otherOrderDates(flags: Record<string, unknown> | null | undefined): boolean {
+	const f = flags?.date_order as Partial<DateOrderFlag> | undefined;
+	if (!f || !isOrder(f.chosen) || dayIn(f, f.chosen)) return false;
+	return !!dayIn(f, f.chosen === 'day_first' ? 'month_first' : 'day_first');
 }
 
 /** Whether the server refused an accept because the date order of the document waits for a person (#647). */

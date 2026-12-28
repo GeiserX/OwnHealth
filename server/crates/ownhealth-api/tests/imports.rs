@@ -1763,6 +1763,101 @@ async fn a_jobs_poll_that_shows_only_a_filename_or_an_error_writes_one_read_row(
     );
     Ok(())
 }
+/// `profile` picks the jobs before the limit does, so the newer jobs of the household do not push out those of one
+/// profile. It gives nobody a job, or a sign of one, that the list without it does not give them.
+#[tokio::test]
+async fn the_jobs_of_one_profile_are_picked_before_the_limit() -> R {
+    let a = app().await?;
+    let add = async |slug: &str, kind: &str, name: &str| -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "insert into job (kind, state, payload) \
+             values ($1, 'done', jsonb_build_object('profile_id', $2::text, 'filename', $3::text)) returning id",
+        )
+        .bind(kind)
+        .bind(a.family.profile(slug).to_string())
+        .bind(name)
+        .fetch_one(&a.rt.pool)
+        .await?)
+    };
+    let list = async |who: &str, uri: &str| -> anyhow::Result<Vec<i64>> {
+        let (s, v) = a.get(who, uri).await?;
+        assert_eq!(s, StatusCode::OK, "{who} {uri}: {v}");
+        let jobs = v["jobs"].as_array().cloned().unwrap_or_default();
+        Ok(jobs.iter().filter_map(|j| j["id"].as_i64()).collect())
+    };
+    let own = [
+        add("alex", "import.fit", "first.fit").await?,
+        add("alex", "import.fit", "second.fit").await?,
+    ];
+    let mut carmens = Vec::new();
+    for n in 0..50 {
+        carmens.push(add("carmen", "import.fit", &format!("carmen-{n}.fit")).await?);
+    }
+    // control: without the filter the newer jobs of Carmen take every place
+    let all = list("alex", "/jobs").await?;
+    assert_eq!(all.len(), 50);
+    assert!(all.iter().all(|id| carmens.contains(id)), "{all:?}");
+    assert_eq!(list("alex", "/jobs?profile=alex").await?, [own[1], own[0]]);
+    assert_eq!(list("alex", "/jobs?profile=alex&limit=1").await?, [own[1]]);
+    // an empty filter is none, and ids and profile both count
+    assert_eq!(list("alex", "/jobs?profile=").await?, all);
+    let both = format!("/jobs?profile=alex&ids={},{}", own[0], carmens[0]);
+    assert_eq!(list("alex", &both).await?, [own[0]]);
+    // the hold of a file takes no place here either
+    add("alex", ownhealth_core::blobs::HOLD_JOB, "held.fit").await?;
+    assert_eq!(list("alex", "/jobs?profile=alex&limit=1").await?, [own[1]]);
+
+    // Sam has no grant on Carmen: her jobs and an unknown profile answer alike, and so does their audit
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("carmen"))
+        .execute(&a.rt.pool)
+        .await?;
+    let sam = a.family.user("sam");
+    let hidden = a.get("sam", "/jobs?profile=carmen").await?;
+    assert_eq!(hidden, (StatusCode::OK, json!({"jobs": []})));
+    assert_eq!(a.get("sam", "/jobs?profile=nobody").await?, hidden);
+    assert_eq!(job_reads(&a, sam).await?, [(None, Vec::new()), (None, Vec::new())]);
+    let one = format!("/jobs?profile=carmen&ids={}", carmens[0]);
+    assert_eq!(list("sam", &one).await?, Vec::<i64>::new());
+    assert_eq!(list("sam", "/jobs?profile=alex").await?, [own[1], own[0]]);
+    Ok(())
+}
+
+/// A document can move to a profile whose documents the reader may not open. The job stays with the profile it was
+/// started on, and the filter does not tell where the document went.
+#[tokio::test]
+async fn the_profile_filter_does_not_tell_where_a_document_went() -> R {
+    let a = app().await?;
+    let doc = alex_document(&a, "moved.pdf", None).await?;
+    let job: i64 = sqlx::query_scalar(
+        "insert into job (kind, state, payload) \
+         values ('import.pdf', 'done', jsonb_build_object('profile_id', $1::text, 'document_id', $2::text)) returning id",
+    )
+    .bind(a.family.profile("alex").to_string())
+    .bind(doc.to_string())
+    .fetch_one(&a.rt.pool)
+    .await?;
+    sqlx::query("update document set profile_id = $2 where id = $1")
+        .bind(doc)
+        .bind(a.family.profile("lucia"))
+        .execute(&a.rt.pool)
+        .await?;
+    let narrowed = sqlx::query("update profile_grant set categories = $3 where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("sam"))
+        .bind(a.family.profile("lucia"))
+        .bind(["read:summary"])
+        .execute(&a.rt.pool)
+        .await?;
+    assert_eq!(narrowed.rows_affected(), 1);
+    let (_, there) = a.get("sam", "/jobs?profile=lucia").await?;
+    assert_eq!(there, json!({"jobs": []}));
+    let (_, here) = a.get("sam", "/jobs?profile=alex").await?;
+    assert_eq!(here["jobs"][0]["id"], json!(job), "{here}");
+    assert_eq!(here["jobs"][0]["document_id"], json!(null), "{here}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn round_5_job_reads_are_audited_by_profile() -> R {
     let a = app().await?;

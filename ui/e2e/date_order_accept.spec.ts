@@ -587,6 +587,73 @@ for (const [document, link] of [[null, 0], [docId, 1]] as const) {
 	});
 }
 
+test('a changed value without a read date is accepted on the day of the result it replaces', async ({ page }) => {
+	const amended = {
+		...item, document_id: null, kind: 'amended_report', reasons: ['amended_value', 'date_missing'],
+		payload: {
+			...item.payload, checks: [{ name: 'dates', ok: false, detail: 'no collection date found' }], old_printed_value: '90', old_effective_date: '2025-02-10'
+		}
+	};
+	const sent: unknown[] = [];
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: sent.length ? [] : [amended], open: sent.length ? 0 : 1 } }));
+	await page.route(`**/api/review/${itemId}/accept`, (route) => {
+		sent.push(route.request().postDataJSON());
+		return route.fulfill({ json: { id: itemId } });
+	});
+	await page.goto('/import-review?profile=alex&lang=en');
+	const row = page.locator(`[data-row="${itemId}"]`);
+	await expect(row.getByText('Synthetic glucose')).toBeVisible();
+	// the row holds the moment of its import, which is no day of the value
+	await expect(row).not.toContainText('2025-03-11');
+	await expect(row.getByRole('button', { name: 'Accept', exact: true })).toHaveCount(0);
+	await row.getByRole('button', { name: 'Accept with the date of the earlier result, 2025-02-10', exact: true }).click();
+	await expect.poll(() => sent).toEqual([{ edits: { effective_at: '2025-02-10T00:00:00+00:00' }, kind: 'amended_report', day: '2025-03-11', seen: 'v1:card', as: expect.any(String) }]);
+});
+
+test('a changed value without a read date, whose earlier result was withdrawn, names no day and cannot be accepted', async ({ page }) => {
+	const amended = {
+		...item, document_id: null, kind: 'amended_report', reasons: ['amended_value', 'date_missing'],
+		payload: { ...item.payload, checks: [{ name: 'dates', ok: false, detail: 'no collection date found' }], old_printed_value: '90', old_effective_date: null }
+	};
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
+	await page.goto('/import-review?profile=alex&lang=en');
+	const row = page.locator(`[data-row="${itemId}"]`);
+	await expect(row.getByText('No collection date was read, and the earlier result can no longer be replaced.')).toBeVisible();
+	await expect(row).not.toContainText('2025-');
+	await expect(row.getByRole('button', { name: /Accept/ })).toHaveCount(0);
+	await expect(row.getByRole('button', { name: 'Reject', exact: true })).toBeEnabled();
+});
+
+for (const month of ['2025-03-25', null]) {
+	test(`that value leads to the date order when the other order reads a day: ${month ? 'it does' : 'it does not'}`, async ({ page }) => {
+		const amended = {
+			...item, kind: 'amended_report', reasons: ['amended_value', 'date_invalid'],
+			payload: { ...item.payload, checks: [{ name: 'dates', ok: false, detail: 'no collection date found' }], old_printed_value: '90', old_effective_date: null }
+		};
+		const reads = (collected: string | null) => ({ birth: null, collected, reported: null });
+		const flag = {
+			...report.flags.date_order, printed: reads('03/25/2025'), unclear: true, chosen: 'day_first',
+			readings: { day_first: reads(null), month_first: reads(month) }
+		};
+		await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: { date_order: flag } } }));
+		await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [amended], open: 1 } }));
+		await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+		const row = page.locator(`[data-row="${itemId}"]`);
+		const question = page.locator('#dorder');
+		const byHand = row.getByText('Reject this value and enter it by hand.');
+		if (!month) {
+			await expect(byHand).toBeVisible();
+			await expect(row.getByRole('button', { name: /Accept/ })).toHaveCount(0);
+			await expect(question).toHaveCount(0);
+			return;
+		}
+		await row.getByRole('button', { name: 'Accept', exact: true }).click();
+		await expect(question).toBeFocused();
+		await expect(question.getByRole('button', { name: 'Month first' })).toBeEnabled();
+		await expect(byHand).toHaveCount(0);
+	});
+}
+
 test('a changed value shows what else of the earlier result its accept replaces', async ({ page }) => {
 	const old_fields = {
 		printed_name: 'Synthetic glucose', effective_at: '2025-03-11T08:15:00+00:00', effective_precision: 'exact', effective_offset_minutes: 60,
@@ -692,4 +759,208 @@ test('the upload panel counts a changed value that waits for review', async ({ p
 	const panel = page.locator('section.up');
 	await panel.locator('input[type=file]').first().setInputFiles({ name: 'synthetic.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4', 'utf8') });
 	await expect(panel.getByRole('link', { name: '1 row to review', exact: true })).toHaveAttribute('href', `?doc=${docId}`);
+});
+
+test('a document whose only open item is beyond the loaded ones is not called reviewed', async ({ page }) => {
+	// the queue brings its first 100 items, all of another document
+	const older = Array.from({ length: 100 }, (_, n) => ({
+		...item, id: `19c7430c-bb62-429e-b311-${String(n).padStart(12, '0')}`, document_id: '19c7430c-bb62-429e-b311-92286a9ca5f3'
+	}));
+	let open = 1;
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: {}, open_review: open } }));
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: older, open: 100 + open } }));
+	const reviewed = page.getByText('Every row of this document is reviewed.');
+	const waits = page.getByText('1 of its items still waits for review.');
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	await expect(waits).toBeVisible();
+	await expect(reviewed).toHaveCount(0);
+	await expect(page.getByText('0 need review', { exact: true })).toHaveCount(0);
+
+	// control: with nothing open the page says so
+	open = 0;
+	await page.reload();
+	await expect(reviewed).toBeVisible();
+	await expect(page.getByText('0 need review', { exact: true })).toBeVisible();
+	await expect(waits).toHaveCount(0);
+});
+
+test('a document that is not in the list is not called reviewed before its detail is read, or when that fails', async ({ page }) => {
+	const elsewhere = '19c7430c-bb62-429e-b311-92286a9ca5f3';
+	// the row of another document says when the page has its list
+	const listed = { ...item, id: '19c7430c-bb62-429e-b311-92286a9ca5f4', kind: 'amended_report', document_id: elsewhere, payload: { ...item.payload, old_printed_value: '90' } };
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
+	let fails = true;
+	await page.route(`**/api/documents/${docId}`, async (route) => {
+		await held;
+		return fails ? route.fulfill({ status: 500, json: { detail: { code: 'internal', message: 'Synthetic failure.' } } })
+			: route.fulfill({ json: { ...report, flags: {}, open_review: 0 } });
+	});
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: [listed], open: 2 } }));
+	const reviewed = page.getByText('Every row of this document is reviewed.');
+	const none = page.getByText('0 need review', { exact: true });
+	const saysNothing = async () => {
+		await expect(page.getByText('Extracted rows', { exact: true })).toBeVisible();
+		await expect(page.locator(`[data-row="${listed.id}"]`)).toBeVisible();
+		await expect(reviewed).toHaveCount(0);
+		await expect(none).toHaveCount(0);
+	};
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	await saysNothing();
+	release();
+	const retry = page.getByRole('button', { name: 'Retry', exact: true });
+	await expect(retry).toBeVisible();
+	await saysNothing();
+
+	// control: the detail arrives and nothing waits
+	fails = false;
+	await retry.click();
+	await expect(reviewed).toBeVisible();
+	await expect(none).toBeVisible();
+});
+
+for (const way of ['the value is rejected', 'another report and back'] as const) {
+	test(`the offer to give the same answer again ends: ${way}`, async ({ page }) => {
+		const third = '19c7430c-bb62-429e-b311-92286a9ca5f5';
+		const checks = [{ name: 'dates', ok: true }];
+		const amended = {
+			...item, kind: 'amended_report', reasons: ['amended_value'],
+			payload: { ...item.payload, checks, date_read_in: 'day_first', old_printed_value: '90', old_effective_date: '2025-03-11' }
+		};
+		// a row that stays keeps each document on screen
+		const rows = [docId, third].map((document_id, n) => ({
+			...item, id: `19c7430c-bb62-429e-b311-92286a9ca5a${n}`, document_id, reasons: ['range_parse'], payload: { ...item.payload, checks, date_read_in: 'day_first' }
+		}));
+		const flag = { ...report.flags.date_order, unclear: false, chosen: 'day_first' };
+		const reports = [docId, third].map((id) => ({ ...report, id, flags: id === docId ? { date_order: flag } : {} }));
+		let rejected = false;
+		await page.route('**/api/documents/19c7430c-*', (route) => {
+			const id = new URL(route.request().url()).pathname.split('/').pop();
+			return route.fulfill({ json: reports.find((r) => r.id === id) });
+		});
+		await page.route('**/api/profiles/alex/documents**', (route) => route.fulfill({ json: { items: reports } }));
+		await page.route('**/api/review?**', (route) => {
+			const items = rejected ? rows : [amended, ...rows];
+			return route.fulfill({ json: { items, open: items.length } });
+		});
+		await page.route(`**/api/review/${itemId}/accept`, (route) =>
+			route.fulfill({ status: 409, json: { detail: { code: 'conflict', message: 'The result this row would replace was withdrawn, so the row cannot be accepted.' } } }));
+		await page.route(`**/api/review/${itemId}/reject`, (route) => {
+			rejected = true;
+			return route.fulfill({ json: { id: itemId } });
+		});
+		await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+		const row = page.locator(`[data-row="${itemId}"]`);
+		const question = page.locator('#dorder');
+		const same = question.getByRole('button', { name: 'Day first' });
+		const hint = question.getByText('choose the same order once more');
+		await row.getByRole('button', { name: 'Accept', exact: true }).click();
+		await expect(hint).toBeVisible();
+		await expect(same).toBeEnabled();
+		if (way === 'the value is rejected') {
+			await row.getByRole('button', { name: 'Reject', exact: true }).click();
+			await expect(row).toHaveCount(0);
+		} else {
+			await page.getByRole('combobox', { name: 'Document', exact: true }).selectOption(third);
+			await expect(page).toHaveURL(new RegExp(`doc=${third}`));
+			await expect(question).toHaveCount(0);
+			await page.goBack();
+			await expect(page).toHaveURL(new RegExp(`doc=${docId}`));
+			await expect(row).toBeVisible();
+		}
+		await expect(question.getByRole('button', { name: 'Month first' })).toBeEnabled();
+		await expect(same).toHaveAttribute('aria-pressed', 'true');
+		await expect(same).toBeDisabled();
+		await expect(hint).toHaveCount(0);
+	});
+}
+
+for (const read of ['day_first', 'clear', 'clear, and only the birth date reads two ways'] as const) {
+	test(`the same answer can be given again after a changed value was refused: its date was read ${read}`, async ({ page }) => {
+		const birthOnly = read.startsWith('clear,');
+		const date_read_in = read === 'day_first' ? read : 'clear';
+		const amended = {
+			...item, kind: 'amended_report', reasons: ['amended_value'],
+			payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], date_read_in, old_printed_value: '90', old_effective_date: '2025-03-11' }
+		};
+		// the answer makes the value a result of its own
+		const own = { ...item, reasons: ['range_parse'], payload: { ...item.payload, checks: [{ name: 'dates', ok: true }], date_read_in } };
+		const reads = (birth: string) => ({ birth, collected: '2025-03-11', reported: null });
+		const flag = {
+			...report.flags.date_order, unclear: false, chosen: 'day_first',
+			...(birthOnly ? { printed: reads('04/05/1979'), readings: { day_first: reads('1979-05-04'), month_first: reads('1979-04-05') } } : {})
+		};
+		const answers: object[] = [];
+		const accepted: string[] = [];
+		await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: { date_order: flag } } }));
+		await page.route('**/api/review?**', (route) => {
+			const items = accepted.length ? [] : [answers.length ? own : amended];
+			return route.fulfill({ json: { items, open: items.length } });
+		});
+		await page.route(`**/api/review/${itemId}/accept`, (route) => {
+			if (!answers.length) return route.fulfill({ status: 409, json: { detail: { code: 'conflict', message: 'The result this row would replace was withdrawn, so the row cannot be accepted.' } } });
+			accepted.push(route.request().postDataJSON().kind);
+			return route.fulfill({ json: { id: itemId } });
+		});
+		await page.route('**/api/review/date-order', (route) => {
+			answers.push(route.request().postDataJSON());
+			return route.fulfill({ json: {} });
+		});
+		await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+		const row = page.locator(`[data-row="${itemId}"]`);
+		const question = page.locator('#dorder');
+		const same = question.getByRole('button', { name: 'Day first' });
+		const hint = question.getByText('choose the same order once more');
+		await expect(same).toHaveAttribute('aria-pressed', 'true');
+		await expect(same).toBeDisabled();
+		await expect(hint).toHaveCount(0);
+		const refused = page.waitForResponse((response) => response.url().endsWith(`/${itemId}/accept`));
+		const listed = refused.then(() => page.waitForResponse((response) => response.url().includes('/api/review?')));
+		await row.getByRole('button', { name: 'Accept', exact: true }).click();
+		await listed;
+		await expect(question.getByRole('button', { name: 'Month first' })).toBeEnabled();
+		if (read === 'clear') {
+			// another page printed the clear date, so the same answer would leave the value as it is
+			await expect(same).toBeDisabled();
+			await expect(hint).toHaveCount(0);
+			return;
+		}
+		await expect(hint).toBeVisible();
+		await expect(same).toBeEnabled();
+		await same.click();
+		// the answer is saved, so nothing asks for it again while the value still waits here
+		await expect(row.getByRole('button', { name: 'Accept Synthetic glucose' })).toBeVisible();
+		await expect(hint).toHaveCount(0);
+		await expect(same).toBeDisabled();
+		await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
+		await expect.poll(() => accepted).toEqual(['candidate_row']);
+		expect(answers).toEqual([{ document_id: docId, order: 'day_first', as: expect.any(String) }]);
+	});
+}
+
+// #648: a row without a date holds the moment of its import. The page never sends that as its day.
+test('the accept of a row without a date asks for the collection day first', async ({ page }) => {
+	const undated = { ...item, payload: { ...item.payload, checks: [{ ...item.payload.checks[0], detail: 'no collection date found' }] } };
+	let open = true;
+	const sent: { edits: unknown }[] = [];
+	await page.route(`**/api/documents/${docId}`, (route) => route.fulfill({ json: { ...report, flags: { dates: { problems: ['date_missing'] } } } }));
+	await page.route('**/api/review?**', (route) => route.fulfill({ json: { items: open ? [undated] : [], open: open ? 1 : 0 } }));
+	await page.route(`**/api/review/${itemId}/accept`, (route) => {
+		sent.push(route.request().postDataJSON());
+		open = false;
+		return route.fulfill({ json: { created: [] } });
+	});
+	await page.goto(`/import-review?profile=alex&lang=en&doc=${docId}`);
+	const row = page.locator(`[data-row="${itemId}"]`);
+	await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
+	const day = row.getByLabel('Collection day');
+	await expect(day).toHaveValue('');
+	const save = row.locator('form button[type="submit"]');
+	await save.click();
+	await expect(day).toBeFocused();
+	expect(sent).toHaveLength(0);
+	await day.fill('2025-05-20');
+	await save.click();
+	await expect(row).toHaveCount(0);
+	expect(sent.map((body) => body.edits)).toEqual([{ effective_at: '2025-05-20T00:00:00+00:00' }]);
 });

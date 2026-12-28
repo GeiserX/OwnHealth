@@ -29,13 +29,13 @@
       "pt": "Os dois membros do casal são portadores de uma variante em {gene}, um gene recessivo. Com os dois portadores confirmados, cada gravidez tem 1 probabilidade em 4 de o filho herdar as duas variantes."
     },
     "row.ar_both_unconfirmed": {
-      "en": "Both partners show a variant in {gene}, a recessive gene, but at least one result is unconfirmed. No risk figure is given until both results are confirmed, by a clinical carrier test or by sequencing.",
-      "es": "Los dos miembros de la pareja muestran una variante en {gene}, un gen recesivo, pero al menos un resultado no está confirmado. No se da ninguna cifra de riesgo hasta que los dos resultados estén confirmados, por una prueba clínica de portador o por secuenciación.",
-      "de": "Beide Partner zeigen eine Variante in {gene}, einem rezessiven Gen, aber mindestens ein Ergebnis ist unbestätigt. Eine Risikozahl gibt es erst, wenn beide Ergebnisse bestätigt sind, durch einen klinischen Trägertest oder durch Sequenzierung.",
-      "fr": "Les deux partenaires présentent un variant dans {gene}, un gène récessif, mais au moins un résultat n'est pas confirmé. Aucun chiffre de risque n'est donné tant que les deux résultats ne sont pas confirmés, par un test clinique de porteur ou par séquençage.",
-      "ca": "Els dos membres de la parella mostren una variant a {gene}, un gen recessiu, però almenys un resultat no està confirmat. No es dona cap xifra de risc fins que els dos resultats estiguin confirmats, per una prova clínica de portador o per seqüenciació.",
-      "it": "Entrambi i partner mostrano una variante in {gene}, un gene recessivo, ma almeno un risultato non è confermato. Nessuna cifra di rischio viene data finché entrambi i risultati non sono confermati, con un test clinico del portatore o con il sequenziamento.",
-      "pt": "Os dois membros do casal mostram uma variante em {gene}, um gene recessivo, mas pelo menos um resultado não está confirmado. Nenhum valor de risco é dado até os dois resultados estarem confirmados, por um teste clínico de portador ou por sequenciação."
+      "en": "Both partners show a variant in {gene}, a recessive gene, but at least one result is unconfirmed. No risk figure is given until both results are confirmed by sequencing.",
+      "es": "Los dos miembros de la pareja muestran una variante en {gene}, un gen recesivo, pero al menos un resultado no está confirmado. No se da ninguna cifra de riesgo hasta que los dos resultados estén confirmados por secuenciación.",
+      "de": "Beide Partner zeigen eine Variante in {gene}, einem rezessiven Gen, aber mindestens ein Ergebnis ist unbestätigt. Eine Risikozahl gibt es erst, wenn beide Ergebnisse durch Sequenzierung bestätigt sind.",
+      "fr": "Les deux partenaires présentent un variant dans {gene}, un gène récessif, mais au moins un résultat n'est pas confirmé. Aucun chiffre de risque n'est donné tant que les deux résultats ne sont pas confirmés par séquençage.",
+      "ca": "Els dos membres de la parella mostren una variant a {gene}, un gen recessiu, però almenys un resultat no està confirmat. No es dona cap xifra de risc fins que els dos resultats estiguin confirmats per seqüenciació.",
+      "it": "Entrambi i partner mostrano una variante in {gene}, un gene recessivo, ma almeno un risultato non è confermato. Nessuna cifra di rischio viene data finché entrambi i risultati non sono confermati con il sequenziamento.",
+      "pt": "Os dois membros do casal mostram uma variante em {gene}, um gene recessivo, mas pelo menos um resultado não está confirmado. Nenhum valor de risco é dado até os dois resultados estarem confirmados por sequenciação."
     },
     "row.ar_both_no_figure": {
       "en": "Both partners carry a variant in {gene}, a recessive gene, but at least one result is not a single heterozygous variant. The 1 in 4 figure assumes one altered copy in each partner, so no figure is given here.",

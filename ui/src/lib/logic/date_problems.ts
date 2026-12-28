@@ -25,6 +25,20 @@ export interface DatePick {
 	rows: number;
 }
 
+/**
+ * Whether no date was read for a waiting row, so the day it holds is the one of its import (#648). The server refuses
+ * its accept until a person gives the day. An earlier version did not say so in the check of a page that mixes date
+ * formats, but the key of its report has `nodate` in place of the day. The rule is the server's own, `undated` in
+ * ownhealth-core/src/review.rs: change both.
+ */
+export function undated(payload: Record<string, unknown>): boolean {
+	const checks = payload.checks as { name?: string; ok?: boolean; detail?: string | null }[] | undefined;
+	const dates = Array.isArray(checks) ? checks.find((c) => c.name === 'dates') : undefined;
+	if (dates?.ok !== false) return false;
+	const key = (payload.observation as { report_key?: unknown } | null | undefined)?.report_key;
+	return !!dates.detail?.includes('no collection date') || (typeof key === 'string' && key.split(':').at(-2) === 'nodate');
+}
+
 type Held = { reasons: readonly string[]; row_conf?: number | null };
 /** The rows that an accept on the picked day takes: those held only for their dates, and clean ones. The server asks the same. */
 export const dayRows = <T extends Held>(rows: readonly T[], minRowConf: number): T[] =>

@@ -2151,9 +2151,13 @@ pub(crate) fn date_check(
             crate::classify::date_problem_text("date_missing").to_string()
         }
     } else {
+        // a page that mixes formats names no other problem, and its rows can have no date all the same (#648)
+        let missing = (when.is_none() && !problems.contains(&"date_missing")).then_some("date_missing");
         problems
             .iter()
-            .map(|p| crate::classify::date_problem_text(p))
+            .copied()
+            .chain(missing)
+            .map(crate::classify::date_problem_text)
             .collect::<Vec<_>>()
             .join("; ")
     };
@@ -2172,7 +2176,9 @@ pub(crate) fn date_check(
 fn report_key(ext: &Extraction, sample_hash: Option<&str>, document_id: Uuid) -> String {
     let when = ext.cls.collected_at.or(ext.cls.reported_at);
     let provider = ext.template.as_ref().map_or("generic", |t| t.id.as_str());
-    let day = when.map_or("nodate".to_string(), |w| w.date().format("%Y-%m-%d").to_string());
+    let day = when.map_or(ownhealth_core::review::NO_DATE_KEY.to_string(), |w| {
+        w.date().format("%Y-%m-%d").to_string()
+    });
     let tail = sample_hash.map_or_else(|| document_id.to_string()[..8].to_string(), String::from);
     format!("{provider}:{day}:{tail}")
 }

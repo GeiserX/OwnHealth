@@ -15,11 +15,22 @@ const write = (value: number, decimals: number) => value.toFixed(decimals).repla
 
 test('a changed value shows both values, each with its own unit and day', () => {
 	assert.deepEqual(amendedValue({ kind: 'amended_report', payload: payload(true) }, write), {
-		name: 'Glucosa', after: '99 mg/dL', before: '92 mmol/L', corrected: false, day: '2025-03-11', beforeDay: '2025-03-12'
+		name: 'Glucosa', after: '99 mg/dL', before: '92 mmol/L', corrected: false, day: '2025-03-11', beforeDay: '2025-03-12', takeOn: null
 	});
 	assert.equal(amendedValue({ kind: 'amended_report', payload: payload(true, null) }, write)?.before, null);
 	assert.equal(amendedValue({ kind: 'candidate_row', payload: payload(true) }, write), null);
-	assert.deepEqual(amendedValue({ kind: 'amended_report', payload: {} }, write), { name: '', after: '', before: null, corrected: false, day: '', beforeDay: '' });
+	assert.deepEqual(amendedValue({ kind: 'amended_report', payload: {} }, write), { name: '', after: '', before: null, corrected: false, day: '', beforeDay: '', takeOn: null });
+});
+
+test('a changed value without a read date shows no day, and its accept names the day of the value it replaces', () => {
+	const shown = (detail: string, more: Record<string, unknown> = {}) => {
+		const value = amendedValue({ kind: 'amended_report', payload: { ...payload(true), checks: [{ name: 'dates', ok: false, detail }], ...more } }, write);
+		return [value?.day, value?.takeOn];
+	};
+	assert.deepEqual(shown('no collection date found'), ['', '2025-03-12']);
+	// the earlier result was withdrawn: the server names no day, and there is none to accept the value on
+	assert.deepEqual(shown('no collection date found', { old_effective_date: null }), ['', '']);
+	assert.deepEqual(shown('collection date after report date'), ['2025-03-11', null]);
 });
 
 test('a value corrected by hand shows as it is stored, and says so', () => {
@@ -85,6 +96,9 @@ test('a time shows as its place wrote it, and only when the source states one', 
 	assert.deepEqual(lines(at('2025-03-11T08:15:30+00:00', 'exact', 60), { effective_at: '2025-03-11T09:15:00+01:00' }, exact), [['i2_a_time', '09:15:30', '09:15']]);
 	// the same clock in two zones is not the same time
 	assert.deepEqual(lines(at('2025-03-11T12:45:00+00:00', 'exact', -210), { effective_at: '2025-03-11T09:15:00+01:00' }, exact), [['i2_a_time', '09:15 -03:30', '09:15 +01:00']]);
+	// a row without a read date holds the clock of its import, which is no time of the sample
+	const undated = { effective_precision: 'unspecified', checks: [{ name: 'dates', ok: false, detail: 'no collection date found' }] };
+	assert.deepEqual(lines(stored, { effective_at: '2026-01-07T16:42:09+00:00' }, undated), []);
 	// a stated midnight is a time; an unspecified one is a day alone
 	assert.deepEqual(lines(at('2025-03-11T00:00:00+00:00', 'exact', 0)), [['i2_a_time', '00:00', '']]);
 	assert.deepEqual(lines(at('2025-03-11T00:00:00+00:00', 'unspecified')), []);

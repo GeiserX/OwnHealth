@@ -337,7 +337,7 @@ https://build.fhir.org/ig/HL7/smart-health-cards-and-links/links-specification.h
 | Action | Output | Surface | Phase |
 |---|---|---|---|
 | Full export | Zip: FHIR R4 Bundle (`collection`) of every resource with Provenance, original blobs, genome facts file, raw OwnHealth rows including note versions and their document quotes (`ownhealth/note_quote.ndjson`, excluding quotes from retracted, deleted, or moved documents), `export-manifest.json` with versions and hashes. Only what the caller's own grant reads; genome data also follows the UI switch, and a minor's archive the minor rule (section 6.4). A review item holds what its review card shows this caller, so its checks never quote a result they may not read | UI, step-up | v0.1 |
-| Round-trip | Import of a full export into an empty instance reproduces each profile's `state_hash`; CI test, first shown to fail on a corrupted zip | CI | v0.1 |
+| Round-trip | **Designed, not built yet.** Import of a full export into an empty instance that reproduces each profile's `state_hash`, with a CI test first shown to fail on a corrupted zip. Until then nothing reads a full export back: it is a copy to keep and read, not a backup. To move an install, use `ownhealth backup` and `ownhealth restore` ([section 8](#8-backups)) | CI | not built yet |
 | IPS summary | FHIR Bundle (`document`) per IPS, plus printable PDF (es/en) | UI | v0.3 |
 | Genome | FHIR Genomics Reporting IG resources inside the export; Phenopackets v2 is a moonshot | UI | v2 |
 | Delete one item | Soft delete with a reason: the row is hidden and derived state is recomputed, but the row and its blob stay, so `as_of` queries and old `state_hash` values still reproduce. There is no general undo: uploading the same file again brings a deleted document back, and a withdrawn genome finding can be restored | UI | v0.1 |
@@ -488,7 +488,7 @@ Every release, before the tag:
 - [ ] Audit table rejects UPDATE and DELETE; every MCP call writes one event; no payloads in the log (grep the log for fixture marker strings).
 - [ ] App logs contain no health values, names or document text (same marker grep over app logs).
 - [ ] Backup and restore test passes on a fresh instance; broken-snapshot fixture fails it.
-- [ ] Full export round-trips to the same `state_hash` per profile.
+- [ ] Full export round-trip (designed, not built yet) gives the same `state_hash` per profile.
 - [ ] Soft delete keeps `as_of` reproducible.
 - [ ] Purge of one item (designed, not built yet) removes the row, its candidate row and review payloads, its unshared `src` row and blob, and is audited.
 - [ ] Passkey, recovery code, step-up and token expiry paths tested.

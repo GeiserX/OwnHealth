@@ -223,3 +223,19 @@ test('the review card names the household only when more waits there', async ({ 
 	await expect(card.locator('.big')).toHaveText('2');
 	await expect(card).not.toContainText('in the household');
 });
+
+test('newer imports of another profile do not hide a running one', async ({ page }) => {
+	const r = await record(page);
+	r.now.docs = [{ status: 'active' }];
+	// the list of the household is full of newer jobs of somebody else
+	const others = Array.from({ length: 50 }, (_, i) => ({ ...r.job('done'), id: 5000 + i, profile_id: '00000000-0000-4000-8000-000000000999', filename: `other-${i}.pdf` }));
+	await page.route((u) => u.pathname === '/api/jobs', (route) => {
+		const asked = new URL(route.request().url()).searchParams;
+		return route.fulfill({ json: { jobs: asked.has('ids') || asked.get('profile') === 'alex' ? [r.job('running')] : others } });
+	});
+	await page.goto('/?lang=en');
+	await expect(start(page).getByRole('heading', { name: WORDS.en.processing })).toBeVisible();
+	// the card of lab reports names the same import
+	await page.goto('/import-review?lang=en');
+	await expect(page.locator('.ib').filter({ hasText: 'Lab reports' }).locator('.nm')).toHaveText('labnorte.pdf');
+});

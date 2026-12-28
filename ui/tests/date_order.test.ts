@@ -2,7 +2,7 @@
 // review, and its words exist in every language.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { asksDateOrder, dateOrderChoice, dateWaits, rowDate, shownDay, type RowDate } from '../src/lib/logic/date_order.ts';
+import { asksDateOrder, dateOrderChoice, dateWaits, otherOrderDates, rowDate, sameAnswerFrees, shownDay, type RowDate } from '../src/lib/logic/date_order.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
 
@@ -101,6 +101,45 @@ test('a row waits while its date is only one reading, by the rule of the server'
 		assert.deepEqual(unknown, row('2025-03-11', false));
 		assert.equal(dateWaits({ date_order: { ...flag, ...chosen } }, unknown), true);
 	}
+});
+
+test('the same answer frees a clear row only where the document gives that day in either order', () => {
+	const reads = (birth: string, collected: string | null, reported: string | null = null) => ({ birth, collected, reported });
+	const frees = (day_first: object, month_first: object, day: string, readIn: RowDate['readIn'], failed = false, chosen: string | null = 'day_first') =>
+		sameAnswerFrees({ date_order: { ...flag, unclear: false, chosen, readings: { day_first, month_first } } }, { day, failed, readIn });
+	const [day, other] = ['2025-03-11', '2025-11-03'];
+	// the date of the document reads two ways: another page printed the clear day
+	assert.equal(frees(reads('1979-05-04', day), reads('1979-05-04', other), day, 'clear'), false);
+	// only the birth date does, or the other order reads no date at all
+	assert.equal(frees(reads('1979-05-04', day), reads('1979-04-05', day), day, 'clear'), true);
+	assert.equal(frees(reads('1979-05-04', day), reads('1979-04-05', null), day, 'clear'), true);
+	assert.equal(frees(reads('1979-05-04', day), reads('1979-04-05', null, other), day, 'clear'), false);
+	// a clear day of another page, or an order that reads no day
+	assert.equal(frees(reads('1979-05-04', day), reads('1979-04-05', day), '2025-05-05', 'clear'), false);
+	assert.equal(frees(reads('1979-05-04', null), reads('1979-04-05', day), day, 'clear'), false);
+	// a row that is not clear, or whose check failed, follows every answer
+	for (const readIn of ['day_first', null] as const) assert.equal(frees(reads('1979-05-04', day), reads('1979-05-04', other), day, readIn), true);
+	assert.equal(frees(reads('1979-05-04', day), reads('1979-05-04', other), day, 'clear', true), true);
+	// the answer changes no row when its order reads no day
+	assert.equal(frees(reads('1979-05-04', null), reads('1979-04-05', day), day, null, true), false);
+	// with no answer there is none to give again
+	assert.equal(frees(reads('1979-05-04', day), reads('1979-04-05', day), day, 'day_first', false, null), false);
+	assert.equal(sameAnswerFrees({ date_order: { ...flag, chosen: 'day_first' } }, null), false);
+	assert.equal(sameAnswerFrees({}, { day, failed: false, readIn: null }), false);
+});
+
+test('the other order is worth a look only when the chosen one reads no day and that one does', () => {
+	const reads = (collected: string | null, reported: string | null = null) => ({ birth: null, collected, reported });
+	const other = (day_first: object, month_first: object, chosen: string | null = 'day_first') =>
+		otherOrderDates({ date_order: { ...flag, unclear: false, chosen, readings: { day_first, month_first } } });
+	const day = '2025-03-25';
+	assert.equal(other(reads(null), reads(day)), true);
+	assert.equal(other(reads(null), reads(null, day)), true);
+	assert.equal(other(reads(day), reads(null), 'month_first'), true);
+	assert.equal(other(reads(null), reads(null)), false);
+	assert.equal(other(reads(null, day), reads(day)), false);
+	assert.equal(other(reads(null), reads(day), null), false);
+	assert.equal(otherOrderDates({}), false);
 });
 
 test('the choice is offered while a row waits for it, whatever a later page printed', () => {

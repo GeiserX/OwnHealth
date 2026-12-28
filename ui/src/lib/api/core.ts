@@ -32,6 +32,22 @@ function withQuery(path: string, query?: Query): string {
 	return s ? `${path}?${s}` : path;
 }
 
+let leaving = false;
+/** Settles never: its caller neither goes on nor shows an error. */
+const never = new Promise<never>(() => {});
+/**
+ * `fetch` for every request to /api. Once the server said that another account is signed in, nothing more leaves this
+ * page until it has loaded again. What was on its way reaches no caller either: an answer can be about that account, and
+ * an error would be shown.
+ */
+export async function apiFetch(url: string, init: RequestInit): Promise<Response> {
+	if (leaving) return never;
+	const res = await fetch(url, init).catch((e: unknown) => {
+		if (!leaving) throw e;
+	});
+	return !res || leaving ? never : res;
+}
+
 async function send(method: string, path: string, opts: { query?: Query; body?: unknown; accept?: string } = {}): Promise<Response> {
 	const init: RequestInit = { method, credentials: 'same-origin', headers: { Accept: opts.accept ?? 'application/json' } };
 	if (opts.body instanceof FormData) init.body = opts.body;
@@ -40,7 +56,7 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		(init.headers as Record<string, string>)['Content-Type'] = 'application/json';
 	}
 	const sessionEnded = sessionGuard();
-	const res = await fetch(withQuery(`/api${path}`, opts.query), init);
+	const res = await apiFetch(withQuery(`/api${path}`, opts.query), init);
 	if (!res.ok) {
 		let code = 'http_' + res.status;
 		let message = res.statusText;
@@ -64,10 +80,13 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		// A session that ended mid-use: the layout shows the sign-in screen instead of a broken page.
 		if (res.status === 401 && !path.startsWith('/auth/')) sessionEnded();
 		// Somebody else signed in meanwhile, in another tab: a run of this page sends nothing more, and nothing on it is theirs.
-		if (code === 'another_account') {
+		// Two refusals can arrive together: a second reload would start the first one again.
+		if (code === 'another_account' && !leaving) {
+			leaving = true;
 			newSession();
 			location.reload();
 		}
+		if (leaving) return never;
 		throw new ApiError(res.status, code, message, allowed, fix, detail);
 	}
 	return res;
@@ -108,8 +127,9 @@ export const recheckReview = (id: Uuid) => post<ReviewRecheck>(`/review/${id}/re
 /** A shared-relative item (#305): the fields it would change, or the values a conflict asks to choose between. */
 export const getFamilyPreview = (id: Uuid, ancestorId?: Uuid) =>
 	get<FamilyPreview>(`/review/${id}/family-preview${ancestorId ? `?ancestor_id=${encodeURIComponent(ancestorId)}` : ''}`);
-/** Sends a decision on review items with the account that this page shows. The server refuses it when another one is signed in by now. */
-const decide = <T>(path: string, body?: Record<string, unknown>) => post<T>(`/review/${path}`, { ...body, as: app.me?.user.id ?? null });
+/** Sends a decision with the account that this page shows. The server refuses it when another one is signed in by now. */
+export const postAsShown = <T>(path: string, body?: Record<string, unknown>) => post<T>(path, { ...body, as: app.me?.user.id ?? null });
+const decide = <T>(path: string, body?: Record<string, unknown>) => postAsShown<T>(`/review/${path}`, body);
 /** `saw` and `day` (`YYYY-MM-DD`, null for a row that shows none): the kind and the day of the row as the page shows it.
  *  The server refuses the accept when the row has another one by now (#647), and when the card of `item` is another one.
  *  `alone`: it also refuses a row that is not the only open one of its report for its test and time, as a group needs. */
@@ -117,7 +137,7 @@ export const acceptReview = (item: Shown, edits?: Record<string, unknown>, saw?:
 	// `dropped_edges`: an adoption's answer only, the parent links it dropped
 	decide<{ id: Uuid; status: 'accepted'; result_ids: Uuid[]; dropped_edges?: Uuid[] }>(`${item.id}/accept`, acceptBody(item, edits, saw, day, alone));
 export const rejectReview = (id: Uuid, reason: string) => decide<{ id: Uuid; status: 'rejected' }>(`${id}/reject`, { reason });
-export const reopenReview = (id: Uuid) => post<{ id: Uuid; status: 'open' }>(`/review/${id}/reopen`);
+export const reopenReview = (id: Uuid) => decide<{ id: Uuid; status: 'open' }>(`${id}/reopen`);
 export const dismissReview = (id: Uuid, reason?: string) =>
 	decide<{ id: Uuid; status: 'dismissed' }>(`${id}/dismiss`, reason ? { reason } : undefined);
 /** `collectedOn` (`YYYY-MM-DD`): the collection day picked for a document held for its dates; rows held only for their dates are accepted on it too (#453). */
@@ -147,6 +167,8 @@ export function uploadFiles(profile: string, files: File[], archive = false): Pr
 	for (const f of files) form.append('files', f, f.name);
 	return request('POST', '/imports', { body: form });
 }
+/** The newest import jobs of one profile, by its slug. The list without a profile is the household's, and newer jobs of others can fill it. */
+export const listProfileJobs = (profile: string) => get<{ jobs: JobInfo[] }>('/jobs', { profile });
 export async function listJobs(ids?: number[]) {
 	if (!ids) return get<{ jobs: JobInfo[] }>('/jobs');
 	const pages = await Promise.all(jobQueries(ids).map((query) => get<{ jobs: JobInfo[] }>('/jobs', query)));

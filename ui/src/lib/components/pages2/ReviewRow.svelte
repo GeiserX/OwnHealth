@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { asksDateOrder } from '#lib/logic/date_order';
+	import { undated } from '#lib/logic/date_problems';
 	import { appForm } from '#lib/actions/appForm';
 	// One extracted row waiting in the review queue: the mockup's `.xr` grid, with accept, edit,
 	// reject (with a reason), "add alias" for unknown names, and quarantine for untrusted text.
@@ -97,6 +98,9 @@
 			: ''
 	);
 	const rowText = $derived(Object.values(pl.cells ?? {}).map((c) => c.text ?? '').join(' · '));
+
+	/** No date was read: the accept opens the form, which asks for the day. */
+	const asksDay = $derived(undated(item.payload));
 
 	let mode = $state<'' | 'edit' | 'reject' | 'alias' | 'view'>('');
 	/** What the form starts with over the row's own values: a correction whose request broke off. */
@@ -213,7 +217,7 @@
 			<button class="btn sm no" onclick={() => run(ondiscard, false)} disabled={busy || sending}>{t('i2_discard')}</button>
 		{:else}
 			{#if fhir}<button class="btn sm" onclick={recheck} disabled={busy || rechecking}>{t('i2_recheck_button')}</button>{/if}
-			<button class="btn sm ok" onclick={() => (onask ? onask() : run(() => onaccept(), false))} disabled={busy || sending || !ready || onHold} aria-label="{t('i2_accept')} {obs.printed_name}" title={t('i2_accept')}>✓</button>
+			<button class="btn sm ok" onclick={() => (onask ? onask() : !asksDay ? run(() => onaccept(), false) : mode !== 'edit' && open('edit'))} disabled={busy || sending || !ready || onHold} aria-label="{t('i2_accept')} {obs.printed_name}" title={t('i2_accept')}>✓</button>
 			<button class="btn sm" onclick={() => (onask && mode !== 'edit' ? onask() : open('edit'))} disabled={!ready && mode !== 'edit'} aria-expanded={mode === 'edit'}>{t('i2_edit')}</button>
 			<button class="btn sm no" onclick={() => open('reject')} aria-expanded={mode === 'reject'} aria-label="{t('i2_reject')} {obs.printed_name}" title={t('i2_reject')}>✕</button>
 		{/if}
@@ -261,7 +265,7 @@
 	{:else if mode === 'edit'}
 		<div class="why" oninput={() => (touched = true)}>
 			{#key typed}
-				<ReviewRowEditor {obs} busy={busy || sending || onHold} start={typed} locked={sending} onsave={(edits) => run(() => onaccept(Object.keys(edits).length ? edits : undefined, opened))}
+				<ReviewRowEditor {obs} busy={busy || sending || onHold} start={typed} locked={sending} {asksDay} onsave={(edits) => run(() => onaccept(Object.keys(edits).length ? edits : undefined, opened))}
 					oncancel={() => (mode = '')} />
 			{/key}
 		</div>

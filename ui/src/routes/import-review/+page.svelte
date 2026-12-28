@@ -19,7 +19,7 @@
 		getDocument,
 		listDocuments,
 		listInboxes,
-		listJobs,
+		listProfileJobs,
 		listReview,
 		rejectReview as sendReject,
 		retractDocument as sendRetract,
@@ -39,7 +39,7 @@
 	import { amendedAsks, amendedValue, earlierFields } from '#lib/logic/amended_report';
 	import { acceptConfirmed, acceptReadyRows, acceptRows, decisionGroups, everyRow, notSent, OPEN_LIMIT, type ConfirmedUnit, type RowOutcome } from '#lib/logic/decision_groups';
 	import type { AcceptKind } from '#lib/logic/accept_results';
-	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, rowDate, shownDay } from '#lib/logic/date_order';
+	import { asksDateOrder, DATE_ORDERS, dateOrderChoice, dateWaits, otherOrderDates, rowDate, sameAnswerFrees, shownDay } from '#lib/logic/date_order';
 	import { dayAccept, datePick, dayRows, pickableDay, utcDay } from '#lib/logic/date_problems';
 	import { ApiError } from '#lib/api/core';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
@@ -168,7 +168,7 @@
 				listDocuments(slug).catch(() => ({ items: [] as DocumentSummary[] })),
 				// the FHIR tile's newest import, whatever the evidence order of the list above puts first
 				listDocuments(slug, { latest: 'fhir', limit: 1 }).then((x) => x.items[0] ?? null, () => null),
-				listJobs().catch(() => ({ jobs: [] as JobInfo[] })),
+				listProfileJobs(slug).catch(() => ({ jobs: [] as JobInfo[] })),
 				// The inbox tile; a viewer who cannot manage sources (403) just sees the setup tile. Any other
 				// failure leaves the tile at '—' rather than claiming there is no inbox.
 				listInboxes().catch((e) => (e instanceof ApiError && e.status === 403 ? { items: [] as InboxSource[] } : { items: null })),
@@ -259,10 +259,11 @@
 			enter(it.id);
 		}
 	});
-	// The two-click "reject as duplicate" belongs to one document: another document starts unarmed.
+	// The two-click "reject as duplicate" and the offer to answer again belong to one document: another document starts without them.
 	$effect(() => {
 		void docId;
 		confirmDup = false;
+		answerAgain = null;
 	});
 	$effect(() => {
 		const id = docId;
@@ -352,7 +353,11 @@
 	// The document whose question the server asked for in a refusal. The queue holds only the first items, so a
 	// row that waits can be missing from `waiting`. The question then stays until an answer is saved.
 	let askedFor = $state<string | null>(null);
-	const asks = $derived(waiting.size > 0 || (!!docId && askedFor === docId));
+	// A changed value of this document whose accept was refused: its earlier result can be withdrawn by now. The same
+	// answer, given once more, then makes the value a result of its own. It is offered while the value waits here.
+	let answerAgain = $state<string | null>(null);
+	const again = $derived(items.some((i) => i.id === answerAgain && i.document_id === docId));
+	const asks = $derived(waiting.size > 0 || (!!docId && askedFor === docId) || again);
 	const dateOrder = $derived(doc.data?.id === docId ? dateOrderChoice(doc.data?.flags, i18n.lang, asks) : null);
 	let orderAnswers = $state(0);
 	// Until the document is read nobody knows which rows wait. If it cannot be read, its error offers a retry.
@@ -477,6 +482,11 @@
 		} else void goto(`?${report ? `doc=${report}&` : ''}item=${d.id}`);
 	}
 
+	/** Whether this is a changed value whose accept was refused, and the same answer can take it off a withdrawn result. */
+	function followsAnswer(it: ReviewItem, e: unknown): boolean {
+		return it.kind === 'amended_report' && e instanceof ApiError && e.code === 'conflict' && sameAnswerFrees(doc.data?.flags, rowDate(it.payload));
+	}
+
 	// `inRow`: the caller shows the error next to its own control, so the failure is thrown back to it.
 	// `decided`: the item, when it can belong to another document than the open one.
 	// `here`: the page still shows what it showed when the decision began. A late refusal acts on nothing else.
@@ -496,6 +506,7 @@
 				if (!decided || askedFor === at) reloadDoc();
 				else void goto(documentLink(decided));
 			} else if (here() && e instanceof ApiError && e.code === 'review_item_changed') reloadDoc(); // another answer: show it
+			else if (here() && at && decided?.document_id === at && dateOrder?.chosen && followsAnswer(decided, e)) answerAgain = decided.id;
 			if (inRow) throw e;
 			// said only beside the report it is about: elsewhere the lists that load again show the row still waiting
 			if (here()) actionError = {
@@ -687,7 +698,7 @@
 
 	// Inbox tiles: what each channel left in the queue, and its newest import.
 	const docOf = (id: string | null) => (queue.data?.docs ?? []).find((x) => x.id === id) ?? null;
-	// this profile's newest job of a kind: the jobs list holds every profile the caller may read
+	// this profile's newest job of a kind
 	const latest = (kind: string) => latestJob(queue.data?.jobs ?? [], kind, prof?.id);
 	const latestDoc = (type: string) => (queue.data?.docs ?? []).find((d) => d.doc_type === type) ?? null;
 	// The item list holds one page. The server's breakdown covers the whole queue and can confirm zero.
@@ -838,10 +849,11 @@
 			</table>
 			<span class="p2row" style="gap:6px">
 				{#each DATE_ORDERS as o (o)}
-					<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || (dateOrder.chosen === o && !asks)} onclick={() => docId && act(async () => { await setDateOrder(docId, o); askedFor = null; orderAnswers++; reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
+					<button class="btn sm" class:ok={dateOrder.chosen === o} aria-pressed={dateOrder.chosen === o} disabled={busy || (dateOrder.chosen === o && !asks)} onclick={() => docId && act(async () => { await setDateOrder(docId, o); askedFor = answerAgain = null; orderAnswers++; reloadDoc(); })}>{t('i2_date_order_' + o)}</button>
 				{/each}
 				{#if !dateOrder.chosen}<span class="muted" style="font-size:12px">{t('i2_date_order_now')}: {t('i2_date_order_' + dateOrder.current)}</span>{/if}
 			</span>
+			{#if again}<span class="muted" role="note" style="font-size:12px">{t('i2_date_order_again')}</span>{/if}
 		</div>
 	{/if}
 {/snippet}
@@ -1068,7 +1080,7 @@
 		<div class="card" style="padding:0;overflow:hidden;align-self:start">
 			<div class="rowshd">
 				<b style="white-space:nowrap">{t('i2_rows')}</b>
-				<span class="dim" style="font-size:12px;white-space:nowrap">{tf('i2_rows_need', { n: rows.length + amendedHere })}</span>
+				{#if rows.length + amendedHere || (openCount != null && !notLoaded)}<span class="dim" style="font-size:12px;white-space:nowrap">{tf('i2_rows_need', { n: rows.length + amendedHere })}</span>{/if}
 				<span class="rowacts">
 					{#if paperlessUrl}<a class="btn sm" href={paperlessUrl} target="_blank" rel="noopener noreferrer">{t('fu_open_paperless')} ↗</a>{/if}
 					{#if picked.length}<button class="btn sm ok" onclick={acceptPicked} disabled={busy || drafts.busy || !orderKnown || picked.some((i) => noAccept.includes(i.id))}>{tf('i2_accept_sel', { n: picked.length })}</button>{/if}
@@ -1191,7 +1203,8 @@
 					onalias={(b) => rowAct(async () => prof && addAlias({ profile: prof.slug, alias: String((it.payload as { observation?: { printed_name?: string } }).observation?.printed_name ?? ''), alias_group: b.alias_group, loinc: b.loinc, lang: i18n.lang }))}
 				/>
 			{:else}
-				{#if !docProposals.length && !amendedHere}<div class="empty">{docFailed ? t('i2_doc_failed_rows') : cgm ? t('i2_doc_cgm_rows') : t('i2_doc_done')}</div>{/if}
+				<!-- Until a count is known, nothing is said: the document can be missing from the list, and its own detail late or failed. -->
+				{#if !docProposals.length && !amendedHere && (docFailed || cgm || openCount != null)}<div class="empty">{docFailed ? t('i2_doc_failed_rows') : cgm ? t('i2_doc_cgm_rows') : notLoaded ? tp('i2_doc_more', notLoaded, { n: fmtNum(notLoaded) }) : t('i2_doc_done')}</div>{/if}
 			{/each}
 			{@render proposals()}
 			<div style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
@@ -1363,10 +1376,12 @@
 								<!-- a changed value waits for the date order of its report; rejected, it can be reopened -->
 								{@const here = it.document_id === docId}
 								{#if it.document_id && !here}<a class="btn sm" href={documentLink(it)}>{t('i2_open_doc')}</a>{/if}
-								{#if it.document_id && amendedAsks(it.payload, here && orderKnown ? waiting.has(it.id) : null)}
+								{#if it.document_id && (amendedAsks(it.payload, here && orderKnown ? waiting.has(it.id) : null) || (amended.takeOn === '' && here && orderKnown && !!dateOrder && otherOrderDates(doc.data?.flags)))}
 									{#if here}<button class="btn sm ok" onclick={toDateQuestion} disabled={busy || !orderKnown}>{t('i2_accept')}</button>{/if}
+								{:else if amended.takeOn === ''}
+									<span class="dim">{t('i2_ar_no_day')}</span>
 								{:else}
-									<button class="btn sm ok" onclick={() => act(() => drafts.send(it), false, it)} disabled={busy || drafts.busy || (!!it.document_id && here && !orderKnown)}>{t('i2_accept')}</button>
+									<button class="btn sm ok" onclick={() => act(() => drafts.send(it, amended.takeOn ? { effective_at: `${amended.takeOn}T00:00:00+00:00` } : undefined), false, it)} disabled={busy || drafts.busy || (!!it.document_id && here && !orderKnown)}>{amended.takeOn ? tf('i2_ar_accept_on', { day: day(amended.takeOn) }) : t('i2_accept')}</button>
 								{/if}
 								<button class="btn sm no" onclick={() => act(() => rejectReview(it.id, 'rejected in review'))} disabled={busy || drafts.busy}>{t('i2_reject')}</button>
 							{:else if it.kind === 'source_gap'}
