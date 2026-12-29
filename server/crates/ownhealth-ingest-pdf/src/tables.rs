@@ -476,24 +476,24 @@ fn separated_result(row: &[PWord], right_edge: f64) -> Option<f64> {
     })
 }
 
+fn results_title(line: &[PWord]) -> bool {
+    line.len() == 2 && matches!(fold(&line_text(line)).as_str(), "examination results" | "test results")
+}
+
+fn has_birth_label(body: &[Vec<PWord>]) -> bool {
+    body.iter()
+        .take(12)
+        .any(|row| label_values(&line_text(row)).iter().any(|(k, _)| *k == "birth"))
+}
+
+fn demographic(line: &[PWord]) -> bool {
+    line.first()
+        .is_some_and(|word| matches!(fold(&word.text).trim_end_matches(':'), "age" | "id"))
+}
+
 pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Header)> {
     let mut found = Vec::new();
     for (li, line) in lines.iter().enumerate() {
-        // "Examination results" above a patient block is a title. Its two
-        // words happen to be column labels too. Do not read age or ID as tests.
-        if spec.extractor == GENERIC.extractor
-            && line.len() == 2
-            && matches!(fold(&line_text(line)).as_str(), "examination results" | "test results")
-            && lines.iter().skip(li + 1).take(12).find_map(|row| {
-                if label_values(&line_text(row)).iter().any(|(kind, _)| *kind == "birth") {
-                    return Some(true);
-                }
-                let (left, right) = row.split_at(row.partition_point(|w| w.x0 < line[1].x0 - COL_MARGIN));
-                (!left.is_empty() && !right.is_empty() && !is_metadata(&line_text(row))).then_some(false)
-            }) == Some(true)
-        {
-            continue;
-        }
         let mut hits: Vec<(f64, &str)> = Vec::new();
         let mut used: BTreeSet<usize> = BTreeSet::new();
         for kind in ["ref_range", "name", "value", "unit", "flag", "annotation"] {
@@ -614,6 +614,24 @@ pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Heade
                 },
             ));
         }
+    }
+    // A report title over patient details is not a header. A birth label alone
+    // does not decide this: a real two-column table can start below that label.
+    if spec.extractor == GENERIC.extractor {
+        let mut end = lines.len();
+        found.reverse();
+        found.retain(|(li, _)| {
+            let body = &lines[*li + 1..end];
+            end = *li;
+            let line = &lines[*li];
+            !results_title(line)
+                || !has_birth_label(body)
+                || body.iter().take_while(|row| !spaced::header(row)).any(|row| {
+                    let split = row.partition_point(|w| w.x0 < line[1].x0 - COL_MARGIN);
+                    split > 0 && split < row.len() && !demographic(row) && !is_metadata(&line_text(row))
+                })
+        });
+        found.reverse();
     }
     found
 }
@@ -991,7 +1009,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
             return None;
         }
         let start = block.iter().position(|line| spaced::header(line))?;
-        spaced::extract(page, &block[start..]).map(|table| (start, table))
+        Some((start, spaced::extract(page, &block[start..])))
     };
     let mut rows = Vec::new();
     let mut in_tables = 0;
@@ -1000,7 +1018,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
     let mut first_header = headers.first().map(|(_, h)| h.top);
     let mut header_count = headers.len();
     if let Some((_, table)) = centred(&lines[..headers.first().map_or(lines.len(), |(li, _)| *li)]) {
-        first_header = table.first_header;
+        first_header = table.first_header.or(first_header);
         header_count += table.headers;
         in_tables += table.lines_in_tables;
         needs_review = true;
@@ -1011,6 +1029,9 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
         let body = &lines[li + 1..end];
         let following = centred(body);
         let body = &body[..following.as_ref().map_or(body.len(), |(start, _)| *start)];
+        // "Test Results" can introduce patient details before the actual results.
+        // Keep the header and exclude demographic lines, even if they span both columns.
+        let patient_block = spec.extractor == GENERIC.extractor && results_title(&lines[*li]) && has_birth_label(body);
         let parameters = generic_ocr && fold(&line_text(&lines[*li])).starts_with("parameter result ");
         let starts: Vec<f64> = header
             .regions
@@ -1022,6 +1043,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
             let x_hi = starts.get(ri + 1).map_or(1e9, |s| s - COL_MARGIN);
             let segs: Vec<Vec<PWord>> = body
                 .iter()
+                .filter(|line| !patient_block || !demographic(line))
                 .map(|line| {
                     line.iter()
                         .filter(|w| x_lo <= w.x0 && w.x0 < x_hi)

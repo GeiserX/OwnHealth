@@ -179,6 +179,20 @@ fn parameter_filter_preserves_pending_and_adjacent_free_text_results() {
 
 #[test]
 fn a_patient_block_is_not_a_table_and_a_shifted_reference_is_not_a_unit() {
+    use ownhealth_ingest_pdf::tables::{GENERIC, extract_page};
+    let header: Line<'_> = &[(30., "Test"), (240., "Results")];
+    let dob: Line<'_> = &[(30., "DOB:"), (250., "14/05/1979")];
+    let title = run(
+        &[
+            header,
+            dob,
+            &[(30., "Age:"), (250., "40")],
+            &[(30., "ID:"), (250., "10234")],
+        ],
+        false,
+    );
+    assert_eq!(extract_page(&title.pdf.pages[0], &GENERIC).headers, 0);
+    assert!(title.results().is_empty());
     let ext = run(
         &[
             &[(181., "Examination"), (241., "results")],
@@ -214,6 +228,8 @@ fn a_patient_block_is_not_a_table_and_a_shifted_reference_is_not_a_unit() {
 
 #[test]
 fn birth_date_belongs_to_the_person_in_the_heading() {
+    let guardian = classify(&["Guardian:".into(), "Name: Sam Rivera".into(), "DOB: 14/05/1979".into()]);
+    assert_eq!((guardian.patient_name, guardian.birth_date), (None, None));
     for heading in ["Mother's details:", "Guardian information:", "Father:"] {
         let mut lines = vec![heading.to_owned(), "Birth Date: 14/05/1979".into()];
         assert_eq!(classify(&lines).birth_date, None);
@@ -290,4 +306,124 @@ fn rejected_centred_rows_do_not_set_an_inference_boundary() {
     use ownhealth_ingest_pdf::tables::{GENERIC, extract_page};
     let ext = run(&[HEADER, &[(100., "Ferritin"), (302., "49.8"), (374., "ng/mL")]], false);
     assert_eq!(extract_page(&ext.pdf.pages[0], &GENERIC).first_header, None);
+}
+
+#[test]
+fn patient_headings_are_not_names() {
+    for heading in [
+        "Patient details",
+        "Patient information:",
+        "Patient's info",
+        "Patient’s details",
+    ] {
+        let mut lines = vec!["Datos del tutor".into(), "Nombre: Sam Rivera".into(), heading.into()];
+        assert_eq!(classify(&lines).patient_name, None, "{heading}");
+        lines.extend(["Name: Alex Rivera".into(), "DOB: 23/02/2015".into()]);
+        let c = classify(&lines);
+        assert_eq!(c.patient_name.as_deref(), Some("Alex Rivera"), "{heading}");
+        assert_eq!(c.birth_date.expect("patient date").to_string(), "2015-02-23");
+    }
+}
+
+#[test]
+fn patient_variants_reopen_after_staff() {
+    for label in ["Patient(e):", "Patient(in):", "Patientin:"] {
+        let c = classify(&[
+            "Doctor:".into(),
+            "Dr Smith".into(),
+            format!("{label} Alex Rivera"),
+            "Date of Birth: 23/02/2015".into(),
+        ]);
+        assert_eq!(c.patient_name.as_deref(), Some("Alex Rivera"), "{label}");
+        assert_eq!(c.birth_date.expect("patient date").to_string(), "2015-02-23");
+    }
+}
+
+#[test]
+fn patient_without_colon_reopens_after_staff() {
+    for label in [vec!["Patient", "Alex Rivera"], vec!["Patient Alex Rivera"]] {
+        let mut lines = vec!["Doctor:".to_owned(), "Dr Smith".into()];
+        lines.extend(label.into_iter().map(String::from));
+        lines.push("DOB: 23/02/2015".into());
+        let c = classify(&lines);
+        assert_eq!(c.patient_name.as_deref(), Some("Alex Rivera"));
+        assert_eq!(c.birth_date.expect("patient date").to_string(), "2015-02-23");
+    }
+}
+
+#[test]
+fn dob_before_a_result_keeps_the_header() {
+    let header: Line<'_> = &[(30., "Test"), (240., "Results")];
+    let dob: Line<'_> = &[(30., "DOB:"), (250., "14/05/1979")];
+    let glucose: Line<'_> = &[(30., "Glucose"), (250., "85")];
+    let ext = run(&[header, dob, glucose], false);
+    assert_eq!(ext.results().len(), 1);
+    let r = ext.results()[0].1;
+    assert_eq!([r.text("name"), r.text("value")], ["Glucose", "85"]);
+}
+
+#[test]
+fn rejected_centred_block_flags_a_page_with_ordinary_results() {
+    let ordinary: Line<'_> = &[(30., "Parameter"), (240., "Result"), (330., "Unit")];
+    let result: Line<'_> = &[(30., "Glucose"), (251., "85"), (330., "mg/dL")];
+    let rejected: Line<'_> = &[(100., "Ferritin"), (302., "49.8"), (374., "ng/mL")];
+    for lines in [
+        [HEADER, rejected, ordinary, result],
+        [ordinary, result, HEADER, rejected],
+    ] {
+        let ext = run(&lines, false);
+        assert_eq!(ext.results().len(), 1);
+        assert_eq!(ext.results()[0].1.text("name"), "Glucose");
+        assert_eq!(ext.no_table_pages, [1]);
+    }
+}
+
+#[test]
+fn recovery_stops_at_the_report_footer() {
+    let one: Line<'_> = &[(30., "HGB"), (310., "131"), (421., "110-150"), (520., "g/L")];
+    let two: Line<'_> = &[(30., "PLT"), (314., "220"), (424., "150-450"), (520., "10^9/L")];
+    for stop in ["Validated by", "Validado por", "End of report", "Verified by"] {
+        let footer: Line<'_> = &[(30., stop)];
+        let ext = run(
+            &[
+                HEADER,
+                &[(42., "Ferritin"), (302., "49.8"), (374., "ng/mL")],
+                footer,
+                &[(42., "Glucose"), (302., "85"), (374., "mg/dL")],
+            ],
+            true,
+        );
+        assert_eq!(ext.results().len(), 1, "{stop}");
+        assert_eq!(ext.results()[0].1.text("name"), "Ferritin");
+        assert!(run(&[one, footer, two], true).results().is_empty(), "{stop}");
+    }
+}
+
+#[test]
+fn sparse_flags_keep_their_reference_ranges() {
+    let ext = run(
+        &[
+            &[
+                (30., "HGB"),
+                (310., "170"),
+                (370., "H"),
+                (421., "110-150"),
+                (520., "g/L"),
+            ],
+            &[
+                (30., "PLT"),
+                (314., "120"),
+                (370., "L"),
+                (424., "150-450"),
+                (520., "10^9/L"),
+            ],
+        ],
+        true,
+    );
+    let results = ext.results();
+    assert_eq!(results.len(), 2);
+    for ((_, r), (flag, range)) in results.iter().zip([("H", "110-150"), ("L", "150-450")]) {
+        assert_eq!([r.text("flag"), r.text("ref_range")], [flag, range]);
+        assert!(r.cells.get("flag").expect("flag").bbox.is_some());
+    }
 }

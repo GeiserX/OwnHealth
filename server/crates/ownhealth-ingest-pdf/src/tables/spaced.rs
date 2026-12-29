@@ -128,12 +128,25 @@ fn headed(page: i32, line: &[PWord], heading: &[PWord]) -> Option<Row> {
     None
 }
 
-pub(super) fn extract(page: &PageModel, lines: &[Vec<PWord>]) -> Option<PageResult> {
+fn report_end(text: &str) -> bool {
+    super::is_stop(text, &super::GENERIC) || text.starts_with("reported by") || text.starts_with("verified by")
+}
+
+pub(super) fn extract(page: &PageModel, lines: &[Vec<PWord>]) -> PageResult {
     let mut heading = None;
     let mut rows = Vec::new();
     let mut first_header = None;
     let mut headers = 0;
     for line in lines {
+        let text = fold(&line_text(line));
+        let text = super::strip(&text);
+        if text.starts_with("pagina ") {
+            continue;
+        }
+        if report_end(text) {
+            heading = None;
+            continue;
+        }
         if line.len() > MAX_INFERRED_LINE_WORDS {
             continue;
         }
@@ -143,27 +156,25 @@ pub(super) fn extract(page: &PageModel, lines: &[Vec<PWord>]) -> Option<PageResu
             first_header.get_or_insert(line[0].top);
             continue;
         }
-        if let Some(h) = heading {
-            let text = fold(&line_text(line));
-            if text.starts_with("reported by") || text.starts_with("verified by") || text.starts_with("end of report") {
-                heading = None;
-            } else if !text.starts_with("reference")
-                && let Some(r) = headed(page.page_no, line, h)
-            {
-                rows.push(r);
-            }
+        if let Some(h) = heading
+            && !text.starts_with("reference")
+            && let Some(r) = headed(page.page_no, line, h)
+        {
+            rows.push(r);
         }
     }
+    // A rejected block still needs review, but must not cut off Spanish inference.
     if rows.is_empty() {
-        return None;
+        first_header = None;
+        headers = 0;
     }
-    Some(PageResult {
+    PageResult {
         headers,
         first_header,
         lines_in_tables: rows.len(),
         rows,
         needs_review: true,
-    })
+    }
 }
 
 // When OCR has lost the headings, require repeated short test codes, numeric
@@ -196,7 +207,13 @@ fn sparse_row(page: i32, line: &[PWord]) -> Option<Row> {
     {
         return None;
     }
-    let range = &rest[i + 1..];
+    let tail = &rest[i + 1..];
+    let (flag, range) = match tail.split_first() {
+        Some((word, after)) if matches!(word.text.as_str(), "H" | "L" | "HH" | "LL" | "↑" | "↓") => {
+            (&tail[..1], after)
+        }
+        _ => (&[][..], tail),
+    };
     // Several age or sex-specific intervals can overlap vertically. Do not choose
     // between them or mistake an extra number for another measurement.
     let range = if range.is_empty() || INTERVAL.is_match(&line_text(range)) {
@@ -216,6 +233,7 @@ fn sparse_row(page: i32, line: &[PWord]) -> Option<Row> {
     };
     let mut r = row(page, line, i, i + 1, &line[rest.len()..], range)?;
     add(&mut r.cells, "name", &line[..end]);
+    add(&mut r.cells, "flag", flag);
     Some(r)
 }
 
@@ -226,6 +244,9 @@ pub(crate) fn sparse(page: &PageModel) -> Vec<Row> {
     let lines = super::group_lines(&page.visible(), 0.5);
     let mut candidates = Vec::new();
     for (i, line) in lines.iter().enumerate() {
+        if report_end(super::strip(&fold(&line_text(line)))) {
+            break;
+        }
         let Some(r) = sparse_row(page.page_no, line) else {
             continue;
         };
