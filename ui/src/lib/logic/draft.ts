@@ -77,9 +77,15 @@ export function interrupted(e: unknown): boolean {
 	return status === 401 || status >= 500 || String((e as { code?: unknown }).code ?? 'http_').startsWith('http_');
 }
 
-/** The clearing rule: a draft or its message stays only with its own user and its own profile. */
-export const keptFor = (held: Held[], who: Who | null): Held[] =>
-	held.filter((h) => h.who.user === who?.user && (h.who.profile === null || h.who.profile === who.profile));
+/**
+ * The clearing rule: a draft or its message stays only with its own user and its own profile. When this person no longer
+ * decides on its rows, only the message without a name stays, as after a look or a sign-in that finds it. A request that
+ * runs waits for its answer: nothing shows it. `me`: that person as the server told last, with the role on each profile.
+ */
+export const keptFor = (held: Held[], who: Who | null, me: Pick<Me, 'profiles'> | null): Held[] =>
+	held
+		.map((h) => (h.who.profile === null || h.state === 'sending' || (me && mayReview(me, h.who.profile)) ? h : ended(h, 'gone')))
+		.filter((h) => h.who.user === who?.user && (h.who.profile === null || h.who.profile === who.profile));
 
 /** Whether this person can still decide on the rows of a profile. The server checks it again on each accept. */
 export function mayReview(me: Pick<Me, 'profiles'>, profile: string | null): boolean {
@@ -155,7 +161,7 @@ export function changes(before: Seen, after: Seen): { lines: Change[]; other: bo
 	return { lines: lines.map(({ key, before, after }) => ({ key, before, after })), other };
 }
 
-const ended = (d: Draft, state: Ended['state']): Ended =>
+const ended = (d: Held, state: Ended['state']): Ended =>
 	state === 'gone' ? { n: d.n, who: { user: d.who.user, profile: null }, state, name: '' } : { n: d.n, who: d.who, state, name: d.name };
 
 /** What the server's own state says about a draft. `item` is null when the person can no longer open it. */
@@ -176,6 +182,8 @@ export interface Slot {
 }
 export interface Deps {
 	who: () => Who | null;
+	/** That person as the server told last, with the role on each profile. */
+	rights: () => Pick<Me, 'profiles'> | null;
 	/** The item with the token, and `saw` and `day`, its kind and its day: all as the person decided on it. The server refuses the accept when one of them is another one now. */
 	accept: (item: Shown, edits: Edits | undefined, saw: string, day: string | null) => Promise<unknown>;
 	me: () => Promise<Me>;
@@ -187,10 +195,10 @@ export interface Deps {
 /** The decisions under way and what became of them. Nothing here sends a decision without a call to `send`. */
 export function draftKeeper(s: Slot, deps: Deps) {
 	let last = 0;
-	/** Drop what belongs to an earlier user or profile. */
+	/** Drop what belongs to an earlier user or profile, or to rows that this person no longer decides on. */
 	function keep(): void {
-		const held = keptFor(s.held, deps.who());
-		if (held.length !== s.held.length) s.held = held;
+		const held = keptFor(s.held, deps.who(), deps.rights());
+		if (held.length !== s.held.length || held.some((h, i) => h !== s.held[i])) s.held = held;
 	}
 	/** Write the next state of a decision, or end it with null. False when it is gone already: a late answer changes nothing. */
 	function put(n: number, next: Held | null): boolean {

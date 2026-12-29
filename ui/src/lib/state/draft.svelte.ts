@@ -11,10 +11,10 @@ class Slot {
 const slot = new Slot();
 
 export const drafts = {
-	...draftKeeper(slot, { who, accept: acceptReview, me: getMe, item: getReviewItem, otherUser: () => location.reload() }),
-	/** What the page may show: never a draft of another user or profile, also before `keep` dropped it. */
+	...draftKeeper(slot, { who, rights: () => app.me, accept: acceptReview, me: getMe, item: getReviewItem, otherUser: () => location.reload() }),
+	/** What the page may show: never a draft of another user or profile, or of rows they no longer decide on, also before `keep` dropped it. */
 	get shown(): Held[] {
-		return keptFor(slot.held, who());
+		return keptFor(slot.held, who(), app.me);
 	},
 	/** A decision is not settled: a sign-in goes on in this page. */
 	get waiting(): boolean {

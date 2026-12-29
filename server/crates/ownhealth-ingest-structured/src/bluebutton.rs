@@ -237,7 +237,8 @@ impl Results {
 
     /// Whether these are all the results this connector can read: up to the last page, or to its limit of
     /// bytes or pages for a whole run, which the next run meets too. A search that failed on the way holds
-    /// only some, and one page over its own limit is such a failure.
+    /// only some, and one page over its own limit is such a failure. With less than `PAGE_BYTES` left for the
+    /// run, a page is read only up to that rest: one that does not fit is `RunTooLarge`, whatever its own size.
     fn whole(&self) -> bool {
         self.ended
             || self.answered

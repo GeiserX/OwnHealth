@@ -365,6 +365,84 @@ async fn a_run_again_after_its_commit_returns_the_same_answer() -> R {
     Ok(())
 }
 
+/// The worker stops on the last attempt, after the commit that saved the readings and before it let go of the
+/// ZIP, or it fails there. The job is done, nobody is told that the import failed, and the ZIP goes. An export
+/// without readings names no document and is as complete. A result that is only progress still ends dead.
+#[tokio::test]
+async fn a_last_attempt_that_saved_its_readings_ends_done_and_lets_go_of_the_zip() -> R {
+    let (day, empty) = (uds(&[("2024-01-04", 6200)]), uds(&[]));
+    for (rows, saved, expired) in [
+        (&day, true, true),
+        (&day, true, false),
+        (&empty, true, true),
+        (&day, false, true),
+        (&day, false, false),
+    ] {
+        let case = format!("{} bytes, saved {saved}, expired {expired}", rows.len());
+        let env = Env::new().await?;
+        let pool = &env.db.pool;
+        let (id, sha) = upload(&env, &zip(&[(UDS, rows)])?).await?;
+        sqlx::query("update job set max_attempts = 1 where id = $1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+        let last = jobs::claim(pool, "core", &env.ctx.worker_id, Some(&["import.garmin_zip".into()]))
+            .await?
+            .expect("Garmin job");
+        assert_eq!((last.id, last.attempts), (id, last.max_attempts), "{case}");
+        let answer = if saved {
+            let handler = jobs::handler_for(&last.kind).expect("Garmin handler");
+            let answer = handler(env.ctx.clone(), last.clone()).await?.expect("Garmin result");
+            assert_eq!(answer.get("document_id").is_some(), rows == &day, "{case}: {answer}");
+            // as it was at the commit: the ZIP is not let go yet
+            sqlx::query("delete from job where kind = $1")
+                .bind(REMOVE_UPLOAD_JOB)
+                .execute(pool)
+                .await?;
+            sqlx::query("update job set payload = payload - 'upload_released' where id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            answer
+        } else {
+            let read = json!({"accepted": 1, "garmin": {"members": 1}});
+            sqlx::query("update job set result = $2 where id = $1")
+                .bind(id)
+                .bind(&read)
+                .execute(pool)
+                .await?;
+            read
+        };
+        let owner = BlobOwner::Profile(env.fam.profile("lucia"));
+        assert!(env.blobs.exists(owner, &sha), "{case}");
+
+        if expired {
+            sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            assert_eq!(jobs::reap_expired(pool).await?, 1, "{case}");
+        } else {
+            let lost = jobs::JobError::permanent("the connection was lost after the commit");
+            jobs::fail(pool, &last, &lost, &env.ctx.worker_id).await?;
+        }
+        let (state, result, error): (String, Value, Option<String>) =
+            sqlx::query_as("select state, result, last_error from job where id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        let told: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'job_failed'")
+            .fetch_one(pool)
+            .await?;
+        let (ended, items) = if saved { ("done", 0) } else { ("dead", 1) };
+        assert_eq!((state.as_str(), told), (ended, items), "{case}: {error:?}");
+        assert_eq!((result, error.is_none()), (answer, saved), "{case}");
+        jobs::drain(&env.ctx, "core", 5, Some(&[REMOVE_UPLOAD_JOB.to_string()])).await?;
+        assert!(!env.blobs.exists(owner, &sha), "{case}: the ZIP is still there");
+    }
+    Ok(())
+}
+
 async fn steps(env: &Env) -> anyhow::Result<Vec<(String, f32, Uuid)>> {
     Ok(sqlx::query_as(
         "select to_char(t at time zone 'UTC', 'YYYY-MM-DD'), v, document_id from wearable_sample \

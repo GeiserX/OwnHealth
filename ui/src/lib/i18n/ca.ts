@@ -318,7 +318,7 @@ export const ca: Table = {
 	arc_reason_bad_source: "El fitxer, el número de pàgina o la zona marcada no estan disponibles o no són vàlids.",
 	arc_reason_check_row: "Cal revisar el nom del pacient o el resultat a la pàgina d’origen.",
 	arc_reason_too_many_matches: "Hi ha massa registres desats que coincideixen per mostrar-los aquí.",
-	arc_reason_clock_not_kept: "L'hora està impresa en una altra zona horària, així que només es desa la data. Pot ser una altra mostra d'aquell dia.",
+	arc_reason_clock_not_kept: "Només es desa la data. És possible que l'informe indiqui una hora en una altra zona horària, així que pot ser una altra mostra d'aquell dia.",
 	arc_refresh: "Actualitzar la vista prèvia",
 	arc_error: "No s’ha pogut desar la vista prèvia o la decisió. Actualitza i torna-ho a provar.",
 	arc_accepted: "Files acceptades: {n}",

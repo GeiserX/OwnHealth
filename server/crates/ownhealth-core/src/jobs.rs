@@ -52,6 +52,14 @@ const STORAGE_WAKE_MINUTES: i64 = 30;
 /// the uploaded file of a disk nobody clears does not stay for ever.
 pub const STORAGE_WAIT_DAYS: i32 = 30;
 
+/// The import kinds that save their result on the job in the transaction that saves the entries. A saved
+/// result (it names the document) says that the import is complete, whatever happened to its worker after.
+const SAVES_ITS_RESULT: [&str; 3] = ["import.apple_health", "import.fhir_bundle", "import.ccda"];
+
+/// A Garmin export saves its result in that transaction too, but an export without readings has no document
+/// to name. Its count of the files it read is written there and nowhere before, so it is no progress.
+const GARMIN_ZIP: &str = "import.garmin_zip";
+
 /// Whether `kind` brings data in. Only these are checked for space before they run, and only their wait
 /// ends: a job that removes files must run on a full disk.
 fn is_import(kind: &str) -> bool {
@@ -562,12 +570,18 @@ async fn record_failure(
         Guard::Worker(w) => ("locked_by = $3", Some(w)),
         Guard::Expired => ("locked_until < now() and $3::text is null", None),
     };
-    // Apple Health commits its import and job result in one transaction. A replacement worker
+    // These imports commit their entries and the job's result in one transaction. A replacement worker
     // or the final-attempt reaper can acknowledge that receipt even after the original lease ends.
-    if job.kind == "import.apple_health"
+    let saved = match job.kind.as_str() {
+        kind if SAVES_ITS_RESULT.contains(&kind) => Some("result->>'document_id' is not null"),
+        // an earlier attempt runs again, answers from its result and lets go of its ZIP
+        GARMIN_ZIP if dead => Some("result->'garmin'->>'files_imported' is not null"),
+        _ => None,
+    };
+    if let Some(saved) = saved
         && sqlx::query(sqlx::AssertSqlSafe(format!(
             "update job set state = 'done', finished_at = now(), locked_by = null, locked_until = null,
-             last_error = null where id = $1 and state = 'running' and result->>'document_id' is not null
+             last_error = null where id = $1 and state = 'running' and {saved}
                and $2::text = kind and {guard_sql}"
         )))
         .bind(job.id)
@@ -578,6 +592,14 @@ async fn record_failure(
         .rows_affected()
             > 0
     {
+        // While the job ran, it kept its file from every removal, and one that skipped the file then does not
+        // come back: that of a document which moved away meanwhile, or the one a Garmin import queues for its
+        // ZIP after its commit. The removal reads the holders again, so a file that a document names stays.
+        // An error here leaves the job running, for the next pass over the expired leases.
+        sqlx::query("set local lock_timeout = '500ms'")
+            .execute(&mut *conn)
+            .await?;
+        release_dead_job_files(&mut *conn, job).await?;
         return Ok("done");
     }
     let text = err.text();
@@ -747,10 +769,11 @@ fn needs_file_release(job: &Job) -> bool {
     !removal && !crate::blobs::job_files(&job.payload).is_empty()
 }
 
-/// A dead job that named files ([`crate::blobs::JOB_BLOB_SHAPES`]) let them go: queue their removal in
-/// the transaction that ends it ([`crate::blobs::queue_dead_job_removals`]). While it waited it kept them
-/// from every removal, and one that skipped them then (a profile deletion) does not come back. Errors
-/// propagate so a job cannot transition to `dead` without its cleanup being queued.
+/// A job that ended, dead or with its import saved, and that named files ([`crate::blobs::JOB_BLOB_SHAPES`])
+/// let them go: queue their removal in the transaction that ends it
+/// ([`crate::blobs::queue_dead_job_removals`]). While it waited or ran it kept them from every removal, and
+/// one that skipped them then (a document's move, a profile deletion) does not come back. Errors propagate so
+/// a job cannot end without its cleanup being queued.
 async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Result<()> {
     if !needs_file_release(job) {
         return Ok(());

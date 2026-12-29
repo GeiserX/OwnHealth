@@ -885,3 +885,31 @@ async fn a_page_stays_closed_to_a_reader_who_may_not_open_the_correction() -> R 
     assert_eq!(audited(&a, "sam").await?, [vec![page]]);
     Ok(())
 }
+
+/// The state of the source says what the answer about its printed value says, when the result that the page confirms is
+/// derived again before a correction and after one.
+#[tokio::test]
+async fn the_state_of_a_page_agrees_with_its_print_when_the_result_is_rederived() -> R {
+    let a = app().await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let page = confirm(&a, first.id, 1).await?;
+    let again = rederived(&a, &first, "97.0").await?;
+    for src in [&page, &first.src_id] {
+        assert_eq!(told(&a, src).await?[0], "unchanged", "{src}");
+        assert_eq!(state_of(&a, src).await?, Some(SourceState::Unchanged), "{src}");
+    }
+
+    let second = by_hand(&a, again.id, "98", None).await?;
+    let last = rederived(&a, &second, "98.0").await?;
+    let by = vec![second.src_id];
+    assert_eq!(told(&a, &page).await?[0], "corrected");
+    assert_eq!(
+        state_of(&a, &page).await?,
+        Some(SourceState::Corrected { by: by.clone() })
+    );
+
+    withdraw(&a, last.id).await?;
+    assert_eq!(told(&a, &page).await?[0], "withdrawn");
+    assert_eq!(state_of(&a, &page).await?, Some(SourceState::Withdrawn { by }));
+    Ok(())
+}

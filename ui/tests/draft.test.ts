@@ -37,11 +37,12 @@ const saved = { status: 'accepted', decided_by: 'u-alex' } as const;
 function setup() {
 	const s: Slot = { held: [] };
 	const t = {
-		s, who: ALEX as Who | null, answers: [] as (() => Promise<unknown>)[], sent: [] as unknown[],
+		s, who: ALEX as Who | null, rights: me() as Me | null, answers: [] as (() => Promise<unknown>)[], sent: [] as unknown[],
 		me: async () => me(), item: async () => row(), others: 0
 	};
 	const k = draftKeeper(s, {
 		who: () => t.who,
+		rights: () => t.rights,
 		accept: (item, edits, saw, day) => {
 			t.sent.push([item.id, item.seen, edits, saw, day]);
 			return t.answers.shift()!();
@@ -297,10 +298,48 @@ test('a look that finds somebody else signed in drops the draft and starts a new
 test('the draft goes away with another user, another profile, no user, and on sign-out', async () => {
 	const t = await broken();
 	const held = t.s.held;
-	assert.deepEqual(keptFor(held, ALEX), held);
-	for (const who of [{ ...ALEX, user: 'u-sam' }, { ...ALEX, profile: 'p-lucia' }, null]) assert.deepEqual(keptFor(held, who), []);
+	assert.deepEqual(keptFor(held, ALEX, me()), held);
+	for (const who of [{ ...ALEX, user: 'u-sam' }, { ...ALEX, profile: 'p-lucia' }, null]) assert.deepEqual(keptFor(held, who, me()), []);
 	t.k.drop();
 	assert.deepEqual(t.s.held, []);
+});
+
+test('a role that no longer decides on the rows leaves of a draft only the message without a name', async () => {
+	for (const now of [me('u-alex', 'viewer'), me('u-alex', 'emergency'), me('u-alex', 'owner', 'p-lucia')]) {
+		const t = await broken();
+		await t.look();
+		t.rights = me('u-alex', 'caregiver');
+		t.k.keep();
+		assert.equal(state(t.s), 'open', 'another role that decides keeps it');
+		t.rights = now;
+		assert.deepEqual(keptFor(t.s.held, ALEX, now).map((h) => [h.state, h.name]), [['gone', '']], 'also before it is dropped');
+		t.k.keep();
+		const kept = t.s.held;
+		t.k.keep();
+		assert.equal(t.s.held, kept, 'a second time changes nothing');
+		assert.doesNotMatch(JSON.stringify(kept), /94|glucose|p-alex/);
+		t.rights = me();
+		assert.equal(state(t.s), 'gone', 'it does not come back with the role');
+		t.k.close(kept[0].n);
+		assert.deepEqual(t.s.held, []);
+	}
+});
+
+test('a role that goes while a request runs leaves it alone until its answer, and then no name', async () => {
+	for (const late of [lost, ok]) {
+		const t = setup();
+		let answer!: () => void;
+		t.answers.push(() => new Promise<void>((resolve) => (answer = resolve)).then(late));
+		const sending = t.k.send(row(), { value_num: '94' });
+		t.k.leave();
+		t.rights = me('u-alex', 'viewer');
+		t.k.keep();
+		assert.equal(state(t.s), 'sending');
+		answer();
+		await sending;
+		t.k.keep();
+		assert.deepEqual(t.s.held.map((h) => [h.state, h.name]), [['gone', '']]);
+	}
 });
 
 test('a late failure never brings a draft back, also after a return to the first profile', async () => {

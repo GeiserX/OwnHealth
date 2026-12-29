@@ -318,7 +318,7 @@ export const de: Table = {
 	arc_reason_bad_source: "Die Datei, die Seitennummer oder der markierte Bereich fehlt oder ist ungültig.",
 	arc_reason_check_row: "Der Name der Person oder der Messwert auf der Quellseite ist noch zu prüfen.",
 	arc_reason_too_many_matches: "Hier gibt es zu viele passende gespeicherte Einträge.",
-	arc_reason_clock_not_kept: "Die Uhrzeit ist in einer anderen Zeitzone gedruckt, daher wird nur das Datum übernommen. Es kann eine andere Probe von diesem Tag sein.",
+	arc_reason_clock_not_kept: "Nur das Datum wird übernommen. Möglicherweise nennt der Bericht eine Uhrzeit in einer anderen Zeitzone, daher kann es eine andere Probe von diesem Tag sein.",
 	arc_refresh: "Vorschau aktualisieren",
 	arc_error: "Die Vorschau oder Entscheidung konnte nicht gespeichert werden. Aktualisieren und erneut versuchen.",
 	arc_accepted: "Bestätigte Zeilen: {n}",

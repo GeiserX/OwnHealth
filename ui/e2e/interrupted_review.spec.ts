@@ -538,6 +538,20 @@ test('an item the person may no longer see is only called no longer available', 
 	expect(t.accepts).toHaveLength(1);
 });
 
+test('a role that no longer decides on the rows takes the draft, and only a message without a name stays', async ({ page }) => {
+	const t: Opened = await open(page, (route, n) => (n === 1 ? route.abort('connectionreset') : done(t, route)), [sodium]);
+	await correct(t);
+	await expect(t.panel).toContainText(`Your decision on “${name}” is not saved yet.`);
+	const profiles = t.me.profiles.map((p: { slug: string }) => (p.slug === 'alex' ? { ...p, role: 'viewer' } : p));
+	await page.route('**/api/me', (route) => route.fulfill({ json: { ...t.me, profiles } }));
+	await page.getByRole('button', { name: 'Accept Synthetic sodium' }).click();
+	await expect(t.panel).toContainText('This item is no longer available.');
+	await expect(t.panel).not.toContainText(typed);
+	await expect(t.panel).not.toContainText(name);
+	await expect(t.panel.getByRole('button')).toHaveText(['Close']);
+	expect(t.accepts).toHaveLength(2);
+});
+
 test('another profile drops the draft, also after the way back', async ({ page }) => {
 	const t = await open(page, (route) => route.abort('connectionreset'));
 	await correct(t);
