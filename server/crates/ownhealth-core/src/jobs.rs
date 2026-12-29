@@ -592,14 +592,14 @@ async fn record_failure(
         .rows_affected()
             > 0
     {
-        if job.kind == GARMIN_ZIP {
-            // The import lets go of its ZIP after its commit, and the worker may have stopped before that.
-            // An error here leaves the job running, for the next pass over the expired leases.
-            sqlx::query("set local lock_timeout = '500ms'")
-                .execute(&mut *conn)
-                .await?;
-            release_dead_job_files(&mut *conn, job).await?;
-        }
+        // While the job ran, it kept its file from every removal, and one that skipped the file then does not
+        // come back: that of a document which moved away meanwhile, or the one a Garmin import queues for its
+        // ZIP after its commit. The removal reads the holders again, so a file that a document names stays.
+        // An error here leaves the job running, for the next pass over the expired leases.
+        sqlx::query("set local lock_timeout = '500ms'")
+            .execute(&mut *conn)
+            .await?;
+        release_dead_job_files(&mut *conn, job).await?;
         return Ok("done");
     }
     let text = err.text();
@@ -769,10 +769,11 @@ fn needs_file_release(job: &Job) -> bool {
     !removal && !crate::blobs::job_files(&job.payload).is_empty()
 }
 
-/// A dead job that named files ([`crate::blobs::JOB_BLOB_SHAPES`]) let them go: queue their removal in
-/// the transaction that ends it ([`crate::blobs::queue_dead_job_removals`]). While it waited it kept them
-/// from every removal, and one that skipped them then (a profile deletion) does not come back. Errors
-/// propagate so a job cannot transition to `dead` without its cleanup being queued.
+/// A job that ended, dead or with its import saved, and that named files ([`crate::blobs::JOB_BLOB_SHAPES`])
+/// let them go: queue their removal in the transaction that ends it
+/// ([`crate::blobs::queue_dead_job_removals`]). While it waited or ran it kept them from every removal, and
+/// one that skipped them then (a document's move, a profile deletion) does not come back. Errors propagate so
+/// a job cannot end without its cleanup being queued.
 async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Result<()> {
     if !needs_file_release(job) {
         return Ok(());

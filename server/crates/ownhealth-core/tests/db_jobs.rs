@@ -1143,6 +1143,73 @@ async fn a_busy_removal_row_does_not_stall_reaping_an_expired_job() -> R {
     Ok(())
 }
 
+/// A saved import whose file removal cannot be queued stays running with its answer, and the next pass over the
+/// expired leases ends it as done, with its removal and no `job_failed` item.
+#[tokio::test]
+async fn a_saved_import_whose_removal_is_busy_ends_on_the_next_pass() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let alex = f.profile("alex");
+    let removal = ownhealth_core::blobs::REMOVE_UPLOAD_JOB;
+    for (kind, byte) in [
+        ("import.fhir_bundle", "a1"),
+        ("import.ccda", "a2"),
+        ("import.apple_health", "a3"),
+        ("import.garmin_zip", "a4"),
+    ] {
+        let sha = byte.repeat(32);
+        ownhealth_core::blobs::queue_removal(&mut c, f.household_id, alex, &sha).await?;
+        let id = add(
+            &db.pool,
+            kind,
+            json!({"profile_id": alex.to_string(), "blob_sha256": sha}),
+            EnqueueOptions {
+                max_attempts: 1,
+                ..Default::default()
+            },
+        )
+        .await?
+        .expect("queued");
+        claim(&db.pool, "core", "w", Some(&only(kind))).await?.expect("claimed");
+        let saved = json!({"document_id": uuid::Uuid::new_v4(), "garmin": {"files_imported": 1}});
+        sqlx::query("update job set result = $2 where id = $1")
+            .bind(id)
+            .bind(&saved)
+            .execute(&db.pool)
+            .await?;
+        expire(&db.pool, id).await?;
+
+        let mut holder = db.pool.begin().await?;
+        let held: Option<i64> = sqlx::query_scalar(
+            "select id from job where kind = $1 and payload->>'blob' = $2 and state = 'queued' for update",
+        )
+        .bind(removal)
+        .bind(&sha)
+        .fetch_optional(&mut *holder)
+        .await?;
+        assert!(held.is_some(), "{kind}: no removal to hold");
+        assert_eq!(jobs::reap_expired(&db.pool).await?, 0, "{kind}");
+        let waits = state(&db.pool, id).await?;
+        assert_eq!((waits.state.as_str(), waits.result.as_ref()), ("running", Some(&saved)));
+
+        holder.rollback().await?;
+        assert_eq!(jobs::reap_expired(&db.pool).await?, 1, "{kind}");
+        let ended = state(&db.pool, id).await?;
+        assert_eq!((ended.state.as_str(), ended.result.as_ref()), ("done", Some(&saved)));
+        let (removals, items): (i64, i64) = sqlx::query_as(
+            "select count(*) filter (where kind = $1 and state = 'queued' and payload->>'blob' = $2), \
+             (select count(*) from review_item where kind = 'job_failed') from job",
+        )
+        .bind(removal)
+        .bind(&sha)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!((removals, items), (1, 0), "{kind}");
+    }
+    Ok(())
+}
+
 /// If filing the `job_failed` review item fails again during `finalize_failed_jobs`, finalize rolls
 /// back and keeps the job in `failed` with zero items instead of committing `dead` without an item;
 /// once the item insert succeeds, a later pass transitions it to `dead` with exactly one item.
