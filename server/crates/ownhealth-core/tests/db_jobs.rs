@@ -1213,6 +1213,57 @@ async fn a_saved_import_whose_removal_is_busy_ends_on_the_next_pass() -> R {
     Ok(())
 }
 
+/// Which jobs let their file go when their worker marks them done: a FHIR, C-CDA or Apple Health import that names its
+/// document and has not done it yet. One without a document ends as before. No other kind does it there, and neither
+/// does a worker that has lost the job.
+#[tokio::test]
+async fn only_a_record_import_lets_its_file_go_at_its_usual_end() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    for (kind, byte, document, released, worker, expected) in [
+        ("import.fhir_bundle", "b1", true, false, "w", 1),
+        ("import.ccda", "b2", true, false, "w", 1),
+        ("import.apple_health", "b3", true, false, "w", 1),
+        ("import.fhir_bundle", "b4", true, true, "w", 0),
+        ("import.fhir_bundle", "b8", false, false, "w", 0),
+        ("import.fhir_bundle", "b5", true, false, "late", 0),
+        ("import.cgm_csv", "b6", true, false, "w", 0),
+        ("import.garmin_zip", "b7", true, false, "w", 0),
+    ] {
+        let case = format!("{kind}, document {document}, released {released}, worker {worker}");
+        let sha = byte.repeat(32);
+        let payload = json!({"profile_id": f.profile("alex").to_string(), "blob_sha256": sha});
+        let id = add(&db.pool, kind, payload, EnqueueOptions::default())
+            .await?
+            .expect("queued");
+        let job = claim(&db.pool, "core", "w", Some(&only(kind))).await?.expect("claimed");
+        assert_eq!(job.id, id, "{case}");
+        if released {
+            sqlx::query("update job set payload = payload || '{\"upload_released\": true}' where id = $1")
+                .bind(id)
+                .execute(&mut *c)
+                .await?;
+        }
+        let result = if document {
+            json!({"document_id": uuid::Uuid::new_v4(), "accepted": 1})
+        } else {
+            json!({"accepted": 0})
+        };
+        let ended = jobs::complete(&db.pool, &job, worker, Some(&result)).await?;
+        assert_eq!(ended, worker == "w", "{case}");
+        let removals: i64 = sqlx::query_scalar(
+            "select count(*) from job where kind = $1 and state = 'queued' and payload->>'blob' = $2",
+        )
+        .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+        .bind(&sha)
+        .fetch_one(&mut *c)
+        .await?;
+        assert_eq!(removals, expected, "{case}");
+    }
+    Ok(())
+}
+
 /// If filing the `job_failed` review item fails again during `finalize_failed_jobs`, finalize rolls
 /// back and keeps the job in `failed` with zero items instead of committing `dead` without an item;
 /// once the item insert succeeds, a later pass transitions it to `dead` with exactly one item.

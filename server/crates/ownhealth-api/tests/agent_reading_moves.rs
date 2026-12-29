@@ -279,7 +279,7 @@ async fn an_imported_reading_that_an_agent_corrected_does_not_hold_its_file() ->
     let proposal: Uuid = serde_json::from_value(queued["data"]["proposal_id"].clone())?;
     let accepted = posted(&a, &format!("/review/{proposal}/accept"), json!({})).await?;
 
-    // the accepted correction is a live reading of the file, and its item names it
+    // the accepted correction is a live reading of the file; its item saved it and names no file
     let corrected: Uuid = serde_json::from_value(accepted["result_ids"][0].clone())?;
     let saved: (Option<Uuid>, String, String) =
         sqlx::query_as("select document_id, printed_value, status from observation where id = $1")
@@ -362,6 +362,139 @@ async fn readings_that_no_agent_proposed_do_not_hold_a_file() -> R {
         }
         drop(c);
         assert_moves(&a, doc, case).await?;
+    }
+    Ok(())
+}
+
+/// Alex's Apple Health export with one ECG, imported: the export, and the ECG file that it brought in.
+async fn export_with_ecg() -> anyhow::Result<(App, Uuid, Uuid)> {
+    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
+    ownhealth_ingest_structured::register();
+    ownhealth_ingest_pdf::register();
+    ownhealth_mcp::register();
+    let a = app().await?;
+    let spec = ExportSpec {
+        days: 2,
+        ecg_count: 1,
+        ..ExportSpec::default()
+    };
+    let mut zip = std::io::Cursor::new(Vec::new());
+    write_export_to(&mut zip, &spec)?;
+    let (status, body) = a
+        .upload("alex", &[("profile", "alex")], &[("export.zip", zip.get_ref())])
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drain(
+        &a.rt.job_context(),
+        "core",
+        5,
+        Some(&["import.apple_health".to_string()]),
+    )
+    .await?;
+    let (export, ecg): (Uuid, Uuid) = sqlx::query_as(
+        "select d.id, e.id from document d join document e on e.flags->>'parent_document' = d.id::text \
+         where d.status = 'active' and e.status = 'active'",
+    )
+    .fetch_one(&a.rt.pool)
+    .await?;
+    Ok((a, export, ecg))
+}
+
+/// Whose the export is, and the status of the ECG and of the period.
+async fn export_ecg_period(a: &App, ids: [Uuid; 3]) -> anyhow::Result<(Option<Uuid>, String, String)> {
+    Ok(sqlx::query_as(
+        "select (select profile_id from document where id = $1), (select status from document where id = $2), \
+         (select status from cycle_interval where id = $3)",
+    )
+    .bind(ids[0])
+    .bind(ids[1])
+    .bind(ids[2])
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+/// An export and the ECG that it brought in both support a period, and no other file does. They leave together, so the
+/// move takes the period along, whichever of the two is its source and which one a link. The question before the move
+/// says the same: Sam, who has no Cycle access, is refused for that, with and without an agent's reading of the export.
+#[tokio::test]
+async fn a_period_of_an_export_and_of_the_file_it_brought_in_leaves_with_both() -> R {
+    for from_export in [true, false] {
+        let case = format!("source is the export: {from_export}");
+        let (a, export, ecg) = export_with_ecg().await?;
+        let (alex, user) = (a.family.profile("alex"), a.family.user("alex"));
+        let (source, link) = if from_export { (export, ecg) } else { (ecg, export) };
+        let of = |doc: Uuid| SrcIn {
+            profile_id: Some(alex),
+            document_id: Some(doc),
+            ..SrcIn::manual(Some(user))
+        };
+        let mut tx = a.rt.pool.begin().await?;
+        let perm = lock_own_permission(&mut tx, &Principal::session(user, a.family.household_id), alex).await?;
+        let period = CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 19).expect("start"),
+            end_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 22),
+            start_precision: Some("day".into()),
+            end_precision: Some("day".into()),
+            classification: Some("recorded".into()),
+            sensitivity: vec![],
+        };
+        let period = add_interval(&mut tx, &perm, &period, &SrcRef::New(of(source)), "person")
+            .await?
+            .id;
+        let link = create_src(&mut tx, &of(link)).await?;
+        sqlx::query("insert into cycle_source_link (profile_id, interval_id, src_id) values ($1, $2, $3)")
+            .bind(alex)
+            .bind(period)
+            .bind(&link)
+            .execute(&mut *tx)
+            .await?;
+        for slug in ["alex", "lucia"] {
+            sqlx::query(
+                "insert into profile_grant (profile_id, user_id, role, categories) values ($1, $2, 'caregiver', $3) \
+                 on conflict (user_id, profile_id) do update set role = excluded.role, categories = excluded.categories",
+            )
+            .bind(a.family.profile(slug))
+            .bind(a.family.user("sam"))
+            .bind(["read:labs", "read:records", "read:wearables"].as_slice())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+
+        let ids = [export, ecg, period];
+        let kept = (Some(alex), "active".to_string(), "current".to_string());
+        let uri = format!("/documents/{export}/assign");
+        let mut reading = None;
+        for read in [false, true] {
+            if read {
+                reading = Some(agent_reading(&a, export, false).await?);
+            }
+            let (status, body) = a.post("sam", &uri, Some(json!({"profile": "lucia"}))).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case}, read: {read}: {body}");
+            assert_eq!(body["detail"]["code"], "insufficient_scope", "{case}: {body}");
+            assert_eq!(
+                body["detail"]["message"], "This document cannot be moved with your current access.",
+                "{case}: {body}"
+            );
+            assert_eq!(export_ecg_period(&a, ids).await?, kept, "{case}, read: {read}");
+        }
+        let (status, body) = assign(&a, export).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert!(body.to_string().contains("saved from this file"), "{case}: {body}");
+        assert_eq!(export_ecg_period(&a, ids).await?, kept, "{case}");
+
+        let reading = reading.expect("a saved reading");
+        let retract = format!("/profiles/alex/observations/{reading}/retract");
+        posted(&a, &retract, json!({"reason": "read for another person"})).await?;
+        let (status, body) = assign(&a, export).await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let left = (
+            Some(a.family.profile("lucia")),
+            "retracted".to_string(),
+            "retracted".to_string(),
+        );
+        assert_eq!(export_ecg_period(&a, ids).await?, left, "{case}");
     }
     Ok(())
 }

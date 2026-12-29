@@ -1195,6 +1195,24 @@ pub(crate) async fn share_documents_now(conn: &mut PgConnection, documents: &[Uu
     Ok(())
 }
 
+/// Try a document row `FOR SHARE` without waiting, in `conn`'s open transaction: the pass over the expired leases
+/// asks for the document of an import that may still be open, while it holds the job's row. A try never waits, so it
+/// closes no cycle wherever it is taken, and the order check records it without refusing it. False, holding nothing,
+/// when another transaction holds the row, and also when the document is gone: the caller's read tells the two apart.
+pub(crate) async fn try_share_document(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
+    require_transaction(conn)?;
+    let found: Option<Uuid> = sqlx::query_scalar("select id from document where id = $1 for share skip locked")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if cfg!(debug_assertions) && found.is_some() {
+        let mut order = HeldOrder::read(&mut *conn, Check::Off).await?;
+        order.record(Rank::Row(Step::Document, id), RowMode::Share as u8);
+        order.write(conn).await?;
+    }
+    Ok(found.is_some())
+}
+
 /// Try the shared write claims of `copies` (`(owner id, sha)`, None for a plain-only owner) without
 /// waiting, in `conn`'s open transaction: the claim of a file a path writes after it holds rows (a PDF
 /// import's word layers, written once it has read the document under its row lock). A try never waits,
