@@ -516,11 +516,13 @@ async fn wait_or_end(conn: &mut PgConnection, job: &Job, err: &JobError) -> sqlx
 /// The items of other kinds, such as a later OCR job, say nothing about the import.
 ///
 /// A PDF of a clinical archive starts again only for the archive's own intake (`from_archive`). For every other
-/// way in the answer is false, as for an import that did not end this way.
+/// way in the answer is false, as for an import that did not end this way. `own_job` is the import that the
+/// caller has just queued: it does not count as a newer one.
 pub(crate) async fn pdf_import_stopped_waiting(
     conn: &mut PgConnection,
     document_id: Uuid,
     from_archive: bool,
+    own_job: Option<i64>,
 ) -> sqlx::Result<bool> {
     let ended: Vec<Option<String>> = sqlx::query_scalar(
         "select r.payload->>'job_id' from review_item r join document d on d.id = r.document_id \
@@ -537,11 +539,13 @@ pub(crate) async fn pdf_import_stopped_waiting(
     sqlx::query_scalar(
         "select exists (select 1 from job where id = $1 and kind = 'import.pdf' and state in ('dead', 'failed') \
            and starts_with(last_error, $3::text || ':')) \
-         and not exists (select 1 from job where id > $1 and kind = 'import.pdf' and payload->>'document_id' = $2)",
+         and not exists (select 1 from job where id > $1 and kind = 'import.pdf' and payload->>'document_id' = $2 \
+           and id is distinct from $4)",
     )
     .bind(last)
     .bind(document_id.to_string())
     .bind(STORAGE_WAIT_OVER)
+    .bind(own_job)
     .fetch_one(conn)
     .await
 }

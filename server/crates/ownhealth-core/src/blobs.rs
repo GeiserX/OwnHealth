@@ -1578,8 +1578,9 @@ pub async fn hold_request_files(
 /// Put dead [`REMOVE_UPLOAD_JOB`]s and [`HOLD_JOB`]s back in the queue (for `profile`, or across all
 /// profiles when `None`), each at most once a day. A removal whose unlink kept failing (a disk fault)
 /// ends `dead` with a `job_failed` review item, and its job row is then the only record of a file no
-/// row names any more: without this the file would stay once the disk works again. One that ended `failed`
-/// becomes `dead` first, when the reaper files its item. Obsolete dedupe keys
+/// row names any more: without this the file would stay once the disk works again. One that is still `failed`,
+/// because its item cannot be filed, goes back too, and files its item when it ends again. The reaper that
+/// files the items skips a row this holds, and takes only a job that is still `failed`. Obsolete dedupe keys
 /// are cleared on revival so a revived job never collides with a newly queued replacement. The removal
 /// reads the holders again before it unlinks, so a file that a row holds by then stays. Answers how
 /// many went back.
@@ -1588,7 +1589,7 @@ pub async fn requeue_dead_upload_removals(conn: &mut sqlx::PgConnection, profile
     let revived = sqlx::query(
         "update job set state = 'queued', attempts = 0, run_after = now(), finished_at = null, \
          locked_by = null, locked_until = null, dedupe_key = null \
-         where kind in ($1, $3) and state = 'dead' \
+         where kind in ($1, $3) and state in ('dead', 'failed') \
          and ($2::text is null or payload->>'profile_id' = $2) \
          and finished_at < now() - interval '1 day'",
     )
