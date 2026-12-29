@@ -1004,6 +1004,40 @@ async fn a_rebuild_that_exhausts_its_retries_holds_back_the_next_sweeps() -> R {
     Ok(())
 }
 
+/// A rebuild that gave up stays `failed` while its review item cannot be filed. It holds back the next one
+/// then, and after the reaper filed the item.
+#[tokio::test]
+async fn a_rebuild_that_gave_up_without_its_review_item_holds_back_the_next_sweeps() -> R {
+    let e = env().await?;
+    let files = study_files(&Study::new(U1, ALEX), "DICOM");
+    let (_, sha) = e.upload("alex", &files).await?;
+    e.import().await?;
+    e.orthanc.wipe();
+    assert!(e.rt.blobs.delete(BlobOwner::Profile(e.fam.profile("alex")), &sha)?);
+    assert_eq!(e.sweep().await?["rebuilds_queued"], 1);
+    sqlx::query("alter table review_item add constraint no_item check (kind <> 'job_failed')")
+        .execute(&e.rt.pool)
+        .await?;
+    sqlx::query("update job set max_attempts = 1 where kind = $1")
+        .bind(rebuild::JOB)
+        .execute(&e.rt.pool)
+        .await?;
+    assert_eq!(e.run(rebuild::JOB).await?, 1);
+    assert_eq!(e.result(rebuild::JOB).await?.0, "failed");
+    let swept = e.sweep().await?;
+    assert_eq!(swept["rebuild_profiles"], 1, "{swept}");
+    assert_eq!(swept["rebuilds_queued"], 0, "while it is failed: {swept}");
+
+    sqlx::query("alter table review_item drop constraint no_item")
+        .execute(&e.rt.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&e.rt.pool).await?, 1);
+    assert_eq!(e.result(rebuild::JOB).await?.0, "dead");
+    let swept = e.sweep().await?;
+    assert_eq!(swept["rebuilds_queued"], 0, "once it is dead: {swept}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_reupload_of_the_same_zip_racing_the_removal_keeps_the_upload_and_its_zip() -> R {
     let e = env().await?;
@@ -1284,12 +1318,23 @@ async fn a_legacy_upload_whose_initial_import_failed_is_neither_replayed_nor_lin
 
 #[tokio::test]
 async fn a_dead_legacy_upload_with_no_recorded_study_can_be_removed_after_the_sweep() -> R {
+    can_be_removed_after_the_sweep("dead").await
+}
+
+/// An import that gave up stays `failed` while its review item cannot be filed.
+#[tokio::test]
+async fn a_failed_legacy_upload_with_no_recorded_study_can_be_removed_after_the_sweep() -> R {
+    can_be_removed_after_the_sweep("failed").await
+}
+
+async fn can_be_removed_after_the_sweep(ended: &str) -> R {
     let e = env().await?;
     e.upload("alex", &study_files(&Study::new(U1, ALEX), "DICOM")).await?;
     e.import().await?;
     let (failed, _) = e.upload("alex", &study_files(&Study::new(U2, ALEX), "DICOM")).await?;
-    sqlx::query("update job set state = 'dead', finished_at = now() where id = $1")
+    sqlx::query("update job set state = $2, finished_at = now() where id = $1")
         .bind(failed.job_id)
+        .bind(ended)
         .execute(&e.rt.pool)
         .await?;
     as_before_the_links(&e, &[failed.import_id]).await?;
