@@ -3,6 +3,7 @@ import { filenameFromDisposition } from '#lib/logic/download';
 import { acceptBody, type Shown } from '#lib/logic/accept_body';
 import { bulkAcceptBody } from '#lib/logic/date_problems';
 import { validationDetail } from '#lib/logic/errors';
+import { bodyBlob, bodyJson, leave, leaving, never, unlessLeaving } from '#lib/logic/leaving';
 import { jobQueries } from '#lib/logic/poll';
 import { app, newSession, sessionGuard } from '#lib/state/app.svelte';
 import type { DateOrder, DateOrderChange, FamilyPreview, ImportItem, JobInfo, Me, ProfileSummary, ReviewItem, ReviewRecheck, SourceDetail, SourcePrinted, Uuid } from './types';
@@ -32,21 +33,12 @@ function withQuery(path: string, query?: Query): string {
 	return s ? `${path}?${s}` : path;
 }
 
-let leaving = false;
-/** Settles never: its caller neither goes on nor shows an error. */
-const never = new Promise<never>(() => {});
 /**
  * `fetch` for every request to /api. Once the server said that another account is signed in, nothing more leaves this
  * page until it has loaded again. What was on its way reaches no caller either: an answer can be about that account, and
- * an error would be shown.
+ * an error would be shown. Read the body with `bodyJson` or `bodyBlob`: it can end after that moment too.
  */
-export async function apiFetch(url: string, init: RequestInit): Promise<Response> {
-	if (leaving) return never;
-	const res = await fetch(url, init).catch((e: unknown) => {
-		if (!leaving) throw e;
-	});
-	return !res || leaving ? never : res;
-}
+export const apiFetch = (url: string, init: RequestInit): Promise<Response> => (leaving() ? never : unlessLeaving(fetch(url, init)));
 
 async function send(method: string, path: string, opts: { query?: Query; body?: unknown; accept?: string } = {}): Promise<Response> {
 	const init: RequestInit = { method, credentials: 'same-origin', headers: { Accept: opts.accept ?? 'application/json' } };
@@ -64,7 +56,7 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		let fix: string | null = null;
 		let detail: Record<string, unknown> = {};
 		try {
-			const body = await res.json();
+			const body = await bodyJson(res);
 			const d = body?.detail;
 			if (Array.isArray(d)) ({ code, message } = validationDetail(d));
 			else if (d && typeof d === 'object') {
@@ -81,12 +73,12 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 		if (res.status === 401 && !path.startsWith('/auth/')) sessionEnded();
 		// Somebody else signed in meanwhile, in another tab: a run of this page sends nothing more, and nothing on it is theirs.
 		// Two refusals can arrive together: a second reload would start the first one again.
-		if (code === 'another_account' && !leaving) {
-			leaving = true;
+		if (code === 'another_account' && !leaving()) {
+			leave();
 			newSession();
 			location.reload();
 		}
-		if (leaving) return never;
+		if (leaving()) return never;
 		throw new ApiError(res.status, code, message, allowed, fix, detail);
 	}
 	return res;
@@ -94,13 +86,13 @@ async function send(method: string, path: string, opts: { query?: Query; body?: 
 
 export async function request<T>(method: string, path: string, opts: { query?: Query; body?: unknown } = {}): Promise<T> {
 	const res = await send(method, path, opts);
-	return (res.status === 204 ? undefined : await res.json()) as T;
+	return (res.status === 204 ? undefined : await bodyJson(res)) as T;
 }
 
 /** A file download (the export zip). Errors map like request(), so step_up_required still reaches withStepUp. */
 export async function requestBlob(method: string, path: string, body: unknown, fallbackName: string): Promise<{ blob: Blob; filename: string; headers: Headers }> {
 	const res = await send(method, path, { body, accept: 'application/zip, application/octet-stream' });
-	return { blob: await res.blob(), filename: filenameFromDisposition(res.headers.get('content-disposition'), fallbackName), headers: res.headers };
+	return { blob: await bodyBlob(res), filename: filenameFromDisposition(res.headers.get('content-disposition'), fallbackName), headers: res.headers };
 }
 
 export const get = <T>(path: string, query?: Query) => request<T>('GET', path, { query });

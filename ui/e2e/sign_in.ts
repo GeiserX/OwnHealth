@@ -31,14 +31,20 @@ export async function signIn(page: Page) {
 export const mark = (page: Page) => page.evaluate(() => void ((window as unknown as { samePage?: boolean }).samePage = true));
 export const marked = (page: Page) => page.evaluate(() => (window as unknown as { samePage?: boolean }).samePage === true);
 /**
- * The page notes how many elements it shows for each selector, now and at each change. Playwright gets no answer from a
+ * The page notes how many elements it shows for each selector, now and at each change: `most` is the highest count so far,
+ * so what was there for a moment stays in the note, and `last` is the count at the end. Playwright gets no answer from a
  * page while its next load is held, so a test reads the note after that load. Call it before the load is asked for.
  */
 export async function noteShown(page: Page, css: Record<string, string>) {
 	await page.evaluate((css) => {
-		const note = () => sessionStorage.setItem('shown', JSON.stringify(Object.fromEntries(Object.entries(css).map(([name, one]) => [name, document.querySelectorAll(one).length]))));
+		const most: Record<string, number> = {};
+		const note = () => {
+			const last = Object.fromEntries(Object.entries(css).map(([name, one]) => [name, document.querySelectorAll(one).length]));
+			for (const [name, count] of Object.entries(last)) most[name] = Math.max(most[name] ?? 0, count);
+			sessionStorage.setItem('shown', JSON.stringify({ most, last }));
+		};
 		note();
 		new MutationObserver(note).observe(document, { attributes: true, childList: true, subtree: true });
 	}, css);
-	return () => page.evaluate(() => JSON.parse(sessionStorage.getItem('shown') ?? 'null') as Record<string, number> | null);
+	return () => page.evaluate(() => JSON.parse(sessionStorage.getItem('shown') ?? 'null') as { most: Record<string, number>; last: Record<string, number> } | null);
 }

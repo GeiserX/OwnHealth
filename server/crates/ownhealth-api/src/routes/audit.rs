@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::auth::{R, detail, ok};
+use super::summary_check;
 use crate::extract::{Caller, SessionCaller};
 use crate::validate;
 
@@ -123,6 +124,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
             );
             let mut resource_ids = r.resource_ids.unwrap_or_default();
             import_transfer::without_landed_ids(Some(&r.action), r.resource_type.as_deref(), &mut resource_ids);
+            summary_check::without_printed_records(r.tool.as_deref(), &mut resource_ids);
             json!({
                 "id": r.id,
                 "ts": pydantic_datetime_utc(&r.ts),

@@ -506,7 +506,7 @@
 				if (!decided || askedFor === at) reloadDoc();
 				else void goto(documentLink(decided));
 			} else if (here() && e instanceof ApiError && e.code === 'review_item_changed') reloadDoc(); // another answer: show it
-			else if (here() && at && decided?.document_id === at && dateOrder?.chosen && followsAnswer(decided, e)) answerAgain = decided.id;
+			else if (here() && at && decided?.document_id === at && orderKnown && followsAnswer(decided, e)) answerAgain = decided.id; // the question can be off the page: this shows it
 			if (inRow) throw e;
 			// said only beside the report it is about: elsewhere the lists that load again show the row still waiting
 			if (here()) actionError = {

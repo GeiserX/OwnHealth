@@ -201,21 +201,25 @@ async fn kept_result(pool: &sqlx::PgPool, job: &Job) -> Result<Option<Value>, Jo
 }
 
 /// Puts the import's answer on its job, in the transaction that saves the entries: a worker can die
-/// after the commit and before the job is marked done. When another worker took the job meanwhile, this
-/// one finds the file imported. It gives the answer the job has then, because the file is no repeat.
+/// after the commit and before the job is marked done. When another worker took the job meanwhile and
+/// its answer is saved, that answer stays and is returned, whatever this worker found: the file imported
+/// already, or withdrawn since. The condition is part of the update, so it is checked again after a wait
+/// for the other worker's commit.
 pub(crate) async fn keep_result(conn: &mut PgConnection, job: &Job, summary: ImportSummary) -> Result<Value, JobError> {
-    if summary.reasons.contains_key(crate::fhir::ALREADY_IMPORTED)
+    let result = summary.to_value();
+    let written =
+        sqlx::query("update job set result = $3 where id = $1 and kind = $2 and result->>'document_id' is null")
+            .bind(job.id)
+            .bind(&job.kind)
+            .bind(&result)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+    if written == 0
         && let Some(done) = saved_result(&mut *conn, job.id, &job.kind).await?
     {
         return Ok(done);
     }
-    let result = summary.to_value();
-    sqlx::query("update job set result = $3 where id = $1 and kind = $2")
-        .bind(job.id)
-        .bind(&job.kind)
-        .bind(&result)
-        .execute(conn)
-        .await?;
     Ok(result)
 }
 

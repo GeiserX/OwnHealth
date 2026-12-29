@@ -23,7 +23,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::blobs::{BlobOwner, BlobStore, ClaimMode, claim, land_claimed, queue_removal, sha256_hex_to_bytes};
@@ -298,7 +298,7 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
             // as for an upload (`documents::dispatch_upload`): the file of an import that ended for want of
             // space starts it again, but no arrival comes from a clinical archive
             let again = !(r.created || r.reactivated);
-            if again && !pdf_import_stopped_waiting(&mut *conn, r.id, false).await? {
+            if again && !pdf_import_stopped_waiting(&mut *conn, r.id, false, None).await? {
                 return Ok(Arrived::Duplicate { document_id: r.id });
             }
             let mut payload = json!({
@@ -313,12 +313,19 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
             if r.reactivated {
                 key = format!("{key}:reupload:{}", token_hex(4));
             }
-            let job_id = enqueue(&mut *conn, "import.pdf", &payload, EnqueueOptions::dedupe(&key)).await?;
-            // an import of this file is queued or running: another arrival was first, or it is older than
-            // the one that ended
-            if again && job_id.is_none() {
+            let mut sp = conn.begin().await?;
+            let job_id = enqueue(&mut sp, "import.pdf", &payload, EnqueueOptions::dedupe(&key)).await?;
+            // No job: an import of this file is queued or running, because another arrival was first or it is
+            // older than the one that ended. With a job, look again: two arrivals can both find the ended
+            // import, for they share the file's claim. The key held this one until the other committed, but
+            // not when the other's import has ended by then, and that import shows only now. A lock of the
+            // document would hold it too, but a mail claims the file of its next attachment after this one,
+            // and no file lock comes after a document row (`lock_set`).
+            if again && (job_id.is_none() || !pdf_import_stopped_waiting(&mut sp, r.id, false, job_id).await?) {
+                sp.rollback().await?;
                 return Ok(Arrived::Duplicate { document_id: r.id });
             }
+            sp.commit().await?;
             Ok(Arrived::Queued {
                 document_id: Some(r.id),
                 kind,

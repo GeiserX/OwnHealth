@@ -14,8 +14,9 @@ const outcomes = (name = 'Synthetic glucose'): RowOutcome[] => [{ id: 'i1', name
 
 function setup() {
 	const slot: Slot = { runs: [], late: [] };
-	const t = { slot, who: ALEX as Who | null };
-	return Object.assign(t, { k: resultKeeper(slot, () => t.who) });
+	// `rights`: what the server told last of this person, else the owner of both profiles
+	const t = { slot, who: ALEX as Who | null, rights: null as Me | null };
+	return Object.assign(t, { k: resultKeeper(slot, () => t.who, () => t.rights ?? (t.who && me(t.who.user, 'p-alex', 'p-lucia'))) });
 }
 /** With one result that is not closed. */
 function done() {
@@ -115,5 +116,22 @@ test('a person who may no longer decide on the rows of the profile gets no resul
 		const t = done();
 		assert.equal(t.k.signedIn(as(role, 'u-alex', 'p-alex')), kept, role);
 		assert.equal(t.slot.runs.length, kept ? 1 : 0, role);
+	}
+});
+
+test('a person who may no longer decide on the rows loses the result without a new sign-in, and a run that goes on leaves nothing', () => {
+	for (const now of [as('viewer', 'u-alex', 'p-alex'), as('emergency', 'u-alex', 'p-alex'), me('u-alex', 'p-lucia')]) {
+		const t = done();
+		const running = t.k.begin('unit', 'Synthetic report', ['i2'])!;
+		t.rights = as('caregiver', 'u-alex', 'p-alex');
+		t.k.keep();
+		assert.deepEqual([t.k.shown.length, t.k.sending], [1, ['i2']], 'another role that decides keeps both');
+		t.rights = now;
+		assert.deepEqual([t.k.shown, t.k.sending, t.k.waiting], [[], [], false]);
+		t.k.keep();
+		t.rights = me('u-alex', 'p-alex');
+		assert.deepEqual(t.k.shown, [], 'it does not come back with the role');
+		t.k.end(running, outcomes(), true);
+		assert.deepEqual([t.slot.runs, t.slot.late], [[], []]);
 	}
 });

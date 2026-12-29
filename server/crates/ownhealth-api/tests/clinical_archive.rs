@@ -3100,6 +3100,51 @@ async fn an_undated_archive_row_is_offered_once_an_answer_dates_it() -> R {
     Ok(())
 }
 
+/// #648: an earlier version of the app dated the row and left its timing at `undated`. The report can have printed a
+/// clock in another zone, so the row says that its clock is not kept, and it joins a saved result of that day only when
+/// a person links the two.
+#[tokio::test]
+async fn an_archive_row_that_an_earlier_version_dated_is_linked_only_by_a_person() -> R {
+    for dated in [
+        "update review_item set payload = payload || '{\"archive_timing\": \"undated\"}' where document_id = $1",
+        "update review_item set payload = (payload - 'effective_precision') || '{\"archive_timing\": \"undated\"}' \
+         where document_id = $1",
+    ] {
+        let app = app().await?;
+        let target = saved_lab(&app, "92").await?;
+        let (file, _) = original(&app).await?;
+        let id: Uuid = serde_json::from_value(file["document_id"].clone())?;
+        let path = format!("/documents/{id}/archive");
+        // control: the row as the import dated it is that saved result
+        let (_, preview) = app.get("alex", &path).await?;
+        assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+        let changed = sqlx::query(dated).bind(id).execute(&app.rt.pool).await?;
+        assert_ne!(changed.rows_affected(), 0);
+
+        let (_, preview) = app.get("alex", &path).await?;
+        let row = &preview["rows"][0];
+        assert_eq!(row["outcome"], "ambiguous", "{row}");
+        assert_eq!(row["matches"], json!([{"id": target, "exact": true}]), "{row}");
+        assert!(
+            row["reasons"]
+                .as_array()
+                .context("reasons")?
+                .contains(&json!("clock_not_kept")),
+            "{row}"
+        );
+        let approve = async |body: Value| app.post("alex", &path, Some(body)).await;
+        assert_eq!(
+            approve(json!({"version": preview["version"]})).await?,
+            (StatusCode::OK, json!({"accepted": 0}))
+        );
+        assert_eq!(
+            approve(json!({"version": preview["version"], "key": row["key"], "target": target})).await?,
+            (StatusCode::OK, json!({"accepted": 1}))
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_edit_that_still_exceeds_the_printed_range_keeps_the_printed_critical_flag() -> R {
     for (value, interpretation) in [("310", "HH"), ("100", "N")] {
