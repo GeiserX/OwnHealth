@@ -244,7 +244,12 @@ pub(crate) fn sparse(page: &PageModel) -> Vec<Row> {
     let lines = super::group_lines(&page.visible(), 0.5);
     let mut candidates = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if report_end(super::strip(&fold(&line_text(line)))) {
+        let text = fold(&line_text(line));
+        let text = super::strip(&text);
+        if text.starts_with("pagina ") {
+            continue;
+        }
+        if report_end(text) {
             break;
         }
         let Some(r) = sparse_row(page.page_no, line) else {

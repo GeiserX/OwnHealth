@@ -427,3 +427,21 @@ fn sparse_flags_keep_their_reference_ranges() {
         assert!(r.cells.get("flag").expect("flag").bbox.is_some());
     }
 }
+
+#[test]
+fn page_numbers_do_not_end_ocr_recovery() {
+    let page: Line<'_> = &[(30., "Página"), (80., "1"), (100., "de"), (120., "2")];
+    let one: Line<'_> = &[(30., "HGB"), (310., "131"), (421., "110-150"), (520., "g/L")];
+    let two: Line<'_> = &[(30., "PLT"), (314., "220"), (424., "150-450"), (520., "10^9/L")];
+    let iron: Line<'_> = &[(42., "Ferritin"), (302., "49.8"), (374., "ng/mL")];
+    for lines in [[page, one, two], [one, page, two]] {
+        let ext = run(&lines, true);
+        let names: Vec<_> = ext.results().into_iter().map(|(_, r)| r.text("name")).collect();
+        assert_eq!(names, ["HGB", "PLT"]);
+        assert_eq!(ext.no_table_pages, [1]);
+    }
+    let ext = run(&[HEADER, page, iron], true);
+    assert_eq!(ext.results().len(), 1);
+    assert_eq!(ext.results()[0].1.text("name"), "Ferritin");
+    assert_eq!(ext.no_table_pages, [1]);
+}
