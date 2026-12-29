@@ -40,42 +40,80 @@
         "call_state": {
           "|": [
             "=alt",
-            "=ref"
+            "=ref",
+            "null"
           ]
         },
-        "category": "=pgx",
+        "category": {
+          "|": [
+            "=carrier",
+            "=hla",
+            "=pgx"
+          ]
+        },
         "chip_note": "null",
-        "clinvar": "null",
+        "clinvar": {
+          "|": [
+            "null",
+            {
+              "native": {
+                "origin": "=genome_facts",
+                "text": "string",
+                "trust": "=untrusted_text"
+              },
+              "stars": "int",
+              "variation_id": "int"
+            }
+          ]
+        },
         "confidence": "string",
         "confidence_basis": {
           "origin": "=genome_facts",
           "text": "string",
           "trust": "=untrusted_text"
         },
-        "diplotype": "string",
+        "diplotype": {
+          "|": [
+            "null",
+            "string"
+          ]
+        },
         "drugs": {
           "[]": "string"
         },
         "evidence": "=E1",
         "gene": "string",
-        "hgvs": "null",
+        "hgvs": {
+          "|": [
+            "null",
+            "string"
+          ]
+        },
         "id": "string",
-        "phenotype": "string",
+        "phenotype": {
+          "|": [
+            "null",
+            "string"
+          ]
+        },
         "prs": "null",
-        "rsid": "string",
+        "rsid": {
+          "|": [
+            "null",
+            "string"
+          ]
+        },
         "src": "src_id",
         "stale": {
-          "by": {
-            "[]": "string"
-          },
-          "rerun_steps": {
-            "[]": {
-              "cite": "string",
-              "name": "string",
-              "step": "int"
+          "|": [
+            "null",
+            {
+              "by": {
+                "[]": "string"
+              },
+              "since": "date"
             }
-          },
-          "since": "date"
+          ]
         },
         "summary": {
           "origin": "=genome_facts",
@@ -86,9 +124,17 @@
         "zygosity": {
           "|": [
             "=het",
-            "=ref"
+            "=ref",
+            "null"
           ]
         }
+      }
+    },
+    "rerun_steps": {
+      "[]": {
+        "cite": "string",
+        "name": "string",
+        "step": "int"
       }
     }
   },

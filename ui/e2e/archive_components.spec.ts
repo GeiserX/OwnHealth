@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { expect, test, type Page } from '@playwright/test';
+import { mark, marked, noteShown } from './sign_in';
 
 const docId = '19c7430c-bb62-429e-b311-92286a9ca5e1';
 const documentName = 'Synthetic component report.pdf';
@@ -7,6 +8,13 @@ const document = {
 	id: docId, filename: documentName, status: 'active', doc_type: 'lab_report', flags: { archive_source: true, reviewed_ingest: true },
 	pages: 0, pages_info: [], mime: 'application/pdf', open_review: 0
 };
+
+/** A promise and its release, to keep an answer back. */
+function gate() {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
+	return { held, release };
+}
 
 test('ArchiveReview identifies each link and submits the selected match', async ({ page, request }) => {
 	const me = await (await request.get('/api/me')).json();
@@ -18,7 +26,7 @@ test('ArchiveReview identifies each link and submits the selected match', async 
 	await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
 	await page.route(`**/api/documents/${docId}/archive`, async route => {
 		if (route.request().method() === 'POST') {
-			expect(route.request().postDataJSON()).toEqual({ version: 'preview', key: 'row', target: 'second' });
+			expect(route.request().postDataJSON()).toEqual({ version: 'preview', key: 'row', target: 'second', as: me.user.id });
 			accepted = true;
 			await route.fulfill({ json: { accepted: 1 } });
 			return;
@@ -40,6 +48,73 @@ test('ArchiveReview identifies each link and submits the selected match', async 
 	await section.getByRole('button', { name: /Link this source to record 2, Glucose.*93 mg\/dL.*2026-09-14/ }).click();
 	await expect(section.getByText('Rows accepted: 1', { exact: true })).toBeVisible();
 	await expect(section.getByText('There are no archive rows to review for this file.')).toBeVisible();
+});
+
+test.describe('an answer in flight', () => {
+	// The page route must hold the page itself, also when the share target worker would claim the tab.
+	test.use({ serviceWorkers: 'block' });
+
+	test('an archive approval from the page of another account stores nothing, reads nothing more, and the page loads again', async ({ page, request }) => {
+		const me = await (await request.get('/api/me')).json();
+		const profile = me.profiles.find((p: { slug: string }) => p.slug === 'alex');
+		const record = { label: 'Glucose', value: '92', unit: 'mg/dL', date: '2026-09-14', detail: null };
+		const [answer, asked, load] = [gate(), gate(), gate()];
+		let signedIn: string = me.user.id;
+		const stored: string[] = [];
+		let sent = 0;
+		let reads = 0;
+		await page.route(`**/api/documents/${docId}`, route => route.fulfill({ json: { ...document, profile_id: profile.id } }));
+		await page.route(`**/api/documents/${docId}/archive`, async route => {
+			if (route.request().method() === 'POST') {
+				const { as } = route.request().postDataJSON();
+				sent += 1;
+				await answer.held;
+				if (as !== signedIn) return route.fulfill({ status: 409, json: { detail: { code: 'another_account', message: 'refused' } } });
+				stored.push(as);
+				return route.fulfill({ json: { accepted: 1 } });
+			}
+			reads += 1;
+			return route.fulfill({ json: { version: 'preview', facts: { first: { ...record, id: 'first' } }, rows: stored.length ? [] : [{
+				key: 'row', line: 2, kind: 'observation', ...record, matches: [{ id: 'first', exact: true }], outcome: 'exact',
+				reasons: [], page: 1, document_id: docId, can_edit: false
+			}] } });
+		});
+		await page.goto(`/import-review?lang=en&doc=${docId}`);
+		const section = page.getByRole('region', { name: 'Review archive' });
+		const accept = section.locator('button.pri');
+		await expect(accept).toBeEnabled();
+		await mark(page);
+		await accept.click();
+		await expect.poll(() => sent).toBe(1);
+		await expect(accept).toBeDisabled();
+		// somebody else signs in, in another tab
+		signedIn = '7a0c1d52-3b1e-4c58-9a55-0f6f3e6b7a09';
+		await page.route('**/api/me', route => route.fulfill({ json: { ...me, user: { ...me.user, id: signedIn } } }));
+		// The page is held while it loads again, so what the old one still reads is counted. Playwright gets no answer from the page then.
+		await page.route((at) => at.pathname === '/import-review', async route => {
+			asked.release();
+			await load.held;
+			await route.fallback();
+		});
+		const before = reads;
+		const card = '[aria-label="Review archive"]';
+		const shown = await noteShown(page, { error: `${card} [role="alert"]`, off: `${card} button.pri:disabled` });
+		answer.release();
+		await asked.held;
+		await page.waitForTimeout(500);
+		expect(reads).toBe(before);
+		const again = page.waitForEvent('load');
+		load.release();
+		await again;
+		expect(await marked(page)).toBe(false);
+		expect(await shown()).toEqual({ error: 0, off: 1 });
+		await expect(accept).toBeEnabled();
+		expect([sent, stored]).toEqual([1, []]);
+		// what they accept now is theirs
+		await accept.click();
+		await expect(section.getByText('Rows accepted: 1', { exact: true })).toBeVisible();
+		expect(stored).toEqual([signedIn]);
+	});
 });
 
 test('DocumentFacts retries a failed load and shows the accepted page link', async ({ page }) => {
@@ -551,6 +626,8 @@ test('a large archive polls every job before showing the sidecar link', async ({
 	] } }));
 	await page.route('**/api/jobs?**', route => {
 		const query = new URL(route.request().url()).searchParams;
+		// the page also asks for the newest imports of the profile
+		if (!query.has('ids')) return route.fulfill({ json: { jobs: [] } });
 		const limit = Number(query.get('limit') ?? 50);
 		if (limit > 200) return route.fulfill({ status: 422, json: {} });
 		const ids = query.get('ids')!.split(',').map(Number).sort((a, b) => b - a).slice(0, limit);

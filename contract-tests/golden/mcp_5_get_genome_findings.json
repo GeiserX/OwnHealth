@@ -179,13 +179,6 @@
               "by": {
                 "[]": "string"
               },
-              "rerun_steps": {
-                "[]": {
-                  "cite": "string",
-                  "name": "string",
-                  "step": "int"
-                }
-              },
               "since": "date"
             }
           ]
@@ -302,6 +295,13 @@
             "null"
           ]
         }
+      }
+    },
+    "rerun_steps": {
+      "[]": {
+        "cite": "string",
+        "name": "string",
+        "step": "int"
       }
     }
   },

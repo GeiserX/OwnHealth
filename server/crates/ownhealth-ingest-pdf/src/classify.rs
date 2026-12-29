@@ -733,7 +733,7 @@ fn zone_not_utc(after_clock: &str) -> bool {
     })
 }
 
-/// The clock printed beside a collection date.
+/// The clock printed beside a collection or report date.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PrintedClock {
     /// Only a date.
@@ -829,6 +829,8 @@ pub struct Classification {
     /// The clock printed with `collected_at`.
     pub collected_clock: PrintedClock,
     pub reported_at: Option<NaiveDateTime>,
+    /// The clock printed with `reported_at`.
+    pub reported_clock: PrintedClock,
     pub report_status: String,
     /// The printed birth, collection and report values, kept to read again in another date order.
     pub printed_dates: PrintedDates,
@@ -867,12 +869,13 @@ impl Classification {
             .and_then(|v| datetime_with_clock_in(v, order));
         self.collected_at = collected.map(|(d, _)| d);
         self.collected_clock = collected.map_or(PrintedClock::None, |(_, c)| c);
-        self.reported_at = self
+        let reported = self
             .printed_dates
             .reported
             .as_deref()
-            .and_then(|v| datetime_with_clock_in(v, order))
-            .map(|(d, _)| d);
+            .and_then(|v| datetime_with_clock_in(v, order));
+        self.reported_at = reported.map(|(d, _)| d);
+        self.reported_clock = reported.map_or(PrintedClock::None, |(_, c)| c);
     }
 
     /// Settle the order of the page's numeric dates (`11/03/2026`: 3 November in the US, 11 March in
@@ -919,8 +922,8 @@ impl Classification {
     /// What is wrong with the dates as read, for the import's dates check, as codes
     /// ([`date_problem_text`] says each in English): a collection after `now` (`date_future`) or a
     /// report on a later day (`report_future`), a collection before the profile's birth
-    /// (`before_birth`) or after the report (`after_report`), only a report date (`report_only`), no
-    /// date at all (`date_missing`), a page that mixes day-first and month-first dates
+    /// (`before_birth`) or after the report (`after_report`; by day when the report prints no clock), only a
+    /// report date (`report_only`), no date at all (`date_missing`), a page that mixes day-first and month-first dates
     /// (`mixed_date_formats`), an order nothing settles (`date_order_unclear`), a two-digit year
     /// (`short_year_date`). A date read in the wrong order (`12/03/2026` beside a report on
     /// `11/14/2026`) usually fails one of them.
@@ -950,8 +953,13 @@ impl Classification {
         {
             problems.push("before_birth");
         }
+        // a report date printed without a clock names a day and not its midnight (#656)
+        let after = |collected: NaiveDateTime, reported: NaiveDateTime| match self.reported_clock {
+            PrintedClock::None => collected.date() > reported.date(),
+            PrintedClock::Utc | PrintedClock::OtherZone => collected > reported,
+        };
         if let (Some(a), Some(b)) = (self.collected_at, self.reported_at)
-            && a > b
+            && after(a, b)
         {
             problems.push("after_report");
         }
@@ -1012,6 +1020,7 @@ impl Default for Classification {
             collected_at: None,
             collected_clock: PrintedClock::None,
             reported_at: None,
+            reported_clock: PrintedClock::None,
             report_status: "final".into(),
             printed_dates: PrintedDates::default(),
             page_dates: PageDates::NoProof,
@@ -1693,6 +1702,31 @@ mod tests {
             c.date_problems(Some(d(2026, 11, 4)), now),
             vec!["report_future", "before_birth"]
         );
+    }
+
+    /// #656: a report date without a clock names a day, so a sample of that day is not after it. A report of the day
+    /// before is, and a report that prints a clock is compared by its time, 00:00 included.
+    #[test]
+    fn test_a_report_without_a_clock_is_compared_by_its_day() {
+        let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+        for (collected, reported, after) in [
+            ("2025-05-20 10:00", "2025-05-20", false),
+            ("2025-05-20", "2025-05-20", false),
+            ("2025-05-20 10:00", "2025-05-21", false),
+            ("2025-05-20 10:00", "2025-05-19", true),
+            ("2025-05-20", "2025-05-19", true),
+            ("2025-05-20 10:00", "2025-05-20 12:00", false),
+            ("2025-05-20 10:00", "2025-05-20 09:00", true),
+            ("2025-05-20 10:00", "2025-05-20 00:00", true),
+        ] {
+            let mut c = classify(&report_with(&[
+                &format!("Collected: {collected}"),
+                &format!("Reported: {reported}"),
+            ]));
+            c.settle_date_order(None, None);
+            let problems: &[&str] = if after { &["after_report"] } else { &[] };
+            assert_eq!(c.date_problems(None, now), problems, "{collected}, reported {reported}");
+        }
     }
 
     /// #438: a two-digit year is never expanded by a guessed century: it is flagged, and no date is

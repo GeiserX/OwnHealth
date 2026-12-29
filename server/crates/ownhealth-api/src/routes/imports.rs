@@ -4,7 +4,7 @@
 //! ```text
 //! POST /api/imports   multipart: profile, files (one or more), timezone (optional, the browser's IANA zone)
 //! GET  /api/imports/review/{proposal_id}   inspect a queued AI-originated transfer
-//! GET  /api/jobs      ?ids=1,2,3&limit=50   import jobs of the caller's profiles, newest first
+//! GET  /api/jobs      ?ids=1,2,3&profile=&limit=50   import jobs of the caller's profiles, newest first
 //! ```
 //!
 //! `timezone` reads a CGM export's wall-clock times when the server has no `OWNHEALTH_TIMEZONE`, or one
@@ -689,7 +689,10 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
     Ok(out)
 }
 
-/// Import jobs of the caller's profiles, newest first; `ids=1,2,3` to poll specific ones.
+/// Import jobs of the caller's profiles, newest first; `ids=1,2,3` to poll specific ones. `profile`, a slug, leaves
+/// only the jobs that were started on that profile, before the limit counts. A profile the caller cannot read has none,
+/// as one that does not exist. The filter reads the job alone, never where its document is now: a job that shows
+/// nothing of its document must not tell that by being in the list.
 ///
 /// A job's filename names its upload, its error can quote it, and its result can count health data, so
 /// each goes out only on the terms of what the job read ([`job_reader`], which a failed job's review
@@ -727,6 +730,12 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     let mut tx = rt.pool.begin().await?;
     let perms = accessible_profiles(&mut tx, &caller.0).await?;
     let pids: Vec<String> = perms.iter().map(|p| p.profile.id.to_string()).collect();
+    let profile = param(&q, "profile").filter(|slug| !slug.is_empty());
+    let asked_of: Vec<String> = perms
+        .iter()
+        .filter(|p| profile.is_none_or(|slug| p.profile.slug == slug))
+        .map(|p| p.profile.id.to_string())
+        .collect();
     let rows = sqlx::query(
         "select id, kind, state, attempts, max_attempts, last_error, result, created_at, finished_at, \
          payload->>'profile_id' as profile_id, payload->>'filename' as filename, \
@@ -735,7 +744,7 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
          and ($2::bigint[] is not null or kind <> $4) \
          order by id desc limit $3",
     )
-    .bind(&pids)
+    .bind(&asked_of)
     .bind(&ids)
     .bind(limit)
     // a file's hold is no import: the list leaves it out, so it takes none of the newest imports' places

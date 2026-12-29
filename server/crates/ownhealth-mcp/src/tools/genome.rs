@@ -279,6 +279,21 @@ impl Loose<'_> {
     }
 }
 
+/// The steps that make a call again are the same for every call, so a page with a stale one gives them once,
+/// beside its findings.
+fn steps_once(mut data: Map<String, Value>) -> Map<String, Value> {
+    let mut steps = None;
+    for f in items(&mut data, "findings") {
+        if let Some(stale) = f.get_mut("stale").and_then(Value::as_object_mut) {
+            steps = stale.shift_remove("rerun_steps").or(steps);
+        }
+    }
+    if let Some(steps) = steps {
+        data.insert("rerun_steps".into(), steps);
+    }
+    data
+}
+
 /// How well the newest file read `gene`. A gene the file does not list says "unknown", so an empty list never
 /// stands alone. It is the file's own statement and never depends on a hidden finding.
 fn gene_coverage(found: &Value, gene: &str) -> Value {
@@ -364,8 +379,8 @@ coverage gives that gene's state (assessed, partial, not_assessed, unknown or wi
 fraction_callable when the file has them. For a token that may not see every finding, an answer on a gene does \
 not say whether a hidden finding exists, and withheld says not_told: never conclude from it that the \
 gene has nothing. Without gene, withheld.sensitive counts findings behind the profile's opt-in; their content is never shown. \
-A PGx or HLA call carries stale: null when no newer release is known (also when its versions are unreadable), else since when, the newer releases (by) and the \
-OwnGenome rerun_steps that make the call again. A PRS carries prs.status; not_interpretable means \
+A PGx or HLA call carries stale: null when no newer release is known (also when its versions are unreadable), else since when and the newer releases (by); \
+data.rerun_steps then lists once the OwnGenome steps that make such calls again. A PRS carries prs.status; not_interpretable means \
 it lost its percentile, and reason_code says why. A chip call of a rare-variant category carries \
 chip_note: ppv_pct is the share of very rare array calls that proved real in UK Biobank, not this \
 call's own chance. Research-grade unless a clinical lab confirmed it.",
@@ -475,6 +490,7 @@ pub async fn get_genome_findings(call: &mut Call<'_>) -> ToolResult<Answer> {
     }
     let mut a = Answer::new(data);
     a.pageable = Some("findings");
+    a.finalize = Some(steps_once);
     a.budget = if detail_full { 15000 } else { 4000 };
     a.not_assessed = found
         .get("not_assessed")

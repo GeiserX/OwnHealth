@@ -2,7 +2,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { buildTask } from '../tests/fixtures/review_grouping';
 import { routeTask, type TaskServer } from './review_grouping_routes';
-import { mark, marked, noSession, signIn } from './sign_in';
+import { mark, marked, noSession, noteShown, signIn } from './sign_in';
 
 const task = buildTask('A');
 const itemOf = (name: string) => task.rows.find((r) => (r.item.payload.observation as { printed_name: string }).printed_name === name)!.item;
@@ -347,6 +347,7 @@ test.describe('another account', () => {
 			await load.held;
 			await route.fallback();
 		});
+		const shown = await noteShown(page, { result: '[data-testid="unit-group-result"]' });
 		answer.release();
 		await asked.held;
 		await page.waitForTimeout(500);
@@ -354,6 +355,7 @@ test.describe('another account', () => {
 		load.release();
 		await expect(page.getByRole('link', { name: /Carmen Ortega/ })).toBeVisible();
 		expect(await marked(page)).toBe(false);
+		expect(await shown()).toEqual({ result: 0 });
 		await expect(row(page, 'Glucose')).toBeVisible();
 		await expect(result(page)).toHaveCount(0);
 		expect([server.accepts.length, server.decisions]).toEqual([1, []]);
@@ -361,6 +363,54 @@ test.describe('another account', () => {
 		await acceptSelected(page, 'Sodium');
 		await expect(result(page)).toContainText('1 row accepted');
 		expect(server.accepts[1].body.as).toBe(other);
+	});
+
+	test('after a decision for another account the page reads and shows nothing more until it has loaded again', async ({ page }) => {
+		const server = await routeTask(page, task);
+		const [late, asked, load] = [gate(), gate(), gate()];
+		// a check of a row from a structured source: its answer is on its way when the decision is refused
+		const checked = itemOf('Potassium');
+		server.rows.set(checked.id, { ...checked, payload: { ...checked.payload, src: { kind: 'fhir_import' } } });
+		let checks = 0;
+		let answered = 0;
+		await page.route('**/api/review/*/recheck', async (route) => {
+			checks++;
+			await late.held;
+			await route.fulfill({ json: { checks: [], effective_at: '2026-03-11T00:00:00+00:00', effective_precision: 'date' } });
+			answered++;
+		});
+		await page.goto(url, { waitUntil: 'networkidle' });
+		await row(page, 'Potassium').getByRole('button', { name: 'New check' }).click();
+		await expect.poll(() => checks).toBe(1);
+		// somebody else signs in, in another tab
+		server.account = '7a0c1d52-3b1e-4c58-9a55-0f6f3e6b7a09';
+		await page.route((at) => at.pathname === '/import-review', async (route) => {
+			asked.release();
+			await load.held;
+			await route.fallback();
+		});
+		const reads = { review: 0, documents: 0 };
+		page.on('request', (request) => {
+			const kind = /^\/api\/(review|documents)(\/|$)/.exec(new URL(request.url()).pathname)?.[1] as keyof typeof reads | undefined;
+			if (kind && request.method() === 'GET') reads[kind]++;
+		});
+		const accept = row(page, 'Glucose').getByRole('button', { name: 'Accept Glucose' });
+		const [glucose, potassium] = [itemOf('Glucose'), checked].map((item) => `[data-row="${item.id}"]`);
+		const shown = await noteShown(page, {
+			checks: `${potassium} [role="status"]`, refusal: `${glucose} [role="alert"]`, off: `${glucose} button[aria-label="Accept Glucose"]:disabled`
+		});
+		await accept.click();
+		await asked.held;
+		late.release();
+		await expect.poll(() => answered).toBe(1);
+		await page.waitForTimeout(500);
+		expect(reads).toEqual({ review: 0, documents: 0 });
+		const again = page.waitForEvent('load');
+		load.release();
+		await again;
+		expect(await shown()).toEqual({ checks: 0, refusal: 0, off: 1 });
+		await expect(accept).toBeEnabled();
+		expect([server.accepts.length, server.decisions]).toEqual([1, []]);
 	});
 });
 

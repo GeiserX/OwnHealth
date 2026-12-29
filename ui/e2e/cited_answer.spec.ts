@@ -211,3 +211,40 @@ test.describe('an answer in flight', () => {
 		await expect(out).toContainText('Does not match what is printed on file');
 	});
 });
+
+test.describe('a source behind several results', () => {
+	// as above: the page route must see the request
+	test.use({ serviceWorkers: 'block' });
+
+	test('each result says what became of it, and only a corrected one names the value in use', async ({ page }) => {
+		const result = (name: string, value: string, more: object) => ({ name, value, unit: 'mg/dL', date: '2026-03-01', date_precision: 'date', at: null, ...more });
+		await page.route('**/api/sources/src_shared/printed', (route) =>
+			route.fulfill({ json: {
+				state: 'corrected',
+				printed: [result('Synthetic urate', '5.1', { state: 'unchanged' }), result('Synthetic glucose', '92', { state: 'corrected' }), result('Synthetic sodium', '140', { state: 'withdrawn' }), result('Synthetic iron', '60', { state: 'corrected' })],
+				in_use: [result('Synthetic iron', '65', { src_id: 'src_iron', replaces: 3 }), result('Synthetic glucose', '95', { src_id: 'src_newer', replaces: 1 })]
+			} }));
+		await page.goto('/mcp-access?lang=en');
+		const [same, corrected, withdrawn] = ['No newer version has replaced this record.', 'This record was corrected.', 'This record was withdrawn.'];
+
+		// the answer agrees with the result that nobody changed: the correction beside it is not its own
+		let out = await ask(page, 'src_shared', '5.1', 'mg/dL', '2026-03-01');
+		await expect(out).toContainText('Matches what is printed on file');
+		await expect(out).toContainText(same);
+		await expect(out).not.toContainText(corrected);
+		await expect(out.getByRole('listitem')).toHaveCount(0);
+
+		out = await ask(page, 'src_shared', '92', 'mg/dL', '2026-03-01');
+		await expect(out).toContainText(corrected);
+		await expect(out).not.toContainText(same);
+		await expect(out.getByRole('listitem')).toHaveCount(1);
+		await expect(out.getByRole('listitem')).toContainText('95 mg/dL');
+
+		// an answer that agrees with none shows all of them, each with its own words, in the order of the file
+		out = await ask(page, 'src_shared', '7', 'mg/dL', '2026-03-01');
+		await expect(out.getByRole('table')).toHaveCount(4);
+		await expect(out.locator('.state')).toContainText([same, corrected, withdrawn, corrected]);
+		await expect(out.getByRole('listitem')).toHaveCount(2);
+		await expect(out.getByRole('listitem')).toContainText(['95 mg/dL', '65 mg/dL']);
+	});
+});

@@ -17,6 +17,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use ownhealth_core::acceptance::{Check, auto_accept, failed_reasons};
+use ownhealth_core::archive::TIMING_KEY;
 use ownhealth_core::dedup::{ObservationMatch, match_observation, match_observations};
 use ownhealth_core::observations::{EffectivePrecision, ObservationIn};
 use ownhealth_core::provenance::region_label;
@@ -516,6 +517,10 @@ pub async fn set_date_order(
             continue;
         };
         *slot = dates.clone();
+        // an archive row without a date is skipped in its preview, so it follows the date the answer gives (#648)
+        if payload.contains_key(TIMING_KEY) {
+            payload.insert(TIMING_KEY.into(), json!(timing));
+        }
         if let Some(original) = keep {
             sqlx::query("insert into amended_row_original (review_item_id, payload) values ($1, $2)")
                 .bind(item.id)
@@ -582,9 +587,17 @@ pub async fn set_date_order(
             .and_then(Value::as_f64)
             .or(item.row_conf.map(f64::from))
             .unwrap_or(0.0);
-        // the import's dedup at the new date: a result already stored for it waits for a person
-        let day = day_results(&mut *conn, &obs, document_id).await?;
-        checks.extend(stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, &day).await?);
+        // the import's dedup at the new date: a result already stored for it waits for a person. An archive row gets
+        // none, as in its import: the archive preview compares it with what is saved (#648)
+        let archive = ownhealth_core::review::archive_pdf(&item);
+        let (day, same) = if archive {
+            (Vec::new(), Vec::new())
+        } else {
+            let day = day_results(&mut *conn, &obs, document_id).await?;
+            checks.extend(stored_for_date(&mut *conn, &obs, provider.as_deref(), time_known, &day).await?);
+            let facts = match_observations(&mut *conn, &obs, provider.as_deref(), time_known).await?;
+            (day, same_fact_checks(&mut *conn, facts, None).await?)
+        };
         // what an earlier edition holds does not change with the date
         let editions: Vec<Check> = payload
             .shift_remove(STORED_MATCHES)
@@ -593,14 +606,12 @@ pub async fn set_date_order(
             .into_iter()
             .filter(|check| check.name == "edition")
             .collect();
-        let facts = match_observations(&mut *conn, &obs, provider.as_deref(), time_known).await?;
-        let same = same_fact_checks(&mut *conn, facts, None).await?;
         let matches = stored_matches(same, &day, &obs, Vec::new(), editions, &checks);
         if !matches.is_empty() {
             payload.insert(STORED_MATCHES.into(), serde_json::to_value(&matches)?);
         }
         let decision = auto_accept(row_conf, &checks, &allowance, &identity, threshold);
-        let release = decision.auto && visible && !ownhealth_core::review::archive_pdf(&item);
+        let release = decision.auto && visible && !archive;
         payload.insert("observation".into(), serde_json::to_value(&obs)?);
         payload.insert("checks".into(), serde_json::to_value(&checks)?);
         payload.insert("why_not".into(), json!(decision.why_not));
@@ -731,6 +742,7 @@ async fn stored_for_date(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classify::PageDates;
 
     fn d(y: i32, m: u32, dd: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, dd).expect("date")
@@ -777,6 +789,45 @@ mod tests {
                 read(Some("25/03/2025"), Some(reported), MonthFirst),
                 Some("month_first")
             );
+        }
+    }
+
+    /// #648: a held row without any date holds the moment of its import. Its check says so in words that core reads,
+    /// whatever else is wrong with the page, and never for a row that has a date.
+    #[test]
+    fn a_row_without_a_date_says_so_in_its_check() {
+        let undated = |c: &Classification| {
+            let (when, check, _) = date_check(c, None);
+            assert!(!check.ok, "{check:?}");
+            (
+                when.is_none(),
+                ownhealth_core::review::undated(&json!({"checks": [check]})),
+            )
+        };
+        let none = Classification::default();
+        let short = Classification {
+            short_year_date: true,
+            ..Classification::default()
+        };
+        let mixed = Classification {
+            page_dates: PageDates::Conflict,
+            date_order_unclear: true,
+            ..Classification::default()
+        };
+        for c in [&none, &short, &mixed] {
+            assert_eq!(undated(c), (true, true), "{c:?}");
+        }
+        let day = d(2025, 5, 20).and_hms_opt(0, 0, 0);
+        let report_only = Classification {
+            reported_at: day,
+            ..Classification::default()
+        };
+        let mixed = Classification {
+            collected_at: day,
+            ..mixed
+        };
+        for c in [&report_only, &mixed] {
+            assert_eq!(undated(c), (false, false), "{c:?}");
         }
     }
 

@@ -1858,6 +1858,114 @@ async fn an_answer_checks_a_clear_date_again_beside_an_unclear_report_date() -> 
     Ok(())
 }
 
+/// #656: a report of the day of its sample prints no time, and its rows do not wait for that. A report of the day
+/// before still marks them, and so does one of the same day with an earlier time.
+#[tokio::test]
+async fn a_report_of_the_day_of_its_sample_passes_the_date_check() -> R {
+    let a = app().await?;
+    let doc = unread_scan(&a).await?;
+    for (page_no, reported, passed) in [
+        (1, "2025-05-20", true),
+        (2, "2025-05-19", false),
+        (3, "2025-05-20 09:00", false),
+    ] {
+        let title = format!("Fecha de informe: {reported}");
+        let page = ScanPage {
+            title: &title,
+            ..scan_page(page_no, "2025-05-20 10:00")
+        };
+        let row = read_scan(&a, doc, page).await?;
+        let (_, _, dates) = held_day(&a, row).await?;
+        assert_eq!(dates, json!(passed), "{reported}");
+    }
+    Ok(())
+}
+
+/// #648: no date is printed, or it has a two-digit year. The row holds the moment of its import, and no accept stores
+/// that: neither the one of a row, which several picked rows use too, nor the one of a changed value. With the day a
+/// person gives, the result is on that day, also in the accept of the whole document, and never at the import's clock.
+#[tokio::test]
+async fn a_result_without_a_date_is_stored_only_on_a_day_that_a_person_gives() -> R {
+    for printed in ["pendiente", "20/05/25"] {
+        let a = app().await?;
+        let doc = unread_scan(&a).await?;
+        let row = read_scan_page(&a, doc, 1, printed).await?;
+        let changed = read_scan_page(&a, doc, 2, printed).await?;
+        let clean = ScanPage {
+            held: false,
+            ..scan_page(3, printed)
+        };
+        let clean = read_scan(&a, doc, clean).await?;
+        let accept = async |row: Uuid, edits: Value| {
+            let body = json!({"edits": edits, "kind": if row == changed { "amended_report" } else { "candidate_row" }});
+            a.post("alex", &format!("/review/{row}/accept"), Some(body)).await
+        };
+        let refused = async |row: Uuid| -> R {
+            let (s, v) = accept(row, Value::Null).await?;
+            assert_eq!(
+                (s, v["detail"]["code"].as_str()),
+                (StatusCode::CONFLICT, Some("collection_date_missing")),
+                "{printed}: {v}"
+            );
+            Ok(())
+        };
+        let given = json!({"effective_at": "2025-05-20T00:00:00+00:00"});
+
+        refused(row).await?;
+        // the item can outlive its file
+        let file = async |of: Option<Uuid>| {
+            sqlx::query("update review_item set document_id = $2 where id = $1")
+                .bind(row)
+                .bind(of)
+                .execute(&a.rt.pool)
+                .await
+        };
+        file(None).await?;
+        refused(row).await?;
+        file(Some(doc)).await?;
+        // an earlier version did not say in the check of a page of mixed formats that it has no date
+        sqlx::query(
+            "update review_item set payload = jsonb_set(payload, '{checks}', (select jsonb_agg(\
+             case when c->>'name' = 'dates' then c || '{\"detail\": \"the page mixes day-first and month-first dates\"}' else c end) \
+             from jsonb_array_elements(payload->'checks') c)) where id = $1",
+        )
+        .bind(row)
+        .execute(&a.rt.pool)
+        .await?;
+        refused(row).await?;
+        assert_eq!(stored_days(&a, doc).await?, Vec::<String>::new());
+        let (s, v) = accept(row, given.clone()).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let earlier: Uuid = sqlx::query_scalar("select id from observation where document_id = $1")
+            .bind(doc)
+            .fetch_one(&a.rt.pool)
+            .await?;
+
+        sqlx::query("update review_item set kind = 'amended_report', payload = payload || $2 where id = $1")
+            .bind(changed)
+            .bind(json!({"old_observation_id": earlier, "old_printed_value": "91"}))
+            .execute(&a.rt.pool)
+            .await?;
+        refused(changed).await?;
+        let (s, v) = accept(changed, given).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+
+        let whole = json!({"document_id": doc, "collected_on": "2025-05-21"});
+        let (s, v) = a.post("alex", "/review/bulk-accept", Some(whole)).await?;
+        assert_eq!((s, v), (StatusCode::OK, json!({"accepted": [clean]})), "{printed}");
+        let stored: Vec<(String, String)> = sqlx::query_as(
+            "select printed_value, to_char(effective_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') \
+             from observation where document_id = $1 and status = 'current' order by printed_value",
+        )
+        .bind(doc)
+        .fetch_all(&a.rt.pool)
+        .await?;
+        let on = |value: &str, day: &str| (value.to_string(), format!("{day} 00:00:00.000000"));
+        assert_eq!(stored, [on("92", "2025-05-20"), on("93", "2025-05-21")], "{printed}");
+    }
+    Ok(())
+}
+
 /// #655: the birth date reads two ways, and the profile settled it day first. The answer month first reads another
 /// birth date, so the row is checked again and its person is no longer sure. The second page prints a collection date
 /// that does not read month first: the report date counts then, on the same day with another time.
@@ -15522,7 +15630,9 @@ async fn a_withdrawn_earlier_result_is_replaced_with_no_token() -> R {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let seen = card_seen(&a, item).await?.1;
+        let (card, seen) = card_seen(&a, item).await?;
+        // the page would offer that day for a new value without one (#648)
+        assert_eq!(card["payload"]["old_effective_date"], Value::Null, "{card}");
         for body in [json!({}), json!({"seen": seen})] {
             let (s, v) = a.post("alex", &format!("/review/{item}/accept"), Some(body)).await?;
             assert_eq!(
@@ -15558,6 +15668,9 @@ async fn a_version_the_reader_may_not_read_answers_as_no_item() -> R {
         let unknown = accept_seen(&a, Uuid::new_v4(), &seen).await?;
         assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
         assert_eq!((s, v), unknown, "during the accept: {during}");
+        // no card, so no day of that result either
+        let (s, card) = a.get("alex", &format!("/review/{item}")).await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{card}");
         assert_eq!(status_of(&a, item).await?, "open");
         assert_eq!(successor(&a, version).await?, None);
     }

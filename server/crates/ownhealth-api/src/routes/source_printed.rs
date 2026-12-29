@@ -8,6 +8,11 @@
 //! a person was given never reaches the server. Every source the caller cannot open gets one answer,
 //! whatever the reason: no such id, a badly formed id, another profile, a missing scope or a
 //! sensitive record. `GET /api/sources/{src_id}` names a missing scope; this route does not.
+//!
+//! A source can stand behind several results. Each one in `printed` has its own `state`: `unchanged`,
+//! `corrected` or `withdrawn`. Each one in `in_use` says in `replaces` which of them it came after, as an
+//! index in `printed`. The `state` beside them is that of the source as a whole: `corrected` when one
+//! result was corrected, else `withdrawn` when one was withdrawn.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -134,37 +139,30 @@ async fn printed(
     let by: Vec<&str> = by.into_iter().collect();
     let open = visible_sources_recorded(&mut tx, principal, &by).await?;
     let after: HashMap<Uuid, &Observation> = newest.iter().map(|n| (n.root, &n.row)).collect();
-    let (mut corrected, mut withdrawn) = (false, false);
-    // the withdrawn newer versions that the state tells of
+    // the withdrawn newer versions that a state tells of
     let mut withdrawn_by = BTreeSet::new();
+    let mut states = Vec::with_capacity(cited.len());
     for r in &cited {
-        match r.status.as_str() {
-            "retracted" => withdrawn = true,
+        states.push(match r.status.as_str() {
+            "retracted" => "withdrawn",
             "superseded" => match after.get(&r.id) {
                 // the version in use has this source too, so it is printed here
-                Some(n) if n.src_id == src_id => {}
+                Some(n) if n.src_id == src_id => "unchanged",
                 // A newer version can lie behind a gate that the cited one does not. The answer then
                 // stays that of a correction with nothing to open, also after that version is withdrawn.
                 Some(n) if n.status == "retracted" && open.contains(&n.src_id) => {
-                    withdrawn = true;
                     withdrawn_by.insert(n.src_id.clone());
+                    "withdrawn"
                 }
-                _ => corrected = true,
+                _ => "corrected",
             },
-            _ => {}
-        }
+            _ => "unchanged",
+        });
     }
-    let state = if cited.is_empty() {
-        None
-    } else if corrected {
-        Some("corrected")
-    } else if withdrawn {
-        Some("withdrawn")
-    } else {
-        Some("unchanged")
-    };
+    let state = ["corrected", "withdrawn", "unchanged"]
+        .into_iter()
+        .find(|state| states.contains(state));
     newest.retain(|n| n.row.status == "current" && n.row.src_id != src_id && open.contains(&n.row.src_id));
-    let in_use: Vec<Observation> = newest.into_iter().map(|n| n.row).collect();
 
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "read");
     audit.actor_id = principal.user_id;
@@ -173,10 +171,8 @@ async fn printed(
     audit.profile_id = source.profile_id;
     audit.resource_type = Some("src".into());
     let mut read = vec![src_id];
-    read.extend(in_use.iter().map(|r| r.src_id.clone()));
-    if state == Some("withdrawn") {
-        read.extend(withdrawn_by);
-    }
+    read.extend(newest.iter().map(|n| n.row.src_id.clone()));
+    read.extend(withdrawn_by);
     audit.src_ids = Some(read);
     tx.commit().await?;
     // The audit chain links entries in a read committed transaction.
@@ -184,17 +180,27 @@ async fn printed(
     write_audit_at(&mut audit_tx, &audit, Some(read_at)).await?;
     audit_tx.commit().await?;
 
-    let in_use: Vec<Value> = in_use
+    let printed: Vec<Value> = cited
         .iter()
-        .map(|r| {
+        .zip(&states)
+        .map(|(r, state)| {
             let mut out = shown(r);
-            out.insert("src_id".into(), json!(r.src_id));
+            out.insert("state".into(), json!(state));
+            Value::Object(out)
+        })
+        .collect();
+    let in_use: Vec<Value> = newest
+        .iter()
+        .map(|n| {
+            let mut out = shown(&n.row);
+            out.insert("src_id".into(), json!(n.row.src_id));
+            out.insert("replaces".into(), json!(cited.iter().position(|r| r.id == n.root)));
             Value::Object(out)
         })
         .collect();
     Ok(Json(json!({
         "state": state,
-        "printed": cited.iter().map(shown).collect::<Vec<_>>(),
+        "printed": printed,
         "in_use": in_use,
     })))
 }

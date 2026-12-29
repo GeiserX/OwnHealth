@@ -2,7 +2,7 @@
 	// Health at a glance (mockup screen #dashboard). Everything shown comes from GET /profiles/{p}/dashboard
 	// (lane E): status words, markers, sparklines, changes, due items. The page never computes a status.
 	import { untrack } from 'svelte';
-	import { getDashboard, getStatus, listDocuments, listJobs, listReview } from '#lib/api';
+	import { getDashboard, getStatus, listDocuments, listJobs, listProfileJobs, listReview } from '#lib/api';
 	import type { Dashboard, DocumentSummary, JobInfo, ReviewItem, Status, SystemCard } from '#lib/api/types';
 	import { C } from '#lib/components/colors';
 	import FirstRunCard from '#lib/components/FirstRun.svelte';
@@ -133,7 +133,7 @@
 		if (!slug || !askImports) return untrack(() => imports.clear());
 		imports.run(async () => {
 			const [jobs, docs] = await Promise.all([
-				listJobs().then((r) => r.jobs, () => null),
+				listProfileJobs(slug).then((r) => r.jobs, () => null),
 				listDocuments(slug).then((r) => r.items, () => null)
 			]);
 			return { jobs, docs };

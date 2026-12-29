@@ -179,7 +179,7 @@ export function compareAnswer(answer: Answer, file: PrintedValue): Comparison {
 
 /** A source can stand behind several results: the one that agrees best comes first, and it stands
  *  alone when it agrees in full. */
-export function compareAll(answer: Answer, files: PrintedValue[]): { file: PrintedValue; result: Comparison }[] {
+export function compareAll<T extends PrintedValue>(answer: Answer, files: T[]): { file: T; result: Comparison }[] {
 	const rank: Record<Verdict, number> = { same: 0, unsure: 1, differs: 2 };
 	const rows = files.map((file) => ({ file, result: compareAnswer(answer, file) }));
 	rows.sort((a, b) => rank[a.result.verdict] - rank[b.result.verdict]);

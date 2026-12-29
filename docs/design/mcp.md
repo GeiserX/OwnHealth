@@ -407,6 +407,8 @@ A call without `gene`, and every answer to a token with the right, keep their co
 
 `diplotype` and `phenotype` come back as bare strings, not `untrusted_text`, because the importer accepts only vocabulary terms in those fields (allele tokens and a fixed list of phenotype words; genomics.md section 2.2, rule 8). A facts file with a sentence there is rejected.
 
+A PGx or HLA call that a newer CPIC or PharmCAT release has overtaken carries `stale` with `since` and `by`. The OwnGenome steps that make a call again are the same for every call, so a page with a stale finding gives them once, in `data.rerun_steps`. In `check_drug` each row keeps them in its `stale`.
+
 Both forms carry the file's `summary` and `confidence_basis` of each finding, wrapped as `untrusted_text`, or `null` when the file has none. A label such as `monogenic_pathogenic` alone does not say that a call is uncertain. The importer caps `summary` at 2000 characters; a longer `confidence_basis` is cut there and carries `truncated: true`. `evidence_native` (full form) and `clinvar.native` are wrapped and cut the same way; so is `annotations.clinvar.native` in `lookup_variant`.
 
 **A code of the file comes bare only in its exact form.** The file's schema allows any string in these fields, and the importer refuses no file for them. A value of the right form comes back as it is. Any other value comes back as `untrusted_text`, cut at 2,000 characters, and is `null` in `minimal` mode. It is never left out in silence. The same holds for what `lookup_variant` reads from the VCF, and for the releases in `list_genome_comparisons`. The forms live in one place, `ownhealth-genome/src/forms.rs`.

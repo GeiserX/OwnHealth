@@ -11,7 +11,8 @@
 //!      409 without it then, and when the range has changed since the card. An edit on a card that hides
 //!      the range replaces it whole, with or without "shown_range"
 //!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
-//!      the edits name no "effective_at". A changed value (`amended_report`) replaces a result of its own day:
+//!      the edits name no "effective_at", and 409 `collection_date_missing` while no date was read for it and the
+//!      edits name none. A changed value (`amended_report`) replaces a result of its own day:
 //!      409 on another day, as the edits name it or as the row holds it. When that result was only derived again
 //!      and shows the caller the same, its newest version is replaced. 409 `earlier_result_changed` when it shows
 //!      something else or a person corrected it, unless "seen" comes with it, and 409 `conflict` when it was withdrawn
@@ -29,12 +30,12 @@
 //!      now, and for any other value, null included. Without it nothing is compared. With it a changed value
 //!      replaces the newest version of the earlier result, the one the card shows
 //! POST /api/review/{id}/reject         {"reason": "..."}
-//! POST /api/review/{id}/reopen
+//! POST /api/review/{id}/reopen         no body needed
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
 //! POST /api/review/{id}/recheck        current FHIR Observation checks; no approval
 //! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0, "collected_on": "YYYY-MM-DD" | null}
 //! POST /api/review/date-order          {"document_id": uuid, "order": "day_first" | "month_first"}
-//!      accept, reject, dismiss, bulk-accept and date-order also take "as": the id of the account the page shows
+//!      accept, reject, reopen, dismiss, bulk-accept and date-order also take "as": the id of the account the page shows
 //!      (routes/review_page.rs). 409 `another_account` when somebody else is signed in now, and for any other value,
 //!      null included. Without it nothing is compared
 //!      accept also takes "alone": true for a `candidate_row` or `amended_report` that the caller takes as the only row
@@ -296,7 +297,12 @@ async fn item_out(
             _ => return Ok(None),
         };
         payload.insert("old_fields".into(), json!(fields));
-        payload.insert("old_effective_date".into(), json!(now.as_ref().map(|now| now.day)));
+        // an open item names no day of a withdrawn result: the page offers that day for the new value (#648)
+        let day = now
+            .as_ref()
+            .filter(|now| now.on_file || item.status != "open")
+            .map(|now| now.day);
+        payload.insert("old_effective_date".into(), json!(day));
         payload.insert(
             "old_printed_unit".into(),
             json!(now.as_ref().and_then(|now| now.value.printed_unit.as_ref())),
@@ -1630,11 +1636,19 @@ async fn reject(
     Ok(Json(closed(item_id, "rejected", removed)))
 }
 
-async fn reopen(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<String>) -> R<Json<Value>> {
+async fn reopen(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> R<Json<Value>> {
     let principal = &caller.0;
     let item_id = uuid_path("item_id", &item_id)?;
+    let body = json_object(&headers, &bytes, false)?.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    refuse_another_account(principal, &body)?;
     review::reopen(&mut tx, item_id, principal.user_id.unwrap_or_default()).await?;
     audit(&mut tx, principal, &item, "review_reopen").await?;
     tx.commit().await?;
@@ -1752,11 +1766,13 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
 }
 
 /// The row's stored instant moved to `day`, keeping its clock and offset (`2026-03-11T08:15:00+01:00`
-/// on 3 November is `2026-11-03T08:15:00+01:00`). A row with no readable instant takes midnight UTC.
+/// on 3 November is `2026-11-03T08:15:00+01:00`). A row with no readable instant takes midnight UTC, and so does one
+/// without a date: its clock is the one of the import (#648).
 fn on_day(item: &ReviewItem, day: chrono::NaiveDate) -> String {
     let at = item.payload["observation"]["effective_at"]
         .as_str()
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .filter(|_| !review::undated(&item.payload));
     match at.and_then(|at| day.and_time(at.time()).and_local_timezone(*at.offset()).single()) {
         Some(moved) => moved.to_rfc3339(),
         None => format!("{day}T00:00:00+00:00"),

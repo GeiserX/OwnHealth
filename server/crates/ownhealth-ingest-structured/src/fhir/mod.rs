@@ -2750,6 +2750,9 @@ async fn accept_fhir_item(
     }
     let src = SrcRef::New(held_src(payload, user_id)?);
     lock_versions(conn, record.common().profile_id).await?;
+    // The writer lock comes before the stored version, as a correction by hand takes them: the other way round
+    // the two wait for each other until the server aborts one.
+    ownhealth_core::lock_set::lock_record_writers(conn, record.common().profile_id, &[record.table()]).await?;
     let received = received.get("fhir");
     let version = held_version(
         conn,

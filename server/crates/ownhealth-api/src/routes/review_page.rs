@@ -27,7 +27,13 @@ pub(super) const AS: &str = "as";
 /// pass as a caller that does not know the field. Call it after the checks of the caller's rights, so that an item they
 /// may not see answers as a missing one, and before anything is stored.
 pub(super) fn refuse_another_account(principal: &Principal, body: &Map<String, Value>) -> Result<(), ApiError> {
-    let Some(shown) = body.get(AS) else {
+    refuse_page_of(principal, body.get(AS))
+}
+
+/// [`refuse_another_account`] for a body that is read into a type. `shown` is the value of the field, `None` only when
+/// the body has no such field.
+pub(super) fn refuse_page_of(principal: &Principal, shown: Option<&Value>) -> Result<(), ApiError> {
+    let Some(shown) = shown else {
         return Ok(());
     };
     let shown = shown.as_str().and_then(|id| Uuid::parse_str(id).ok());

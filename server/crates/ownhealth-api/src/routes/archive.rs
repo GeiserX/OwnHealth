@@ -16,7 +16,7 @@ use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::observations::ObservationIn;
 use ownhealth_core::review::{self, ArchiveAnswer, ReviewItem};
 use ownhealth_core::{Error, Runtime};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -25,6 +25,7 @@ use uuid::Uuid;
 use crate::Caller;
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
+use crate::routes::review_page::refuse_page_of;
 
 use super::documents::{Doc, visible_document};
 
@@ -526,6 +527,14 @@ struct Decision {
     /// The person was asked (409 `result_may_be_saved`) and says that the corrected row is a result of its own.
     /// The `question` of that refusal: the answer counts for that question only.
     separate_for: Option<String>,
+    /// The account the page shows (`routes/review_page.rs`). `None` only when the body does not name one.
+    #[serde(rename = "as", default, deserialize_with = "given")]
+    shown: Option<Value>,
+}
+
+/// A field that the body has, null included.
+fn given<'de, D: Deserializer<'de>>(field: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(field).map(Some)
 }
 
 /// A batch links each exact row to its one match. Hold the manual-entry turn of every analyte it links,
@@ -645,6 +654,7 @@ async fn approve(
         .ok_or_else(|| Error::NotFound("Archive review is unavailable.".into()))?;
     let mut tx = rt.pool.begin().await?;
     let (doc, perm) = review_document(&mut tx, &principal, id, true).await?;
+    refuse_page_of(&principal, decision.shown.as_ref())?;
     let preview = entries(&mut tx, &rt, &doc, &perm, id, true).await?;
     if version(&preview)? != decision.version {
         return Err(Error::Review("The archive preview changed. Refresh it before approving.".into()).into());

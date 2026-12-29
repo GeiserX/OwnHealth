@@ -1,6 +1,6 @@
 // SMART Health Card receive (slice 22; backend: ownhealth-api/src/routes/shc.rs).
 // A refused card is an answer here, not an exception: the panel words each reason in es and en.
-import { ApiError } from './core';
+import { ApiError, apiFetch } from './core';
 import type { Uuid } from './types';
 import { sessionGuard } from '#lib/state/app.svelte';
 
@@ -45,7 +45,7 @@ export async function receiveCard(profile: string, source: ShcSource, approve: s
 	if (extra.passcode) form.set('passcode', extra.passcode);
 	for (const h of extra.held ?? []) form.append('held', `${h.sha} ${h.content_type}`);
 	const sessionEnded = sessionGuard();
-	const res = await fetch('/api/shc', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }, body: form });
+	const res = await apiFetch('/api/shc', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }, body: form });
 	const body = await res.json().catch(() => null);
 	const d = body?.detail;
 	if (res.status === 422 && (d?.code === 'shc_refused' || d?.code === 'shl_refused')) {

@@ -845,6 +845,38 @@ pub const DATE_ORDER_UNANSWERED: &str = "date_order_unanswered";
 pub const DATE_ORDER_UNANSWERED_MESSAGE: &str = "The collection date of this result is not settled. \
      Choose the date order of the document first, or accept the result with its collection date.";
 
+/// The code of the refusal of a result that has no collection date, for a page to ask for one.
+pub const COLLECTION_DATE_MISSING: &str = "collection_date_missing";
+
+/// Its message.
+pub const COLLECTION_DATE_MISSING_MESSAGE: &str = "No collection date was read for this result. Accept it with the \
+     day the sample was taken.";
+
+/// The words that the `dates` check of the PDF import writes in its detail when it read no date at all. The row then
+/// holds the moment of the import in place of a date (#648). An earlier version left them out on a page that mixes
+/// day-first and month-first dates: [`NO_DATE_KEY`] tells such a row.
+pub const NO_COLLECTION_DATE: &str = "no collection date";
+
+/// What the PDF import writes in place of the day in the `report_key` (`provider:day:tail`) of a row when it read no
+/// date at all. It did so before it knew pages of mixed formats, so every row held on one has it. An answer about the
+/// date order that dates the row writes its day there.
+pub const NO_DATE_KEY: &str = "nodate";
+
+/// The `dates` check of a held row. Only the PDF import writes it: no other row takes its date from the printed ones.
+fn dates_check(payload: &Value) -> Option<&Value> {
+    payload["checks"].as_array()?.iter().find(|c| c["name"] == "dates")
+}
+
+/// Whether no date was read for a held row, so that its day is not one the report gives (#648). The page asks the
+/// same (`undated` in ui/src/lib/logic/date_problems.ts): change both.
+pub fn undated(payload: &Value) -> bool {
+    dates_check(payload).is_some_and(|dates| {
+        let said = dates["detail"].as_str().is_some_and(|d| d.contains(NO_COLLECTION_DATE));
+        let key = payload["observation"]["report_key"].as_str();
+        dates["ok"] == false && (said || key.and_then(|k| k.rsplit(':').nth(1)) == Some(NO_DATE_KEY))
+    })
+}
+
 /// Whether the edits of an accept name the collection date, also when it is the one the card shows.
 fn names_a_date(edits: Option<&Value>) -> bool {
     edits
@@ -942,6 +974,8 @@ fn other_code(printed: &str, now: Option<&str>, then: Option<&str>) -> bool {
 pub struct StoredNow {
     /// The version that `value` was read from.
     pub id: Uuid,
+    /// Whether it is on file. When not, that version was withdrawn or replaced, and nothing can replace it.
+    pub on_file: bool,
     pub day: NaiveDate,
     pub value: ResultValue,
     /// Whether a person gave it another value than its report prints or its source sent last, in its review or in a
@@ -959,6 +993,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
         profile_id: Uuid,
         document_id: Option<Uuid>,
         candidate_row_id: Option<Uuid>,
+        on_file: bool,
         day: NaiveDate,
         #[sqlx(flatten)]
         given: GivenValue,
@@ -968,6 +1003,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
            select id, 0 from observation where id = $1 \
            union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
          select o.id, o.profile_id, o.document_id, o.candidate_row_id, \
+           o.status in ('current', 'provisional') as on_file, \
            coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
            o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.value_code, o.unit_ucum, \
            o.ref_basis->>'carried_ucum' as given_ucum, o.ref_basis is not null as has_basis \
@@ -1053,6 +1089,7 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
     };
     Ok(Some(StoredNow {
         id: live.id,
+        on_file: live.on_file,
         day: live.day,
         corrected: live.given.differs_from(&read),
         value: live.given.value,
@@ -1068,29 +1105,40 @@ pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool)
 /// every row again. A clear date that passed its check is not refused. The same answer, given once more, dates the
 /// row.
 ///
+/// A row without any date is refused too, until the accept names its day (#648). The question about the order comes
+/// first, as its answer can give the row a date. An item outlives a document that was moved and then deleted: nobody can
+/// be asked about its order any more, and a row without a date is refused all the same.
+///
 /// Call it under the decision's locks: a choice locks the document against every decision on its rows, so
 /// an accept sees either no answer, or the answer together with the row's new date.
 async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: Option<&Value>) -> Result<()> {
     if names_a_date(edits) || !matches!(item.kind.as_str(), "candidate_row" | "amended_report") {
         return Ok(());
     }
-    // only the PDF import writes this check: no other row takes its date from the printed ones
-    let dates = item.payload["checks"]
-        .as_array()
-        .and_then(|checks| checks.iter().find(|c| c["name"] == "dates"));
-    let (Some(dates), Some(document_id)) = (dates, item.document_id) else {
+    let Some(dates) = dates_check(&item.payload) else {
         return Ok(());
     };
-    let order: Option<Value> = sqlx::query_scalar("select flags->'date_order' from document where id = $1")
-        .bind(document_id)
-        .fetch_optional(conn)
-        .await?
-        .flatten();
+    let order: Option<Value> = match item.document_id {
+        Some(document_id) => sqlx::query_scalar("select flags->'date_order' from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(conn)
+            .await?
+            .flatten(),
+        None => None,
+    };
     let stored = item.payload["observation"]["effective_at"].as_str().unwrap_or_default();
     if order.is_some_and(|order| guessed_day(&order, stored, dates["ok"] == false, date_read_in(&item.payload))) {
         return Err(Error::coded(
             DATE_ORDER_UNANSWERED,
             DATE_ORDER_UNANSWERED_MESSAGE,
+            json!({}),
+            true,
+        ));
+    }
+    if undated(&item.payload) {
+        return Err(Error::coded(
+            COLLECTION_DATE_MISSING,
+            COLLECTION_DATE_MISSING_MESSAGE,
             json!({}),
             true,
         ));
@@ -2072,6 +2120,29 @@ mod tests {
             dated(json!({"resourceType": "Observation", "issued": late})).as_deref(),
             Some("2026-03-01")
         );
+    }
+
+    /// #648: the words of the check, or the key of a row that an earlier version held on a page of mixed formats.
+    #[test]
+    fn a_row_without_a_date_is_known_by_its_check_or_its_key() {
+        let row = |ok: bool, detail: &str, key: Value| {
+            undated(&json!({
+                "observation": {"report_key": key},
+                "checks": [{"name": "loinc", "ok": true}, {"name": "dates", "ok": ok, "detail": detail}],
+            }))
+        };
+        let mixed = "the page mixes day-first and month-first dates";
+        assert!(row(false, "no collection date found", Value::Null));
+        assert!(row(false, mixed, json!("generic:nodate:ab12cd34")));
+        assert!(!row(false, mixed, json!("generic:2025-03-11:ab12cd34")));
+        // only the place of the day counts
+        assert!(!row(false, mixed, json!("nodate:2025-03-11:ab12cd34")));
+        assert!(!row(false, mixed, json!("nodate")));
+        assert!(!row(false, mixed, Value::Null));
+        assert!(!row(true, "", json!("generic:nodate:ab12cd34")));
+        assert!(!undated(
+            &json!({"observation": {"report_key": "generic:nodate:ab12cd34"}})
+        ));
     }
 
     /// #647: which dates of an unclear order are a guess. `11/03/2025` is one. A value that reads as the

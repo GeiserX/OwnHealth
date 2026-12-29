@@ -294,3 +294,82 @@ async fn a_bundled_medication_supplies_the_dose_name_and_labels() -> R {
     );
     Ok(())
 }
+
+/// A reviewed file names no stored dose. When a person withdrew the dose, approving the unchanged one stores it again,
+/// once, under the labels of the withdrawn one. A dose that is still there stays as it is.
+#[tokio::test]
+async fn an_approved_dose_of_a_reviewed_file_brings_a_withdrawn_one_back_once() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (pid, user) = (fam.profile("alex"), fam.user("alex"));
+    let spec = kinds::DOSE_EVENT;
+    let doses = ["kept", "withdrawn"].map(|id| {
+        json!({
+            "resourceType": "MedicationAdministration", "id": id, "status": "completed",
+            "medicationCodeableConcept": {"text": id}, "subject": {"reference": "Patient/alex-rivera"},
+            "effectiveDateTime": "2026-03-02T08:00:00Z",
+        })
+    });
+    // the reviewer reads sensitive entries here, so the withdrawn one is found
+    let file = |id: &str| {
+        let born = NaiveDate::from_ymd_opt(1979, 5, 14).unwrap_or_default();
+        serde_json::to_vec(&ips_bundle(id, "Alex", "Rivera", born, false, &doses))
+    };
+    let first = file("first.json")?;
+    let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &first, "first.json", JSON).await?;
+    import_fhir(&mut tx, &env.blobs, doc).await?;
+    let rows = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
+    let stored = |name: &str| -> anyhow::Result<uuid::Uuid> {
+        let row = rows.iter().find(|r| r["medicine"] == name).expect("imported");
+        Ok(serde_json::from_value(row["id"].clone())?)
+    };
+    let labelled = log::correct(
+        &mut tx,
+        spec,
+        pid,
+        stored("withdrawn")?,
+        json!({"note": "by hand"}).as_object().expect("patch"),
+        Some(&["mental_health".to_string()]),
+        &SrcRef::New(SrcIn::manual(Some(user))),
+        &WriteOptions::new("person", true),
+        "synthetic label",
+    )
+    .await?
+    .id;
+    log::retract(&mut tx, spec, pid, labelled, "synthetic entry error").await?;
+
+    let mut back = Vec::new();
+    for name in ["again.json", "once-more.json"] {
+        let file = file(name)?;
+        let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &file, name, JSON).await?;
+        ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        let query = ItemQuery {
+            document_id: Some(doc),
+            status: Some("open".into()),
+            ..ItemQuery::default()
+        };
+        let held = review::list_items(&mut tx, &query).await?;
+        let item = |name: &str| {
+            let item = held.iter().find(|i| i.payload["record"]["medicine"] == name);
+            item.expect("a held dose").id
+        };
+        let kept = review::accept(&mut tx, item("kept"), user, None).await?;
+        assert!(kept.is_empty(), "a dose that is still there was stored twice");
+        back.push(review::accept(&mut tx, item("withdrawn"), user, None).await?);
+    }
+    assert_eq!(back[0].len(), 1, "the approved dose was not stored");
+    assert!(back[1].is_empty(), "the dose that came back was stored twice");
+
+    let current = log::list(&mut tx, spec, pid, None, true, VersionView::Current).await?;
+    assert_eq!(current.len(), 2, "{current:?}");
+    let returned = current.iter().find(|r| r["medicine"] == "withdrawn").expect("returned");
+    assert_eq!(returned["id"], json!(back[0][0]));
+    assert_eq!(returned["sensitivity"], json!(["mental_health"]));
+    let withdrawn = log::get(&mut tx, spec, pid, labelled, true)
+        .await?
+        .expect("the withdrawn dose");
+    assert_eq!(withdrawn["status"], "retracted");
+    Ok(())
+}

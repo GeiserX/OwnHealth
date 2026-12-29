@@ -266,6 +266,8 @@ pub fn observation_tail<'a>(
 pub struct ResourceVersion {
     pub id: Uuid,
     pub same_json: bool,
+    /// Withdrawn, by a person or with its file. Only a health log entry is still found then.
+    retracted: bool,
     #[sqlx(skip)]
     pub same_issuer: bool,
     #[sqlx(flatten)]
@@ -345,6 +347,7 @@ pub async fn resource_versions(
     let sql = format!(
         "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), upstream.fhir) = $3
                   {same_medicine}, false) as same_json,
+         f.status = 'retracted' as retracted,
          {SOURCE_COLUMNS},
          cardinality({labels}) > 0 as sensitive, {category} as category
          from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
@@ -505,7 +508,9 @@ pub async fn reviewed_version(
         }
     }
     let matches = if exact.is_empty() { &reexports } else { &exact };
-    if matches.iter().any(|c| c.same_json && !edited) {
+    // A withdrawn entry holds no copy of what the person approves now. It is answered as the earlier version,
+    // so the entry that comes back keeps its labels.
+    if matches.iter().any(|c| c.same_json && !edited && !c.retracted) {
         return Ok(Version::Unchanged);
     }
     if let Some(candidate) = matches.first()

@@ -300,9 +300,25 @@ pub enum PrintedTiming {
 pub const TIMING_KEY: &str = "archive_timing";
 
 impl PrintedTiming {
+    /// An answer about the date order could give a row a date and leave the key at `undated` (#648). The import never
+    /// passes the `dates` check of a row without a date, so a passed one says that the row has a date by now. Whether
+    /// a clock was dropped is not known then, and the row counts as one with a day only.
     pub fn of_payload(payload: &Value) -> Self {
-        serde_json::from_value(payload[TIMING_KEY].clone()).unwrap_or(Self::Undated)
+        match serde_json::from_value(payload[TIMING_KEY].clone()) {
+            Ok(Self::Undated) if dates_passed(payload) => match payload["effective_precision"].as_str() {
+                Some("exact") => Self::Exact,
+                _ => Self::Date,
+            },
+            Ok(timing) => timing,
+            Err(_) => Self::Undated,
+        }
     }
+}
+
+fn dates_passed(payload: &Value) -> bool {
+    payload["checks"]
+        .as_array()
+        .is_some_and(|checks| checks.iter().any(|c| c["name"] == "dates" && c["ok"] == true))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1525,5 +1541,19 @@ mod tests {
             PrintedTiming::of_payload(&serde_json::json!({TIMING_KEY: "clock_dropped"})),
             PrintedTiming::ClockDropped
         );
+    }
+
+    /// #648: an answer dated the row and left the key as the import wrote it.
+    #[test]
+    fn a_row_that_an_answer_dated_is_not_undated() {
+        let row = |ok: bool, precision: Option<&str>| {
+            PrintedTiming::of_payload(&serde_json::json!({
+                TIMING_KEY: "undated", "checks": [{"name": "dates", "ok": ok}], "effective_precision": precision
+            }))
+        };
+        assert_eq!(row(true, Some("exact")), PrintedTiming::Exact);
+        assert_eq!(row(true, Some("date")), PrintedTiming::Date);
+        assert_eq!(row(true, None), PrintedTiming::Date);
+        assert_eq!(row(false, None), PrintedTiming::Undated);
     }
 }

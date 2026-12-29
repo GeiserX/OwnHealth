@@ -123,6 +123,11 @@ async fn a_damaged_or_foreign_keyring_is_refused_and_left_as_it_is() -> R {
     assert!(Keyring::new(kek, db.url.clone()).dek(Uuid::new_v4(), true)?.is_some());
     let file = keyfile::path(&settings);
     fs::create_dir_all(settings.keyring_path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt; // whatever the umask: a folder others may write is refused first
+        fs::set_permissions(settings.keyring_path(), fs::Permissions::from_mode(0o700))?;
+    }
     for bad in [
         "{",
         r#"{"schema": "ownhealth.keyring/v0", "profiles": {}, "shredded": []}"#,

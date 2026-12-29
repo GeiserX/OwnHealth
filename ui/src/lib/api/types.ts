@@ -114,11 +114,12 @@ export interface SourceDetail {
 
 /** What is printed on file behind a citation, and what became of it. */
 export interface SourcePrinted {
-	/** Null for a source with no printed value. */
+	/** Of the source as a whole; null for one with no printed value. A source can stand behind several results. */
 	state: 'unchanged' | 'corrected' | 'withdrawn' | null;
-	printed: PrintedValue[];
-	/** The versions in use now that this reader can open. */
-	in_use: (PrintedValue & { src_id: string })[];
+	/** Each result, with what became of it. */
+	printed: (PrintedValue & { state: 'unchanged' | 'corrected' | 'withdrawn' })[];
+	/** The versions in use now that this reader can open. `replaces` is the index in `printed` of the result that each came after. */
+	in_use: (PrintedValue & { src_id: string; replaces: number })[];
 }
 
 export interface Check {

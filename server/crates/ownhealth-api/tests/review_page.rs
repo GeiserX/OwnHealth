@@ -89,11 +89,16 @@ fn from_page(body: &Value, shown: &Value) -> Value {
     body
 }
 
-/// Every decision of the page on `who`'s profile. Of the two proposals, the second is approved on connections of its
-/// own. Alex sends them.
+/// Every decision on `who`'s review items. Of the two proposals, the second is approved on connections of its own. The
+/// last row is rejected already, so that it can be reopened. Alex sends them.
 async fn decisions(a: &App, who: &str) -> anyhow::Result<Vec<(String, Value)>> {
-    let rows = [("97", of_test("ldl_c")), ("98", of_test("hdl_c"))];
+    let rows = [
+        ("97", of_test("ldl_c")),
+        ("98", of_test("hdl_c")),
+        ("99", of_test("urea")),
+    ];
     let (doc, ids) = report(a, who, true, &rows).await?;
+    review::reject(&mut *a.conn().await?, ids[2], a.family.user("alex"), "misread").await?;
     let change = json!({"draft": {"record_kind": "document", "op": "add", "target": null, "reason": null, "fields": {}},
         "category": "read:labs", "sensitive": false, "manage": false, "checks": [], "previous_fields": {}});
     let proposal = async |ref_table: &str| -> anyhow::Result<Uuid> {
@@ -120,6 +125,7 @@ async fn decisions(a: &App, who: &str) -> anyhow::Result<Vec<(String, Value)>> {
         (on(ids[1], "reject"), json!({"reason": "misread"})),
         (on(ids[1], "dismiss"), json!({"reason": "read"})),
         (on(ids[1], "dismiss"), json!({})),
+        (on(ids[2], "reopen"), json!({})),
         ("/review/bulk-accept".into(), json!({"document_id": doc})),
         (
             "/review/bulk-accept".into(),
@@ -174,6 +180,9 @@ async fn a_decision_of_the_same_account_or_without_one_is_stored() -> R {
         for (id, action, body, status) in [
             (ids[0], "accept", json!({}), "accepted"),
             (ids[1], "reject", json!({"reason": "misread"}), "rejected"),
+            (ids[1], "reopen", json!({}), "open"),
+            // the next report is the same file: a row left open would go with its bulk accept
+            (ids[1], "reject", json!({"reason": "misread"}), "rejected"),
             (ids[2], "dismiss", json!({"reason": "read"}), "dismissed"),
         ] {
             let (s, v) = send(format!("/review/{id}/{action}"), body).await?;
@@ -211,7 +220,7 @@ async fn the_page_of_another_account_learns_of_no_hidden_item() -> R {
     .bind(a.family.profile("carmen"))
     .execute(&a.rt.pool)
     .await?;
-    for action in ["accept", "reject", "dismiss"] {
+    for action in ["accept", "reject", "reopen", "dismiss"] {
         let body = json!({"reason": "x", "as": a.family.user("carmen")});
         let mut answers = Vec::new();
         for id in [ids[0], Uuid::new_v4()] {
@@ -258,7 +267,7 @@ async fn a_missing_right_answers_the_same_with_and_without_an_account() -> R {
             }
             let named = from_page(body, &json!(a.family.user("carmen")));
             let named = a.post("alex", uri, Some(named)).await?;
-            // a dismissal that gives no reason has no body; an accept always has one
+            // a reopen, and a dismissal that gives no reason, has no body; an accept always has one
             let body = Some(body.clone()).filter(|body| uri.ends_with("/accept") || *body != json!({}));
             let none = a.post("alex", uri, body).await?;
             assert!(

@@ -2,6 +2,7 @@
 // Pure helpers for Import & review; tests/amended_report.test.ts runs them under node.
 
 import { rowDate } from './date_order.ts';
+import { undated } from './date_problems.ts';
 import { unitLabel } from './format.ts';
 import { displayComparator } from './manual_entry.ts';
 
@@ -17,6 +18,12 @@ export interface AmendedValue {
 	day: string;
 	/** The day of the value it replaces. A person can have dated that one on another day than its report. */
 	beforeDay: string;
+	/**
+	 * The day of the earlier result, which the accept has to name when no date was read for the new value (#648): the
+	 * server takes it on no other day. '' when that result was withdrawn, so that nothing can be accepted. Null for a
+	 * value with a date of its own.
+	 */
+	takeOn: string | null;
 }
 
 /**
@@ -41,13 +48,17 @@ export function amendedValue(
 	} else if (corrected) {
 		old = text(stored.value_text) || old;
 	}
+	const beforeDay = text(item.payload.old_effective_date);
+	const noDate = undated(item.payload);
 	return {
 		name: text(seen.printed_name),
 		after: [text(seen.printed_value), text(seen.printed_unit)].filter(Boolean).join(' '),
 		before: old ? [old, unit].filter(Boolean).join(' ') : null,
 		corrected,
-		day: text(seen.effective_at).slice(0, 10),
-		beforeDay: text(item.payload.old_effective_date)
+		// without a date the row holds the moment of its import, which is no day of the value
+		day: noDate ? '' : text(seen.effective_at).slice(0, 10),
+		beforeDay,
+		takeOn: noDate ? beforeDay : null
 	};
 }
 
@@ -88,7 +99,8 @@ export function earlierFields(
 	};
 	add('i2_range', range(old), range(seen), 'i2_ar_no_range');
 	add('i2_ar_flag', text(old.printed_flag), text(seen.printed_flag));
-	const [was, is] = [storedClock(old), printedClock(seen.effective_at, item.payload.effective_precision)];
+	// the clock of a row without a date is the one of its import
+	const [was, is] = [storedClock(old), undated(item.payload) ? { time: '', offset: '' } : printedClock(seen.effective_at, item.payload.effective_precision)];
 	const zoned = was.time === is.time && was.offset !== is.offset;
 	const clock = (c: Clock) => (c.time && zoned ? `${c.time} ${c.offset}` : c.time);
 	add('i2_a_time', clock(was), clock(is));

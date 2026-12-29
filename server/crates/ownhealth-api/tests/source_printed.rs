@@ -12,6 +12,7 @@ use ownhealth_core::observations::{
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const TOOL: &str = "GET /api/sources/{src_id}/printed";
@@ -72,9 +73,18 @@ fn ldl(value: &str) -> Value {
            "date_precision": "unspecified", "at": null})
 }
 
+/// The only printed result, with what became of it.
+fn was(value: &str, state: &str) -> Value {
+    let mut v = ldl(value);
+    v["state"] = json!(state);
+    v
+}
+
+/// The version in use now of the only printed result.
 fn in_use(value: &str, src_id: &str) -> Value {
     let mut v = ldl(value);
     v["src_id"] = json!(src_id);
+    v["replaces"] = json!(0);
     v
 }
 
@@ -89,7 +99,7 @@ async fn the_printed_value_comes_as_printed_with_the_precision_of_its_date() -> 
     )
     .await?;
     let v = printed(&a, "alex", &plain.src_id).await?;
-    let mut row = ldl("< 97,50");
+    let mut row = was("< 97,50", "unchanged");
     row["unit"] = json!("mg/dl");
     assert_eq!(v, json!({"state": "unchanged", "printed": [row], "in_use": []}));
 
@@ -124,12 +134,12 @@ async fn a_corrected_value_keeps_its_print_and_names_the_one_in_use() -> R {
     for (src, value) in [(&first.src_id, "97"), (&second.src_id, "98")] {
         assert_eq!(
             printed(&a, "alex", src).await?,
-            json!({"state": "corrected", "printed": [ldl(value)], "in_use": [in_use("99", &third.src_id)]})
+            json!({"state": "corrected", "printed": [was(value, "corrected")], "in_use": [in_use("99", &third.src_id)]})
         );
     }
     assert_eq!(
         printed(&a, "alex", &third.src_id).await?,
-        json!({"state": "unchanged", "printed": [ldl("99")], "in_use": []})
+        json!({"state": "unchanged", "printed": [was("99", "unchanged")], "in_use": []})
     );
 
     // a version that keeps the source is the value the source stands for, printed once
@@ -138,7 +148,7 @@ async fn a_corrected_value_keeps_its_print_and_names_the_one_in_use() -> R {
     correct(&a, kept.id, "51", json!({}), same).await?;
     assert_eq!(
         printed(&a, "alex", &kept.src_id).await?,
-        json!({"state": "unchanged", "printed": [ldl("51")], "in_use": []})
+        json!({"state": "unchanged", "printed": [was("51", "unchanged")], "in_use": []})
     );
     Ok(())
 }
@@ -153,7 +163,7 @@ async fn a_withdrawn_value_keeps_its_print_and_says_so() -> R {
     for (src, value) in [(&first.src_id, "97"), (&second.src_id, "98")] {
         assert_eq!(
             printed(&a, "alex", src).await?,
-            json!({"state": "withdrawn", "printed": [ldl(value)], "in_use": []})
+            json!({"state": "withdrawn", "printed": [was(value, "withdrawn")], "in_use": []})
         );
     }
     Ok(())
@@ -179,13 +189,13 @@ async fn a_newer_version_that_waits_for_review_is_no_correction() -> R {
     for (src, value) in [(&first.src_id, "97"), (&two.src_id, "51")] {
         assert_eq!(
             printed(&a, "alex", src).await?,
-            json!({"state": "unchanged", "printed": [ldl(value)], "in_use": []})
+            json!({"state": "unchanged", "printed": [was(value, "unchanged")], "in_use": []})
         );
     }
     // control: a correction in use is told, and it stays the one in use
     assert_eq!(
         printed(&a, "alex", &one.src_id).await?,
-        json!({"state": "corrected", "printed": [ldl("50")], "in_use": [in_use("51", &two.src_id)]})
+        json!({"state": "corrected", "printed": [was("50", "corrected")], "in_use": [in_use("51", &two.src_id)]})
     );
     Ok(())
 }
@@ -226,7 +236,7 @@ async fn another_record_behind_the_source_does_not_change_the_state_of_the_value
     for (src, value) in [(&one.src_id, "97"), (&two.src_id, "50")] {
         assert_eq!(
             printed(&a, "alex", src).await?,
-            json!({"state": "unchanged", "printed": [ldl(value)], "in_use": []})
+            json!({"state": "unchanged", "printed": [was(value, "unchanged")], "in_use": []})
         );
     }
 
@@ -234,7 +244,7 @@ async fn another_record_behind_the_source_does_not_change_the_state_of_the_value
     let newer = correct(&a, one.id, "98", json!({}), manual_src().into()).await?;
     assert_eq!(
         printed(&a, "alex", &one.src_id).await?,
-        json!({"state": "corrected", "printed": [ldl("97")], "in_use": [in_use("98", &newer.src_id)]})
+        json!({"state": "corrected", "printed": [was("97", "corrected")], "in_use": [in_use("98", &newer.src_id)]})
     );
     withdraw(&a, newer.id).await?;
     withdraw(&a, two.id).await?;
@@ -306,7 +316,10 @@ async fn a_hidden_newer_version_and_its_withdrawal_stay_hidden() -> R {
     let before = raw(&a, "sam", &first.src_id).await?;
     let v: Value = serde_json::from_slice(&before.2)?;
     assert_eq!(before.0, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({"state": "corrected", "printed": [ldl("97")], "in_use": []}));
+    assert_eq!(
+        v,
+        json!({"state": "corrected", "printed": [was("97", "corrected")], "in_use": []})
+    );
     let owner = printed(&a, "alex", &first.src_id).await?;
     assert_eq!(owner["in_use"][0]["src_id"], json!(second_src), "{owner}");
     assert_eq!(owner["in_use"][0]["value"], "98", "{owner}");
@@ -451,15 +464,12 @@ async fn a_read_is_audited_with_the_sources_it_showed_and_nothing_else() -> R {
     Ok(())
 }
 
-/// The state comes from the withdrawn newer version, so the audit names it. When the answer tells of a
-/// correction instead, it names what it showed.
-#[tokio::test]
-async fn a_withdrawn_newer_version_that_decides_the_state_is_in_the_audit() -> R {
-    let a = app().await?;
+/// One new source behind the results `values` of Alex, each on a day of its own: the source and the results.
+async fn shared_source(a: &App, values: &[(&str, &str)]) -> anyhow::Result<(String, Vec<Uuid>)> {
     let mut c = a.conn().await?;
     let src = create_src(&mut c, &manual_src()).await?;
     let mut ids = Vec::new();
-    for (value, day) in [("97", "2026-09-14"), ("50", "2026-10-14")] {
+    for (value, day) in values {
         let row = obs(a.family.profile("alex"), value, json!({"day": day}));
         let shared = SrcRef::Id(src.clone());
         ids.push(
@@ -468,17 +478,121 @@ async fn a_withdrawn_newer_version_that_decides_the_state_is_in_the_audit() -> R
                 .id,
         );
     }
-    drop(c);
+    Ok((src, ids))
+}
+
+/// The state of each printed result, by its value. No test here depends on the order of the answer: two results can be
+/// recorded at the same moment.
+fn states(v: &Value) -> BTreeMap<&str, &str> {
+    let printed = v["printed"].as_array().into_iter().flatten();
+    printed
+        .filter_map(|r| Some((r["value"].as_str()?, r["state"].as_str()?)))
+        .collect()
+}
+
+/// The printed value that each version in use came after, by the source of that version.
+fn came_after(v: &Value) -> BTreeMap<&str, &str> {
+    let in_use = v["in_use"].as_array().into_iter().flatten();
+    let value = |r: &Value| v["printed"][usize::try_from(r["replaces"].as_u64()?).ok()?]["value"].as_str();
+    in_use
+        .filter_map(|r| Some((r["src_id"].as_str()?, value(r)?)))
+        .collect()
+}
+
+/// A source can stand behind several results. Each one has its own state, and each version in use names the result
+/// that it came after.
+#[tokio::test]
+async fn each_result_behind_one_source_has_its_own_state() -> R {
+    let a = app().await?;
+    let days = [
+        ("97", "2026-09-14"),
+        ("50", "2026-10-14"),
+        ("60", "2026-11-14"),
+        ("70", "2026-12-14"),
+    ];
+    let (src, ids) = shared_source(&a, &days).await?;
+    let v = printed(&a, "alex", &src).await?;
+    assert_eq!(
+        states(&v),
+        BTreeMap::from(days.map(|(value, _)| (value, "unchanged"))),
+        "{v}"
+    );
+
+    let third = correct(&a, ids[2], "61", json!({"day": "2026-11-14"}), manual_src().into()).await?;
+    withdraw(&a, ids[1]).await?;
+    let gone = correct(&a, ids[3], "71", json!({"day": "2026-12-14"}), manual_src().into()).await?;
+    withdraw(&a, gone.id).await?;
+    let v = printed(&a, "alex", &src).await?;
+    let want = [
+        ("97", "unchanged"),
+        ("50", "withdrawn"),
+        ("60", "corrected"),
+        ("70", "withdrawn"),
+    ];
+    assert_eq!(states(&v), BTreeMap::from(want), "{v}");
+    assert_eq!(v["state"], "corrected", "the source as a whole: {v}");
+    assert_eq!(came_after(&v), BTreeMap::from([(third.src_id.as_str(), "60")]), "{v}");
+
+    // two results in use now
+    let first = correct(&a, ids[0], "98", json!({}), manual_src().into()).await?;
+    let v = printed(&a, "alex", &src).await?;
+    let want = [(third.src_id.as_str(), "60"), (first.src_id.as_str(), "97")];
+    assert_eq!(came_after(&v), BTreeMap::from(want), "{v}");
+    Ok(())
+}
+
+/// A newer version that the reader may not open is told as a correction of its own result alone, and its withdrawal
+/// changes nothing for that reader, beside another result that did change.
+#[tokio::test]
+async fn a_hidden_newer_version_of_one_result_stays_hidden_beside_another() -> R {
+    let a = app().await?;
+    grant(&a, "sam", "alex", &["read:summary", "read:labs"]).await?;
+    let (src, ids) = shared_source(&a, &[("97", "2026-09-14"), ("50", "2026-10-14")]).await?;
+    let hidden = correct(
+        &a,
+        ids[0],
+        "98",
+        json!({"category": "vital-signs"}),
+        manual_src().into(),
+    )
+    .await?;
+    withdraw(&a, ids[1]).await?;
+    // control: the newer version is closed to Sam and open to Alex
+    assert_eq!(raw(&a, "sam", &hidden.src_id).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(raw(&a, "alex", &hidden.src_id).await?.0, StatusCode::OK);
+
+    let before = printed(&a, "sam", &src).await?;
+    let want = [("97", "corrected"), ("50", "withdrawn")];
+    assert_eq!(states(&before), BTreeMap::from(want), "{before}");
+    assert_eq!(before["in_use"], json!([]), "{before}");
+    withdraw(&a, hidden.id).await?;
+    assert_eq!(printed(&a, "sam", &src).await?, before);
+    let owner = printed(&a, "alex", &src).await?;
+    let want = [("97", "withdrawn"), ("50", "withdrawn")];
+    assert_eq!(states(&owner), BTreeMap::from(want), "{owner}");
+    // the audit of Sam's reads names the source alone
+    assert_eq!(audited(&a, "sam").await?, [vec![src.clone()], vec![src]]);
+    Ok(())
+}
+
+/// The state of a result comes from its withdrawn newer version, so the audit names that one, also when another
+/// result of the source was corrected.
+#[tokio::test]
+async fn a_withdrawn_newer_version_that_decides_a_state_is_in_the_audit() -> R {
+    let a = app().await?;
+    let (src, ids) = shared_source(&a, &[("97", "2026-09-14"), ("50", "2026-10-14")]).await?;
     let gone = correct(&a, ids[0], "98", json!({}), manual_src().into()).await?;
     withdraw(&a, gone.id).await?;
     assert_eq!(printed(&a, "alex", &src).await?["state"], "withdrawn");
     let used = correct(&a, ids[1], "51", json!({}), manual_src().into()).await?;
     assert_eq!(printed(&a, "alex", &src).await?["state"], "corrected");
 
-    let named: Vec<Vec<String>> = sqlx::query_scalar("select src_ids from audit_event where tool = $1 order by id")
-        .bind(TOOL)
-        .fetch_all(&a.rt.pool)
-        .await?;
-    assert_eq!(named, [vec![src.clone(), gone.src_id], vec![src, used.src_id]]);
+    assert_eq!(
+        audited(&a, "alex").await?,
+        [
+            vec![src.clone(), gone.src_id.clone()],
+            vec![src, used.src_id, gone.src_id]
+        ]
+    );
     Ok(())
 }

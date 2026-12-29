@@ -309,7 +309,7 @@ Evidence says how well the science supports the reading. Confidence says how sur
 | high | WGS call passing depth and GQ thresholds; CYP2D6 with two callers agreeing |
 | medium | single caller, depth estimates with intervals, chip-genotyped common SNVs, imputed with R2 >= 0.9 and MAF >= 1% |
 | low | chip HLA tags, CYP2D6 from a VCF or chip, other imputed sites |
-| unconfirmed | rare P/LP from a chip; any finding OwnHealth extracted from a clinical report PDF until a human confirms it |
+| unconfirmed | rare P/LP from a chip. Planned, not built yet: a finding OwnHealth extracts from a clinical report PDF, until a human confirms it |
 
 | call_state | WGS with gVCF | Chip |
 |---|---|---|
@@ -354,7 +354,7 @@ Raw genome files never enter Postgres. The facts file (kilobytes) is parsed into
 |---|---|
 | `genome_source` | profile, assay, build, OwnGenome version, db_versions, blob hashes, import time, status (`active`, `superseded`) |
 | `genome_fact` | FHIR-shaped JSONB of the fact plus projection columns: `fact_id`, `category`, `gene`, `evidence_level`, `confidence`, `sensitivity`, `hidden_by_default`; one row per source |
-| `genome_fact_status` | OwnHealth-side state per profile and fact id: lifecycle (`provisional`, `current`, `superseded`, `retracted`) and, beside it, clinical verification (`provisional`, `confirmed`), each with author, reason and `src`. Facts stay immutable; status lives beside them |
+| `genome_fact_status` | OwnHealth-side state per profile and fact id: lifecycle (`provisional`, `current`, `superseded`, `retracted`) and, beside it, clinical verification (`provisional`, `confirmed`), each with author, reason and `src`. The verification is planned, not built yet: nothing confirms a finding today, so every finding stays `provisional`. Facts stay immutable; status lives beside them |
 | `genome_coverage` | per source, gene or locus, state, reason |
 | `genome_event` | reinterpretation and re-run events (section 9) |
 | `ref_rsid` | curated rsID to GRCh38 index |
@@ -528,7 +528,7 @@ Each relative's genome stays in their own profile. Nothing crosses profiles with
 
 - **FHIR Genomics Reporting IG STU3 (v3.0.0, FHIR R4)**, from the UI only, never over MCP. Mapping: the source becomes `GenomicReport` + `GenomicStudy`; each variant a `Variant` Observation (ClinVar VariationID and VRS in `variation-code`); P/LP a `DiagnosticImplication`; PGx diplotypes a `Genotype` Observation; drug guidance a `TherapeuticImplication`. PRS, traits and ancestry have no fitting profile and are left out of the export by default. Phase: v2.
 - **Phenopackets v2** (ISO 4454:2022): moonshot, for sending a case with HPO terms and family to a rare-disease clinic.
-- The doctor summary (v0.3) includes PGx takeaways and confirmed E1/E2 findings, never sensitive facts unless the owner ticks them for that print.
+- The doctor summary (v0.3) prints the actionable PGx and HLA results. Sensitive findings of level E1 or E2 print only when the box for sensitive findings is ticked for that print and the reader may see them, never for a minor. No other finding prints, and a site that was not read never does.
 
 ## 12. What we will not do
 
