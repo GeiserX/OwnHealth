@@ -24,20 +24,13 @@ fn unit(text: &str) -> bool {
             || matches!(text, "AU/mL" | "mkmol/l" | "sec." | "fl." | "mm/h" | "U/l"))
 }
 
-/// Reject isolated fragments, page numbers and prose below a parameter table.
+/// Free-text values are valid results. Only discard explicit page numbers.
 pub(super) fn is_parameter(r: &Row) -> bool {
-    let name = fold(r.text("name"));
-    let value = r.text("value");
-    !name.is_empty()
-        && !value.is_empty()
-        && !name.starts_with("page ")
-        && (r.kind == "pending"
-            || super::is_value(value)
-            || value.eq_ignore_ascii_case("not found")
-            || ownhealth_normalize::text::text_code(&fold(value)).is_some())
+    static PAGE: LazyLock<Regex> = LazyLock::new(|| rx(r"^page\s+\d+\s+of\s+\d+$"));
+    !PAGE.is_match(&fold(&line_text(&r.words)))
 }
 
-fn header(line: &[PWord]) -> bool {
+pub(super) fn header(line: &[PWord]) -> bool {
     matches!(
         fold(&line_text(line)).as_str(),
         "test name result unit reference range"
@@ -161,7 +154,7 @@ pub(super) fn extract(page: &PageModel, lines: &[Vec<PWord>]) -> Option<PageResu
             }
         }
     }
-    if headers == 0 {
+    if rows.is_empty() {
         return None;
     }
     Some(PageResult {
@@ -252,13 +245,23 @@ pub(crate) fn sparse(page: &PageModel) -> Vec<Row> {
     }
     // Keep rows with no range only if the page establishes the same three
     // columns on other lines. A price list or prescription is not a lab table.
-    let Some(&(anchor, _, _)) = candidates.iter().find(|(_, range, _)| *range) else {
+    let aligned = |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 20.);
+    // Bound the search on noisy pages. An isolated first row cannot establish a layout.
+    let evidence: Vec<_> = candidates
+        .iter()
+        .filter(|(_, range, _)| *range)
+        .map(|(pos, _, _)| *pos)
+        .collect();
+    let Some(anchor) = evidence.iter().enumerate().find_map(|(i, pos)| {
+        evidence[i + 1..]
+            .iter()
+            .take(if i == 0 { evidence.len() } else { 16 })
+            .any(|other| aligned(pos, other))
+            .then_some(pos)
+    }) else {
         return Vec::new();
     };
-    candidates.retain(|(pos, _, _)| pos.iter().zip(anchor).all(|(a, b)| (a - b).abs() < 20.));
-    if candidates.iter().filter(|(_, range, _)| *range).count() < 2 {
-        return Vec::new();
-    }
+    candidates.retain(|(pos, _, _)| aligned(pos, anchor));
     candidates.into_iter().map(|(_, _, row)| row).collect()
 }
 

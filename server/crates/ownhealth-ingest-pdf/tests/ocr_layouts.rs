@@ -143,6 +143,10 @@ fn headerless_scans_require_repeated_evidence_and_keep_ambiguous_bounds_out() {
     assert!(run(&[one], true).results().is_empty());
     assert!(run(&[one, two], false).results().is_empty());
     assert!(run(&[one, misaligned], true).results().is_empty());
+    let reordered = run(&[misaligned, one, two], true);
+    assert_eq!(reordered.results().len(), 2);
+    assert_eq!(reordered.results()[0].1.text("name"), "HGB");
+    assert_eq!(reordered.results()[1].1.text("name"), "PLT");
     let ext = run(&[one, two, mixed, extra, misaligned], true);
     assert_eq!(ext.results().len(), 3);
     for (spec, r) in ext.results() {
@@ -206,4 +210,68 @@ fn a_patient_block_is_not_a_table_and_a_shifted_reference_is_not_a_unit() {
         [r.text("name"), r.text("value"), r.text("unit"), r.text("ref_range")],
         ["Glucose", "83", "mg/dL", "70 - 105"]
     );
+}
+
+#[test]
+fn birth_date_belongs_to_the_person_in_the_heading() {
+    for heading in ["Mother's details:", "Guardian information:", "Father:"] {
+        let mut lines = vec![heading.to_owned(), "Birth Date: 14/05/1979".into()];
+        assert_eq!(classify(&lines).birth_date, None);
+        lines.extend(["Patient: Alex Rivera".to_owned(), "Birth Date: 23/02/2015".to_owned()]);
+        assert_eq!(
+            classify(&lines).birth_date.expect("patient date").to_string(),
+            "2015-02-23"
+        );
+    }
+}
+
+#[test]
+fn joined_clock_preserves_accented_month_names() {
+    for (date, expected) in [
+        ("3 août 202509:15", "2025-08-03 09:15:00"),
+        ("18 März 202510:35", "2025-03-18 10:35:00"),
+    ] {
+        let c = classify(&[format!("Collection Date/Time: {date}")]);
+        assert_eq!(c.printed_dates.collected.as_deref(), Some(date));
+        assert_eq!(c.collected_at.expect("collection").to_string(), expected);
+    }
+}
+
+#[test]
+fn a_birth_date_footer_does_not_hide_a_result() {
+    let ext = run(
+        &[
+            &[(30., "Test"), (240., "Results")],
+            &[(30., "Glucose"), (251., "85"), (330., "mg/dL")],
+            &[(30., "Birth"), (70., "Date:"), (150., "14/05/1979")],
+        ],
+        false,
+    );
+    assert!(ext.results().iter().any(|(_, r)| r.text("name") == "Glucose"));
+}
+
+#[test]
+fn ordinary_and_centred_tables_keep_each_others_results() {
+    let ordinary: Line<'_> = &[(30., "Parameter"), (240., "Result"), (330., "Unit")];
+    let colour: Line<'_> = &[(35., "Colour"), (251., "Amber")];
+    let iron: Line<'_> = &[(42., "Ferritin"), (302., "49.8"), (374., "ng/mL")];
+    for lines in [[ordinary, colour, HEADER, iron], [HEADER, iron, ordinary, colour]] {
+        let ext = run(&lines, true);
+        let results = ext.results();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().any(|(_, r)| r.text("value") == "Amber"));
+        assert!(
+            results
+                .iter()
+                .any(|(_, r)| r.text("value") == "49.8" && r.text("unit") == "ng/mL")
+        );
+        assert_eq!(ext.no_table_pages, [1]);
+    }
+}
+
+#[test]
+fn rejected_centred_rows_do_not_set_an_inference_boundary() {
+    use ownhealth_ingest_pdf::tables::{GENERIC, extract_page};
+    let ext = run(&[HEADER, &[(100., "Ferritin"), (302., "49.8"), (374., "ng/mL")]], false);
+    assert_eq!(extract_page(&ext.pdf.pages[0], &GENERIC).first_header, None);
 }

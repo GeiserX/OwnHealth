@@ -556,17 +556,20 @@ static OF_WHOM: LazyLock<Regex> =
 /// (`Apellidos del tutor RIVERA ORTEGA`, `Nombre tutor: ...`), also with an ordinal (`del 2º tutor`).
 static ROLE: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"^\s*(?:{DE}\s+)?(?:\d+[a-z]{{0,2}}\s+)?{ROLES}")));
 /// A heading line over someone else's block (`DATOS DEL TUTOR LEGAL`, `Datos de la madre:`), folded.
-static THEIR_HEADING: LazyLock<Regex> =
-    LazyLock::new(|| rx(&format!(r"^datos\s+{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}[^:]*:?$")));
+static THEIR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    rx(&format!(
+        r"^(?:mother|father|parent|guardian|caregiver|physician|doctor)(?:['’]s|s)?(?:\s+(?:details|information|info))?\s*:?$|^datos\s+{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}[^:]*:?$"
+    ))
+});
 /// A heading that opens the patient's own block (`Datos del paciente`, `Datos del menor`), folded.
 static OUR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     rx(&format!(
-        r"^datos\s+(?:{DE}\s+)?(?:paciente|usuari[oa]|menor|personales)\b"
+        r"^patient(?:['’]s)?\s+(?:details|information|info)\s*:?$|^datos\s+(?:{DE}\s+)?(?:paciente|usuari[oa]|menor|personales)\b"
     ))
 });
 /// A line that starts with the patient label (`Paciente: ...`) opens the patient's block too, when that label
 /// is the patient's (`Paciente (tutor):` is not), folded.
-static PATIENT_LINE: LazyLock<Regex> = LazyLock::new(|| rx(r"^paciente\b"));
+static PATIENT_LINE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:paciente\b|patient\s*:)"));
 /// A role word names someone else: in a birth label's note (`F. Nac. (tutor):`), at the start of a birth value
 /// (`(tutor) 14/05/1979`) or before the colon of a label inside the line. `(edad)` is a note on the date.
 static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")));
@@ -701,7 +704,7 @@ pub fn order_matters(s: &str) -> bool {
 /// Only split a complete 4-digit year followed by a valid clock, never a serial number.
 fn separate_clock(s: &str) -> Cow<'_, str> {
     static JOINED_CLOCK: LazyLock<Regex> =
-        LazyLock::new(|| rx(r"(?i)^(\d{1,2}\.?\s+[a-z]{3,10}\.?\s+\d{4})(?:_\s*)?((?:[01]\d|2[0-3]):[0-5]\d)\b"));
+        LazyLock::new(|| rx(r"^(\d{1,2}\.?\s+[\p{L}\p{M}]{3,10}\.?\s+\d{4})(?:_\s*)?((?:[01]\d|2[0-3]):[0-5]\d)\b"));
     JOINED_CLOCK.replace(s, "$1 $2")
 }
 

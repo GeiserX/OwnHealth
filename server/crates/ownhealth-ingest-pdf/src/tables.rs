@@ -483,11 +483,13 @@ pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Heade
         if spec.extractor == GENERIC.extractor
             && line.len() == 2
             && matches!(fold(&line_text(line)).as_str(), "examination results" | "test results")
-            && lines
-                .iter()
-                .skip(li + 1)
-                .take(12)
-                .any(|l| label_values(&line_text(l)).iter().any(|(kind, _)| *kind == "birth"))
+            && lines.iter().skip(li + 1).take(12).find_map(|row| {
+                if label_values(&line_text(row)).iter().any(|(kind, _)| *kind == "birth") {
+                    return Some(true);
+                }
+                let (left, right) = row.split_at(row.partition_point(|w| w.x0 < line[1].x0 - COL_MARGIN));
+                (!left.is_empty() && !right.is_empty() && !is_metadata(&line_text(row))).then_some(false)
+            }) == Some(true)
         {
             continue;
         }
@@ -981,19 +983,33 @@ fn max_bottom(ws: &[PWord]) -> f64 {
 pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
     let lines = group_lines(&page.table_words(), 0.5);
     let headers = find_headers(&lines, spec);
-    if headers.is_empty()
-        && spec.extractor == GENERIC.extractor
-        && let Some(table) = spaced::extract(page, &lines)
-    {
-        return table;
-    }
+    // Parse centred tables only up to the next ordinary header. Keep the original
+    // inference boundary when the centred parser could not recover a row.
+    let centred = |block: &[Vec<PWord>]| {
+        if spec.extractor != GENERIC.extractor {
+            return None;
+        }
+        let start = block.iter().position(|line| spaced::header(line))?;
+        spaced::extract(page, &block[start..]).map(|table| (start, table))
+    };
     let mut rows = Vec::new();
     let mut in_tables = 0;
     let mut needs_review = false;
     let generic_ocr = page.flags.contains_key("ocr") && spec.extractor == GENERIC.extractor;
+    let mut first_header = headers.first().map(|(_, h)| h.top);
+    let mut header_count = headers.len();
+    if let Some((_, table)) = centred(&lines[..headers.first().map_or(lines.len(), |(li, _)| *li)]) {
+        first_header = table.first_header;
+        header_count += table.headers;
+        in_tables += table.lines_in_tables;
+        needs_review = true;
+        rows.extend(table.rows);
+    }
     for (hi, (li, header)) in headers.iter().enumerate() {
         let end = headers.get(hi + 1).map_or(lines.len(), |(l, _)| *l);
         let body = &lines[li + 1..end];
+        let following = centred(body);
+        let body = &body[..following.as_ref().map_or(body.len(), |(start, _)| *start)];
         let parameters = generic_ocr && fold(&line_text(&lines[*li])).starts_with("parameter result ");
         let starts: Vec<f64> = header
             .regions
@@ -1028,21 +1044,27 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
                 region_rows.retain(spaced::is_parameter);
                 needs_review |= region_rows.len() != before;
             }
+            if generic_ocr {
+                for r in &mut region_rows {
+                    spaced::repair_range(r);
+                }
+            }
             rows.extend(region_rows);
             in_tables += n;
             needs_review |= skipped_result;
         }
-    }
-    if generic_ocr {
-        for r in &mut rows {
-            spaced::repair_range(r);
+        if let Some((_, table)) = following {
+            header_count += table.headers;
+            in_tables += table.lines_in_tables;
+            needs_review = true;
+            rows.extend(table.rows);
         }
     }
     PageResult {
         rows,
-        headers: headers.len(),
+        headers: header_count,
         lines_in_tables: in_tables,
-        first_header: headers.first().map(|(_, h)| h.top),
+        first_header,
         needs_review,
     }
 }
