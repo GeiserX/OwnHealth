@@ -28,23 +28,44 @@ use crate::review_locks::DocumentState;
 /// ccda | unknown
 pub type UploadKind = &'static str;
 
+/// The import job of each upload kind that has one. The one list for an upload ([`job_kind`]), for the exports a
+/// retraction imports again (`retract::reimport_kind`) and for a stored document a move imports again ([`stored_job`]).
+const IMPORTS: [(UploadKind, &str); 14] = [
+    ("pdf", "import.pdf"),
+    ("fit", "import.fit"),
+    ("fit_gz", "import.fit"),
+    ("apple_health_zip", "import.apple_health"),
+    ("garmin_zip", "import.garmin_zip"),
+    ("strava_zip", "import.strava_zip"),
+    ("fitbit_takeout", "import.fitbit_takeout"),
+    ("fhir_json", "import.fhir_bundle"),
+    ("fhir_ndjson", "import.fhir_bundle"),
+    ("genome_facts", "import.genome_facts"),
+    ("gadgetbridge_db", "import.gadgetbridge"),
+    ("libreview_csv", "import.cgm_csv"),
+    ("dexcom_clarity_csv", "import.cgm_csv"),
+    ("ccda", "import.ccda"),
+];
+
 /// Job kind per upload kind. Handlers: import.pdf (lane B), import.fhir_bundle and
 /// import.apple_health (lane C), import.genome_facts (lane D).
 pub fn job_kind(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "pdf" => "import.pdf",
-        "fit" | "fit_gz" => "import.fit",
-        "apple_health_zip" => "import.apple_health",
-        "garmin_zip" => "import.garmin_zip",
-        "strava_zip" => "import.strava_zip",
-        "fitbit_takeout" => "import.fitbit_takeout",
-        "fhir_json" | "fhir_ndjson" => "import.fhir_bundle",
-        "genome_facts" => "import.genome_facts",
-        "gadgetbridge_db" => "import.gadgetbridge",
-        "libreview_csv" | "dexcom_clarity_csv" => "import.cgm_csv",
-        "ccda" => "import.ccda",
-        _ => return None,
-    })
+    IMPORTS.iter().find(|(k, _)| *k == kind).map(|(_, job)| *job)
+}
+
+/// The job that reads a stored document of `mime` again: the one that stores documents of it, and `import.pdf` for a
+/// photo of a type that uploads take. None for a file that no import reads (an archive's support file, a WebP label
+/// photo, a SMART Health Card). A CSV or JSON-lines document can also be a file that no import reads: only the caller,
+/// who has its flags, can tell. A new writer that stores documents of a type outside `IMPORTS` gets None here too, and
+/// no test notices: if an import reads that type, add it to the list.
+pub fn stored_job(mime: &str) -> Option<&'static str> {
+    if matches!(mime, "image/png" | "image/jpeg" | "image/heic") {
+        return Some("import.pdf");
+    }
+    IMPORTS
+        .iter()
+        .find(|(kind, _)| stored_mime(kind) == Some(mime))
+        .map(|(_, job)| *job)
 }
 
 pub fn mime(kind: &str) -> Option<&'static str> {
@@ -1646,12 +1667,12 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
 /// The rule of `document_is_sensitive` as a SQL boolean over `doc` (a bind like `$1` or a column
 /// like `d.id`), for queries that must leave sensitive documents out. The rule lives once, in the
 /// SQL function `oh_document_is_sensitive` (migration 1394, with the health log since 1799 and
-/// cycle records since 1800, pregnancy episodes since 1801, and the results the document is only linked to
-/// since 1910), because the shared family views use it too: a fact table row, a result stored from another copy, a
-/// cycle entry/interval, or a health log record (with the labels of the course it links), a held
-/// review row (an observation, a record or a relative, or a held change to a sensitive health log
-/// record), a medication label, the document's `unprojected`/`sensitive` flags, or a family source
-/// observation it holds.
+/// cycle records since 1800, pregnancy episodes since 1801, the results the document is only linked to
+/// since 1910, and the later versions of every record since 1914), because the shared family views use it
+/// too: a fact table row, a result stored from another copy, a cycle entry/interval, or a health log
+/// record (with the labels of the course it links), a held review row (an observation, a record or a
+/// relative, or a held change to a sensitive health log record), a medication label, the document's
+/// `unprojected`/`sensitive` flags, or a family source observation it holds.
 /// A held raw resource (`payload->'resource'`) is not read: the importer counts every labelled or
 /// restricted entry of a file into the `sensitive` flag before any entry routes.
 pub fn sensitive_document_sql(doc: &str) -> String {
@@ -1660,7 +1681,8 @@ pub fn sensitive_document_sql(doc: &str) -> String {
 
 /// True when any value read from this document is sensitive (mental health, reproductive, sexual
 /// health), whatever its status: the original file and its page text still hold it. A result stored from
-/// another copy of the report and linked to this one counts the same (issue 614). Held review
+/// another copy of the report and linked to this one counts the same (issue 614), and so does a record
+/// of which only a later version is sensitive, wherever that version came from (issue 619). Held review
 /// rows count too: an observation, a record or a relative. So does a connector's bundle that holds
 /// resources OwnHealth does not project (`flags.unprojected`, written by the FHIR pull): nothing
 /// read them for sensitivity, so the file fails closed. A bundle the pull read a sensitive resource
@@ -2298,6 +2320,27 @@ pub async fn rekey_document(
 mod tests {
     use super::*;
 
+    /// A new import kind fails here until its documents have a mime of their own, or one that the same job reads.
+    #[test]
+    fn a_stored_document_is_read_again_by_the_import_that_stored_it() {
+        for (kind, job) in IMPORTS {
+            let mime = stored_mime(kind).unwrap_or_else(|| panic!("{kind}: no mime"));
+            assert_eq!(stored_job(mime), Some(job), "{kind}, stored as {mime}");
+        }
+        for photo in ["scan.png", "scan.jpg", "scan.heic"] {
+            let mime = crate::arrive::image_mime(photo);
+            assert_eq!(stored_job(mime), Some("import.pdf"), "{photo}");
+        }
+        for none in [
+            "application/octet-stream",
+            "application/smart-health-card",
+            "image/webp",
+            "text/plain",
+        ] {
+            assert_eq!(stored_job(none), None, "{none}");
+        }
+    }
+
     /// #450: a clinical archive's notes file that names a DNA vendor is kept as a supporting file; a
     /// real chip export in the same archive is still refused with its own reason.
     #[test]
@@ -2866,5 +2909,42 @@ mod tests {
             short_filename(Some(&"é".repeat(300))).map(|s| s.chars().count()),
             Some(255)
         );
+    }
+
+    /// A database runs every migration it lacks, so one with a lower number can come last and replace the whole rule.
+    /// Whichever comes last, nothing may get lost: the highest number has every table, function and key of the others,
+    /// and each one from 1911 on repeats the setting of the function, because replacing a function drops it.
+    #[test]
+    fn the_highest_sql_rule_reads_all_that_the_others_read() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+        let word = regex::Regex::new(r"'[^']+'|\boh_\w+|\b(?:from|join)\s+[a-z_]+").expect("a pattern");
+        let mut rules: Vec<(String, BTreeSet<String>, bool)> = std::fs::read_dir(&dir)
+            .expect("migrations")
+            .flatten()
+            .filter_map(|file| {
+                let sql = std::fs::read_to_string(file.path()).ok()?;
+                let def = &sql[sql.find("function oh_document_is_sensitive(")?..];
+                let (head, body) = def.split_once("$$")?;
+                let words = word.find_iter(body.split("$$").next()?).map(|found| {
+                    let found = found.as_str();
+                    found.rsplit_once(' ').map_or(found, |(_, table)| table).to_string()
+                });
+                let name = file.file_name().to_string_lossy().into_owned();
+                Some((name, words.collect(), head.contains(" set jit = off ")))
+            })
+            .collect();
+        rules.sort();
+        let slow: Vec<_> = rules
+            .iter()
+            .filter(|(file, _, set)| file.as_str() >= "1911" && !set)
+            .map(|(file, ..)| file)
+            .collect();
+        assert!(slow.is_empty(), "add `set jit = off` to the function in {slow:?}");
+        let (highest, read, _) = rules.pop().expect("the rule");
+        assert!(rules.len() >= 5, "{rules:?}");
+        for (file, words, _) in rules {
+            let lost: Vec<_> = words.difference(&read).collect();
+            assert!(lost.is_empty(), "{highest} does not read what {file} reads: {lost:?}");
+        }
     }
 }

@@ -4368,9 +4368,11 @@ async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() 
 
 /// The facts of a shared relative and the sensitivity of its current revision are read together.
 /// Here a correction that makes the relative sensitive commits after the patterns listed it as not
-/// sensitive but before they read its earlier facts (the second connection holds `src`, which only
-/// the facts read needs, until the first is waiting on it). The facts read then sees the sensitive
-/// revision too, so Sam's emergency read:sensitive alone still does not count the relative.
+/// sensitive but before they read its facts (the second connection holds `src`, which only the
+/// facts read needs, until the first is waiting on it). The facts read then sees the correction, so
+/// Sam's emergency read:sensitive alone still does not count the relative. The patterns are read in
+/// one read committed transaction, as a tool call reads them. A repeatable read (the pedigree page)
+/// answers from the state it began with.
 #[tokio::test]
 async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
     use ownhealth_core::access::{Principal, effective_permission};
@@ -4447,26 +4449,29 @@ async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
         .await?;
     let commit_when_waiting = async {
         loop {
-            let waiting: bool = sqlx::query_scalar(
-                "select coalesce(bool_or(wait_event_type = 'Lock'), false) from pg_stat_activity where pid = $1",
-            )
-            .bind(reader)
-            .fetch_one(&pool)
-            .await?;
-            if waiting {
-                break;
+            let waiting: Option<String> =
+                sqlx::query_scalar("select query from pg_stat_activity where pid = $1 and wait_event_type = 'Lock'")
+                    .bind(reader)
+                    .fetch_optional(&pool)
+                    .await?;
+            if let Some(statement) = waiting {
+                writer.commit().await?;
+                return anyhow::Ok(statement);
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        writer.commit().await?;
-        anyhow::Ok(())
     };
+    let mut read = sqlx::Connection::begin(&mut *conn).await?;
     // The read must come to wait on `src`; a read that never does fails here instead of hanging.
     let (counted, committed) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        tokio::join!(reads(&mut conn, sam_id), commit_when_waiting)
+        tokio::join!(reads(&mut read, sam_id), commit_when_waiting)
     })
     .await?;
-    committed?;
+    let waited = committed?;
+    assert!(
+        waited.contains("from family_authored_change c left join src s"),
+        "the correction came before the facts read: {waited}"
+    );
     assert!(!counted?, "a sensitive relative needs Sam's own read:sensitive");
     Ok(())
 }

@@ -7439,6 +7439,114 @@ async fn cr_moving_wearables_doc_supporting_cycle_period_requires_cycle_access()
     Ok(())
 }
 
+/// A CSV of Alex's that no import reads, and a period saved from it: their ids. The period also has a source of its own
+/// that is no file when `typed` says so.
+async fn period_saved_from_a_file(a: &App, typed: bool) -> anyhow::Result<(Uuid, Uuid)> {
+    use ownhealth_core::access::lock_own_permission;
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::cycle_history::{CycleIntervalIn, add_interval};
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
+
+    let (alex, user) = (a.family.profile("alex"), a.family.user("alex"));
+    let bytes = b"date,glucose\n2026-08-19,112\n";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let doc = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("saved-period.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
+        },
+    )
+    .await?
+    .id;
+    // the file's lock comes after the profile's, so the profile is locked in a transaction of its own
+    tx.commit().await?;
+    let mut tx = a.rt.pool.begin().await?;
+    let perm = lock_own_permission(&mut tx, &Principal::session(user, a.family.household_id), alex).await?;
+    let source = SrcIn {
+        document_id: Some(doc),
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    };
+    let period = add_interval(
+        &mut tx,
+        &perm,
+        &CycleIntervalIn {
+            profile_id: alex,
+            start_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 19).context("start")?,
+            end_on: chrono::NaiveDate::from_ymd_opt(2026, 8, 22),
+            start_precision: Some("day".into()),
+            end_precision: Some("day".into()),
+            classification: Some("recorded".into()),
+            sensitivity: vec![],
+        },
+        &SrcRef::New(source),
+        "person",
+    )
+    .await?
+    .id;
+    if typed {
+        let own = SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(user))
+        };
+        let own = create_src(&mut tx, &own).await?;
+        sqlx::query("insert into cycle_source_link (profile_id, interval_id, src_id) values ($1, $2, $3)")
+            .bind(alex)
+            .bind(period)
+            .bind(&own)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok((doc, period))
+}
+
+/// Whose the file is, and the status of the period.
+async fn file_and_period(a: &App, doc: Uuid, period: Uuid) -> anyhow::Result<(Option<Uuid>, String)> {
+    Ok(sqlx::query_as(
+        "select (select profile_id from document where id = $1), (select status from cycle_interval where id = $2)",
+    )
+    .bind(doc)
+    .bind(period)
+    .fetch_one(&a.rt.pool)
+    .await?)
+}
+
+/// Alex sees the period, so the answer says that the move would lose something that was saved from the file.
+#[tokio::test]
+async fn moving_a_file_with_a_saved_period_tells_a_person_with_cycle_access_why_it_stays() -> R {
+    let a = app().await?;
+    let (doc, period) = period_saved_from_a_file(&a, false).await?;
+    let uri = format!("/documents/{doc}/assign");
+    let (s, body) = post_as(&a, "alex", &uri, json!({"profile": "lucia"})).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("saved from this file"), "{body}");
+    let left = file_and_period(&a, doc, period).await?;
+    assert_eq!(left, (Some(a.family.profile("alex")), "current".to_string()));
+    Ok(())
+}
+
+/// The period has another source, so the move takes nothing from it. The file moves for Sam, who has no Cycle access,
+/// and nothing tells Sam of the period.
+#[tokio::test]
+async fn a_saved_period_with_another_source_does_not_hold_its_file() -> R {
+    let a = app().await?;
+    let (doc, period) = period_saved_from_a_file(&a, true).await?;
+    for profile in ["alex", "lucia"] {
+        set_grant(&a, "sam", profile, "caregiver", &["read:wearables"]).await?;
+    }
+    let uri = format!("/documents/{doc}/assign");
+    let (s, body) = post_as(&a, "sam", &uri, json!({"profile": "lucia"})).await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let left = file_and_period(&a, doc, period).await?;
+    assert_eq!(left, (Some(a.family.profile("lucia")), "current".to_string()));
+    Ok(())
+}
+
 #[tokio::test]
 async fn cr_review_accept_moving_wearables_doc_supporting_cycle_period_requires_cycle_access() -> R {
     use ownhealth_core::access::{Principal, lock_own_permission};

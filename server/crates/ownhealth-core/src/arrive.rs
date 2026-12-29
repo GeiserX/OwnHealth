@@ -397,7 +397,7 @@ pub async fn set_ocr_state(conn: &mut PgConnection, document_id: Uuid, state: &s
 }
 
 /// The mime of an image by its name: PNG, HEIC/HEIF (iPhone photos), JPEG otherwise.
-fn image_mime(filename: &str) -> &'static str {
+pub(crate) fn image_mime(filename: &str) -> &'static str {
     let name = filename.to_lowercase();
     if name.ends_with(".png") {
         "image/png"

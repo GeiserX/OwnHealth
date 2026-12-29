@@ -37,6 +37,7 @@ zip.workspace = true
 [dev-dependencies]
 ownhealth-auth.workspace = true
 ownhealth-core = { workspace = true, features = ["testing"] }
+ownhealth-ingest-pdf.workspace = true
 ownhealth-normalize.workspace = true
 axum.workspace = true
 jsonschema.workspace = true

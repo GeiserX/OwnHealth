@@ -53,8 +53,16 @@ const STORAGE_WAKE_MINUTES: i64 = 30;
 pub const STORAGE_WAIT_DAYS: i32 = 30;
 
 /// The import kinds that save their result on the job in the transaction that saves the entries. A saved
-/// result (it names the document) says that the import is complete, whatever happened to its worker after.
-const SAVES_ITS_RESULT: [&str; 3] = ["import.apple_health", "import.fhir_bundle", "import.ccda"];
+/// result (it names the document) says that the import is complete, whatever happened to its worker after. The
+/// last three save it only for an upload: a job that reads a stored file again has none until it is done.
+const SAVES_ITS_RESULT: [&str; 6] = [
+    "import.apple_health",
+    "import.fhir_bundle",
+    "import.ccda",
+    "import.cgm_csv",
+    "import.gadgetbridge",
+    "import.fit",
+];
 
 /// The export ZIPs that save their result in that transaction too, each with what says so there. A Garmin or
 /// Strava export without readings has no document to name. The count of the files it read is written there and

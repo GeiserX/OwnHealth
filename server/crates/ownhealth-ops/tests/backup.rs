@@ -2610,5 +2610,15 @@ async fn i614_a_copy_linked_to_a_sensitive_result_is_closed_after_a_restore() ->
     let after: Vec<Uuid> = sqlx::query_scalar(closed).fetch_all(&db.pool).await?;
     assert!(after.contains(&copy), "the copy is open after a restore");
     assert_eq!(before, after);
+    let settings: Option<String> = sqlx::query_scalar(
+        "select proconfig::text from pg_proc where oid = 'oh_document_is_sensitive(uuid)'::regprocedure",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        settings.as_deref(),
+        Some("{jit=off}"),
+        "the rule lost its setting in the restore"
+    );
     Ok(())
 }
