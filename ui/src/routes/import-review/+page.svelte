@@ -34,7 +34,7 @@
 	import { FHIR_ITEM_KINDS, birthDateConfirmEdits, birthDateHold, clearsSchedule, clinvarFailing, heldFutureVisit, heldVisitDetail, heldWithoutStatus, documentReasons, selectableRows, fhirTileSource, inboxSummary, latestJob, nearDuplicateOf, othersGrouped, paperlessLink, proposalRows, rowGrounding, syncGapMessage, unmappedKeys, unmappedSummary } from '#lib/logic/inbox';
 	import { CHOICES } from '#lib/logic/manual_entry';
 	import { rederiveDiff } from '#lib/logic/rederiveDiff';
-	import { reviewTotal, settleDecision } from '#lib/logic/review_reload';
+	import { reviewTotal, settleDecision, takeTold } from '#lib/logic/review_reload';
 	import type { Draft } from '#lib/logic/draft';
 	import { amendedAsks, amendedValue, earlierFields } from '#lib/logic/amended_report';
 	import { acceptConfirmed, acceptReadyRows, acceptRows, decisionGroups, everyRow, notSent, OPEN_LIMIT, type ConfirmedUnit, type RowOutcome } from '#lib/logic/decision_groups';
@@ -572,6 +572,7 @@
 		}
 	}
 	// The top bar and the sidebar show the household total; refresh it from /me after every decision.
+	// It also says which role the person has now: a result or a draft on rows that they no longer decide on goes away.
 	// If that call fails the old number stays, and the queue's own load shows the error.
 	// An answer to an earlier question, or for an earlier sign-in, changes nothing.
 	function refreshReviewTotal() {
@@ -579,7 +580,7 @@
 		const newest = reviewTotal();
 		getMe()
 			.then((m) => {
-				if (at && app.me === at && at.user.id === m.user.id && newest()) at.review_open = m.review_open;
+				if (at && app.me === at && at.user.id === m.user.id && newest()) takeTold(at, m);
 			})
 			.catch(() => undefined);
 	}
@@ -597,8 +598,23 @@
 			return taken;
 		};
 		const list = dayRows(rows, THRESHOLD);
-		// only rows that the page has not loaded can be taken then, so it has none to name
-		return list.length ? acceptSeveral('dated', list, () => acceptReadyRows(list, send)) : act(send);
+		if (list.length) return acceptSeveral('dated', list, () => acceptReadyRows(list, send));
+		// Only rows that the page has not loaded can be taken then. The result counts them and names none. A refusal has
+		// no row to stand at, so the page says it as for any other decision.
+		const run = acceptResults.begin('dated', docName(id), []);
+		if (!run) return;
+		return act(async (here) => {
+			try {
+				const { accepted } = await send();
+				acceptResults.end(run, accepted.map((row): RowOutcome => ({ id: row, name: '', result: 'accepted' })), left);
+			} catch (e) {
+				acceptResults.close(run);
+				throw e;
+			}
+			if (!here()) return;
+			await tick();
+			document.getElementById(`grp-result-${run}`)?.focus();
+		});
 	}
 	const rowAct = (fn: (here: () => boolean) => Promise<unknown>) => act(fn, true);
 	// Rows of one report that share a misread unit (logic/decision_groups.ts). While a unit is confirmed for them, the

@@ -60,6 +60,8 @@ struct Newest {
     id: Uuid,
     src_id: Option<String>,
     status: String,
+    /// The newest version has the source that the replaced one has: it was derived again, not corrected.
+    kept: bool,
 }
 
 /// The state of each known source of `src_ids`. An unknown id is missing from the answer.
@@ -134,7 +136,9 @@ async fn newest_versions(conn: &mut PgConnection, table: &'static str, roots: Ve
            select chain.root, next.id, next.profile_id, next.src_id, next.status, chain.step + 1
            from chain join {table} next on next.supersedes = chain.id and next.profile_id = chain.profile_id
            where next.status <> 'provisional')
-         select distinct on (root) root, id, src_id, status from chain order by root, step desc, id"
+         select distinct on (chain.root) chain.root, chain.id, chain.src_id, chain.status,
+                coalesce(chain.src_id = old.src_id, false) as kept
+         from chain join {table} old on old.id = chain.root order by chain.root, chain.step desc, chain.id"
     );
     Ok(sqlx::query_as(AssertSqlSafe(sql)).bind(roots).fetch_all(conn).await?)
 }
@@ -148,7 +152,7 @@ fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &NewestVersions)
     let (withdrawn, corrected): (Vec<_>, Vec<_>) = moved_of(facts, newest)
         .into_iter()
         // the same source stands behind the version in use, so it opens the right value
-        .filter(|m| m.withdrawn || m.newest.as_deref() != Some(src_id))
+        .filter(|m| m.withdrawn || (m.newest.as_deref() != Some(src_id) && !derived_again(m, newest)))
         .partition(|m| m.withdrawn);
     let by = |moved: Vec<MovedRecord>| -> Vec<String> {
         let ids: BTreeSet<String> = moved.into_iter().filter_map(|m| m.newest).collect();
@@ -161,6 +165,13 @@ fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &NewestVersions)
     } else {
         SourceState::Unchanged
     }
+}
+
+/// A result whose newest version keeps the source of its own: the same reading, derived again. A page of a clinical
+/// archive that only confirms the result has another source, and it is linked to the newest version too. Only results
+/// are derived again, and the link of a relative to an old source is history: there a newer version always counts.
+fn derived_again(moved: &MovedRecord, newest: &NewestVersions) -> bool {
+    Uuid::parse_str(&moved.id).is_ok_and(|id| newest.get(&("observation", id)).is_some_and(|n| n.kept))
 }
 
 /// The records among `facts` that were corrected or withdrawn.
@@ -235,6 +246,7 @@ mod tests {
             id: newer(root),
             src_id: src_id.map(String::from),
             status: status.into(),
+            kept: false,
         };
         (("observation", root), newest)
     }
@@ -348,6 +360,27 @@ mod tests {
         }
     }
 
+    /// The source `src_page` confirms a record that has the source `src_a`. The newest version kept `src_a`.
+    #[test]
+    fn a_result_derived_again_is_unchanged_on_a_page_that_confirms_it() {
+        let id = Uuid::from_u128(1);
+        let version = |status: &str| Newest {
+            root: id,
+            id: newer(id),
+            src_id: Some("src_a".into()),
+            status: status.into(),
+            kept: true,
+        };
+        let state = |table: &'static str, status| {
+            let newest = HashMap::from([((table, id), version(status))]);
+            state_of("src_page", &[fact_in(table, id, "superseded")], &newest)
+        };
+        assert_eq!(state("observation", "current"), SourceState::Unchanged);
+        assert_eq!(state("observation", "retracted"), withdrawn(&["src_a"]));
+        // a relative's source is that of one version, whatever source the next one has
+        assert_eq!(state("family_member", "current"), corrected(&["src_a"]));
+    }
+
     #[test]
     fn an_edited_comment_is_no_change_of_its_value() {
         let (value, comment) = (Uuid::from_u128(1), Uuid::from_u128(2));
@@ -359,6 +392,7 @@ mod tests {
                     id: newer(comment),
                     src_id: Some("src_comment".into()),
                     status: "current".into(),
+                    kept: false,
                 },
             ),
             after(value, Some("src_value"), "current"),

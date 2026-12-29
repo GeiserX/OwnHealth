@@ -144,6 +144,8 @@ async fn a_deleted_profile_stays_unreadable_in_older_backups_restored_with_the_c
     // the copy an operator should never keep: the keyring as it was before the delete
     let before = env.dir.path().join("keyring-before-delete");
     std::fs::create_dir_all(&before)?;
+    // whatever the umask: a restore refuses a keyring folder that others may write
+    std::fs::set_permissions(&before, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     std::fs::copy(keyfile::path(&env.settings), before.join(keyfile::FILE))?;
 
     let mut me = env.as_user(env.user("sam")).await?;

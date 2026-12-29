@@ -41,8 +41,10 @@ copy. It never shows a diagnosis, a procedure or an amount.
 - **Which pull counts.** The newest one that holds the whole answer of the claim search. When that
   search fails, the pull before it still counts. After at least one answered page, a pull that stops at
   the connector's byte limit for the whole run, or at its limit of pages, counts as the whole answer,
-  because the next pull would stop there too. A single page that is over the byte limit for one page
-  counts as a failed search. An answer without claims
+  because the next pull would stop there too. A single page that is over the limit for one page (16 MiB)
+  counts as a failed search. When less than 16 MiB is left for the run, the connector reads a page only
+  up to that rest. A page that does not fit then counts as the limit for the whole run, also when it is
+  over the limit for one page. An answer without claims
   clears the prompts. A pull made before this version has no such mark, so the prompts start with
   the next pull.
 - **Who sees it.** Only a reader who may open the file of the pull, which needs `read:records` and

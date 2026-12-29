@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{Env, R};
-use ownhealth_core::jobs::{EnqueueOptions, Job, JobContext, enqueue};
+use ownhealth_core::jobs::{EnqueueOptions, Job, JobContext, JobError, claim, enqueue, fail, reap_expired};
 use ownhealth_ingest_structured::jobs::import_fhir_job;
 use serde_json::{Value, json};
 
@@ -819,6 +819,64 @@ async fn a_worker_that_waits_to_write_its_answer_leaves_the_one_saved_meanwhile(
 
         assert_eq!(waiting.await??, first, "{kind}: the late worker's answer");
         assert_eq!(job_result(&env.db.pool, &job).await?, first, "{kind}: the job's answer");
+    }
+    Ok(())
+}
+
+/// The worker stops on the last attempt, after the commit that saved the entries and before the job is marked
+/// done, or it fails there. The job is done, and nobody is told that the import failed. A last attempt that
+/// saved no answer still ends dead.
+#[tokio::test]
+async fn a_last_attempt_that_saved_the_entries_ends_done() -> R {
+    for (kind, bytes) in record_files() {
+        for (saved, expired) in [(true, true), (true, false), (false, true)] {
+            let case = format!("{kind}, saved {saved}, expired {expired}");
+            let env = Env::new().await?;
+            let pool = &env.db.pool;
+            let mut tx = pool.begin().await?;
+            let fam = common::family(&mut tx).await?;
+            tx.commit().await?;
+            let settings = Arc::new(env.db.settings(env.dir.path())?);
+            let ctx = JobContext::new(pool.clone(), settings, env.blobs.clone());
+            let id = record_job(&env, &fam, kind, bytes).await?.id;
+            sqlx::query("update job set max_attempts = 1 where id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            let last = claim(pool, "core", &ctx.worker_id, Some(&[kind.into()]))
+                .await?
+                .expect("claimed import");
+            assert_eq!((last.id, last.attempts), (id, last.max_attempts), "{case}");
+            let answer = if saved {
+                run_record_job(&ctx, &last).await?
+            } else {
+                let read = json!({"read": 1});
+                set_job_result(pool, &last, &read).await?;
+                read
+            };
+
+            if expired {
+                sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+                assert_eq!(reap_expired(pool).await?, 1, "{case}");
+            } else {
+                let lost = JobError::permanent("the connection was lost after the commit");
+                assert_eq!(fail(pool, &last, &lost, &ctx.worker_id).await?, "done", "{case}");
+            }
+            let (state, result, error): (String, Value, Option<String>) =
+                sqlx::query_as("select state, result, last_error from job where id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?;
+            let told: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'job_failed'")
+                .fetch_one(pool)
+                .await?;
+            let (ended, items) = if saved { ("done", 0) } else { ("dead", 1) };
+            assert_eq!((state.as_str(), told), (ended, items), "{case}: {error:?}");
+            assert_eq!((result, error.is_none()), (answer, saved), "{case}");
+        }
     }
     Ok(())
 }

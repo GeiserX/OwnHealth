@@ -330,6 +330,40 @@ test('a refused accept on the picked day says that nothing was accepted', async 
 	expect(server.decisions).toEqual([]);
 });
 
+test('an accept on the picked day that takes only rows the page has not loaded says how many, and a refusal is said on the page', async ({ page }) => {
+	const server = await routeTask(page, task);
+	waitForDates(server, 'Sodium');
+	// every loaded row waits for something else too, and the report has one more that the list leaves out
+	for (const [id, item] of server.rows) server.rows.set(id, { ...item, reasons: ['date_invalid', 'unit_unconvertible'] });
+	server.notListed = 1;
+	server.bulkRefusal = { status: 409, code: 'synthetic' };
+	await page.goto(url);
+	await page.locator('#dpick-day').fill('2026-03-10');
+	await onDay(page).click();
+	await expect(page.getByRole('alert').filter({ hasText: 'Synthetic refusal' })).toBeVisible();
+	await expect(result(page)).toHaveCount(0);
+	await page.route('**/api/review/bulk-accept', (route) => route.fulfill({ json: { accepted: ['5d0c5a0e-6b0f-4c57-9a3b-2f1f6f0a7c11'] } }));
+	await onDay(page).click();
+	await expect(result(page)).toBeFocused();
+	await expect(result(page)).toContainText('1 row accepted');
+	await expect(result(page)).toContainText('Rows on the picked day · Synthetic report A.svg');
+	await expect(result(page).getByRole('listitem')).toHaveCount(0);
+	await expect(page.getByRole('alert').filter({ hasText: 'Synthetic refusal' })).toHaveCount(0);
+});
+
+test('a role that no longer decides on the rows takes the result with it, without a new sign-in', async ({ page }) => {
+	await routeTask(page, task);
+	await page.goto(url);
+	await acceptSelected(page, 'Glucose');
+	await expect(result(page)).toContainText('1 row accepted');
+	const mine = await (await page.request.get('/api/me')).json() as { profiles: { slug: string }[] };
+	const profiles = mine.profiles.map((p) => (p.slug === 'alex' ? { ...p, role: 'viewer' } : p));
+	await page.route('**/api/me', (route) => route.fulfill({ json: { ...mine, profiles } }));
+	await row(page, 'Sodium').getByRole('button', { name: 'Accept Sodium' }).click();
+	await expect(row(page, 'Sodium')).toHaveCount(0);
+	await expect(result(page)).toHaveCount(0);
+});
+
 test.describe('another account', () => {
 	// The page route must hold the page itself, also when the share target worker would claim the tab.
 	test.use({ serviceWorkers: 'block' });

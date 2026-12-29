@@ -318,7 +318,7 @@ export const pt: Table = {
 	arc_reason_bad_source: "O ficheiro, o número da página ou a área marcada está indisponível ou é inválido.",
 	arc_reason_check_row: "O nome do paciente ou o valor na página de origem precisa de revisão.",
 	arc_reason_too_many_matches: "Há demasiados registos guardados para mostrar todas as correspondências aqui.",
-	arc_reason_clock_not_kept: "A hora está impressa noutro fuso horário, por isso só se guarda a data. Pode ser outra amostra desse dia.",
+	arc_reason_clock_not_kept: "Só se guarda a data. É possível que o relatório indique uma hora noutro fuso horário, por isso pode ser outra amostra desse dia.",
 	arc_refresh: "Atualizar pré-visualização",
 	arc_error: "Não foi possível guardar a pré-visualização ou a decisão. Atualize e tente novamente.",
 	arc_accepted: "Linhas aceites: {n}",

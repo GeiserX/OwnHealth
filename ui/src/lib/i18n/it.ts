@@ -318,7 +318,7 @@ export const it: Table = {
 	arc_reason_bad_source: "Il file, il numero di pagina o l’area segnata non è disponibile o non è valido.",
 	arc_reason_check_row: "Il nome del paziente o il valore sulla pagina di origine richiede una verifica.",
 	arc_reason_too_many_matches: "Ci sono troppi record salvati corrispondenti da mostrare qui.",
-	arc_reason_clock_not_kept: "L'ora è stampata in un altro fuso orario, quindi viene salvata solo la data. Può essere un altro campione dello stesso giorno.",
+	arc_reason_clock_not_kept: "Viene salvata solo la data. È possibile che il referto riporti un'ora in un altro fuso orario, quindi può essere un altro campione dello stesso giorno.",
 	arc_refresh: "Aggiorna anteprima",
 	arc_error: "Impossibile salvare l’anteprima o la decisione. Aggiorna e riprova.",
 	arc_accepted: "Righe accettate: {n}",

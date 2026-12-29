@@ -186,8 +186,9 @@ fn cents(v: &Value) -> Option<i64> {
 /// is said of the denial: "Not denied", "Partially denied" and "Denied in part" are none, "Denied: service
 /// not covered" is one. "Denied in Part B" names a part of Medicare, so it is one too. "Claim denied
 /// (partially)" sets the word apart, and it counts when it stands there alone. "Not all services were denied"
-/// is none either, while in "Not all records were received and the claim was denied" the "not all" is said of
-/// something else.
+/// and "Some services were denied" are none either, while in "Not all records were received and the claim was
+/// denied" the "not all" is said of something else. So is "Claim denied for some services" none, and "Claim
+/// denied for some reason" is one.
 fn says_denied(said: &str) -> bool {
     // what can stand between the two, as in "has not yet been denied"
     const BETWEEN: [&str; 10] = [
@@ -202,7 +203,10 @@ fn says_denied(said: &str) -> bool {
         "denied",
         "rejected",
     ];
-    // what can stand between "not all" and the denial beside those, as in "not all of the services were denied"
+    // a part of the services, as "not all"
+    const SOME: [&str; 4] = ["some", "several", "many", "most"];
+    // what can stand between "not all" or "some" and the denial beside those, as in "not all of the services
+    // were denied"
     const COUNTED: [&str; 23] = [
         "of",
         "the",
@@ -246,11 +250,12 @@ fn says_denied(said: &str) -> bool {
             Some([word @ ("partial" | "partially" | "partly")]) => *word,
             _ => "",
         };
-        // a "not all" that can still be said of a denial
+        // a "not all" or a "some" that can still be said of a denial
         let mut some = false;
         for (i, word) in words.iter().copied().enumerate() {
             some = match word {
                 "all" | "every" if i > 0 && words[i - 1] == "not" => true,
+                _ if SOME.contains(&word) => true,
                 _ => some && (BETWEEN.contains(&word) || COUNTED.contains(&word)),
             };
             if !BETWEEN.contains(&word) {
@@ -269,6 +274,10 @@ fn says_denied(said: &str) -> bool {
                     ),
                     ["in", "part", "a" | "b" | "c" | "d", ..] => false,
                     ["in", "part", ..] | ["partially" | "partly", ..] => true,
+                    // "denied for some services", and nothing else after it
+                    ["for", few, counted @ ..] if SOME.contains(few) => {
+                        !counted.is_empty() && counted.iter().all(|word| COUNTED.contains(word))
+                    }
                     _ => false,
                 };
         }
@@ -906,6 +915,16 @@ mod tests {
             json!({"disposition": "Claim denied (in Part B)"}),
             json!({"disposition": "Denied: not all services are covered"}),
             json!({"disposition": "Not all records were received and the claim was denied"}),
+            json!({"disposition": "Some records were missing and the claim was denied"}),
+            json!({"disposition": "Denied: some services are not covered"}),
+            json!({"disposition": "Some or all services were denied"}),
+            json!({"disposition": "Several records were missing and the claim was denied"}),
+            json!({"disposition": "Most recent claim denied"}),
+            json!({"disposition": "Every one of the services was denied"}),
+            json!({"disposition": "Claim denied for some reason"}),
+            json!({"disposition": "Claim denied for several reasons."}),
+            json!({"disposition": "Claim denied for all services"}),
+            json!({"disposition": "Claim denied for some services not covered"}),
             json!({"payment": payment("denied")}),
             json!({"payment": payment("denied"), "disposition": "Partially denied"}),
             json!({"payment": payment("another"), "disposition": "Claim denied."}),
@@ -937,6 +956,13 @@ mod tests {
             json!({"disposition": "Not all services were denied"}),
             json!({"disposition": "Not all of the claim lines have been denied."}),
             json!({"disposition": "Not every service was denied"}),
+            json!({"disposition": "Some services were denied"}),
+            json!({"disposition": "Some of the claim lines have been denied."}),
+            json!({"disposition": "Several services were denied"}),
+            json!({"disposition": "Many of the charges were denied"}),
+            json!({"disposition": "Most services have been denied."}),
+            json!({"disposition": "Claim denied for some services"}),
+            json!({"disposition": "Denied for several of the claim lines."}),
             json!({"disposition": "Not denied"}),
             json!({"disposition": "Not completely denied"}),
             json!({"disposition": "Not entirely denied"}),
