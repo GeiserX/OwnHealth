@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{Env, R};
-use ownhealth_core::jobs::{EnqueueOptions, Job, JobContext, JobError, claim, enqueue, fail, reap_expired};
+use ownhealth_core::jobs::{EnqueueOptions, Job, JobContext, JobError, claim, complete, enqueue, fail, reap_expired};
 use ownhealth_ingest_structured::jobs::import_fhir_job;
 use serde_json::{Value, json};
 
@@ -950,6 +950,15 @@ impl Unmarked {
         Ok(())
     }
 
+    /// Makes the job one whose commit did not let the file go, as one that an older version saved.
+    async fn keep_the_file(&self) -> R {
+        sqlx::query("update job set payload = payload - 'upload_released' where id = $1")
+            .bind(self.job.id)
+            .execute(&self.env.db.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Moves its document to Sam, and runs the removal of the old copy at once.
     async fn move_to_sam(&self, case: &str) -> R {
         let mut tx = self.env.db.pool.begin().await?;
@@ -1026,10 +1035,7 @@ async fn a_saved_import_lets_go_of_a_file_whose_document_left_meanwhile() -> R {
         for expired in [true, false] {
             let case = format!("{kind}, expired {expired}");
             let u = Unmarked::new(kind, &bytes).await?;
-            sqlx::query("update job set payload = payload - 'upload_released' where id = $1")
-                .bind(u.job.id)
-                .execute(&u.env.db.pool)
-                .await?;
+            u.keep_the_file().await?;
             u.move_to_sam(&case).await?;
             assert!(u.has("alex"), "{case}: the file went while its import was running");
 
@@ -1037,6 +1043,75 @@ async fn a_saved_import_lets_go_of_a_file_whose_document_left_meanwhile() -> R {
             let removals = u.drain(REMOVE_UPLOAD_JOB).await?;
             assert!(u.has("sam"), "{case}: the moved document lost its file");
             assert_eq!((removals, u.has("alex")), (1, false), "{case}: the old copy");
+        }
+    }
+    Ok(())
+}
+
+/// The same when the worker that ran the job marks it done as usual. When something holds the removal of the file at
+/// that moment, the job stays running, and the pass after its lease ends it.
+#[tokio::test]
+async fn a_usual_end_lets_go_of_a_file_whose_document_left_meanwhile() -> R {
+    use ownhealth_core::blobs::{REMOVE_UPLOAD_JOB, queue_removal};
+    for (kind, bytes) in saving_imports()? {
+        for busy in [false, true] {
+            let case = format!("{kind}, busy {busy}");
+            let u = Unmarked::new(kind, &bytes).await?;
+            let pool = &u.env.db.pool;
+            u.keep_the_file().await?;
+            u.move_to_sam(&case).await?;
+            assert!(u.has("alex"), "{case}: the file went while its import was running");
+
+            let answer = job_result(pool, &u.job).await?;
+            if busy {
+                let mut holder = pool.begin().await?;
+                queue_removal(
+                    &mut *pool.acquire().await?,
+                    u.fam.household_id,
+                    u.fam.profile("alex"),
+                    &u.sha,
+                )
+                .await?;
+                let held = sqlx::query("select id from job where kind = $1 and state = 'queued' for update")
+                    .bind(REMOVE_UPLOAD_JOB)
+                    .execute(&mut *holder)
+                    .await?;
+                assert_eq!(held.rows_affected(), 1, "{case}: no removal to hold");
+                let ended = complete(pool, &u.job, &u.ctx.worker_id, Some(&answer)).await;
+                assert!(ended.is_err(), "{case}: it ended without the removal: {ended:?}");
+                holder.rollback().await?;
+                u.end(true, &case).await?;
+            } else {
+                assert!(complete(pool, &u.job, &u.ctx.worker_id, Some(&answer)).await?, "{case}");
+            }
+            assert_eq!(job_result(pool, &u.job).await?, answer, "{case}");
+            let removals = u.drain(REMOVE_UPLOAD_JOB).await?;
+            assert!(u.has("sam"), "{case}: the moved document lost its file");
+            assert_eq!((removals, u.has("alex")), (1, false), "{case}: the old copy");
+        }
+    }
+    Ok(())
+}
+
+/// The usual end leaves the file of a document that is still there. It queues a removal only when the import has not
+/// let the file go, and that removal keeps the file as well.
+#[tokio::test]
+async fn a_usual_end_keeps_the_file_of_its_document() -> R {
+    use ownhealth_core::blobs::REMOVE_UPLOAD_JOB;
+    for (kind, bytes) in saving_imports()? {
+        for (let_go, expected) in [(true, 0), (false, 1)] {
+            let case = format!("{kind}, let go {let_go}");
+            let u = Unmarked::new(kind, &bytes).await?;
+            if !let_go {
+                u.keep_the_file().await?;
+            }
+            let answer = job_result(&u.env.db.pool, &u.job).await?;
+            assert!(
+                complete(&u.env.db.pool, &u.job, &u.ctx.worker_id, Some(&answer)).await?,
+                "{case}"
+            );
+            let removals = u.drain(REMOVE_UPLOAD_JOB).await?;
+            assert_eq!((removals, u.has("alex")), (expected, true), "{case}");
         }
     }
     Ok(())
