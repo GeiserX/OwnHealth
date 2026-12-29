@@ -950,6 +950,17 @@ impl Unmarked {
         Ok(())
     }
 
+    /// Moves its document to Sam, and runs the removal of the old copy at once.
+    async fn move_to_sam(&self, case: &str) -> R {
+        let mut tx = self.env.db.pool.begin().await?;
+        let (sam, user) = (self.fam.profile("sam"), self.fam.user("alex"));
+        ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &self.env.blobs, self.doc, sam, user, None).await?;
+        tx.commit().await?;
+        let ran = self.drain(ownhealth_core::documents::DROP_MOVED_JOB).await?;
+        assert_eq!(ran, 1, "{case}: the removal of the move");
+        Ok(())
+    }
+
     /// Runs the queued jobs of `kind`, and says how many ran.
     async fn drain(&self, kind: &str) -> anyhow::Result<usize> {
         Ok(ownhealth_core::jobs::drain(&self.ctx, "core", 10, Some(&[kind.to_string()])).await?)
@@ -978,21 +989,48 @@ fn saving_imports() -> anyhow::Result<Vec<(&'static str, Vec<u8>)>> {
 }
 
 /// The import saved its entries, and its document moved to another profile before the job was marked done. The
-/// removal of the old copy ran meanwhile and skipped it, because the job still named the file. The end of the job
-/// queues another one, and the old copy goes.
+/// commit let the file go, so the removal of the move takes the old copy at once. A later run of the job finds no
+/// file, and answers from what the import saved.
+#[tokio::test]
+async fn a_move_right_after_the_import_was_saved_takes_the_old_copy_along() -> R {
+    for (kind, bytes) in saving_imports()? {
+        let u = Unmarked::new(kind, &bytes).await?;
+        u.move_to_sam(kind).await?;
+        assert!(u.has("sam"), "{kind}: the moved document lost its file");
+        assert!(!u.has("alex"), "{kind}: the old copy stayed");
+
+        let again = Job {
+            attempts: 2,
+            ..u.job.clone()
+        };
+        let import = ownhealth_core::jobs::handler_for(kind).expect("import handler");
+        let answer = import(u.ctx.clone(), again).await?.expect("saved summary");
+        assert_eq!(answer, job_result(&u.env.db.pool, &u.job).await?, "{kind}");
+        let documents: Vec<(uuid::Uuid, Option<uuid::Uuid>)> =
+            sqlx::query_as("select id, profile_id from document where blob_sha256 = decode($1, 'hex')")
+                .bind(&u.sha)
+                .fetch_all(&u.env.db.pool)
+                .await?;
+        assert_eq!(documents, [(u.doc, Some(u.fam.profile("sam")))], "{kind}");
+    }
+    Ok(())
+}
+
+/// The same for a job whose commit did not let the file go, as one that an older version saved. The removal of the
+/// move skips the old copy, because the job still names the file. The end of the job queues another one, and the old
+/// copy goes.
 #[tokio::test]
 async fn a_saved_import_lets_go_of_a_file_whose_document_left_meanwhile() -> R {
     use ownhealth_core::blobs::REMOVE_UPLOAD_JOB;
-    use ownhealth_core::documents::DROP_MOVED_JOB;
     for (kind, bytes) in saving_imports()? {
         for expired in [true, false] {
             let case = format!("{kind}, expired {expired}");
             let u = Unmarked::new(kind, &bytes).await?;
-            let mut tx = u.env.db.pool.begin().await?;
-            let (sam, user) = (u.fam.profile("sam"), u.fam.user("alex"));
-            ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &u.env.blobs, u.doc, sam, user, None).await?;
-            tx.commit().await?;
-            assert_eq!(u.drain(DROP_MOVED_JOB).await?, 1, "{case}: the removal of the move");
+            sqlx::query("update job set payload = payload - 'upload_released' where id = $1")
+                .bind(u.job.id)
+                .execute(&u.env.db.pool)
+                .await?;
+            u.move_to_sam(&case).await?;
             assert!(u.has("alex"), "{case}: the file went while its import was running");
 
             u.end(expired, &case).await?;

@@ -12,7 +12,7 @@
 //! - whether a queued job with failed attempts now waits for something outside, unless its error is the
 //!   partition wait or a full disk: it counts as retrying.
 //!
-//! The query reads the whole table once. No index serves the ended jobs, and nothing deletes them, so its
+//! The query reads the whole table twice. No index serves the ended jobs, and nothing deletes them, so its
 //! cost grows with the history: run it on demand or every few minutes, not every second.
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -135,15 +135,14 @@ pub struct QueueHealth {
     pub kinds: Vec<KindHealth>,
 }
 
-// Each job gets one class; the select counts the classes. `items` is read once, not once per dead job: no
-// index finds a review item by its job. The item of a job that belongs to no household is left out: no review
+// `totals` reads the whole table in one pass and sorts nothing. `counts` gives each job that is not done one class
+// and counts the classes; `job_dedupe` allows one `previous` at most. `items` is read once, not once per dead job:
+// no index finds a review item by its job. The item of a job that belongs to no household is left out: no review
 // queue shows it, so nobody could close it.
 const HEALTH_SQL: &str = "with items as (select payload->>'job_id' as job_id, bool_or(status = 'open') as is_open \
        from review_item where kind = 'job_failed' and household_id is not null group by 1), \
-     judged as (select j.queue, case when j.kind = any($2::text[]) then j.kind else 'other' end as kind, \
-         j.run_after, j.finished_at, \
-         case when j.state = 'queued' and j.kind = $3 and exists (select 1 from job previous \
-             where previous.dedupe_key = j.dedupe_key || $4 and previous.state in ('queued', 'running')) then 'waiting' \
+     judged as (select j.queue, j.kind, j.run_after, \
+         case when j.state = 'queued' and previous.dedupe_key is not null then 'waiting' \
            when j.state = 'queued' and j.run_after <= $1::timestamptz then 'due' \
            when j.state = 'queued' and j.last_error is null then 'scheduled' \
            when j.state = 'queued' and (j.attempts = 0 \
@@ -151,27 +150,45 @@ const HEALTH_SQL: &str = "with items as (select payload->>'job_id' as job_id, bo
            when j.state = 'queued' then 'retrying' \
            when j.state = 'running' and j.locked_until >= $1::timestamptz then 'running' \
            when j.state = 'running' then 'expired' \
-           when j.state = 'done' then 'done' \
            when j.state = 'failed' then 'dead_open' \
            when coalesce(i.is_open, j.finished_at > $1::timestamptz - interval '1 day') then 'dead_open' \
            else 'dead' end as class \
-       from job j left join items i on j.state = 'dead' and i.job_id = j.id::text) \
-     select queue, kind, \
-       count(*) filter (where class = 'due') as due, \
-       floor(extract(epoch from $1::timestamptz - min(run_after) filter (where class = 'due')))::bigint \
-         as oldest_due_seconds, \
-       count(*) filter (where class = 'scheduled') as scheduled, \
-       count(*) filter (where class = 'waiting') as waiting, \
-       count(*) filter (where class = 'retrying') as retrying, \
-       count(*) filter (where class = 'running') as running, \
-       count(*) filter (where class = 'expired') as expired, \
-       count(*) filter (where class in ('dead', 'dead_open')) as dead, \
-       count(*) filter (where class = 'dead_open') as dead_open, \
-       count(*) filter (where class = 'done' and finished_at > $1::timestamptz - interval '1 hour') as done_last_hour, \
-       floor(extract(epoch from $1::timestamptz - max(finished_at) filter (where class = 'done')))::bigint \
-         as last_success_seconds, \
-       floor(extract(epoch from $1::timestamptz - max(finished_at)))::bigint as last_end_seconds \
-     from judged group by queue, kind order by queue, kind";
+       from job j \
+         left join job previous on j.state = 'queued' and j.kind = $3 \
+           and previous.dedupe_key = j.dedupe_key || $4 and previous.state in ('queued', 'running') \
+         left join items i on j.state = 'dead' and i.job_id = j.id::text \
+       where j.state <> 'done'), \
+     counts as (select queue, kind, \
+         count(*) filter (where class = 'due') as due, \
+         min(run_after) filter (where class = 'due') as due_since, \
+         count(*) filter (where class = 'scheduled') as scheduled, \
+         count(*) filter (where class = 'waiting') as waiting, \
+         count(*) filter (where class = 'retrying') as retrying, \
+         count(*) filter (where class = 'running') as running, \
+         count(*) filter (where class = 'expired') as expired, \
+         count(*) filter (where class in ('dead', 'dead_open')) as dead, \
+         count(*) filter (where class = 'dead_open') as dead_open \
+       from judged group by queue, kind), \
+     totals as (select queue, kind, \
+         count(*) filter (where state = 'done' and finished_at > $1::timestamptz - interval '1 hour') \
+           as done_last_hour, \
+         max(finished_at) filter (where state = 'done') as last_success, \
+         max(finished_at) as last_end \
+       from job group by queue, kind) \
+     select t.queue, case when t.kind = any($2::text[]) then t.kind else 'other' end as kind, \
+       coalesce(sum(c.due), 0)::bigint as due, \
+       floor(extract(epoch from $1::timestamptz - min(c.due_since)))::bigint as oldest_due_seconds, \
+       coalesce(sum(c.scheduled), 0)::bigint as scheduled, \
+       coalesce(sum(c.waiting), 0)::bigint as waiting, \
+       coalesce(sum(c.retrying), 0)::bigint as retrying, \
+       coalesce(sum(c.running), 0)::bigint as running, \
+       coalesce(sum(c.expired), 0)::bigint as expired, \
+       coalesce(sum(c.dead), 0)::bigint as dead, \
+       coalesce(sum(c.dead_open), 0)::bigint as dead_open, \
+       sum(t.done_last_hour)::bigint as done_last_hour, \
+       floor(extract(epoch from $1::timestamptz - max(t.last_success)))::bigint as last_success_seconds, \
+       floor(extract(epoch from $1::timestamptz - max(t.last_end)))::bigint as last_end_seconds \
+     from totals t left join counts c on c.queue = t.queue and c.kind = t.kind group by 1, 2 order by 1, 2";
 
 /// The queue now, by the database's clock (the one the leases are written with), for the registered kinds.
 pub async fn check(conn: &mut PgConnection) -> sqlx::Result<QueueHealth> {

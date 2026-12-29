@@ -11,7 +11,7 @@ use ownhealth_core::jobs::{
 use ownhealth_core::queue_health::{KindHealth, QueueHealth, State, check, check_at};
 use ownhealth_core::testing::TestDb;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, Row};
 
 const KINDS: [&str; 5] = ["qh.ok", "qh.flaky", "qh.bad", "qh.long", "source.poll"];
 
@@ -481,6 +481,175 @@ async fn the_json_holds_only_the_agreed_keys_and_the_text_the_same_rows() -> R {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!((lines.len(), lines[0]), (3, "state: working"), "{text}");
     assert!(lines[2].starts_with("core") && lines[2].contains("qh.ok"), "{text}");
+    Ok(())
+}
+
+/// The answer of [`check_at`] worked out the plain way: each job gets one class, and the classes are counted. That is
+/// slow for a long job table, because PostgreSQL works out the class again for each count.
+const PLAIN_SQL: &str = "with items as (select payload->>'job_id' as job_id, bool_or(status = 'open') as is_open \
+       from review_item where kind = 'job_failed' and household_id is not null group by 1), \
+     judged as (select j.queue, case when j.kind = any($2::text[]) then j.kind else 'other' end as kind, \
+         j.run_after, j.finished_at, \
+         case when j.state = 'queued' and j.kind = $3 and exists (select 1 from job previous \
+             where previous.dedupe_key = j.dedupe_key || $4 and previous.state in ('queued', 'running')) then 'waiting' \
+           when j.state = 'queued' and j.run_after <= $1::timestamptz then 'due' \
+           when j.state = 'queued' and j.last_error is null then 'scheduled' \
+           when j.state = 'queued' and (j.attempts = 0 \
+             or j.last_error like any (array['PartitionPendingError:%', 'StorageFullError:%'])) then 'waiting' \
+           when j.state = 'queued' then 'retrying' \
+           when j.state = 'running' and j.locked_until >= $1::timestamptz then 'running' \
+           when j.state = 'running' then 'expired' \
+           when j.state = 'done' then 'done' \
+           when j.state = 'failed' then 'dead_open' \
+           when coalesce(i.is_open, j.finished_at > $1::timestamptz - interval '1 day') then 'dead_open' \
+           else 'dead' end as class \
+       from job j left join items i on j.state = 'dead' and i.job_id = j.id::text) \
+     select queue, kind, \
+       count(*) filter (where class = 'due') as due, \
+       floor(extract(epoch from $1::timestamptz - min(run_after) filter (where class = 'due')))::bigint \
+         as oldest_due_seconds, \
+       count(*) filter (where class = 'scheduled') as scheduled, \
+       count(*) filter (where class = 'waiting') as waiting, \
+       count(*) filter (where class = 'retrying') as retrying, \
+       count(*) filter (where class = 'running') as running, \
+       count(*) filter (where class = 'expired') as expired, \
+       count(*) filter (where class in ('dead', 'dead_open')) as dead, \
+       count(*) filter (where class = 'dead_open') as dead_open, \
+       count(*) filter (where class = 'done' and finished_at > $1::timestamptz - interval '1 hour') as done_last_hour, \
+       floor(extract(epoch from $1::timestamptz - max(finished_at) filter (where class = 'done')))::bigint \
+         as last_success_seconds, \
+       floor(extract(epoch from $1::timestamptz - max(finished_at)))::bigint as last_end_seconds \
+     from judged group by queue, kind order by queue, kind";
+
+/// The answer is that of the plain query, for a mix of every state, error, time, key and review item, at several times.
+/// The data holds a case for each field in which a query that reads the wrong jobs gives another value.
+#[tokio::test]
+async fn the_answer_is_that_of_the_plain_query() -> R {
+    let f = Fake::new().await?;
+    let household: uuid::Uuid = sqlx::query_scalar("insert into household (name) values ('Rivera') returning id")
+        .fetch_one(f.pool())
+        .await?;
+    // `hashtext` spreads the other columns over the rows, the same way in each run. Some times are a minute later,
+    // so that two different answers cannot be equal by chance: every time of `free text 2`, and in each kind the end of
+    // the failed jobs (for `qh.bad`, of the dead ones).
+    let jobs = sqlx::query(
+        "insert into job (queue, kind, payload, dedupe_key, state, run_after, attempts, last_error, locked_until, \
+           finished_at) \
+         select q, k, '{}'::jsonb, case when hashtext('key' || n) & 3 > 0 then 'key:' || n end, s, \
+           $1::timestamptz + shift, hashtext('attempts' || n) & 1, e, \
+           case when hashtext('lease' || n) & 3 > 0 then $1::timestamptz + shift end, \
+           case when hashtext('end' || n) & 3 > 0 then $1::timestamptz + shift \
+             + case when s = case k when 'qh.bad' then 'dead' else 'failed' end then interval '1 minute' \
+               else interval '0' end end \
+         from (select q, k, s, e, base + case k when 'free text 2' then interval '1 minute' else interval '0' end \
+             as shift, row_number() over () as n from unnest(array['core', 'ocr']) q \
+           cross join unnest(array['qh.ok', 'qh.bad', 'source.poll', 'free text 1', 'free text 2']) k \
+           cross join unnest(array['queued', 'running', 'done', 'failed', 'dead']) s \
+           cross join unnest(array[null, 'PartitionPendingError: x', 'StorageFullError: x', 'Timeout: x']) e \
+           cross join unnest(array['-30 hours', '-2 hours', '-10 minutes', '2 hours']::interval[]) base) x",
+    )
+    .bind(f.start)
+    .execute(f.pool())
+    .await?;
+    assert_eq!(jobs.rows_affected(), 800);
+    // the previous poll of half of the queued jobs, in a state that holds them back or in one that does not
+    let previous = sqlx::query(
+        "insert into job (kind, payload, dedupe_key, state, run_after) \
+         select 'qh.long', '{}'::jsonb, dedupe_key || ':previous', \
+           (array['queued', 'running', 'done', 'dead'])[1 + (hashtext('previous' || id) & 3)], run_after \
+         from job where state = 'queued' and dedupe_key is not null and hashtext('half' || id) & 1 = 0",
+    )
+    .execute(f.pool())
+    .await?;
+    assert!(previous.rows_affected() > 20);
+    // the oldest polls of all wait for a previous one that is queued or running, the next two for none, because theirs
+    // ended; one kind has only a job that ended on one queue, and only one that never ended on the other
+    let few = sqlx::query(
+        "insert into job (queue, kind, payload, dedupe_key, state, run_after, finished_at) \
+         select q, k, '{}'::jsonb, key, s, $1::timestamptz + shift, \
+           case when s in ('done', 'dead') then $1::timestamptz + shift end \
+         from (values ('core', 'source.poll', 'held 1', 'queued', interval '-40 hours'), \
+           ('core', 'qh.ok', 'held 1:previous', 'queued', interval '2 hours'), \
+           ('core', 'source.poll', 'held 2', 'queued', interval '-40 hours'), \
+           ('core', 'qh.ok', 'held 2:previous', 'running', interval '2 hours'), \
+           ('core', 'source.poll', 'free 1', 'queued', interval '-35 hours'), \
+           ('core', 'qh.ok', 'free 1:previous', 'done', interval '-35 hours'), \
+           ('core', 'source.poll', 'free 2', 'queued', interval '-35 hours'), \
+           ('core', 'qh.ok', 'free 2:previous', 'dead', interval '-35 hours'), \
+           ('core', 'qh.flaky', null, 'done', interval '-30 hours'), \
+           ('ocr', 'qh.flaky', null, 'queued', interval '2 hours')) v (q, k, key, s, shift)",
+    )
+    .bind(f.start)
+    .execute(f.pool())
+    .await?;
+    assert_eq!(few.rows_affected(), 10);
+    // no item, an open one, a closed one, one of each, an open one that no household has, and an open one of another
+    // kind
+    let items = sqlx::query(
+        "insert into review_item (household_id, kind, payload, status) \
+         select case when v.ours then $1::uuid end, v.kind, jsonb_build_object('job_id', j.id), v.status \
+         from job j join (values (0, 'job_failed', 'open', true), (1, 'job_failed', 'dismissed', true), \
+           (2, 'job_failed', 'open', true), (2, 'job_failed', 'dismissed', true), (3, 'job_failed', 'open', false), \
+           (4, 'candidate_row', 'open', true)) v (part, kind, status, ours) on hashtext('item' || j.id) & 7 = v.part",
+    )
+    .bind(household)
+    .execute(f.pool())
+    .await?;
+    assert!(items.rows_affected() > 100);
+
+    let kinds = KINDS.map(String::from);
+    let mut c = f.pool().acquire().await?;
+    // at 2, 3 and 26 hours, jobs stand exactly on the limits: due or lease now, ended an hour ago, ended a day ago
+    for hours in [0, -3, 1, 2, 3, 23, 26, 24 * 30] {
+        let now = f.start + Duration::hours(hours);
+        let health = check_at(&mut c, now, &kinds).await?;
+        let rows = sqlx::query(PLAIN_SQL)
+            .bind(now)
+            .bind(&kinds[..])
+            .bind("source.poll")
+            .bind(":previous")
+            .fetch_all(&mut *c)
+            .await?;
+        let ends = rows
+            .iter()
+            .map(|r| -> sqlx::Result<(Option<i64>, Option<i64>)> {
+                Ok((r.try_get("last_success_seconds")?, r.try_get("last_end_seconds")?))
+            })
+            .collect::<sqlx::Result<Vec<_>>>()?;
+        // an age below zero shows as zero, so late times must tell the two apart as well
+        assert!(
+            ends.iter()
+                .any(|(well, end)| well != end && well.is_some_and(|s| s > 0 || hours < 23)),
+            "no kind has a last end other than its last success after {hours} hours: {ends:?}"
+        );
+        let mut plain = rows
+            .iter()
+            .map(KindHealth::from_row)
+            .collect::<sqlx::Result<Vec<_>>>()?;
+        assert_eq!(health.kinds.len(), plain.len(), "after {hours} hours");
+        for (new, old) in health.kinds.iter().zip(&mut plain) {
+            // what `check_at` does after its query
+            old.state = new.state;
+            old.oldest_due_seconds = old.oldest_due_seconds.map(|s| s.max(0));
+            old.last_success_seconds = old.last_success_seconds.map(|s| s.max(0));
+            assert_eq!(new, old, "after {hours} hours");
+        }
+        if hours == 0 {
+            let sum = |count: fn(&KindHealth) -> i64| plain.iter().map(count).sum::<i64>();
+            let seen = [
+                sum(|k| k.due),
+                sum(|k| k.scheduled),
+                sum(|k| k.waiting),
+                sum(|k| k.retrying),
+                sum(|k| k.running),
+                sum(|k| k.expired),
+                sum(|k| k.dead - k.dead_open),
+                sum(|k| k.dead_open),
+                sum(|k| k.done_last_hour),
+            ];
+            assert!(seen.iter().all(|n| *n > 0), "a class has no job: {seen:?}");
+        }
+    }
     Ok(())
 }
 

@@ -207,9 +207,10 @@ fn says_denied(said: &str) -> bool {
     const SOME: [&str; 4] = ["some", "several", "many", "most"];
     // what can stand between "not all" or "some" and the denial beside those, as in "not all of the services
     // were denied"
-    const COUNTED: [&str; 23] = [
+    const COUNTED: [&str; 24] = [
         "of",
         "the",
+        "only",
         "claim",
         "claims",
         "line",
@@ -923,6 +924,7 @@ mod tests {
             json!({"disposition": "Every one of the services was denied"}),
             json!({"disposition": "Claim denied for some reason"}),
             json!({"disposition": "Claim denied for several reasons."}),
+            json!({"disposition": "Claim denied for some reason only"}),
             json!({"disposition": "Claim denied for all services"}),
             json!({"disposition": "Claim denied for some services not covered"}),
             json!({"payment": payment("denied")}),
@@ -962,6 +964,7 @@ mod tests {
             json!({"disposition": "Many of the charges were denied"}),
             json!({"disposition": "Most services have been denied."}),
             json!({"disposition": "Claim denied for some services"}),
+            json!({"disposition": "Claim denied for some services only"}),
             json!({"disposition": "Denied for several of the claim lines."}),
             json!({"disposition": "Not denied"}),
             json!({"disposition": "Not completely denied"}),
