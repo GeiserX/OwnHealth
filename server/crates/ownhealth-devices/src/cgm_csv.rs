@@ -95,7 +95,7 @@ use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_ingest_structured::fhir::mark_imported;
-use ownhealth_ingest_structured::jobs::document_of_type;
+use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, saved_upload_result};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -1355,6 +1355,11 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         ownhealth_core::access::lock_profile_for_share(&mut tx, p).await?;
         ownhealth_ingest_structured::retract::lock_exports(&mut tx, p, "cgm_csv").await?;
     }
+    // under the lock, which another run of this job holds until its import is saved, and before the file: the
+    // document may have moved since, and its file with it
+    if let Some(done) = saved_upload_result(&mut *tx, &job).await? {
+        return Ok(Some(done));
+    }
     let doc = document_of_type(&mut tx, &ctx.blobs, &job.payload, mime, &channel, WEARABLES_DOC_TYPE).await?;
     let server = std::env::var("OWNHEALTH_TIMEZONE").ok();
     let (server, browser) = known_zones(&mut tx, server.as_deref(), job.str("timezone")).await?;
@@ -1372,9 +1377,10 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         Error::Upload(m) | Error::Invalid(m) => JobError::permanent(m),
         other => JobError::from(other),
     })?;
-    tx.commit().await?;
     let mut out = summary.to_value();
     out["cgm_csv"] = details;
+    keep_upload_result(&mut tx, &job, &out).await?;
+    tx.commit().await?;
     Ok(Some(out))
 }
 

@@ -1157,6 +1157,9 @@ async fn a_saved_import_whose_removal_is_busy_ends_on_the_next_pass() -> R {
         ("import.ccda", "a2"),
         ("import.apple_health", "a3"),
         ("import.garmin_zip", "a4"),
+        ("import.cgm_csv", "a5"),
+        ("import.gadgetbridge", "a6"),
+        ("import.fit", "a7"),
     ] {
         let sha = byte.repeat(32);
         ownhealth_core::blobs::queue_removal(&mut c, f.household_id, alex, &sha).await?;

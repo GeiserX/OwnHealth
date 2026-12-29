@@ -301,6 +301,38 @@ pub(crate) async fn saved_result<'c>(
     )
 }
 
+/// The answer that an upload's import saved on its job ([`keep_upload_result`]). None for a job that reads a stored
+/// document again: a retraction can count on that job to run once more, so nothing may answer for it.
+pub async fn saved_upload_result<'c>(
+    executor: impl sqlx::PgExecutor<'c>,
+    job: &Job,
+) -> Result<Option<Value>, JobError> {
+    if py::truthy(job.payload.get("document_id")) {
+        return Ok(None);
+    }
+    saved_result(executor, job.id, &job.kind).await
+}
+
+/// Puts an upload's answer on its job and lets its file go, as [`keep_result`] does, for an import that never waits
+/// for the job's row: who holds that row can wait for the document, which this import holds. It is the last statement
+/// before the commit. When somebody holds the row, the job keeps no answer, and a later run imports the file again.
+pub async fn keep_upload_result(conn: &mut PgConnection, job: &Job, result: &Value) -> Result<(), JobError> {
+    if py::truthy(job.payload.get("document_id")) {
+        return Ok(());
+    }
+    sqlx::query(
+        "update job set result = $3, payload = payload || '{\"upload_released\": true}' \
+         where id = (select id from job where id = $1 and kind = $2 and result->>'document_id' is null \
+           and $3::jsonb->>'document_id' is not null for no key update skip locked)",
+    )
+    .bind(job.id)
+    .bind(&job.kind)
+    .bind(result)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Hold the job row through apply so the receipt or a partition wait settles before the reaper.
 async fn lock_apple_health_job(conn: &mut PgConnection, job: &Job) -> Result<Option<Value>, JobError> {
     let stored: Option<(String, Option<Value>)> =

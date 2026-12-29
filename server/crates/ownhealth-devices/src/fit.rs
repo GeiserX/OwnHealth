@@ -67,7 +67,8 @@ use ownhealth_core::documents::WEARABLES_DOC_TYPE;
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
-use ownhealth_ingest_structured::jobs::document_of_type;
+use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, saved_upload_result};
+use ownhealth_ingest_structured::retract::lock_stored_document;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -1137,6 +1138,12 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
     ) else {
         return Err(JobError::permanent("bad payload: 'profile_id' and 'blob_sha256'"));
     };
+    // before the file: an earlier run that saved the import may have deleted the upload, or the document may have
+    // moved since, and its file with it
+    if let Some(done) = saved_upload_result(&ctx.pool, job).await? {
+        forget_upload(ctx, profile_id, sha, job.id).await;
+        return Ok(Some(done));
+    }
     let owner = BlobOwner::Profile(profile_id);
     if !ctx.blobs.exists(owner, sha) {
         return Err(JobError::permanent(format!(
@@ -1173,15 +1180,24 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
         stored["filename"] = json!(filename[..filename.len() - 3]);
     }
     let doc = document_of_type(&mut tx, &ctx.blobs, &stored, FIT_MIME, channel, WEARABLES_DOC_TYPE).await?;
+    // the document can wait for another run of this job, which saves its answer in one commit with it: look again,
+    // and leave nothing of this run, nor the copy it stored above
+    if let Some(done) = saved_upload_result(&mut *tx, job).await? {
+        tx.rollback().await?;
+        forget_upload(ctx, profile_id, sha, job.id).await;
+        forget_upload(ctx, profile_id, &kept_sha, job.id).await;
+        return Ok(Some(done));
+    }
     let (summary, details) = import_read(&mut tx, profile_id, doc, &read, all, reasons, source_id)
         .await
         .map_err(job_error)?;
+    let mut out = summary.to_value();
+    out["fit"] = details;
+    keep_upload_result(&mut tx, job, &out).await?;
     tx.commit().await?;
     if kept_sha != sha {
         forget_upload(ctx, profile_id, sha, job.id).await;
     }
-    let mut out = summary.to_value();
-    out["fit"] = details;
     Ok(Some(out))
 }
 
@@ -1240,6 +1256,9 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         return out;
     }
     let mut tx = ctx.pool.begin().await?;
+    if let Some(left) = lock_stored_document(&mut tx, &job).await? {
+        return Ok(Some(left.to_value()));
+    }
     let doc = document_of_type(
         &mut tx,
         &ctx.blobs,

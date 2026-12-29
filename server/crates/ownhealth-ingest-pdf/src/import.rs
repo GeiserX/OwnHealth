@@ -26,6 +26,7 @@ use ownhealth_core::review::{
 };
 use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
+use ownhealth_ingest_structured::retract::{WithdrawOp, withdraws_cycle_records};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -1726,22 +1727,72 @@ pub(crate) async fn accept_identity(
     Ok(Vec::new())
 }
 
-/// Structured files run their own import again; everything else (PDF, image) the PDF one. A CGM export
-/// (`cgm`: its flags hold `cgm_csv`) runs the CGM import of the stored document, which reads the file in
-/// the zone it keeps. Garmin, Strava and Fitbit Takeout exports store readings for replay.
-fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
-    if cgm {
-        return "import.cgm_csv";
-    }
+/// The job that reads a moved document again on its new profile (`documents::stored_job`); None for a file that no
+/// import reads. Two mimes hold several kinds of file: a CSV is a CGM export only when its flags say so (`cgm`), else
+/// an ECG that an Apple Health export brought, and JSON lines are a Garmin export's readings unless the file is a
+/// clinical archive's (`archive`). A CGM export runs the CGM import of the stored document, which reads the file in
+/// the zone it keeps.
+fn reimport_kind(mime: &str, cgm: bool, archive: bool) -> Option<&'static str> {
     match mime {
-        "application/fhir+json" | "application/fhir+ndjson" => "import.fhir_bundle",
-        "application/zip" => "import.apple_health",
-        ownhealth_ingest_structured::ccda::MIME => ownhealth_ingest_structured::ccda::JOB,
-        ownhealth_core::documents::GARMIN_READINGS_MIME => "import.garmin_zip",
-        ownhealth_core::documents::STRAVA_READINGS_MIME => "import.strava_zip",
-        ownhealth_core::documents::FITBIT_READINGS_MIME => "import.fitbit_takeout",
-        _ => "import.pdf",
+        _ if cgm => Some("import.cgm_csv"),
+        "text/csv" => None,
+        ownhealth_core::archive::MIME if archive => None,
+        _ => ownhealth_core::documents::stored_job(mime),
     }
+}
+
+/// Whether a current or provisional reading or record names the document as its source. Family history is left out: the
+/// caller refuses for the relatives a file added, and the shared ones route again on the new profile. Cycle records
+/// count only with `cycle`.
+async fn has_live_records(conn: &mut PgConnection, document_id: Uuid, cycle: bool) -> Result<bool> {
+    for table in ownhealth_core::lifecycle::LIFECYCLE_TABLES {
+        if table == ownhealth_core::family::TABLE || (!cycle && matches!(table, "cycle_entry" | "cycle_interval")) {
+            continue;
+        }
+        let direct = if table == "observation" {
+            " or f.document_id = $1"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "select exists (select 1 from {table} f left join src s on s.id = f.src_id \
+             where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'))"
+        );
+        if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(document_id)
+            .fetch_one(&mut *conn)
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The refusal to move a file that something saved names, when no import brings that back. It never says what, how many
+/// or of which kind: the person who moves the file may not be allowed to read it. It comes after the question for Cycle
+/// access ([`withdraws_cycle_records`]), so nobody is told to remove a Cycle record that they cannot see.
+const SAVED_FROM_FILE: &str = "a reading or record was saved from this file and would be lost, so it cannot move to another profile; remove that reading or record first";
+
+/// Whether a current or provisional reading of the document came from an agent's proposal that a person accepted, also
+/// when somebody corrected it since. The accepted proposal says so: a source can name the file and no row of an import
+/// for other reasons (a structured import, a citation of an archive). The walk starts at what the accepted proposals of
+/// the document saved, and goes forward to each later version. It stops at a version with a row of an import:
+/// a value that an import put in the place of an agent's comes back with the import. A proposal can also hold readings
+/// that cite no document, and those do not count. Only readings are asked for: a record that an agent proposes names no
+/// document, and one that it corrects keeps the document of the record before it, which an import wrote.
+async fn has_agent_readings(conn: &mut PgConnection, document_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "with recursive line (id) as ( \
+           select unnest(i.result_ids) from review_item i where i.document_id = $1 and i.kind = 'agent_proposal' \
+           union select next.id from line join observation next on next.supersedes = line.id \
+             where next.candidate_row_id is null) \
+         select exists (select 1 from line join observation o on o.id = line.id \
+           where o.document_id = $1 and o.status in ('current', 'provisional'))",
+    )
+    .bind(document_id)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// System/test-only helper: locks the document and moves it to `profile_id` with full Cycle
@@ -1752,10 +1803,12 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 /// already committed from it are retracted, and the import runs again for the new profile (except
 /// for a family-only SMART Health Card whose shared family observations are rerouted directly).
 /// Everything the old reading brought in (observations, records, wearable samples) is withdrawn.
-/// Returns the new import job id (None when the profile did not change, or when a family-only SMART
-/// Health Card moved with no re-import). A refusal (another household, the file already on that
-/// profile, a genome-facts file, a document that added local relatives, or a SMART Health Card that
-/// added records or has non-family items waiting for review) is `Error::Review` (409).
+/// Returns the new import job id (None when the profile did not change, when a family-only SMART
+/// Health Card moved with no re-import, or when no import reads the file). A refusal (another
+/// household, the file already on that profile, a genome-facts file, a document that added local
+/// relatives, a SMART Health Card that added records or has non-family items waiting for review, or a
+/// file that no import reads and that a live reading or record names as its source, or a file with a
+/// live reading that an agent proposed) is `Error::Review` (409).
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
@@ -1867,8 +1920,8 @@ pub async fn assign_locked_document(
             "this file holds a daily wearable series, so it cannot move to another profile".into(),
         ));
     }
-    let (cgm, is_shc, shc_only): (bool, bool, bool) = sqlx::query_as(
-        "select flags ? 'cgm_csv', \
+    let (cgm, archive, is_shc, shc_only): (bool, bool, bool, bool) = sqlx::query_as(
+        "select flags ? 'cgm_csv', flags ? 'archive_private', \
          (flags ? 'shc' or mime = $2 or exists (select 1 from document_source where document_id = $1 and channel = $3)), \
          coalesce((select bool_and(channel = $3) from document_source where document_id = $1), false) \
          from document where id = $1",
@@ -1878,11 +1931,14 @@ pub async fn assign_locked_document(
     .bind(ownhealth_ingest_structured::shc::CHANNEL)
     .fetch_one(&mut *conn)
     .await?;
-    let kind = reimport_kind(&doc.mime, cgm);
+    let kind = reimport_kind(&doc.mime, cgm, archive);
+    // whether an import of its own brings back what the file gave: not for a PDF, a photo, a card or a file that no
+    // import reads
+    let replayed = kind.is_some_and(|k| k != "import.pdf");
     // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
     // relatives it added and a family candidate still open for review.
-    if kind == "import.pdf" {
+    if !replayed {
         // Relatives the card shared move with it (their observations route again on the new
         // profile, below); its own local relatives would be lost, as in v1.0.4.
         let relatives: bool = sqlx::query_scalar(
@@ -1905,30 +1961,8 @@ pub async fn assign_locked_document(
             // would permanently retract any non-family clinical records and dismiss any non-family
             // open review items it supplied. Allow the move only when the card's sole contribution
             // is shared family data that `reroute_document_with` transfers below.
-            let mut has_clinical = false;
-            for table in ownhealth_core::lifecycle::LIFECYCLE_TABLES {
-                if table == ownhealth_core::family::TABLE {
-                    continue;
-                }
-                let direct = if table == "observation" {
-                    " or f.document_id = $1"
-                } else {
-                    ""
-                };
-                let sql = format!(
-                    "select exists (select 1 from {table} f left join src s on s.id = f.src_id \
-                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'))"
-                );
-                if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(document_id)
-                    .fetch_one(&mut *conn)
-                    .await?
-                {
-                    has_clinical = true;
-                    break;
-                }
-            }
-            let has_non_family_open: bool = if has_clinical {
+            let has_records = has_live_records(&mut *conn, document_id, true).await?;
+            let has_non_family_open: bool = if has_records {
                 false
             } else {
                 // For mixed-channel documents (not SHC-only), `import.pdf` re-runs on the
@@ -1949,12 +1983,23 @@ pub async fn assign_locked_document(
                 .fetch_one(&mut *conn)
                 .await?
             };
-            if has_clinical || has_non_family_open {
+            if has_records || has_non_family_open {
                 return Err(Error::Review(
                     "this SMART Health Card added records or has items waiting for review that would be lost, so it cannot move to another profile; retract it and import it on the right profile".into(),
                 ));
             }
+        } else if kind.is_none()
+            && (withdraws_cycle_records(&mut *conn, document_id, locked, can_touch_cycle, WithdrawOp::Move).await?
+                || has_live_records(&mut *conn, document_id, false).await?)
+        {
+            // no import reads the file, so nothing would bring back what a person saved from it
+            return Err(Error::Review(SAVED_FROM_FILE.into()));
         }
+    }
+    if has_agent_readings(&mut *conn, document_id).await? {
+        // an import reads the file again, but not what an agent read in it. Access first, as above
+        withdraws_cycle_records(&mut *conn, document_id, locked, can_touch_cycle, WithdrawOp::Move).await?;
+        return Err(Error::Review(SAVED_FROM_FILE.into()));
     }
     // Capture pending family observations (and their failed import checks) before dismissing open
     // items so a card move only reroutes prior publications and pending items, never rejected-only ones.
@@ -1985,7 +2030,7 @@ pub async fn assign_locked_document(
         "document moved to another profile",
         locked,
         can_touch_cycle,
-        ownhealth_ingest_structured::retract::WithdrawOp::Move,
+        WithdrawOp::Move,
     )
     .await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
@@ -1996,7 +2041,7 @@ pub async fn assign_locked_document(
     // a person placed the file here: that decision stands in for the identity check of its
     // relatives' shared route on the new profile (#305 review round 2, finding 7)
     ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
-    if kind == "import.pdf" && doc.status == "active" {
+    if !replayed && doc.status == "active" {
         // no job reads an active card's bundle again: its relatives route on the new profile now
         // (retracted documents stay retracted without reopening placements)
         let routed =
@@ -2017,14 +2062,18 @@ pub async fn assign_locked_document(
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
         .await?;
-    if kind == "import.pdf" && shc_only {
+    if !replayed && shc_only {
         // Family-only SMART Health Cards (every document_source channel is `shc`) were already
         // rerouted above; queuing `import.pdf` would treat the card as an unreadable PDF and open
         // a `pending_document` item that blocks any subsequent move. A file that also arrived
-        // through a non-`shc` channel (e.g. a photo uploaded normally and later scanned as a card)
-        // still queues `import.pdf` so it is read again on the destination profile.
+        // through a non-`shc` channel is a photo (uploaded normally and later scanned as a card), and
+        // still queues `import.pdf` so it is read again on the destination profile. Pasted text and a
+        // card file arrive as a card only, and no import reads them.
         return Ok(None);
     }
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it
@@ -2505,6 +2554,29 @@ async fn alias_group(conn: &mut PgConnection, row: &Row, lang: &str) -> Result<O
             .await?
             .alias_group,
     ))
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::reimport_kind;
+
+    #[test]
+    fn a_move_queues_the_import_that_reads_the_file() {
+        use ownhealth_core::documents::GARMIN_READINGS_MIME as LINES;
+        for (mime, cgm, archive, job) in [
+            ("application/pdf", false, false, Some("import.pdf")),
+            ("image/jpeg", false, false, Some("import.pdf")),
+            ("application/vnd.ant.fit", false, false, Some("import.fit")),
+            ("application/vnd.sqlite3", false, false, Some("import.gadgetbridge")),
+            // one mime, two kinds of file
+            ("text/csv", true, false, Some("import.cgm_csv")),
+            ("text/csv", false, false, None),
+            (LINES, false, false, Some("import.garmin_zip")),
+            (LINES, false, true, None),
+        ] {
+            assert_eq!(reimport_kind(mime, cgm, archive), job, "{mime} {cgm} {archive}");
+        }
+    }
 }
 
 #[cfg(test)]

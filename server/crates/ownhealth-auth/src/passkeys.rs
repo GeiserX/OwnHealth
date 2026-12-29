@@ -606,16 +606,21 @@ mod tests {
         })
     }
 
-    /// Whether the verifier login uses accepts a real signature of `alg`, and why not.
-    fn verifies(alg: COSEAlgorithm) -> Result<(), String> {
+    /// What the verifier login uses says to a real signature of `alg` when `more` follows the signed message.
+    fn answer(alg: COSEAlgorithm, more: &[u8]) -> Result<bool, String> {
         let (key, sig, msg) = signed_by(alg).ok_or_else(|| format!("no test key for {alg:?}"))?;
         let map = key.into_iter().map(|(k, v)| (int(k), v)).collect();
         let cose = COSEKey::try_from(&serde_cbor_2::Value::Map(map)).map_err(|e| format!("{alg:?}: {e}"))?;
         let sig = hex::decode(sig.split_whitespace().collect::<String>()).map_err(|e| e.to_string())?;
-        match cose.verify_signature(&sig, msg) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!("{alg:?}: a valid signature did not verify")),
-            Err(e) => Err(format!("{alg:?}: {e}")),
+        cose.verify_signature(&sig, &[msg, more].concat())
+            .map_err(|e| format!("{alg:?}: {e}"))
+    }
+
+    /// Whether the verifier login uses accepts a real signature of `alg`, and why not.
+    fn verifies(alg: COSEAlgorithm) -> Result<(), String> {
+        match answer(alg, b"")? {
+            true => Ok(()),
+            false => Err(format!("{alg:?}: a valid signature did not verify")),
         }
     }
 
@@ -627,6 +632,13 @@ mod tests {
         assert!(offered.contains(&COSEAlgorithm::ES256), "{offered:?}");
         for alg in offered {
             assert_eq!(verifies(alg), Ok(()));
+        }
+    }
+
+    #[test]
+    fn every_offered_key_type_refuses_the_signature_of_another_message() {
+        for alg in algorithms() {
+            assert_eq!(answer(alg, b"!"), Ok(false), "{alg:?}");
         }
     }
 
