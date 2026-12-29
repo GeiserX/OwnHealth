@@ -1,0 +1,209 @@
+//! Synthetic OCR word boxes, in PDF points. No live profile, file, or OCR model is needed.
+use ownhealth_core::acceptance::{MIN_THRESHOLD, auto_accept};
+use ownhealth_ingest_pdf::{
+    classify::{classify, identity_match},
+    extract::{Extraction, extract_model},
+    textlayer::{PWord, PageModel, PdfModel},
+};
+use serde_json::json;
+
+type Line<'a> = &'a [(f64, &'a str)];
+const HEADER: Line<'_> = &[
+    (40., "Test"),
+    (64., "Name"),
+    (258., "Result"),
+    (337., "Unit"),
+    (416., "Reference"),
+    (466., "Range"),
+];
+
+fn run(lines: &[Line<'_>], ocr: bool) -> Extraction {
+    let mut words = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let y = 60. + i as f64 * 14.;
+        for &(x, t) in *line {
+            words.push(PWord::new(t, x, y, x + 4. * t.chars().count() as f64, y + 10.));
+        }
+    }
+    let mut flags = serde_json::Map::new();
+    if ocr {
+        flags.insert("ocr".into(), json!({"engine":"test"}));
+    }
+    let page = PageModel {
+        page_no: 1,
+        width: 600.,
+        height: 800.,
+        words,
+        text_layer_ok: true,
+        flags,
+    };
+    extract_model(PdfModel {
+        pages: vec![page],
+        metadata: vec![],
+        annotations: vec![],
+        flags: Default::default(),
+    })
+    .expect("synthetic extraction")
+}
+
+#[test]
+fn separate_collection_from_receive_time_and_an_unrelated_birth_label() {
+    for date in ["18 Apr 202510:35", "18 Apr 2025_ 10:35", "18 Apr 2025 10:35"] {
+        let c = classify(&[
+            "Parent Birth Date: 09/02/1951".into(),
+            "Birth Date: 14/05/1979".into(),
+            format!("Received Date/Time: 19 Apr 2025 08:05 Collected Date/Time: {date}"),
+        ]);
+        assert_eq!(c.birth_date.expect("birth").to_string(), "1979-05-14");
+        assert_eq!(c.collected_at.expect("collection").to_string(), "2025-04-18 10:35:00");
+        assert_eq!(c.printed_dates.collected.as_deref(), Some(date));
+        assert_eq!(
+            identity_match(
+                Some("Alex Rivera"),
+                c.birth_date,
+                "Alex Rivera",
+                Some("1979-05-15".parse().expect("date"))
+            ),
+            "mismatch"
+        );
+    }
+    let c = classify(&[
+        "Guardian Birth Date: 14/05/1979".into(),
+        "Birth Date of Mother: 09/02/1951".into(),
+        "Collected Date/Time: 18 Apr 202525:00".into(),
+    ]);
+    assert_eq!((c.birth_date, c.collected_at), (None, None));
+}
+
+#[test]
+fn separated_label_preserves_the_joined_clock_and_its_zone() {
+    let date = "18 Apr 202510:35 +03:00";
+    let c = classify(&["Collection Date/Time:".into(), date.into()]);
+    assert_eq!(c.printed_dates.collected.as_deref(), Some(date));
+    assert_eq!(c.collected_at.expect("printed time").to_string(), "2025-04-18 10:35:00");
+    assert_eq!(
+        c.collected_clock,
+        ownhealth_ingest_pdf::classify::PrintedClock::OtherZone
+    );
+}
+
+#[test]
+fn centred_headings_keep_units_comparators_classes_and_source_coordinates() {
+    let ext = run(
+        &[
+            HEADER,
+            &[
+                (43., "Glucose....."),
+                (210., ".:"),
+                (249., "<"),
+                (263., "85"),
+                (313., "mg/dL"),
+                (396., "(70-105)"),
+            ],
+            &[(42., "Ferritin"), (302., "49.8"), (374., "ng/mL")],
+            &[(46., "Pollen"), (86., "A..."), (248., "Class"), (280., "2")],
+            &[(45., "Reference"), (110., "Range"), (249., "42"), (321., "mg/dL")],
+            &[(45., "Glucose"), (249., "37"), (290., "56"), (321., "mg/dL")],
+            &[(45., "Pollen"), (243., "3"), (261., "Class"), (300., "2")],
+            &[(45., "Reported"), (100., "by")],
+            &[(45., "Footer"), (249., "12"), (321., "mg/dL")],
+        ],
+        true,
+    );
+    let results = ext.results();
+    assert_eq!(results.len(), 3);
+    let r = results[0].1;
+    assert_eq!(
+        [r.text("name"), r.text("value"), r.text("unit"), r.text("ref_range")],
+        ["Glucose", "< 85", "mg/dL", "(70-105)"]
+    );
+    assert_eq!(r.cells.get("value").expect("value").bbox, Some([249., 74., 271., 84.]));
+    assert_eq!(r.page_no, 1);
+    assert_eq!(results[1].1.text("value"), "49.8");
+    assert_eq!(results[2].1.text("value"), "Class 2");
+    for (spec, r) in results {
+        assert!(!auto_accept(r.conf(spec.prior), &[], "rules_text", "matched", MIN_THRESHOLD).auto);
+    }
+    assert_eq!(ext.no_table_pages, [1]);
+}
+
+#[test]
+fn headerless_scans_require_repeated_evidence_and_keep_ambiguous_bounds_out() {
+    let one: &[(f64, &str)] = &[(30., "HGB"), (310., "131"), (421., "110-150"), (520., "g/L")];
+    let two: &[(f64, &str)] = &[(30., "PLT"), (314., "220"), (424., "150-450"), (520., "10^9/L")];
+    let mixed: &[(f64, &str)] = &[
+        (30., "RBC"),
+        (313., "4.71"),
+        (419., "4.2-5.3"),
+        (422., "4.1-5.2"),
+        (519., "10^12/L"),
+    ];
+    let extra: &[(f64, &str)] = &[(30., "Other"), (310., "4"), (423., "7"), (520., "g/L")];
+    let misaligned: &[(f64, &str)] = &[(30., "TSH"), (180., "4.3"), (422., "2-5"), (520., "mg/L")];
+    assert!(run(&[one], true).results().is_empty());
+    assert!(run(&[one, two], false).results().is_empty());
+    assert!(run(&[one, misaligned], true).results().is_empty());
+    let ext = run(&[one, two, mixed, extra, misaligned], true);
+    assert_eq!(ext.results().len(), 3);
+    for (spec, r) in ext.results() {
+        assert!(!auto_accept(r.conf(spec.prior), &[], "rules_text", "matched", MIN_THRESHOLD).auto);
+    }
+    let r = ext.results()[2].1;
+    assert_eq!(
+        [r.text("name"), r.text("value"), r.text("unit"), r.text("ref_range")],
+        ["RBC", "4.71", "10^12/L", ""]
+    );
+    assert_eq!(ext.no_table_pages, [1]);
+}
+
+#[test]
+fn parameter_filter_preserves_pending_and_adjacent_free_text_results() {
+    let ext = run(
+        &[
+            &[(30., "Parameter"), (240., "Result"), (330., "Unit")],
+            &[(35., "Culture"), (251., "Pending")],
+            &[(35., "Page"), (80., "1"), (243., "of"), (281., "3")],
+            &[(30., "Analyte"), (240., "Result"), (330., "Unit")],
+            &[(35., "Colour"), (251., "Amber")],
+        ],
+        true,
+    );
+    assert_eq!(ext.pending().len(), 1);
+    assert_eq!(ext.results().len(), 1);
+    assert_eq!(ext.results()[0].1.text("value"), "Amber");
+}
+
+#[test]
+fn a_patient_block_is_not_a_table_and_a_shifted_reference_is_not_a_unit() {
+    let ext = run(
+        &[
+            &[(181., "Examination"), (241., "results")],
+            &[(30., "Birth"), (70., "Date:"), (150., "14/05/1979")],
+            &[(30., "Age:"), (280., "40")],
+            &[(30., "ID:"), (280., "10234")],
+            &[
+                (30., "Parameter"),
+                (240., "Result"),
+                (330., "Unit"),
+                (413., "Reference"),
+                (465., "range"),
+            ],
+            &[
+                (35., "Glucose"),
+                (251., "83"),
+                (330., "mg/dL"),
+                (394., "70"),
+                (410., "-"),
+                (426., "105"),
+            ],
+            &[(35., "Page"), (80., "1"), (243., "of"), (281., "3")],
+        ],
+        true,
+    );
+    assert_eq!(ext.results().len(), 1);
+    let r = ext.results()[0].1;
+    assert_eq!(
+        [r.text("name"), r.text("value"), r.text("unit"), r.text("ref_range")],
+        ["Glucose", "83", "mg/dL", "70 - 105"]
+    );
+}
