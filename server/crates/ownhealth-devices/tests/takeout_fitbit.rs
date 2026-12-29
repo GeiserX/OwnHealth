@@ -5,7 +5,7 @@ mod common;
 use std::io::{Cursor, Write};
 
 use chrono::{DateTime, TimeZone, Utc};
-use common::{Env, R};
+use common::{Env, R, stop_on_the_last_attempt};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{StoredFile, dispatch_upload};
 use ownhealth_core::jobs;
@@ -1529,5 +1529,44 @@ async fn a_legacy_detail_of_a_later_generation_wins_over_an_older_exports_copy()
     .fetch_all(&env.db.pool)
     .await?;
     assert_eq!(kept, vec![("Fitbit · details".to_string(), 60.0)]);
+    Ok(())
+}
+
+/// The worker stops on the last attempt after the commit that saved the readings, or fails there: the job is
+/// done, nobody is told that the import failed, and the ZIP goes. Progress alone still ends dead.
+#[tokio::test]
+async fn a_last_attempt_that_saved_a_fitbit_export_ends_done_and_lets_go_of_the_zip() -> R {
+    let zip = archive(&[(
+        "Takeout/Fitbit/Global Export Data/heart_rate-2024-07-04.json",
+        r#"[{"dateTime":"07/04/24 08:10:00","value":{"bpm":72}}]"#,
+    )])?;
+    for (saved, expired) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("saved {saved}, expired {expired}");
+        let env = Env::new().await?;
+        let end = stop_on_the_last_attempt(&env, "fitbit_takeout", &zip, saved, expired).await?;
+        let expected = if saved { ("done", 0) } else { ("dead", 1) };
+        assert_eq!((end.state.as_str(), end.told), expected, "{case}: {:?}", end.error);
+        assert_eq!(end.error.is_none(), saved, "{case}");
+        assert!(!end.zip_left, "{case}: the ZIP is still there");
+    }
+    Ok(())
+}
+
+/// A Fitbit export none of whose files has a reading is refused, although its report is saved. Its job ends
+/// dead and says so, whether the worker reports the refusal or stops before that.
+#[tokio::test]
+async fn a_saved_report_of_a_fitbit_export_without_readings_still_ends_dead() -> R {
+    let zip = archive(&[("Takeout/Fitbit/Global Export Data/heart_rate-2024-07-04.json", "[]")])?;
+    for (expired, error) in [
+        (true, "lease expired: the worker died mid-job"),
+        (false, "fitbit_takeout_no_readings"),
+    ] {
+        let env = Env::new().await?;
+        let end = stop_on_the_last_attempt(&env, "fitbit_takeout", &zip, true, expired).await?;
+        assert_eq!((end.state.as_str(), end.told), ("dead", 1), "expired {expired}");
+        let said = end.error.unwrap_or_default();
+        assert!(said.contains(error), "expired {expired}: {said}");
+        assert!(!end.zip_left, "expired {expired}: the ZIP is still there");
+    }
     Ok(())
 }

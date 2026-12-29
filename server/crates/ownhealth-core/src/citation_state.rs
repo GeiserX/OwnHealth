@@ -171,7 +171,8 @@ fn state_of(src_id: &str, facts: &[Map<String, Value>], newest: &NewestVersions)
 /// archive that only confirms the result has another source, and it is linked to the newest version too. Only results
 /// are derived again, and the link of a relative to an old source is history: there a newer version always counts.
 fn derived_again(moved: &MovedRecord, newest: &NewestVersions) -> bool {
-    Uuid::parse_str(&moved.id).is_ok_and(|id| newest.get(&("observation", id)).is_some_and(|n| n.kept))
+    moved.table == "observation"
+        && Uuid::parse_str(&moved.id).is_ok_and(|id| newest.get(&("observation", id)).is_some_and(|n| n.kept))
 }
 
 /// The records among `facts` that were corrected or withdrawn.
@@ -379,6 +380,20 @@ mod tests {
         assert_eq!(state("observation", "retracted"), withdrawn(&["src_a"]));
         // a relative's source is that of one version, whatever source the next one has
         assert_eq!(state("family_member", "current"), corrected(&["src_a"]));
+
+        // a result and a relative with the same id: each one has the state of its own row
+        let relative = Newest {
+            src_id: Some("src_b".into()),
+            kept: false,
+            ..version("current")
+        };
+        let newest = HashMap::from([
+            (("observation", id), version("current")),
+            (("family_member", id), relative),
+        ]);
+        let state = |table| state_of("src_page", &[fact_in(table, id, "superseded")], &newest);
+        assert_eq!(state("observation"), SourceState::Unchanged);
+        assert_eq!(state("family_member"), corrected(&["src_b"]));
     }
 
     #[test]

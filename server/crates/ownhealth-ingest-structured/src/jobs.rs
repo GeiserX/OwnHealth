@@ -201,20 +201,26 @@ async fn kept_result(pool: &sqlx::PgPool, job: &Job) -> Result<Option<Value>, Jo
 }
 
 /// Puts the import's answer on its job, in the transaction that saves the entries: a worker can die
-/// after the commit and before the job is marked done. When another worker took the job meanwhile and
+/// after the commit and before the job is marked done. From that commit on the document holds the file, so the
+/// job lets it go in the same update (`upload_released`): a move of the document right after it takes the old
+/// copy along, and no later run of the job reads the file. When another worker took the job meanwhile and
 /// its answer is saved, that answer stays and is returned, whatever this worker found: the file imported
 /// already, or withdrawn since. The condition is part of the update, so it is checked again after a wait
 /// for the other worker's commit.
 pub(crate) async fn keep_result(conn: &mut PgConnection, job: &Job, summary: ImportSummary) -> Result<Value, JobError> {
     let result = summary.to_value();
-    let written =
-        sqlx::query("update job set result = $3 where id = $1 and kind = $2 and result->>'document_id' is null")
-            .bind(job.id)
-            .bind(&job.kind)
-            .bind(&result)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected();
+    let written = sqlx::query(
+        "update job set result = $3, \
+         payload = case when $3::jsonb->>'document_id' is null then payload \
+         else payload || '{\"upload_released\": true}' end \
+         where id = $1 and kind = $2 and result->>'document_id' is null",
+    )
+    .bind(job.id)
+    .bind(&job.kind)
+    .bind(&result)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     if written == 0
         && let Some(done) = saved_result(&mut *conn, job.id, &job.kind).await?
     {
@@ -322,11 +328,17 @@ async fn finish_apple_health_job(
 ) -> Result<Option<Value>, JobError> {
     match result {
         Ok(summary) => {
-            sqlx::query("update job set result = $2 where id = $1 and kind = 'import.apple_health'")
-                .bind(job.id)
-                .bind(&summary)
-                .execute(&mut *tx)
-                .await?;
+            // the job lets its file go with the answer, as in `keep_result`
+            sqlx::query(
+                "update job set result = $2, \
+                 payload = case when $2::jsonb->>'document_id' is null then payload \
+                 else payload || '{\"upload_released\": true}' end \
+                 where id = $1 and kind = 'import.apple_health'",
+            )
+            .bind(job.id)
+            .bind(&summary)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             Ok(Some(summary))
         }
