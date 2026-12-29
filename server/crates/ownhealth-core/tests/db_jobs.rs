@@ -440,14 +440,58 @@ async fn one_failing_item_does_not_stall_the_reaper() -> R {
         .execute(&db.pool)
         .await?;
     jobs::reap_expired(&db.pool).await?;
+    // a is over as well, and stays `failed` until its item is filed
     assert_eq!(
         (state(&db.pool, a).await?.state, state(&db.pool, b).await?.state),
-        ("dead".into(), "dead".into())
+        ("failed".into(), "dead".into())
     );
-    let items: Vec<String> = sqlx::query_scalar("select payload->>'job_id' from review_item where kind = 'job_failed'")
-        .fetch_all(&db.pool)
-        .await?;
+    let filed = "select payload->>'job_id' from review_item where kind = 'job_failed' \
+                 order by (payload->>'job_id')::bigint";
+    let items: Vec<String> = sqlx::query_scalar(filed).fetch_all(&db.pool).await?;
     assert_eq!(items, [b.to_string()]);
+
+    sqlx::query("drop trigger fail_a on review_item")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, a).await?.state, "dead");
+    let items: Vec<String> = sqlx::query_scalar(filed).fetch_all(&db.pool).await?;
+    assert_eq!(items, [a.to_string(), b.to_string()]);
+    Ok(())
+}
+
+/// The files of a job are let go although its item cannot be filed. The pass that files the item asks for the
+/// removal once more, and it stays one removal.
+#[tokio::test]
+async fn a_job_whose_item_is_filed_later_lets_its_files_go_once() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let alex = family(&mut c).await?.profile("alex");
+    let jid = add(
+        &db.pool,
+        "test.item_later",
+        json!({"profile_id": alex.to_string(), "blob_sha256": "77".repeat(32)}),
+        EnqueueOptions::default(),
+    )
+    .await?
+    .expect("queued");
+    let job = claim(&db.pool, "core", "w", Some(&only("test.item_later")))
+        .await?
+        .expect("claimed");
+    refuse_failure_items(&db.pool).await?;
+    let removals = "select state from job where kind = $1";
+    let kind = ownhealth_core::blobs::REMOVE_UPLOAD_JOB;
+    assert_eq!(
+        jobs::fail(&db.pool, &job, &JobError::permanent("bad input"), "w").await?,
+        "failed"
+    );
+    let queued: Vec<String> = sqlx::query_scalar(removals).bind(kind).fetch_all(&mut *c).await?;
+    assert_eq!(queued, ["queued"]);
+    take_failure_items(&db.pool).await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    let queued: Vec<String> = sqlx::query_scalar(removals).bind(kind).fetch_all(&mut *c).await?;
+    assert_eq!(queued, ["queued"]);
     Ok(())
 }
 

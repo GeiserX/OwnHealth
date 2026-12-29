@@ -296,9 +296,9 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
             .await?;
             remember(&mut *conn, a, Some(r.id)).await?;
             // as for an upload (`documents::dispatch_upload`): the file of an import that ended for want of
-            // space starts it again
+            // space starts it again, but no arrival comes from a clinical archive
             let again = !(r.created || r.reactivated);
-            if again && !pdf_import_stopped_waiting(&mut *conn, r.id).await? {
+            if again && !pdf_import_stopped_waiting(&mut *conn, r.id, false).await? {
                 return Ok(Arrived::Duplicate { document_id: r.id });
             }
             let mut payload = json!({

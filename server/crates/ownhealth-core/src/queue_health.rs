@@ -41,7 +41,8 @@ pub enum State {
     Retrying,
     /// A job is late, and its queue is getting through others.
     Delayed,
-    /// A job gave up, and nobody has closed its review item or its files are not queued for removal yet.
+    /// A job gave up, and nobody has closed its review item, or that item is not filed or its files are not
+    /// queued for removal yet.
     Failed,
     /// A lease ran out, or a job is late and its queue runs nothing.
     Stalled,
@@ -96,7 +97,8 @@ pub struct KindHealth {
     /// Gave up, since ever.
     pub dead: i64,
     /// Of `dead`, those whose review item is open. One with no item a household can close counts for a day.
-    /// One in the state `failed` still has to queue the removal of its files, and counts until it did.
+    /// One in the state `failed` still has to queue the removal of its files or to file its item, and counts
+    /// until it did.
     pub dead_open: i64,
     pub done_last_hour: i64,
     pub last_success_seconds: Option<i64>,

@@ -17,6 +17,13 @@ pub type R = anyhow::Result<()>;
 /// Runs the queued PDF import `job` on a full disk after its 30 days of waiting: it ends dead with its
 /// review item, as in a real queue.
 pub async fn end_the_wait_for_space(pool: &PgPool, ctx: &JobContext, job: i64) -> R {
+    let state = give_up_on_space(pool, ctx, job).await?;
+    anyhow::ensure!(state == "dead", "{state}");
+    Ok(())
+}
+
+/// The same for an import whose review item may be refused. Returns the state it ended in.
+pub async fn give_up_on_space(pool: &PgPool, ctx: &JobContext, job: i64) -> anyhow::Result<String> {
     jobs::register_handler("import.pdf", |_ctx, _job| {
         Box::pin(async {
             let full = ownhealth_core::storage::Full::unmeasured(ownhealth_core::storage::Volume::Documents);
@@ -34,10 +41,26 @@ pub async fn end_the_wait_for_space(pool: &PgPool, ctx: &JobContext, job: i64) -
         .bind(job)
         .fetch_one(pool)
         .await?;
-    anyhow::ensure!(
-        state == "dead" && error.starts_with(jobs::STORAGE_WAIT_OVER),
-        "{state}: {error}"
-    );
+    anyhow::ensure!(error.starts_with(jobs::STORAGE_WAIT_OVER), "{state}: {error}");
+    Ok(state)
+}
+
+/// Refuses every `job_failed` review item, as a full disk does, until [`take_failure_items`].
+pub async fn refuse_failure_items(pool: &PgPool) -> R {
+    sqlx::raw_sql(
+        "create function refuse_item() returns trigger language plpgsql as $$ begin \
+         if new.kind = 'job_failed' then raise exception 'synthetic'; end if; return new; end $$; \
+         create trigger refuse_item before insert on review_item for each row execute function refuse_item();",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn take_failure_items(pool: &PgPool) -> R {
+    sqlx::query("drop trigger refuse_item on review_item")
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

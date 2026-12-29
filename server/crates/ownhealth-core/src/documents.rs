@@ -1449,8 +1449,9 @@ async fn dispatch_classified_uploads(
                 }
                 let new = r.created || r.reactivated;
                 // The document of an import that ended unread for want of space: its message asks for the
-                // file again, so the file again is no duplicate.
-                let again = !new && pdf_import_stopped_waiting(&mut *conn, r.id).await?;
+                // file again, so the file again is no duplicate. A PDF of a clinical archive has to come
+                // from the archive again.
+                let again = !new && pdf_import_stopped_waiting(&mut *conn, r.id, archive_pdf).await?;
                 item.insert("document_id".into(), json!(r.id.to_string()));
                 item.insert("duplicate".into(), json!(!(new || again)));
                 // Images too: the PDF handler files them as pending_document items.

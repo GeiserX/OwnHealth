@@ -278,8 +278,8 @@ pub fn handler_for(kind: &str) -> Option<Handler> {
     HANDLERS.read().ok().and_then(|m| m.get(kind).copied())
 }
 
-/// What a job kind does when [`reap_expired`] marks one of its jobs dead: it runs in that transaction,
-/// after the job is marked, so either both happen or neither.
+/// What a job kind does when [`reap_expired`] ends one of its jobs, `dead` or `failed`: it runs in that
+/// transaction, after the job is marked, so either both happen or neither.
 pub type LostHook = for<'c> fn(&'c mut PgConnection, &'c Job) -> BoxFuture<'c, sqlx::Result<()>>;
 
 static LOST_HOOKS: LazyLock<RwLock<HashMap<String, LostHook>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -473,8 +473,8 @@ pub async fn complete(pool: &PgPool, job: &Job, worker_id: &str, result: Option<
 }
 
 /// Record a failure while `worker_id` holds the lease. Returns the new state: `queued` (retry
-/// later), `dead`, `failed` (terminal, waiting for a maintenance pass to finish queueing its
-/// file removals), or `lost` when another worker or the reaper has the job now.
+/// later), `dead`, `failed` (terminal, waiting for a maintenance pass to queue its file removals or
+/// to file its `job_failed` item), or `lost` when another worker or the reaper has the job now.
 pub async fn fail(pool: &PgPool, job: &Job, err: &JobError, worker_id: &str) -> sqlx::Result<&'static str> {
     let mut tx = pool.begin().await?;
     let state = record_failure(&mut tx, job, err, Guard::Worker(worker_id)).await?;
@@ -511,14 +511,24 @@ async fn wait_or_end(conn: &mut PgConnection, job: &Job, err: &JobError) -> sqlx
 
 /// Whether the last `import.pdf` of a document ended because it waited too long for space
 /// ([`STORAGE_WAIT_OVER`]). Its document is there and unread, so the same file has to start the import
-/// again. The review item leads to the job, because no index finds a job by its document. The items of other
-/// kinds, such as a later OCR job, say nothing about the import.
-pub(crate) async fn pdf_import_stopped_waiting(conn: &mut PgConnection, document_id: Uuid) -> sqlx::Result<bool> {
+/// again. The review item leads to the job, because no index finds a job by its document. A job whose item
+/// could not be filed stays `failed` until [`reap_expired`] files it, so the item is missing only that long.
+/// The items of other kinds, such as a later OCR job, say nothing about the import.
+///
+/// A PDF of a clinical archive starts again only for the archive's own intake (`from_archive`). For every other
+/// way in the answer is false, as for an import that did not end this way.
+pub(crate) async fn pdf_import_stopped_waiting(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    from_archive: bool,
+) -> sqlx::Result<bool> {
     let ended: Vec<Option<String>> = sqlx::query_scalar(
-        "select payload->>'job_id' from review_item where document_id = $1 and kind = 'job_failed' \
-           and payload->>'kind' = 'import.pdf'",
+        "select r.payload->>'job_id' from review_item r join document d on d.id = r.document_id \
+         where r.document_id = $1 and r.kind = 'job_failed' and r.payload->>'kind' = 'import.pdf' \
+           and ($2 or d.flags->'archive_source' is distinct from 'true'::jsonb)",
     )
     .bind(document_id)
+    .bind(from_archive)
     .fetch_all(&mut *conn)
     .await?;
     let Some(last) = ended.iter().flatten().filter_map(|id| id.parse::<i64>().ok()).max() else {
@@ -608,6 +618,7 @@ async fn record_failure(
     if n == 0 {
         return Ok("lost");
     }
+    let mut released_files = true;
     if needs_file_release(job) {
         let mut sp = conn.begin().await?;
         let released: sqlx::Result<()> = async {
@@ -628,18 +639,21 @@ async fn record_failure(
                     %error,
                     "could not queue dead job file removals; keeping terminal failure for cleanup retry"
                 );
-                sqlx::query("update job set state = 'failed' where id = $1")
-                    .bind(job.id)
-                    .execute(&mut *conn)
-                    .await?;
-                // the job has ended for the person now: only its file removals are still owed
-                job_failed_item(conn, job, &text).await;
-                return Ok("failed");
+                released_files = false;
             }
         }
     }
-    job_failed_item(conn, job, &text).await;
-    Ok("dead")
+    // the job has ended for the person now, also when its file removals are still owed
+    let filed = job_failed_item(conn, job, &text).await;
+    if released_files && filed {
+        return Ok("dead");
+    }
+    // `finalize_failed_jobs` does what is owed. Without its item nobody would learn that the job ended.
+    sqlx::query("update job set state = 'failed' where id = $1")
+        .bind(job.id)
+        .execute(conn)
+        .await?;
+    Ok("failed")
 }
 
 /// `value` when it is a uuid of a row in `table`, else None: a payload is not trusted for an FK.
@@ -661,8 +675,8 @@ async fn existing_id(conn: &mut PgConnection, table: &str, value: Option<&Value>
 }
 
 async fn try_job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) -> crate::Result<()> {
-    // In a savepoint: the job is dead either way, and in reap_expired one bad insert must not roll
-    // back the whole sweep and stall every other expired job.
+    // In a savepoint: the job has ended either way, and in reap_expired one bad insert must not roll back
+    // what the transaction recorded of it. The caller leaves a job without its item `failed`.
     let mut sp = conn.begin().await?;
     let exists: bool = sqlx::query_scalar(
         "select exists(select 1 from review_item where kind = 'job_failed' and payload->>'job_id' = $1)",
@@ -713,9 +727,14 @@ async fn try_job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) ->
     Ok(())
 }
 
-async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) {
-    if let Err(e) = try_job_failed_item(conn, job, error).await {
-        tracing::error!(job = job.id, error = %e, "could not file its job_failed item");
+/// Whether the item of an ended job is on file now.
+async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) -> bool {
+    match try_job_failed_item(conn, job, error).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(job = job.id, error = %e, "could not file its job_failed item; keeping it for cleanup retry");
+            false
+        }
     }
 }
 
@@ -760,10 +779,11 @@ async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Res
         })
 }
 
-/// Retry file-removal enqueueing for terminal jobs left in `failed` when their cleanup enqueue
-/// errored. Each job runs in its own transaction: on success it queues its removals, transitions to
-/// `dead`, and files its `job_failed` review item with its original error; on failure it rolls back
-/// and stays `failed` for the next pass without blocking other jobs.
+/// Retry what is owed for terminal jobs left in `failed`, when their file removals could not be queued
+/// or their `job_failed` item could not be filed. Each job runs in its own transaction: on success it
+/// queues its removals, transitions to `dead`, and files its item with its original error unless it has
+/// one; on failure it rolls back and stays `failed` for the next pass without blocking other jobs. A
+/// removal queued a second time folds into the first, or finds the file gone or held.
 async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
     let ids: Vec<i64> = sqlx::query_scalar("select id from job where state = 'failed' order by id")
         .fetch_all(pool)
@@ -819,14 +839,14 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
 /// Running jobs whose lease ran out (the worker died, e.g. OOM) count as a failed attempt, so a
 /// job that keeps killing its worker ends dead with a job_failed item instead of looping forever.
 /// The kind of a job that ends dead here can queue its repair ([`register_lost_hook`]).
-/// Also retries finalization for terminal jobs left in `failed` when their file-removal enqueue
-/// failed. Each job runs in its own transaction so removal-key locks are never retained across jobs.
+/// Also retries finalization for terminal jobs left in `failed`, whose file removals or review item are
+/// still owed. Each job runs in its own transaction so removal-key locks are never retained across jobs.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
     // a cleanup pass that cannot run leaves the expired leases to be reaped all the same
     let mut reaped = match finalize_failed_jobs(pool).await {
         Ok(n) => n,
         Err(error) => {
-            tracing::warn!(%error, "finishing failed jobs' file removals failed");
+            tracing::warn!(%error, "finishing failed jobs failed");
             0
         }
     };
@@ -852,7 +872,8 @@ pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
         let recorded: sqlx::Result<()> = async {
             let state = record_failure(&mut tx, &job, &err, Guard::Expired).await?;
             match lost_hook_for(&job.kind) {
-                Some(hook) if state == "dead" => hook(&mut tx, &job).await,
+                // `failed` is as final: the pass that makes it `dead` later calls no hook
+                Some(hook) if ["dead", "failed"].contains(&state) => hook(&mut tx, &job).await,
                 _ => Ok(()),
             }
         }
