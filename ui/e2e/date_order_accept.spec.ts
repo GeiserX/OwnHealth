@@ -875,9 +875,10 @@ for (const way of ['the value is rejected', 'another report and back'] as const)
 	});
 }
 
-for (const read of ['day_first', 'clear', 'clear, and only the birth date reads two ways'] as const) {
+for (const read of ['day_first', 'clear', 'clear, and only the birth date reads two ways', 'clear, and no date reads two ways'] as const) {
 	test(`the same answer can be given again after a changed value was refused: its date was read ${read}`, async ({ page }) => {
-		const birthOnly = read.startsWith('clear,');
+		const ownDay = read.startsWith('clear,'); // the document prints the day of the value, the same in both orders
+		const asked = read !== 'clear, and no date reads two ways'; // the question shows before the refusal
 		const date_read_in = read === 'day_first' ? read : 'clear';
 		const amended = {
 			...item, kind: 'amended_report', reasons: ['amended_value'],
@@ -888,7 +889,10 @@ for (const read of ['day_first', 'clear', 'clear, and only the birth date reads 
 		const reads = (birth: string) => ({ birth, collected: '2025-03-11', reported: null });
 		const flag = {
 			...report.flags.date_order, unclear: false, chosen: 'day_first',
-			...(birthOnly ? { printed: reads('04/05/1979'), readings: { day_first: reads('1979-05-04'), month_first: reads('1979-04-05') } } : {})
+			...(ownDay ? {
+				printed: reads(asked ? '04/05/1979' : '05/05/1979'),
+				readings: { day_first: reads(asked ? '1979-05-04' : '1979-05-05'), month_first: reads(asked ? '1979-04-05' : '1979-05-05') }
+			} : {})
 		};
 		const answers: object[] = [];
 		const accepted: string[] = [];
@@ -911,8 +915,14 @@ for (const read of ['day_first', 'clear', 'clear, and only the birth date reads 
 		const question = page.locator('#dorder');
 		const same = question.getByRole('button', { name: 'Day first' });
 		const hint = question.getByText('choose the same order once more');
-		await expect(same).toHaveAttribute('aria-pressed', 'true');
-		await expect(same).toBeDisabled();
+		if (asked) {
+			await expect(same).toHaveAttribute('aria-pressed', 'true');
+			await expect(same).toBeDisabled();
+		} else {
+			// the rows take a decision only once the document is read, so the question is absent, not late
+			await expect(row.getByRole('button', { name: 'Accept', exact: true })).toBeEnabled();
+			await expect(question).toHaveCount(0);
+		}
 		await expect(hint).toHaveCount(0);
 		const refused = page.waitForResponse((response) => response.url().endsWith(`/${itemId}/accept`));
 		const listed = refused.then(() => page.waitForResponse((response) => response.url().includes('/api/review?')));
@@ -931,7 +941,8 @@ for (const read of ['day_first', 'clear', 'clear, and only the birth date reads 
 		// the answer is saved, so nothing asks for it again while the value still waits here
 		await expect(row.getByRole('button', { name: 'Accept Synthetic glucose' })).toBeVisible();
 		await expect(hint).toHaveCount(0);
-		await expect(same).toBeDisabled();
+		if (asked) await expect(same).toBeDisabled();
+		else await expect(question).toHaveCount(0);
 		await row.getByRole('button', { name: 'Accept Synthetic glucose' }).click();
 		await expect.poll(() => accepted).toEqual(['candidate_row']);
 		expect(answers).toEqual([{ document_id: docId, order: 'day_first', as: expect.any(String) }]);

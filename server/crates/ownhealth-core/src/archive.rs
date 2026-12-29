@@ -301,13 +301,14 @@ pub const TIMING_KEY: &str = "archive_timing";
 
 impl PrintedTiming {
     /// An answer about the date order could give a row a date and leave the key at `undated` (#648). The import never
-    /// passes the `dates` check of a row without a date, so a passed one says that the row has a date by now. Whether
-    /// a clock was dropped is not known then, and the row counts as one with a day only.
+    /// passes the `dates` check of a row without a date, so a passed one says that the row has a date by now. Unless it
+    /// has an exact time, nothing in the row says whether the report printed a clock in another zone. It counts as one
+    /// that did, so a person decides on each match.
     pub fn of_payload(payload: &Value) -> Self {
         match serde_json::from_value(payload[TIMING_KEY].clone()) {
             Ok(Self::Undated) if dates_passed(payload) => match payload["effective_precision"].as_str() {
                 Some("exact") => Self::Exact,
-                _ => Self::Date,
+                _ => Self::ClockDropped,
             },
             Ok(timing) => timing,
             Err(_) => Self::Undated,
@@ -1552,8 +1553,8 @@ mod tests {
             }))
         };
         assert_eq!(row(true, Some("exact")), PrintedTiming::Exact);
-        assert_eq!(row(true, Some("date")), PrintedTiming::Date);
-        assert_eq!(row(true, None), PrintedTiming::Date);
+        assert_eq!(row(true, Some("date")), PrintedTiming::ClockDropped);
+        assert_eq!(row(true, None), PrintedTiming::ClockDropped);
         assert_eq!(row(false, None), PrintedTiming::Undated);
     }
 }

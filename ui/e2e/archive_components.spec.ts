@@ -107,7 +107,8 @@ test.describe('an answer in flight', () => {
 		load.release();
 		await again;
 		expect(await marked(page)).toBe(false);
-		expect(await shown()).toEqual({ error: 0, off: 1 });
+		const only = { error: 0, off: 1 };
+		expect(await shown()).toEqual({ most: only, last: only });
 		await expect(accept).toBeEnabled();
 		expect([sent, stored]).toEqual([1, []]);
 		// what they accept now is theirs

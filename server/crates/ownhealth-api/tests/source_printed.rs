@@ -6,9 +6,11 @@ mod lane_i;
 use axum::body::Body;
 use http::{Request, StatusCode, header};
 use lane_i::{App, R, app, lab_document, manual_src, obs};
+use ownhealth_core::archive::{RecordKind, link};
 use ownhealth_core::citation_state::{SourceState, source_states};
 use ownhealth_core::observations::{
     CommitOptions, Committed, EffectivePrecision, commit_observation, retract_observation, supersede_observation,
+    supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src};
 use serde_json::{Value, json};
@@ -150,6 +152,62 @@ async fn a_corrected_value_keeps_its_print_and_names_the_one_in_use() -> R {
         printed(&a, "alex", &kept.src_id).await?,
         json!({"state": "unchanged", "printed": [was("51", "unchanged")], "in_use": []})
     );
+    Ok(())
+}
+
+/// Three versions of one result of Alex: the last one has the source of the first again, and the one between them is in a
+/// category that a reader of labs may not open.
+async fn there_and_back(a: &App, values: [&str; 3]) -> anyhow::Result<[Committed; 3]> {
+    let first = add(a, "alex", values[0], json!({})).await?;
+    let other = json!({"category": "vital-signs"});
+    let second = correct(a, first.id, values[1], other, manual_src().into()).await?;
+    let same = SrcRef::Id(first.src_id.clone());
+    let third = correct(a, second.id, values[2], json!({}), same).await?;
+    Ok([first, second, third])
+}
+
+/// Only the last version that a source stands behind is printed, also when another source came between. The answer never
+/// tells of the version between, so it is the same for a reader who may not open that one.
+#[tokio::test]
+async fn a_value_that_returns_to_its_source_is_printed_once() -> R {
+    let a = app().await?;
+    grant(&a, "sam", "alex", &["read:summary", "read:labs"]).await?;
+    let [first, second, third] = there_and_back(&a, ["97", "98", "99"]).await?;
+    assert_eq!(third.src_id, first.src_id);
+    // control: the version between is closed to Sam and open to Alex, who is told what came after it
+    assert_eq!(raw(&a, "sam", &second.src_id).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        printed(&a, "alex", &second.src_id).await?,
+        json!({"state": "corrected", "printed": [was("98", "corrected")], "in_use": [in_use("99", &first.src_id)]})
+    );
+
+    // the last version was withdrawn: so was the value of this source
+    let [gone, _, last] = there_and_back(&a, ["57", "58", "59"]).await?;
+    withdraw(&a, last.id).await?;
+    for who in ["alex", "sam"] {
+        for (src, value, state) in [(&first.src_id, "99", "unchanged"), (&gone.src_id, "59", "withdrawn")] {
+            assert_eq!(
+                printed(&a, who, src).await?,
+                json!({"state": state, "printed": [was(value, state)], "in_use": []}),
+                "{who}"
+            );
+        }
+    }
+    // the audit does not name the version between either
+    assert_eq!(
+        audited(&a, "sam").await?,
+        [vec![first.src_id.clone()], vec![gone.src_id]]
+    );
+
+    // a later correction with a source of its own: still one printed value, and one in use
+    let fourth = correct(&a, third.id, "100", json!({}), manual_src().into()).await?;
+    for who in ["alex", "sam"] {
+        assert_eq!(
+            printed(&a, who, &first.src_id).await?,
+            json!({"state": "corrected", "printed": [was("99", "corrected")], "in_use": [in_use("100", &fourth.src_id)]}),
+            "{who}"
+        );
+    }
     Ok(())
 }
 
@@ -594,5 +652,236 @@ async fn a_withdrawn_newer_version_that_decides_a_state_is_in_the_audit() -> R {
             vec![src, used.src_id, gone.src_id]
         ]
     );
+    Ok(())
+}
+
+/// Page `page` of a file of Alex, as an import of a clinical archive names it.
+async fn archive_page(a: &App, page: i32) -> anyhow::Result<SrcIn> {
+    let mut c = a.conn().await?;
+    let (document, _) = lab_document(&mut c, a, "alex").await?;
+    Ok(SrcIn {
+        profile_id: Some(a.family.profile("alex")),
+        document_id: Some(document),
+        page_no: Some(page),
+        import_ref: Some(format!("archive:synthetic#L{page}")),
+        ..SrcIn::new("document_region")
+    })
+}
+
+/// A page of a clinical archive that confirms the result `id`: the source of that page.
+async fn confirm(a: &App, id: Uuid, page: i32) -> anyhow::Result<String> {
+    let source = archive_page(a, page).await?;
+    let mut c = a.conn().await?;
+    let src = link(&mut c, RecordKind::Observation, id, source).await?;
+    src.ok_or_else(|| anyhow::anyhow!("page {page} is cited for this result already"))
+}
+
+/// A correction by hand, as the biomarker page sends it.
+async fn by_hand(a: &App, old: Uuid, value: &str, category: Option<&str>) -> anyhow::Result<Committed> {
+    let body = json!({"name": "Colesterol LDL", "value": value, "unit": "mg/dL", "date": "2026-09-14",
+                      "category": category, "corrects": old, "reason": "typing error"});
+    let (s, new) = a.post("alex", "/profiles/alex/manual-observations", Some(body)).await?;
+    assert_eq!(s, StatusCode::CREATED, "{new}");
+    Ok(Committed {
+        id: new["id"].as_str().unwrap_or_default().parse()?,
+        src_id: new["src"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+/// A re-derivation, with the call that `rederive` makes: the new version keeps the source of the old one.
+async fn rederived(a: &App, old: &Committed, value: &str) -> anyhow::Result<Committed> {
+    correct(a, old.id, value, json!({}), SrcRef::Id(old.src_id.clone())).await
+}
+
+/// What Alex is told of a source: each printed value with its state, and each value in use with its source and the
+/// index of the printed value that it came after.
+async fn told(a: &App, src_id: &str) -> anyhow::Result<Value> {
+    let v = printed(a, "alex", src_id).await?;
+    let rows = |key: &str| v[key].as_array().cloned().unwrap_or_default();
+    let shown: Vec<Value> = rows("printed")
+        .iter()
+        .map(|r| json!([r["value"], r["state"]]))
+        .collect();
+    let used: Vec<Value> = rows("in_use")
+        .iter()
+        .map(|r| json!([r["value"], r["src_id"], r["replaces"]]))
+        .collect();
+    Ok(json!([v["state"], shown, used]))
+}
+
+/// The state of the whole source, as every other reader of a citation asks for it.
+async fn state_of(a: &App, src_id: &str) -> anyhow::Result<Option<SourceState>> {
+    let mut c = a.conn().await?;
+    Ok(source_states(&mut c, &[src_id]).await?.remove(src_id))
+}
+
+/// The result was read from the page itself. A correction takes the page over as a link, and the page still printed the
+/// first value.
+#[tokio::test]
+async fn a_page_keeps_its_print_when_its_own_result_is_corrected() -> R {
+    let a = app().await?;
+    let page = archive_page(&a, 1).await?;
+    let row = obs(a.family.profile("alex"), "97", json!({"document_id": page.document_id}));
+    let mut c = a.conn().await?;
+    let first = commit_observation(&mut c, &row, &page.into(), CommitOptions::new("person")).await?;
+    drop(c);
+    assert_eq!(
+        told(&a, &first.src_id).await?,
+        json!(["unchanged", [["97", "unchanged"]], []])
+    );
+    // the second correction takes the link over from the first one
+    let mut last = first.id;
+    for value in ["98", "99"] {
+        let new = by_hand(&a, last, value, None).await?;
+        assert_eq!(
+            told(&a, &first.src_id).await?,
+            json!(["corrected", [["97", "corrected"]], [[value, new.src_id, 0]]])
+        );
+        assert_eq!(
+            state_of(&a, &first.src_id).await?,
+            Some(SourceState::Corrected { by: vec![new.src_id] })
+        );
+        last = new.id;
+    }
+    Ok(())
+}
+
+/// The same for a page that only confirms a result with a source of its own.
+#[tokio::test]
+async fn a_page_that_confirms_a_result_keeps_its_print_when_that_is_corrected() -> R {
+    let a = app().await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let page = confirm(&a, first.id, 1).await?;
+    assert_eq!(told(&a, &page).await?, json!(["unchanged", [["97", "unchanged"]], []]));
+    let second = by_hand(&a, first.id, "98", None).await?;
+    for src in [&page, &first.src_id] {
+        assert_eq!(
+            told(&a, src).await?,
+            json!(["corrected", [["97", "corrected"]], [["98", second.src_id, 0]]]),
+            "{src}"
+        );
+        assert_eq!(
+            state_of(&a, src).await?,
+            Some(SourceState::Corrected {
+                by: vec![second.src_id.clone()]
+            }),
+            "{src}"
+        );
+    }
+    Ok(())
+}
+
+/// A re-derived version is the same reading, so it takes the place of the one before it on the page too, before a
+/// correction and after one.
+#[tokio::test]
+async fn a_rederived_result_behind_a_page_is_told_once() -> R {
+    let a = app().await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let page = confirm(&a, first.id, 1).await?;
+    let again = rederived(&a, &first, "97.0").await?;
+    assert_eq!(
+        told(&a, &page).await?,
+        json!(["unchanged", [["97.0", "unchanged"]], []])
+    );
+    let second = by_hand(&a, again.id, "98", None).await?;
+    assert_eq!(
+        told(&a, &page).await?,
+        json!(["corrected", [["97.0", "corrected"]], [["98", second.src_id, 0]]])
+    );
+    rederived(&a, &second, "98.0").await?;
+    assert_eq!(
+        told(&a, &page).await?,
+        json!(["corrected", [["97.0", "corrected"]], [["98.0", second.src_id, 0]]])
+    );
+    Ok(())
+}
+
+/// A page that was cited for the corrected value did print that one, whatever another page printed before.
+#[tokio::test]
+async fn a_page_cited_for_the_corrected_value_keeps_that_value() -> R {
+    let a = app().await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let old_page = confirm(&a, first.id, 1).await?;
+    let second = by_hand(&a, first.id, "98", None).await?;
+    let new_page = confirm(&a, second.id, 2).await?;
+    assert_eq!(
+        told(&a, &new_page).await?,
+        json!(["unchanged", [["98", "unchanged"]], []])
+    );
+    let third = by_hand(&a, second.id, "99", None).await?;
+    for (page, value) in [(old_page, "97"), (new_page, "98")] {
+        assert_eq!(
+            told(&a, &page).await?,
+            json!(["corrected", [[value, "corrected"]], [["99", third.src_id, 0]]])
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_says_that_the_corrected_value_was_withdrawn() -> R {
+    let a = app().await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let page = confirm(&a, first.id, 1).await?;
+    let second = by_hand(&a, first.id, "98", None).await?;
+    withdraw(&a, second.id).await?;
+    assert_eq!(told(&a, &page).await?, json!(["withdrawn", [["97", "withdrawn"]], []]));
+    assert_eq!(
+        state_of(&a, &page).await?,
+        Some(SourceState::Withdrawn {
+            by: vec![second.src_id]
+        })
+    );
+    Ok(())
+}
+
+/// An amended report can replace a result with a value that still waits for review. That value takes the links over too.
+/// It is not in use yet, and the page did not print it.
+#[tokio::test]
+async fn a_value_that_waits_for_review_does_not_stand_in_for_the_printed_one() -> R {
+    let a = app().await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let page = confirm(&a, first.id, 1).await?;
+    let mut c = a.conn().await?;
+    let row = obs(a.family.profile("alex"), "98", json!({}));
+    let options = CommitOptions {
+        status: "provisional",
+        ..CommitOptions::new("person")
+    };
+    let src = manual_src().into();
+    let waits = supersede_observation_with_options(&mut c, first.id, &row, &src, "amended report", &options).await?;
+    drop(c);
+    assert_eq!(told(&a, &page).await?, json!(["corrected", [["97", "corrected"]], []]));
+    assert_eq!(state_of(&a, &page).await?, Some(SourceState::Corrected { by: vec![] }));
+    // control: a page that is cited for the waiting value itself printed that one
+    let other = confirm(&a, waits.id, 2).await?;
+    assert_eq!(told(&a, &other).await?, json!(["unchanged", [["98", "unchanged"]], []]));
+    Ok(())
+}
+
+/// A page is closed to a reader who may not open every result behind it, the corrected one included.
+#[tokio::test]
+async fn a_page_stays_closed_to_a_reader_who_may_not_open_the_correction() -> R {
+    let a = app().await?;
+    grant(&a, "sam", "alex", &["read:summary", "read:labs", "read:records"]).await?;
+    let first = add(&a, "alex", "97", json!({})).await?;
+    let page = confirm(&a, first.id, 1).await?;
+    // control: Sam opens the page until the correction puts the result in a category that Sam may not read
+    assert_eq!(
+        printed(&a, "sam", &page).await?,
+        json!({"state": "unchanged", "printed": [was("97", "unchanged")], "in_use": []})
+    );
+    let second = by_hand(&a, first.id, "98", Some("vital-signs")).await?;
+    let unknown = raw(&a, "sam", "src_neverexisted").await?;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+    assert_eq!(raw(&a, "sam", &page).await?, unknown);
+    assert_eq!(
+        told(&a, &page).await?,
+        json!(["corrected", [["97", "corrected"]], [["98", second.src_id, 0]]])
+    );
+    withdraw(&a, second.id).await?;
+    assert_eq!(raw(&a, "sam", &page).await?, unknown);
+    // the one read that Sam was shown
+    assert_eq!(audited(&a, "sam").await?, [vec![page]]);
     Ok(())
 }

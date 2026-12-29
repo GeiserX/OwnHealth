@@ -63,6 +63,17 @@ test('a row that the accept of the ready rows left open is named, with no reason
 	await expect(row(page, 'Potassium')).toBeVisible();
 });
 
+test('a stored row that the page never loaded counts in the result, and only the rows of the page are named', async ({ page }) => {
+	await routeTask(page, task);
+	await page.route('**/api/review/bulk-accept', (route) => route.fulfill({ json: { accepted: ['5d0c5a0e-6b0f-4c57-9a3b-2f1f6f0a7c11'] } }));
+	await page.goto(url);
+	await acceptReady(page, 2);
+	await expect(result(page)).toContainText('1 row accepted');
+	await expect(result(page)).toContainText('2 rows need another look');
+	await expect(result(page).getByRole('listitem')).toHaveCount(2);
+	for (const name of ['Sodium', 'Potassium']) await expect(line(page, name)).toContainText('It was not accepted with the others');
+});
+
 test('no clear answer to the accept of the ready rows: the heading does not say that nothing was accepted', async ({ page }) => {
 	const server = await routeTask(page, task);
 	server.bulkRefusal = { status: 500, code: 'http_500' };
@@ -355,7 +366,7 @@ test.describe('another account', () => {
 		load.release();
 		await expect(page.getByRole('link', { name: /Carmen Ortega/ })).toBeVisible();
 		expect(await marked(page)).toBe(false);
-		expect(await shown()).toEqual({ result: 0 });
+		expect(await shown()).toEqual({ most: { result: 0 }, last: { result: 0 } });
 		await expect(row(page, 'Glucose')).toBeVisible();
 		await expect(result(page)).toHaveCount(0);
 		expect([server.accepts.length, server.decisions]).toEqual([1, []]);
@@ -411,7 +422,9 @@ test.describe('another account', () => {
 		const again = page.waitForEvent('load');
 		load.release();
 		await again;
-		expect(await shown()).toEqual({ checks: 0, refusal: 0, off: 1 });
+		// `off` in both: the button went off, and it was still off at the end
+		const only = { checks: 0, refusal: 0, off: 1 };
+		expect(await shown()).toEqual({ most: only, last: only });
 		await expect(accept).toBeEnabled();
 		expect([server.accepts.length, server.decisions]).toEqual([1, []]);
 	});

@@ -495,6 +495,44 @@ async fn a_job_whose_item_is_filed_later_lets_its_files_go_once() -> R {
     Ok(())
 }
 
+/// A removal that gave up runs again after a day also while its review item cannot be filed. The item is not
+/// lost: the next end files it.
+#[tokio::test]
+async fn a_failed_removal_without_its_item_runs_again_after_a_day() -> R {
+    use ownhealth_core::blobs::{REMOVE_UPLOAD_JOB, queue_removal, requeue_dead_upload_removals};
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    queue_removal(&mut c, f.household_id, f.profile("alex"), &"78".repeat(32)).await?;
+    let kind = only(REMOVE_UPLOAD_JOB);
+    let gave_up = JobError::permanent("the disk refused");
+    let items = "select count(*) from review_item where kind = 'job_failed'";
+    refuse_failure_items(&db.pool).await?;
+    let job = claim(&db.pool, "core", "w", Some(&kind)).await?.expect("claimed");
+    assert_eq!(jobs::fail(&db.pool, &job, &gave_up, "w").await?, "failed");
+    assert_eq!(requeue_dead_upload_removals(&mut c, None).await?, 0, "on the same day");
+    sqlx::query("update job set finished_at = now() - interval '2 days' where id = $1")
+        .bind(job.id)
+        .execute(&mut *c)
+        .await?;
+    // the reaper tried in the meantime, and still cannot file the item
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 0);
+    assert_eq!(requeue_dead_upload_removals(&mut c, None).await?, 1, "after a day");
+    let queued = state(&db.pool, job.id).await?;
+    assert_eq!((queued.state.as_str(), queued.attempts), ("queued", 0));
+
+    take_failure_items(&db.pool).await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 0, "it is no ended job now");
+    let filed: i64 = sqlx::query_scalar(items).fetch_one(&mut *c).await?;
+    assert_eq!(filed, 0);
+    let again = claim(&db.pool, "core", "w", Some(&kind)).await?.expect("claimed again");
+    assert_eq!(again.id, job.id);
+    assert_eq!(jobs::fail(&db.pool, &again, &gave_up, "w").await?, "dead");
+    let filed: i64 = sqlx::query_scalar(items).fetch_one(&mut *c).await?;
+    assert_eq!(filed, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn heartbeat_renews_the_lease() -> R {
     let (db, ctx, _dir) = setup().await?;

@@ -528,7 +528,7 @@ Each relative's genome stays in their own profile. Nothing crosses profiles with
 
 - **FHIR Genomics Reporting IG STU3 (v3.0.0, FHIR R4)**, from the UI only, never over MCP. Mapping: the source becomes `GenomicReport` + `GenomicStudy`; each variant a `Variant` Observation (ClinVar VariationID and VRS in `variation-code`); P/LP a `DiagnosticImplication`; PGx diplotypes a `Genotype` Observation; drug guidance a `TherapeuticImplication`. PRS, traits and ancestry have no fitting profile and are left out of the export by default. Phase: v2.
 - **Phenopackets v2** (ISO 4454:2022): moonshot, for sending a case with HPO terms and family to a rare-disease clinic.
-- The doctor summary (v0.3) prints the actionable PGx and HLA results. Sensitive findings of level E1 or E2 print only when the box for sensitive findings is ticked for that print and the reader may see them, never for a minor. No other finding prints, and a site that was not read never does.
+- The doctor summary (v0.3) prints the actionable PGx and HLA results of level E1 or E2. Sensitive findings of these levels print only when the box for sensitive findings is ticked for that print and the reader may see them, never for a minor. No other finding prints. A finding that is hidden by default never prints, and neither does a site that was not read.
 
 ## 12. What we will not do
 

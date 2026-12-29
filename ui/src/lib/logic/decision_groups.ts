@@ -196,7 +196,7 @@ export const OPEN_LIMIT = 500;
  */
 export interface RowOutcome {
 	id: string;
-	/** {@link rowLabel} */
+	/** {@link rowLabel}. Empty for an accepted row that the page never loaded: it counts, and no line names it. */
 	name: string;
 	result: 'accepted' | 'changed' | 'left' | 'gone' | 'partial' | 'apart' | 'refused' | 'unknown' | 'unsent';
 	error?: unknown;
@@ -250,13 +250,15 @@ export async function acceptRows<T extends Row>(
 
 /**
  * Accept the rows that pass every check, in one request that the server takes or refuses as a whole. It answers with the
- * ids it accepted. Only `rows`, the ones on the page, are named: a row that it left out has no reason, and an id that is
- * not on the page is not told.
+ * ids it accepted, and each of them counts, also one that the page never loaded. Only `rows`, the ones on the page, are
+ * named: a row that the server left out has no reason.
  */
 export async function acceptReadyRows(rows: readonly Row[], send: () => Promise<{ accepted: string[] }>): Promise<RowOutcome[]> {
 	try {
 		const taken = new Set((await send()).accepted);
-		return rows.map((r) => said(r, taken.has(r.id) ? 'accepted' : 'apart'));
+		const here = new Set(rows.map((r) => r.id));
+		const unseen = [...taken].filter((id) => !here.has(id));
+		return [...rows.map((r) => said(r, taken.has(r.id) ? 'accepted' : 'apart')), ...unseen.map((id): RowOutcome => ({ id, name: '', result: 'accepted' }))];
 	} catch (error) {
 		return rows.map((r) => failed(r, error));
 	}

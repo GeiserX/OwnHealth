@@ -27,11 +27,16 @@ export interface Slot {
 	late: string[][];
 }
 
-export function resultKeeper(s: Slot, who: () => Who | null) {
+type Rights = Pick<Me, 'user' | 'profiles'>;
+
+/** `who`: the person and the profile on screen. `me`: that person as the server told last, with the role on each profile. */
+export function resultKeeper(s: Slot, who: () => Who | null, me: () => Rights | null) {
 	let last = 0;
-	const mine = (): AcceptRun[] => s.runs.filter((r) => r.who.user === who()?.user);
+	/** The runs of this person on the profiles whose rows they decide on. */
+	const of = (now: Rights | null): AcceptRun[] => s.runs.filter((r) => !!now && r.who.user === now.user.id && mayReview(now, r.who.profile));
+	const mine = (): AcceptRun[] => of(me());
 	const here = (): AcceptRun[] => mine().filter((r) => r.who.profile === who()?.profile);
-	/** Drop what belongs to an earlier person. Another profile of the same person only hides a result. */
+	/** Drop what belongs to an earlier person, or to a profile whose rows this person no longer decides on. Another profile on screen only hides a result. */
 	function keep(): void {
 		const kept = mine();
 		if (kept.length !== s.runs.length) s.runs = kept;
@@ -75,8 +80,8 @@ export function resultKeeper(s: Slot, who: () => Who | null) {
 			return s.late;
 		},
 		/** After a sign-in: whether something is kept for this person. What belongs to somebody else, or to a profile whose rows they no longer decide on, is dropped, as with a draft. */
-		signedIn(me: Pick<Me, 'user' | 'profiles'>): boolean {
-			s.runs = s.runs.filter((r) => r.who.user === me.user.id && mayReview(me, r.who.profile));
+		signedIn(now: Rights): boolean {
+			s.runs = of(now);
 			return s.runs.length > 0;
 		}
 	};

@@ -39,8 +39,10 @@ copy. It never shows a diagnosis, a procedure or an amount.
   until those 30 days are over. A claim has the local day, and a record has an instant with no time
   zone. So a record counts on each day that the instant can have between UTC-12 and UTC+14.
 - **Which pull counts.** The newest one that holds the whole answer of the claim search. When that
-  search fails, the pull before it still counts. A pull that stops at the connector's own size limit
-  counts as the whole answer, because the next pull would stop there too. An answer without claims
+  search fails, the pull before it still counts. After at least one answered page, a pull that stops at
+  the connector's byte limit for the whole run, or at its limit of pages, counts as the whole answer,
+  because the next pull would stop there too. A single page that is over the byte limit for one page
+  counts as a failed search. An answer without claims
   clears the prompts. A pull made before this version has no such mark, so the prompts start with
   the next pull.
 - **Who sees it.** Only a reader who may open the file of the pull, which needs `read:records` and

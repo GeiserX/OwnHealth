@@ -235,8 +235,9 @@ impl Results {
         }
     }
 
-    /// Whether these are all the results this connector can read: up to the last page, or to one of its
-    /// own limits, which the next run meets too. A search that failed on the way holds only some.
+    /// Whether these are all the results this connector can read: up to the last page, or to its limit of
+    /// bytes or pages for a whole run, which the next run meets too. A search that failed on the way holds
+    /// only some, and one page over its own limit is such a failure.
     fn whole(&self) -> bool {
         self.ended
             || self.answered
@@ -619,4 +620,25 @@ pub fn register() {
             pull(&ctx, &source, &egress, Utc::now(), MAX_PAGES).await
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_limit_of_the_whole_run_leaves_a_cut_off_search_whole() {
+        let whole = |answered: bool, issue: Issue| {
+            let mut got = Results {
+                answered,
+                ..Results::default()
+            };
+            got.problem(issue);
+            got.whole()
+        };
+        assert!(whole(true, Issue::RunTooLarge));
+        assert!(whole(true, Issue::TooManyPages(MAX_PAGES)));
+        assert!(!whole(true, Issue::PageTooLarge), "one page over its own limit");
+        assert!(!whole(false, Issue::RunTooLarge), "no page answered");
+    }
 }

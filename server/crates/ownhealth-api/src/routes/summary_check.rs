@@ -235,6 +235,14 @@ fn printed_records(resource_ids: &[String]) -> HashMap<&str, HashSet<&str>> {
     out
 }
 
+/// What the activity log tells of the ids of a row. The row of a print also keeps its records, for this check
+/// alone, so every reader of the log gets the rest.
+pub(super) fn without_printed_records(tool: Option<&str>, resource_ids: &mut Vec<String>) {
+    if tool == Some(PRINT) {
+        resource_ids.retain(|id| !id.contains('/'));
+    }
+}
+
 /// A malformed reference, another person's print and another profile's print all get this answer.
 fn unknown() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown summary.")

@@ -184,7 +184,10 @@ fn cents(v: &Value) -> Option<i64> {
 
 /// Whether a disposition says that the whole claim was denied. A "not" or a "partially" counts only when it
 /// is said of the denial: "Not denied", "Partially denied" and "Denied in part" are none, "Denied: service
-/// not covered" is one. "Denied in Part B" names a part of Medicare, so it is one too.
+/// not covered" is one. "Denied in Part B" names a part of Medicare, so it is one too. "Claim denied
+/// (partially)" sets the word apart, and it counts when it stands there alone. "Not all services were denied"
+/// is none either, while in "Not all records were received and the claim was denied" the "not all" is said of
+/// something else.
 fn says_denied(said: &str) -> bool {
     // what can stand between the two, as in "has not yet been denied"
     const BETWEEN: [&str; 10] = [
@@ -199,18 +202,57 @@ fn says_denied(said: &str) -> bool {
         "denied",
         "rejected",
     ];
-    let (mut found, mut limited) = (false, false);
-    for clause in said
-        .to_lowercase()
+    // what can stand between "not all" and the denial beside those, as in "not all of the services were denied"
+    const COUNTED: [&str; 23] = [
+        "of",
+        "the",
+        "claim",
+        "claims",
+        "line",
+        "lines",
+        "item",
+        "items",
+        "service",
+        "services",
+        "charge",
+        "charges",
+        "procedure",
+        "procedures",
+        "billed",
+        "submitted",
+        "was",
+        "were",
+        "is",
+        "are",
+        "has",
+        "have",
+        "had",
+    ];
+    let said = said.to_lowercase();
+    let clauses: Vec<Vec<&str>> = said
         .split(['.', ',', ';', ':', '!', '?', '(', ')', '\n'])
-    {
-        let words: Vec<&str> = clause
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        // the last word so far that is not one of those
-        let mut before = "";
+        .map(|clause| {
+            clause
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect()
+        })
+        .filter(|words: &Vec<&str>| !words.is_empty())
+        .collect();
+    let (mut found, mut limited) = (false, false);
+    for (at, words) in clauses.iter().enumerate() {
+        // the last word so far that is not one of those, also one set apart: "Claim (partially) denied"
+        let mut before = match at.checked_sub(1).map(|i| clauses[i].as_slice()) {
+            Some([word @ ("partial" | "partially" | "partly")]) => *word,
+            _ => "",
+        };
+        // a "not all" that can still be said of a denial
+        let mut some = false;
         for (i, word) in words.iter().copied().enumerate() {
+            some = match word {
+                "all" | "every" if i > 0 && words[i - 1] == "not" => true,
+                _ => some && (BETWEEN.contains(&word) || COUNTED.contains(&word)),
+            };
             if !BETWEEN.contains(&word) {
                 before = word;
             }
@@ -218,8 +260,13 @@ fn says_denied(said: &str) -> bool {
                 continue;
             }
             found = true;
-            limited |= ["not", "partial", "partially", "partly"].contains(&before)
+            limited |= some
+                || ["not", "partial", "partially", "partly"].contains(&before)
                 || match &words[i + 1..] {
+                    [] => matches!(
+                        clauses.get(at + 1).map(Vec::as_slice),
+                        Some(["partial" | "partially" | "partly"] | ["in", "part"])
+                    ),
                     ["in", "part", "a" | "b" | "c" | "d", ..] => false,
                     ["in", "part", ..] | ["partially" | "partly", ..] => true,
                     _ => false,
@@ -854,6 +901,11 @@ mod tests {
             json!({"disposition": "Denied, no partial payment"}),
             json!({"disposition": "Denied in full"}),
             json!({"disposition": "Claim denied in Part B"}),
+            json!({"disposition": "Claim denied (not covered)"}),
+            json!({"disposition": "Claim denied (partially covered service)"}),
+            json!({"disposition": "Claim denied (in Part B)"}),
+            json!({"disposition": "Denied: not all services are covered"}),
+            json!({"disposition": "Not all records were received and the claim was denied"}),
             json!({"payment": payment("denied")}),
             json!({"payment": payment("denied"), "disposition": "Partially denied"}),
             json!({"payment": payment("another"), "disposition": "Claim denied."}),
@@ -879,6 +931,12 @@ mod tests {
             json!({"disposition": "Claim denied in part"}),
             json!({"disposition": "Partly denied"}),
             json!({"disposition": "Claim denied partly"}),
+            json!({"disposition": "Claim denied (partially)"}),
+            json!({"disposition": "Claim denied (in part)."}),
+            json!({"disposition": "Claim (partially) denied"}),
+            json!({"disposition": "Not all services were denied"}),
+            json!({"disposition": "Not all of the claim lines have been denied."}),
+            json!({"disposition": "Not every service was denied"}),
             json!({"disposition": "Not denied"}),
             json!({"disposition": "Not completely denied"}),
             json!({"disposition": "Not entirely denied"}),

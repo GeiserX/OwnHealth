@@ -7,4 +7,8 @@ class Slot {
 	late = $state.raw<string[][]>([]);
 }
 
-export const acceptResults = resultKeeper(new Slot(), () => (app.me ? { user: app.me.user.id, profile: currentProfile()?.id ?? null } : null));
+export const acceptResults = resultKeeper(
+	new Slot(),
+	() => (app.me ? { user: app.me.user.id, profile: currentProfile()?.id ?? null } : null),
+	() => app.me
+);

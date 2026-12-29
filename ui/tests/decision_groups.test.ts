@@ -350,10 +350,11 @@ test('a run that an error of the page breaks off has one outcome for every row',
 	assert.deepEqual(everyRow(start, told).map((o) => [o.id, o.name, o.result]), rows.map((r, i) => [r.id, rowLabel(r), ['accepted', 'refused', 'unsent', 'unsent'][i]]));
 });
 
-test('of the ready rows, the ones the server left out are named with no reason, and no other row is told', async () => {
+test('of the ready rows, the ones the server left out are named with no reason, and a row that the page never loaded counts', async () => {
 	const rows = items('A').slice(0, 3);
 	const outcomes = await acceptReadyRows(rows, async () => ({ accepted: [rows[2].id, 'not-on-the-page', rows[0].id] }));
-	assert.deepEqual(outcomes, rows.map((r, i) => ({ id: r.id, name: rowLabel(r), result: i === 1 ? 'apart' : 'accepted', error: undefined })));
+	const own = rows.map((r, i) => ({ id: r.id, name: rowLabel(r), result: i === 1 ? 'apart' : 'accepted', error: undefined }));
+	assert.deepEqual(outcomes, [...own, { id: 'not-on-the-page', name: '', result: 'accepted' }]);
 });
 
 test('one failed request says the same of every ready row', async () => {

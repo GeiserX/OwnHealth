@@ -717,6 +717,112 @@ async fn a_worker_that_waited_for_the_import_does_not_bring_a_removed_file_back(
     Ok(())
 }
 
+/// A job of a stored document whose first run saved its answer: the job and that answer.
+async fn imported_document_job(
+    env: &Env,
+    ctx: &JobContext,
+    fam: &ownhealth_core::demo::Family,
+    kind: &str,
+    bytes: &[u8],
+) -> anyhow::Result<(Job, Value)> {
+    let (mime, channel) = if kind == ownhealth_ingest_structured::ccda::JOB {
+        (ownhealth_ingest_structured::ccda::MIME, "ccda")
+    } else {
+        ("application/fhir+json", "fhir")
+    };
+    let mut job = record_job(env, fam, kind, bytes).await?;
+    let mut tx = env.db.pool.begin().await?;
+    let doc = ownhealth_ingest_structured::jobs::document_for(&mut tx, &env.blobs, &job.payload, mime, channel).await?;
+    tx.commit().await?;
+    job.payload["document_id"] = json!(doc);
+    // a value without a document is no answer of an import: the first run writes over it
+    set_job_result(&env.db.pool, &job, &json!({"read": 1})).await?;
+    let first = run_record_job(ctx, &job).await?;
+    let counted = ["accepted", "queued"].map(|k| first[k].as_i64().unwrap_or(0));
+    assert!(counted.iter().sum::<i64>() > 0, "{kind}: {first}");
+    assert_eq!(job_result(&env.db.pool, &job).await?, first, "{kind}");
+    Ok((job, first))
+}
+
+async fn set_job_result(conn: impl sqlx::PgExecutor<'_>, job: &Job, result: &Value) -> R {
+    sqlx::query("update job set result = $2 where id = $1")
+        .bind(job.id)
+        .bind(result)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn job_result(pool: &sqlx::PgPool, job: &Job) -> anyhow::Result<Value> {
+    Ok(sqlx::query_scalar("select result from job where id = $1")
+        .bind(job.id)
+        .fetch_one(pool)
+        .await?)
+}
+
+/// The first worker of a stored document's job stops before it has a lock, and its lease ends. A second
+/// one imports the file, and a person withdraws it. The first worker then finds a withdrawn file: the
+/// job keeps the counts of the import.
+#[tokio::test]
+async fn a_late_worker_that_finds_the_file_withdrawn_keeps_the_saved_answer() -> R {
+    for (kind, bytes) in record_files() {
+        let env = Env::new().await?;
+        let mut tx = env.db.pool.begin().await?;
+        let fam = common::family(&mut tx).await?;
+        tx.commit().await?;
+        let settings = Arc::new(env.db.settings(env.dir.path())?);
+        let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+        let (job, first) = imported_document_job(&env, &ctx, &fam, kind, bytes).await?;
+
+        // the state before the second worker's commit: the profile is locked, the job has no answer
+        set_job_result(&env.db.pool, &job, &Value::Null).await?;
+        let mut held = env.db.pool.begin().await?;
+        ownhealth_ingest_structured::jobs::lock_history_then_profile(&mut held, fam.profile("alex")).await?;
+        let late = job.clone();
+        let waiting = tokio::spawn(async move { run_record_job(&ctx, &late).await });
+        wait_for_blocked_lock(&env.db.pool).await?;
+        set_job_result(&mut *held, &job, &first).await?;
+        sqlx::query("update document set status = 'retracted', flags = flags - 'import'")
+            .execute(&mut *held)
+            .await?;
+        held.commit().await?;
+
+        assert_eq!(waiting.await??, first, "{kind}: the late worker's answer");
+        assert_eq!(job_result(&env.db.pool, &job).await?, first, "{kind}: the job's answer");
+    }
+    Ok(())
+}
+
+/// Both workers write at the same time: the late one waits for the job row that the other one has
+/// written and not yet committed, and then leaves that answer.
+#[tokio::test]
+async fn a_worker_that_waits_to_write_its_answer_leaves_the_one_saved_meanwhile() -> R {
+    for (kind, bytes) in record_files() {
+        let env = Env::new().await?;
+        let mut tx = env.db.pool.begin().await?;
+        let fam = common::family(&mut tx).await?;
+        tx.commit().await?;
+        let settings = Arc::new(env.db.settings(env.dir.path())?);
+        let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+        let (job, first) = imported_document_job(&env, &ctx, &fam, kind, bytes).await?;
+
+        set_job_result(&env.db.pool, &job, &Value::Null).await?;
+        sqlx::query("update document set status = 'retracted', flags = flags - 'import'")
+            .execute(&env.db.pool)
+            .await?;
+        let mut writing = env.db.pool.begin().await?;
+        set_job_result(&mut *writing, &job, &first).await?;
+        let late = job.clone();
+        let waiting = tokio::spawn(async move { run_record_job(&ctx, &late).await });
+        wait_for_blocked_lock(&env.db.pool).await?;
+        writing.commit().await?;
+
+        assert_eq!(waiting.await??, first, "{kind}: the late worker's answer");
+        assert_eq!(job_result(&env.db.pool, &job).await?, first, "{kind}: the job's answer");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_apple_health_import_writes_its_answer_on_no_job_of_another_kind() -> R {
     let (env, ctx, job) = apple_health_export_on_final_attempt(true).await?;

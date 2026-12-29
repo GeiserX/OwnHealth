@@ -717,6 +717,44 @@ async fn a_record_that_was_not_printed_says_nothing_though_it_shares_a_printed_s
     Ok(())
 }
 
+/// The stored row of a print keeps the records on the sheet for the check. The activity log names none of them,
+/// neither to who manages the profile nor to who made the print.
+#[tokio::test]
+async fn the_activity_log_names_no_record_of_a_print() -> R {
+    let env = Env::new(true).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let mut sam = env.as_user(env.user("sam")).await?;
+    sam_reads(&env, &["read:summary", "read:records"]).await?;
+    let shared = Shared::add(&env, &["Synthetic pollen"]).await?;
+    let hers = print(&mut alex, "alex").await?;
+    let his = print(&mut sam, "alex").await?;
+    let stored: Vec<Vec<String>> =
+        sqlx::query_scalar("select resource_ids from audit_event where action = 'export' order by id")
+            .fetch_all(env.pool())
+            .await?;
+    let record = format!("{}/{}", shared.src, shared.ids[0]);
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|ids| ids.contains(&record)), "{stored:?}");
+
+    for (who, prints) in [(&mut alex, vec![&stored[1], &stored[0]]), (&mut sam, vec![&stored[1]])] {
+        let r = who.get("/api/audit?profile=alex").await?;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+        let items = r.json["items"].as_array().cloned().unwrap_or_default();
+        let told: Vec<&Value> = items
+            .iter()
+            .filter(|row| row["action"] == "export")
+            .map(|row| &row["resource_ids"])
+            .collect();
+        let states: Vec<Value> = prints.iter().map(|ids| json!([ids[0]])).collect();
+        assert_eq!(told, states.iter().collect::<Vec<_>>());
+    }
+
+    shared.correct(0, json!({"substance": "Synthetic birch"})).await?;
+    assert!(outdated(&mut alex, "alex", &hers).await?);
+    assert!(outdated(&mut sam, "alex", &his).await?);
+    Ok(())
+}
+
 /// A source whose document was deleted opens nothing, also for a record that would be open by itself: not
 /// when it is the source of the newer version, and not when it is the printed one.
 #[tokio::test]

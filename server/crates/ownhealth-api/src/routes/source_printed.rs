@@ -15,6 +15,7 @@
 //! result was corrected, else `withdrawn` when one was withdrawn.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::iter::successors;
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
@@ -36,16 +37,47 @@ pub fn router() -> Router<Runtime> {
     Router::new().route("/sources/{src_id}/printed", get(printed))
 }
 
-/// The results a source stands behind. A re-derived result can keep its source, so the source then
-/// has two versions of one result: only the last of them counts.
+/// The results a source printed, among the results `ids` that it stands behind. Two rules, for the versions of one result:
+///
+/// - A re-derived result can keep its source. Only the last version with one and the same source counts, also when a
+///   version with another source came between them. That one is not told: the answer is the same as without it.
+/// - A page of a clinical archive stays linked to the result that it confirms, so a correction takes the link over. The
+///   page did not print the corrected value: only the source of the earliest version in `ids` counts.
 async fn cited_results(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Vec<Observation>> {
     let mut rows: Vec<Observation> =
         sqlx::query_as("select * from observation where id = any($1) order by recorded_at, id")
             .bind(ids)
-            .fetch_all(conn)
+            .fetch_all(&mut *conn)
             .await?;
-    let replaced: HashSet<Uuid> = rows.iter().filter_map(|r| r.supersedes).collect();
-    rows.retain(|r| !replaced.contains(&r.id));
+    // each version, and the one right before it, back to the first
+    let before: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "with recursive line(id, supersedes) as (
+           select id, supersedes from observation where id = any($1)
+           union
+           select o.id, o.supersedes from line join observation o on o.id = line.supersedes)
+         select id, supersedes from line where supersedes is not null",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    let before: HashMap<Uuid, Uuid> = before.into_iter().collect();
+    let listed: HashMap<Uuid, &str> = rows.iter().map(|r| (r.id, r.src_id.as_str())).collect();
+    let mut left_out = HashSet::new();
+    for r in &rows {
+        let mut first = r.src_id.as_str();
+        for old in successors(before.get(&r.id), |id| before.get(*id)) {
+            if let Some(&src) = listed.get(old) {
+                if src == r.src_id {
+                    left_out.insert(*old);
+                }
+                first = src;
+            }
+        }
+        if first != r.src_id {
+            left_out.insert(r.id);
+        }
+    }
+    rows.retain(|r| !left_out.contains(&r.id));
     Ok(rows)
 }
 
@@ -146,8 +178,6 @@ async fn printed(
         states.push(match r.status.as_str() {
             "retracted" => "withdrawn",
             "superseded" => match after.get(&r.id) {
-                // the version in use has this source too, so it is printed here
-                Some(n) if n.src_id == src_id => "unchanged",
                 // A newer version can lie behind a gate that the cited one does not. The answer then
                 // stays that of a correction with nothing to open, also after that version is withdrawn.
                 Some(n) if n.status == "retracted" && open.contains(&n.src_id) => {
@@ -162,7 +192,7 @@ async fn printed(
     let state = ["corrected", "withdrawn", "unchanged"]
         .into_iter()
         .find(|state| states.contains(state));
-    newest.retain(|n| n.row.status == "current" && n.row.src_id != src_id && open.contains(&n.row.src_id));
+    newest.retain(|n| n.row.status == "current" && open.contains(&n.row.src_id));
 
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "read");
     audit.actor_id = principal.user_id;
