@@ -5,8 +5,9 @@
 //! vocabulary of es/en/de/fr. Both find a header line with name and value columns, cut the page into
 //! column ranges from the header word positions, group words into lines by vertical overlap, and turn
 //! each line below the header into a result row, a pending ("ordered but missing") line, a section
-//! title, or a continuation of the row above (wrapped names, two-line ranges). A line inside the table
-//! that does not read cleanly still becomes a low-confidence row for review: nothing is dropped.
+//! title, or a continuation of the row above (wrapped names, two-line ranges). Ordinary tables keep unclear
+//! lines as low-confidence rows. Centred tables propose only unambiguous rows and flag the page
+//! for review so the reader can check the rest against the original.
 
 mod spaced;
 pub(crate) use spaced::sparse as sparse_ocr_rows;

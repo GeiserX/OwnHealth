@@ -226,6 +226,22 @@ fn birth_date_belongs_to_the_person_in_the_heading() {
 }
 
 #[test]
+fn patient_name_reopens_the_patient_block() {
+    for heading in ["Doctor:", "Physician:", "Parent:"] {
+        for label in ["Patient Name:", "Patient's Name:", "Patient’s Name:"] {
+            let c = classify(&[
+                heading.into(),
+                "Dr Smith".into(),
+                format!("{label} Alex Rivera"),
+                "Date of Birth: 23/02/2015".into(),
+            ]);
+            assert_eq!(c.patient_name.as_deref(), Some("Alex Rivera"), "{heading} {label}");
+            assert_eq!(c.birth_date.expect("patient date").to_string(), "2015-02-23");
+        }
+    }
+}
+
+#[test]
 fn joined_clock_preserves_accented_month_names() {
     for (date, expected) in [
         ("3 août 202509:15", "2025-08-03 09:15:00"),

@@ -569,7 +569,7 @@ static OUR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A line that starts with the patient label (`Paciente: ...`) opens the patient's block too, when that label
 /// is the patient's (`Paciente (tutor):` is not), folded.
-static PATIENT_LINE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:paciente\b|patient\s*:)"));
+static PATIENT_LINE: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:paciente\b|patient(?:(?:['’]s)?\s+name)?\s*:)"));
 /// A role word names someone else: in a birth label's note (`F. Nac. (tutor):`), at the start of a birth value
 /// (`(tutor) 14/05/1979`) or before the colon of a label inside the line. `(edad)` is a note on the date.
 static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")));
@@ -1094,6 +1094,13 @@ fn after_staff_word(before: &str, patient_label: bool) -> bool {
 
 /// Every label on the line with its value, empty values included, in line order.
 fn scan(line: &str) -> Vec<(&'static str, String)> {
+    // In "Patient's Name:" the possessive would otherwise become the value of "Patient".
+    // Start at the explicit Name label so the usual checks on its value still apply.
+    static NAME_PREFIX: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)^\s*patient(?:['’]s)?\s+(name\s*:)"));
+    let line = NAME_PREFIX
+        .captures(line)
+        .and_then(|m| m.get(1))
+        .map_or(line, |label| &line[label.start()..]);
     let f = fold(line);
     // (start, end) in characters of the folded line, as Python indexed it
     let mut hits: Vec<(usize, usize, &str, bool)> = Vec::new();
