@@ -4,6 +4,7 @@
 //! patient block (name, birth date, sample id), the collection and report dates, and the report
 //! status. Every guess is shown to the person, who confirms or corrects it; nothing here is a fact.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -264,6 +265,7 @@ const LABELS: [(&str, &[&str]); 8] = [
             "fecha nac.",
             "fecha nac",
             "date of birth",
+            "birth date",
             "dob",
             "born",
             "geb.-datum",
@@ -308,6 +310,8 @@ const LABELS: [(&str, &[&str]); 8] = [
             "f. extraccion",
             "fecha toma",
             "collected",
+            "collected date/time",
+            "collection date/time",
             "collection date",
             "date collected",
             "entnahmedatum",
@@ -693,6 +697,14 @@ pub fn order_matters(s: &str) -> bool {
     )
 }
 
+/// OCR can join a month-name date to a clock or insert an underscore at the gap.
+/// Only split a complete 4-digit year followed by a valid clock, never a serial number.
+fn separate_clock(s: &str) -> Cow<'_, str> {
+    static JOINED_CLOCK: LazyLock<Regex> =
+        LazyLock::new(|| rx(r"(?i)^(\d{1,2}\.?\s+[a-z]{3,10}\.?\s+\d{4})(?:_\s*)?((?:[01]\d|2[0-3]):[0-5]\d)\b"));
+    JOINED_CLOCK.replace(s, "$1 $2")
+}
+
 /// The first date in `s`. A numeric `nn/nn/yyyy` date reads in `order`; ISO and month-name dates
 /// read the same in both.
 pub fn parse_date_in(s: &str, order: DateOrder) -> Option<NaiveDate> {
@@ -788,8 +800,9 @@ fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, PrintedClock)> {
 }
 
 fn datetime_with_clock_in(s: &str, order: DateOrder) -> Option<(NaiveDateTime, PrintedClock)> {
-    let d = parse_date_in(s, order)?;
-    Some(match parse_clock(s) {
+    let separated = separate_clock(s);
+    let d = parse_date_in(&separated, order)?;
+    Some(match parse_clock(&separated) {
         Some((t, true)) => (d.and_time(t), PrintedClock::Utc),
         Some((t, false)) => (d.and_time(t), PrintedClock::OtherZone),
         None => (d.and_time(NaiveTime::MIN), PrintedClock::None),
@@ -1158,7 +1171,14 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             // (`Apellidos del tutor RIVERA ORTEGA`)
             let role = no_colon && WHOSE_KINDS.contains(kind) && ROLE.is_match(&f[end..]);
             taken.push((a, b));
-            // still taken: a doctor's name label ends the value before it, it is just never read
+            // An inline family or staff member's birth date must not become
+            // the patient's. A stand-alone English label starts the line.
+            if *lab == "birth date"
+                && (!matches!(f[..i].trim(), "" | "patient") || f[end..].trim_start().starts_with("of "))
+            {
+                of_whom = true;
+            }
+            // A staff label ends the preceding value but is not itself a patient name.
             let staff = NAME_KINDS.contains(kind) && after_staff_word(&f[..i], PATIENT_LABELS.contains(lab));
             let kind = if of_whom || role || staff { &"other" } else { kind };
             hits.push((a, b, kind, no_colon));
@@ -1215,7 +1235,8 @@ fn opens_with_role(f: &str) -> bool {
 /// never a value.
 fn next_line_value(kind: &str, next: &str) -> Option<String> {
     let v = strip_chars(next, " :|;,\t");
-    let f = fold(v);
+    let date_time = matches!(kind, "collected" | "reported");
+    let f = if date_time { fold(&separate_clock(v)) } else { fold(v) };
     if v.is_empty() || !scan(next).is_empty() || labelish(&f) || OUR_HEADING.is_match(&f) || THEIR_HEADING.is_match(&f)
     {
         return None;
@@ -1240,7 +1261,7 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
         }
         // a two-digit year comes back too, so `classify` flags it instead of passing the page
         "birth" => (reads_as_date(v) || SHORT_YEAR_DATE.is_match(v)) && !opens_with_role(&f),
-        "collected" | "reported" => reads_as_date(v) || SHORT_YEAR_DATE.is_match(v),
+        "collected" | "reported" => reads_as_date(&f) || SHORT_YEAR_DATE.is_match(v),
         "sample" => v.split_whitespace().next().is_some_and(|t| DIGIT.is_match(t)),
         _ => false,
     };
@@ -1354,10 +1375,10 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
                         c.sample_id = Some(tok.to_string());
                     }
                 }
-                "collected" if c.printed_dates.collected.is_none() && reads_as_date(&value) => {
+                "collected" if c.printed_dates.collected.is_none() && reads_as_date(&separate_clock(&value)) => {
                     c.printed_dates.collected = Some(value)
                 }
-                "reported" if c.printed_dates.reported.is_none() && reads_as_date(&value) => {
+                "reported" if c.printed_dates.reported.is_none() && reads_as_date(&separate_clock(&value)) => {
                     c.printed_dates.reported = Some(value)
                 }
                 "birth" | "collected" | "reported" if !reads_as_date(&value) && SHORT_YEAR_DATE.is_match(&value) => {

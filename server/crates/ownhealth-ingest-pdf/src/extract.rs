@@ -16,7 +16,7 @@ use crate::templates::{Template, load_templates, match_template};
 use crate::textlayer::{ENGINE, ENGINE_VERSION, PdfModel, read_pdf};
 
 /// Bump when extraction code changes what it reads; part of the run's config hash.
-pub const CODE_VERSION: &str = "b-17";
+pub const CODE_VERSION: &str = "b-18";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageRows {
@@ -232,6 +232,17 @@ pub fn extract_with_templates(pdf: PdfModel, templates: &[Template]) -> Result<E
                     language,
                 });
             }
+        }
+        // Only try headerless OCR after all language and template parsers.
+        // A partially reconstructed page still needs a person to check it.
+        if !has_rows
+            && result.headers == 0
+            && ext.template.is_none()
+            && matches!(ext.cls.doc_type.as_str(), "lab_report" | "other")
+        {
+            result.rows = crate::tables::sparse_ocr_rows(page);
+            has_rows = !result.rows.is_empty();
+            needs_review |= has_rows;
         }
         if !has_rows || needs_review {
             ext.no_table_pages.push(page.page_no);

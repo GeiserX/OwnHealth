@@ -8,6 +8,9 @@
 //! title, or a continuation of the row above (wrapped names, two-line ranges). A line inside the table
 //! that does not read cleanly still becomes a low-confidence row for review: nothing is dropped.
 
+mod spaced;
+pub(crate) use spaced::sparse as sparse_ocr_rows;
+
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
@@ -475,6 +478,19 @@ fn separated_result(row: &[PWord], right_edge: f64) -> Option<f64> {
 pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Header)> {
     let mut found = Vec::new();
     for (li, line) in lines.iter().enumerate() {
+        // "Examination results" above a patient block is a title. Its two
+        // words happen to be column labels too. Do not read age or ID as tests.
+        if spec.extractor == GENERIC.extractor
+            && line.len() == 2
+            && matches!(fold(&line_text(line)).as_str(), "examination results" | "test results")
+            && lines
+                .iter()
+                .skip(li + 1)
+                .take(12)
+                .any(|l| label_values(&line_text(l)).iter().any(|(kind, _)| *kind == "birth"))
+        {
+            continue;
+        }
         let mut hits: Vec<(f64, &str)> = Vec::new();
         let mut used: BTreeSet<usize> = BTreeSet::new();
         for kind in ["ref_range", "name", "value", "unit", "flag", "annotation"] {
@@ -965,12 +981,20 @@ fn max_bottom(ws: &[PWord]) -> f64 {
 pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
     let lines = group_lines(&page.table_words(), 0.5);
     let headers = find_headers(&lines, spec);
+    if headers.is_empty()
+        && spec.extractor == GENERIC.extractor
+        && let Some(table) = spaced::extract(page, &lines)
+    {
+        return table;
+    }
     let mut rows = Vec::new();
     let mut in_tables = 0;
     let mut needs_review = false;
+    let generic_ocr = page.flags.contains_key("ocr") && spec.extractor == GENERIC.extractor;
     for (hi, (li, header)) in headers.iter().enumerate() {
         let end = headers.get(hi + 1).map_or(lines.len(), |(l, _)| *l);
         let body = &lines[li + 1..end];
+        let parameters = generic_ocr && fold(&line_text(&lines[*li])).starts_with("parameter result ");
         let starts: Vec<f64> = header
             .regions
             .iter()
@@ -989,7 +1013,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
-            let (region_rows, n, skipped_result) = rows_in_region(
+            let (mut region_rows, n, skipped_result) = rows_in_region(
                 segs.iter().map(|seg| (seg.as_slice(), cols)),
                 spec,
                 page.page_no,
@@ -997,9 +1021,21 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
                     implicit_columns: header.implicit_columns,
                 },
             );
+            // Limit the footer filter to this table. Other tables on the page
+            // may contain free-text results or have a different layout.
+            if parameters {
+                let before = region_rows.len();
+                region_rows.retain(spaced::is_parameter);
+                needs_review |= region_rows.len() != before;
+            }
             rows.extend(region_rows);
             in_tables += n;
             needs_review |= skipped_result;
+        }
+    }
+    if generic_ocr {
+        for r in &mut rows {
+            spaced::repair_range(r);
         }
     }
     PageResult {
