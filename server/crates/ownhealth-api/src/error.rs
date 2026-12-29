@@ -14,6 +14,8 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// The code of a change that met a lock it may not wait for; the client sends it again.
 pub const BUSY: &str = "busy";
 const BUSY_RETRY_SECONDS: u64 = 1;
+/// The code of a request that a full disk of the server refused.
+pub const STORAGE_FULL: &str = "storage_full";
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -57,7 +59,7 @@ impl From<Error> for ApiError {
             full.log();
             return ApiError::new(
                 StatusCode::INSUFFICIENT_STORAGE,
-                "storage_full",
+                STORAGE_FULL,
                 format!("{full}. {NOTHING_CHANGED}"),
             );
         }

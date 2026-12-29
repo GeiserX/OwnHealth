@@ -277,26 +277,29 @@ async fn poll_session(
         }
     }
     let moved = move_done(session, cfg, &handled, has_move, has_uidplus).await;
-    if let Some(wait) = waiting {
-        if let Err(e) = moved {
-            tracing::warn!(source = %source.id, error = %e.text(), "handled mail could not be moved before the poll waits");
-        }
-        return Err(wait);
-    }
     // Handled mail that stays in the folder is read again on every poll: the run fails, so the source
     // shows red and names the folder, instead of a quiet partial success. What it imported is
     // committed, and the Message-ID stops a second import.
-    if let Err(e) = moved {
-        return Err(imap_err(
+    let stuck = moved.err().map(|e| {
+        imap_err(
             &format!(
                 "{} handled message(s) could not be moved to the done folder {:?}",
                 handled.len(),
                 cfg.done_folder
             ),
             e.text(),
-        ));
+        )
+    });
+    match (waiting, stuck) {
+        // the wait decides what the job does, and the source shows both causes: space alone does not
+        // empty the folder
+        (Some(wait), Some(stuck)) => Err(JobError {
+            message: format!("{}. {}", wait.message, stuck.message),
+            ..wait
+        }),
+        (Some(e), None) | (None, Some(e)) => Err(e),
+        (None, None) => Ok(run),
     }
-    Ok(run)
 }
 
 /// Flag the handled messages `\Seen` and move them to the done folder (created when missing).

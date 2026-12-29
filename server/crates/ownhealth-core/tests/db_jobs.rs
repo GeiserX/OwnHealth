@@ -440,14 +440,58 @@ async fn one_failing_item_does_not_stall_the_reaper() -> R {
         .execute(&db.pool)
         .await?;
     jobs::reap_expired(&db.pool).await?;
+    // a is over as well, and stays `failed` until its item is filed
     assert_eq!(
         (state(&db.pool, a).await?.state, state(&db.pool, b).await?.state),
-        ("dead".into(), "dead".into())
+        ("failed".into(), "dead".into())
     );
-    let items: Vec<String> = sqlx::query_scalar("select payload->>'job_id' from review_item where kind = 'job_failed'")
-        .fetch_all(&db.pool)
-        .await?;
+    let filed = "select payload->>'job_id' from review_item where kind = 'job_failed' \
+                 order by (payload->>'job_id')::bigint";
+    let items: Vec<String> = sqlx::query_scalar(filed).fetch_all(&db.pool).await?;
     assert_eq!(items, [b.to_string()]);
+
+    sqlx::query("drop trigger fail_a on review_item")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, a).await?.state, "dead");
+    let items: Vec<String> = sqlx::query_scalar(filed).fetch_all(&db.pool).await?;
+    assert_eq!(items, [a.to_string(), b.to_string()]);
+    Ok(())
+}
+
+/// The files of a job are let go although its item cannot be filed. The pass that files the item asks for the
+/// removal once more, and it stays one removal.
+#[tokio::test]
+async fn a_job_whose_item_is_filed_later_lets_its_files_go_once() -> R {
+    let (db, _ctx, _dir) = setup().await?;
+    let mut c = db.pool.acquire().await?;
+    let alex = family(&mut c).await?.profile("alex");
+    let jid = add(
+        &db.pool,
+        "test.item_later",
+        json!({"profile_id": alex.to_string(), "blob_sha256": "77".repeat(32)}),
+        EnqueueOptions::default(),
+    )
+    .await?
+    .expect("queued");
+    let job = claim(&db.pool, "core", "w", Some(&only("test.item_later")))
+        .await?
+        .expect("claimed");
+    refuse_failure_items(&db.pool).await?;
+    let removals = "select state from job where kind = $1";
+    let kind = ownhealth_core::blobs::REMOVE_UPLOAD_JOB;
+    assert_eq!(
+        jobs::fail(&db.pool, &job, &JobError::permanent("bad input"), "w").await?,
+        "failed"
+    );
+    let queued: Vec<String> = sqlx::query_scalar(removals).bind(kind).fetch_all(&mut *c).await?;
+    assert_eq!(queued, ["queued"]);
+    take_failure_items(&db.pool).await?;
+    assert_eq!(jobs::reap_expired(&db.pool).await?, 1);
+    assert_eq!(state(&db.pool, jid).await?.state, "dead");
+    let queued: Vec<String> = sqlx::query_scalar(removals).bind(kind).fetch_all(&mut *c).await?;
+    assert_eq!(queued, ["queued"]);
     Ok(())
 }
 
@@ -1462,6 +1506,57 @@ async fn an_import_that_waited_checks_the_space_before_its_handler() -> R {
     waited_for_space(&db.pool, frees).await?;
     run_one(&low, "core", Some(&only("test.frees_space"))).await?;
     assert_eq!(state(&db.pool, frees).await?.state, "done");
+    Ok(())
+}
+
+/// Only the disk that stopped the import holds it back. One that waited for the database starts, because
+/// PostgreSQL's disk cannot be measured, and one whose error named no disk waits for both.
+#[tokio::test]
+async fn an_import_waits_only_for_the_disk_that_stopped_it() -> R {
+    use ownhealth_core::storage::{Full, RUNS_AGAIN, Space, Spaces, Volume};
+    register_handler("import.test_volume", |_ctx, _job| Box::pin(async { Ok(None) }));
+    let (db, ctx, _dir) = setup().await?;
+    let kind = only("import.test_volume");
+    const MB: u64 = 1 << 20;
+    // free MB for temporary files and for documents, on two disks
+    for (free, waited, expected) in [
+        ((1, 100), Volume::Temporary, "queued"),
+        ((1, 100), Volume::Documents, "done"),
+        ((100, 1), Volume::Temporary, "done"),
+        ((100, 1), Volume::Documents, "queued"),
+        ((1, 1), Volume::Database, "done"),
+        ((1, 100), Volume::Server, "queued"),
+        ((100, 1), Volume::Server, "queued"),
+        ((100, 100), Volume::Server, "done"),
+    ] {
+        let mut low = ctx.clone();
+        low.blobs = ctx.blobs.clone().with_spaces(move || {
+            let space = |volume, mb: u64| Space { volume, free: mb * MB };
+            Spaces {
+                temporary: space(1, free.0),
+                documents: space(2, free.1),
+            }
+        });
+        let id = add(&db.pool, "import.test_volume", json!({}), EnqueueOptions::default())
+            .await?
+            .expect("queued");
+        // the text a run on a full disk leaves
+        let full = JobError::from(ownhealth_core::Error::from(Full::unmeasured(waited)));
+        assert!(full.message.ends_with(RUNS_AGAIN), "{full:?}");
+        sqlx::query("update job set last_error = $2 where id = $1")
+            .bind(id)
+            .bind(full.text())
+            .execute(&db.pool)
+            .await?;
+        run_one(&low, "core", Some(&kind)).await?;
+        let s = state(&db.pool, id).await?;
+        assert_eq!(s.state, expected, "{free:?} MB free, waited for {waited}: {s:?}");
+        // it is not claimed again in this test
+        sqlx::query("update job set state = 'done' where id = $1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+    }
     Ok(())
 }
 

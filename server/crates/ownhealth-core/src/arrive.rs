@@ -13,7 +13,7 @@
 //!    take the file between this read and the commit of the rows that name it;
 //!    then sniff the kind; a kind nobody imports is remembered and listed, not processed (`Unsupported`);
 //! 3. exact file hash for the profile: one more `document_source` row on the existing document, stop
-//!    (`Duplicate`);
+//!    (`Duplicate`), unless its import ended because it waited too long for space: then it starts again;
 //! 4. enqueue the importer: `import.pdf` for PDFs and images (classify, text layer first, OCR or
 //!    pending for pages without one, extraction, review queue), the structured importers otherwise.
 //!
@@ -31,7 +31,7 @@ use crate::dedup::{record_item, seen_item};
 use crate::documents::{NewDocument, UploadKind, create_document, job_kind, mime, projected_export, sniff_reader};
 use crate::error::{Error, Result};
 use crate::ids::token_hex;
-use crate::jobs::{EnqueueOptions, enqueue};
+use crate::jobs::{EnqueueOptions, enqueue, pdf_import_stopped_waiting};
 
 /// The OCR job (lane C) on the `ocr` queue: `{document_id, pages: [i32], why}`.
 pub const OCR_JOB: &str = "ocr.document";
@@ -295,7 +295,10 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
             )
             .await?;
             remember(&mut *conn, a, Some(r.id)).await?;
-            if !(r.created || r.reactivated) {
+            // as for an upload (`documents::dispatch_upload`): the file of an import that ended for want of
+            // space starts it again, but no arrival comes from a clinical archive
+            let again = !(r.created || r.reactivated);
+            if again && !pdf_import_stopped_waiting(&mut *conn, r.id, false).await? {
                 return Ok(Arrived::Duplicate { document_id: r.id });
             }
             let mut payload = json!({
@@ -304,11 +307,18 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
                 "household_id": a.household_id.to_string(),
             });
             let mut key = format!("import.pdf:{}", r.id);
-            if r.reactivated {
+            if r.reactivated || again {
                 payload["force"] = json!(true);
+            }
+            if r.reactivated {
                 key = format!("{key}:reupload:{}", token_hex(4));
             }
             let job_id = enqueue(&mut *conn, "import.pdf", &payload, EnqueueOptions::dedupe(&key)).await?;
+            // an import of this file is queued or running: another arrival was first, or it is older than
+            // the one that ended
+            if again && job_id.is_none() {
+                return Ok(Arrived::Duplicate { document_id: r.id });
+            }
             Ok(Arrived::Queued {
                 document_id: Some(r.id),
                 kind,

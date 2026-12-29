@@ -3205,6 +3205,7 @@ export const de: Table = {
 	con_err_forbidden: "Nur ein Inhaber oder Vormund des Profils verbindet dessen Akten.",
 	con_err_client_gone: "Die für diesen Haushalt registrierte Anbieter-App gibt es nicht mehr. Registriere sie zuerst neu.",
 	con_err_exchange_failed: "Der Server des Anbieters hat die Anmeldung nicht akzeptiert. Beginne sie neu; schlägt sie weiter fehl, prüfe die beim Anbieter registrierte App.",
+	con_err_grant_not_saved: "Auf dem Server war kein Speicherplatz mehr frei, deshalb wurde diese Verbindung nicht gespeichert. Gib auf dem Server Speicherplatz frei und beginne die Anmeldung neu.",
 	con_err_wrong_household: "Diese Anmeldung gehört zu einem anderen Haushalt. Beginne sie neu.",
 	con_err_source_changed: "Diese Verbindung wurde während der Anmeldung entfernt oder geändert. Beginne sie neu.",
 	con_err_another_patient: "Dieses Konto beim Anbieter gehört zu einem anderen Patienten. Melde dich mit dem Konto dieser Person an.",

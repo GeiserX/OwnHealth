@@ -678,7 +678,11 @@ pub fn finding_out(row: &FindingRow) -> Value {
                 v.retain(|k, x| kept_when_refused(k, x));
             }
             if let Some(Value::Object(c)) = fact.get_mut("condition") {
-                c.retain(|k, _| matches!(k.as_str(), "name" | "mondo" | "inheritance"));
+                c.retain(|k, x| match k.as_str() {
+                    "name" => kept_when_refused("condition", x),
+                    "mondo" | "inheritance" => true,
+                    _ => false,
+                });
             }
         }
         gated = r;
@@ -1800,6 +1804,24 @@ mod tests {
         };
         assert_eq!(said(70.5), known);
         assert_eq!(said(97.2), condition);
+    }
+
+    /// The name of that condition has the limit of the name in the value; its codes stay without it.
+    #[test]
+    fn a_refused_score_keeps_the_name_of_its_condition_only_up_to_the_limit() {
+        let codes = json!({"mondo": "MONDO:0005010", "inheritance": "complex"});
+        for (matched, chars, stays) in [(70.5, 200, true), (70.5, 201, false), (97.2, 201, true)] {
+            let mut condition = codes.clone();
+            condition["name"] = json!("é".repeat(chars));
+            let value = json!({"pgs_id": "PGS000018", "matched_pct": matched, "most_similar_pop": "EUR",
+                "evaluated_in": ["EUR"]});
+            let out = finding_out(&row_of(
+                "prs",
+                json!({"category": "prs", "value": value, "condition": condition}),
+            ));
+            let expected = if stays { &condition } else { &codes };
+            assert_eq!(&out["condition"], expected, "{matched} {chars}");
+        }
     }
 
     #[test]

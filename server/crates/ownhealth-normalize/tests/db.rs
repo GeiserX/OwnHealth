@@ -4315,6 +4315,44 @@ async fn i584_a_lost_rederivation_is_marked_dead_only_with_its_repair() -> R {
     Ok(())
 }
 
+/// The job is over although its review item cannot be filed, and stays `failed` until it is. The reaper still
+/// queues its repair, once, and a start finds such a job too.
+#[tokio::test]
+async fn a_lost_rederivation_without_its_review_item_is_repaired_once() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let key = format!("normalize.rederive:identity:{sam}");
+    let lost = past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+    worker_died(&mut c, lost, 5).await?;
+    sqlx::query("alter table review_item add constraint no_item check (kind <> 'job_failed')")
+        .execute(&mut *c)
+        .await?;
+    let state = "select state from job where id = $1";
+    let repair = [("queued".to_string(), Some(format!("{key}:repair:{lost}")))];
+    assert_eq!(reap_expired(&db.pool).await?, 1);
+    let left: String = sqlx::query_scalar(state).bind(lost).fetch_one(&mut *c).await?;
+    assert_eq!(left, "failed");
+    assert_eq!(jobs_after(&mut c, lost).await?, repair, "the reaper");
+    sqlx::query("alter table review_item drop constraint no_item")
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(reap_expired(&db.pool).await?, 1);
+    let left: String = sqlx::query_scalar(state).bind(lost).fetch_one(&mut *c).await?;
+    assert_eq!(left, "dead");
+    assert_eq!(jobs_after(&mut c, lost).await?, repair, "a second repair");
+
+    // the job ended in its worker, which queues no repair, and the server starts before the item is filed
+    for ended in ["dead", "failed"] {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        past_job(&mut c, sam, Some(&key), ended, 30, Some(10)).await?;
+        assert_eq!(enqueue_outdated(&mut c).await?, 1, "a start: {ended}");
+    }
+    Ok(())
+}
+
 /// Issue 520: a newer version upgraded the database while this process ran. Its reaper still queues the repair
 /// of a lost re-derivation, but none of its workers takes it: a worker of the current version does.
 #[tokio::test]

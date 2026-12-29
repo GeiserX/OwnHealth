@@ -297,6 +297,53 @@ async fn a_refused_score_brings_no_summary() -> R {
     Ok(())
 }
 
+/// The full form gives the condition of a refused score with its codes. A name over 200 characters is null there, as
+/// when a file has none.
+#[tokio::test]
+async fn an_agent_reads_no_long_condition_name_of_a_refused_score() -> R {
+    for (chars, stays) in [(200, true), (201, false)] {
+        let name = "é".repeat(chars);
+        let w = world().await?;
+        let mut facts = synthetic::alex_facts();
+        for f in facts["facts"].as_array_mut().into_iter().flatten() {
+            if f["category"] == "prs" {
+                f["value"]["matched_pct"] = json!(70.5);
+                f["condition"] = json!({"name": name, "mondo": "MONDO:0005010", "inheritance": "complex"});
+            }
+        }
+        let mut c = w.conn().await?;
+        synthetic::seed_genome(
+            &mut c,
+            &w.rt.blobs,
+            w.family.household_id,
+            w.pid("alex"),
+            &facts,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+        drop(c);
+        let c = w.connect_real(&w.tok().await?).await?;
+        let r = c
+            .call_tool(
+                "get_genome_findings",
+                json!({"profile": "alex", "category": "prs", "min_evidence": "E4", "detail": "full"}),
+            )
+            .await?;
+        let f = finding_of(&r.ok(), "prs");
+        assert_eq!(f["prs"]["status"], "not_interpretable", "{f}");
+        let told = if stays { wrapped(&name) } else { Value::Null };
+        assert_eq!(
+            f["condition"],
+            json!({"name": told, "mondo": "MONDO:0005010", "inheritance": "complex"}),
+            "{chars}"
+        );
+        assert_eq!(r.text.contains(&name), stays, "{chars}: {}", r.text);
+    }
+    Ok(())
+}
+
 /// An agent gets every number of a score that applies, with a low confidence beside it, and none of a refused one,
 /// also under a key this version does not know.
 #[tokio::test]

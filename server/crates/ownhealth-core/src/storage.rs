@@ -50,6 +50,8 @@ impl fmt::Display for Volume {
 }
 
 impl Volume {
+    pub const ALL: [Volume; 4] = [Volume::Temporary, Volume::Documents, Volume::Database, Volume::Server];
+
     /// `error`, naming this volume when it says that the disk or a quota is full. An error that names
     /// a volume already, or says something else, stays as it is.
     pub fn tag(self, error: io::Error) -> io::Error {
@@ -342,6 +344,20 @@ mod tests {
         let other = Volume::Documents.tag(io::ErrorKind::PermissionDenied.into());
         assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(Full::of(&crate::Error::Io(other)), None);
+    }
+
+    /// A keyring that could not be written says what happened in words of its own, and the full disk behind
+    /// it is still found once the store's error became the crate's.
+    #[test]
+    fn a_full_disk_behind_a_key_error_names_the_volume() {
+        use crate::blobs::BlobError;
+        use crate::keys::KeyError;
+        let key = |full| crate::Error::from(BlobError::from(KeyError("the keyring was not written".into(), full)));
+        let full = Full::unmeasured(Volume::Documents);
+        let error = key(Some(full));
+        assert!(matches!(error, crate::Error::Key(_)), "{error:?}");
+        assert_eq!(Full::of(&error), Some(full));
+        assert_eq!(Full::of(&key(None)), None);
     }
 
     /// A full disk is not the job's failure: it waits, keeps its attempts and so its uploaded file.

@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::blobs::{BlobError, BlobOwner, BlobStore, sha256_hex_to_bytes};
 use crate::error::{Error, Result};
 use crate::ids::token_hex;
-use crate::jobs::{EnqueueOptions, enqueue};
+use crate::jobs::{EnqueueOptions, enqueue, pdf_import_stopped_waiting};
 use crate::lock_set::{BlobMode, LockSet};
 use crate::review_locks::DocumentState;
 
@@ -1447,10 +1447,15 @@ async fn dispatch_classified_uploads(
                         return Err(Error::Lifecycle(ARCHIVE_EXISTING_PDF.into()));
                     }
                 }
+                let new = r.created || r.reactivated;
+                // The document of an import that ended unread for want of space: its message asks for the
+                // file again, so the file again is no duplicate. A PDF of a clinical archive has to come
+                // from the archive again.
+                let again = !new && pdf_import_stopped_waiting(&mut *conn, r.id, archive_pdf).await?;
                 item.insert("document_id".into(), json!(r.id.to_string()));
-                item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
+                item.insert("duplicate".into(), json!(!(new || again)));
                 // Images too: the PDF handler files them as pending_document items.
-                if r.created || r.reactivated {
+                if new || again {
                     if reviewed {
                         mark_reviewed_ingest(&mut *conn, r.id).await?;
                     }
@@ -1479,13 +1484,20 @@ async fn dispatch_classified_uploads(
                         "household_id": household_id.to_string(),
                     });
                     let mut key = format!("import.pdf:{}", r.id);
-                    if r.reactivated {
-                        // The earlier extraction run is done; import it again.
+                    if r.reactivated || again {
+                        // An earlier extraction run may be done; import it again.
                         payload["force"] = json!(true);
+                    }
+                    if r.reactivated {
                         key = format!("{key}:reupload:{}", token_hex(4));
                     }
                     let id = enqueue(&mut *conn, "import.pdf", &payload, EnqueueOptions::dedupe(&key)).await?;
-                    item.insert("job_id".into(), job_id_json(id));
+                    if again && id.is_none() {
+                        // as in `arrive`: an import of this file is queued or running
+                        item.insert("duplicate".into(), json!(true));
+                    } else {
+                        item.insert("job_id".into(), job_id_json(id));
+                    }
                 }
             }
             _ => {

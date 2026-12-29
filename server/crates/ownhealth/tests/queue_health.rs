@@ -66,6 +66,26 @@ async fn the_command_prints_the_states_and_exits_1_only_when_someone_has_to_look
     Ok(())
 }
 
+/// The check reads the database alone. It creates no folder, and it answers when the data folder cannot be
+/// created: a server with a full or missing disk is when somebody asks.
+#[tokio::test]
+async fn the_command_needs_no_data_folder() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing");
+    let file = dir.path().join("file");
+    std::fs::write(&file, "synthetic")?;
+    // a folder below a file can be created by nobody, not by root either
+    for data in [&missing, &file.join("data")] {
+        let out = queue_health(&db, data, &["--json"])?;
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(v["ok"], json!(true), "{v:#}");
+    }
+    assert!(!missing.exists(), "the check created the data folder");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_database_with_no_schema_is_refused() -> R {
     let db = TestDb::empty().await?;

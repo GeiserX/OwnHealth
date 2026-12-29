@@ -3205,6 +3205,7 @@ export const ca: Table = {
 	con_err_forbidden: "Només una persona titular o tutora del perfil en connecta les històries.",
 	con_err_client_gone: "L'app registrada al proveïdor per a aquesta llar ja no existeix. Registra-la de nou primer.",
 	con_err_exchange_failed: "El servidor del proveïdor no ha acceptat l'inici de sessió. Torna'l a començar; si continua fallant, revisa l'app registrada al proveïdor.",
+	con_err_grant_not_saved: "El servidor s'ha quedat sense espai i aquesta connexió no s'ha desat. Allibera espai al servidor i torna a començar l'inici de sessió.",
 	con_err_wrong_household: "Aquest inici de sessió és d'una altra llar. Torna'l a començar.",
 	con_err_source_changed: "Aquesta connexió s'ha esborrat o canviat durant l'inici de sessió. Torna'l a començar.",
 	con_err_another_patient: "Aquest compte del proveïdor és d'un altre pacient. Inicia sessió amb el compte d'aquesta persona.",

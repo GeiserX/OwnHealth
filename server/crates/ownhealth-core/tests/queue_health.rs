@@ -265,6 +265,13 @@ async fn a_job_that_gave_up_is_failed_until_its_review_item_is_closed() -> R {
     let k = of(&health, "qh.bad");
     assert_eq!((k.state, k.dead, k.dead_open), (State::Idle, 1, 0));
 
+    // a closed item does not hide file removals that are still owed; once they are queued it counts again
+    sqlx::query("update job set state = 'failed'").execute(f.pool()).await?;
+    let k = of(&f.at(month).await?, "qh.bad").clone();
+    assert_eq!((k.state, k.dead, k.dead_open), (State::Failed, 1, 1));
+    assert_eq!(jobs::reap_expired(f.pool()).await?, 1);
+    assert_eq!(of(&f.at(Duration::minutes(1)).await?, "qh.bad").state, State::Idle);
+
     sqlx::query("delete from review_item").execute(f.pool()).await?;
     assert_eq!(of(&f.at(Duration::hours(23)).await?, "qh.bad").state, State::Failed);
     assert_eq!(of(&f.at(Duration::hours(25)).await?, "qh.bad").state, State::Idle);

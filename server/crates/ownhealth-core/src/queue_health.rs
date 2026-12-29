@@ -41,7 +41,8 @@ pub enum State {
     Retrying,
     /// A job is late, and its queue is getting through others.
     Delayed,
-    /// A job gave up, and nobody has closed its review item.
+    /// A job gave up, and nobody has closed its review item, or that item is not filed or its files are not
+    /// queued for removal yet.
     Failed,
     /// A lease ran out, or a job is late and its queue runs nothing.
     Stalled,
@@ -96,6 +97,8 @@ pub struct KindHealth {
     /// Gave up, since ever.
     pub dead: i64,
     /// Of `dead`, those whose review item is open. One with no item a household can close counts for a day.
+    /// One in the state `failed` still has to queue the removal of its files or to file its item, and counts
+    /// until it did.
     pub dead_open: i64,
     pub done_last_hour: i64,
     pub last_success_seconds: Option<i64>,
@@ -149,9 +152,10 @@ const HEALTH_SQL: &str = "with items as (select payload->>'job_id' as job_id, bo
            when j.state = 'running' and j.locked_until >= $1::timestamptz then 'running' \
            when j.state = 'running' then 'expired' \
            when j.state = 'done' then 'done' \
+           when j.state = 'failed' then 'dead_open' \
            when coalesce(i.is_open, j.finished_at > $1::timestamptz - interval '1 day') then 'dead_open' \
            else 'dead' end as class \
-       from job j left join items i on j.state in ('dead', 'failed') and i.job_id = j.id::text) \
+       from job j left join items i on j.state = 'dead' and i.job_id = j.id::text) \
      select queue, kind, \
        count(*) filter (where class = 'due') as due, \
        floor(extract(epoch from $1::timestamptz - min(run_after) filter (where class = 'due')))::bigint \

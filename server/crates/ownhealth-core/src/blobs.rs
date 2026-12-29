@@ -1578,7 +1578,8 @@ pub async fn hold_request_files(
 /// Put dead [`REMOVE_UPLOAD_JOB`]s and [`HOLD_JOB`]s back in the queue (for `profile`, or across all
 /// profiles when `None`), each at most once a day. A removal whose unlink kept failing (a disk fault)
 /// ends `dead` with a `job_failed` review item, and its job row is then the only record of a file no
-/// row names any more: without this the file would stay once the disk works again. Obsolete dedupe keys
+/// row names any more: without this the file would stay once the disk works again. One that ended `failed`
+/// becomes `dead` first, when the reaper files its item. Obsolete dedupe keys
 /// are cleared on revival so a revived job never collides with a newly queued replacement. The removal
 /// reads the holders again before it unlinks, so a file that a row holds by then stays. Answers how
 /// many went back.

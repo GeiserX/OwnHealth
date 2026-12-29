@@ -4677,7 +4677,7 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let lost: Vec<(Uuid, i64)> = sqlx::query_as(
         "select p.id, max(d.id) from job d join profile p on p.id::text = d.payload->>'profile_id' \
          where d.kind = 'normalize.rederive' \
-         and ((d.state = 'running' and d.attempts >= d.max_attempts) or (d.state = 'dead' \
+         and ((d.state = 'running' and d.attempts >= d.max_attempts) or (d.state in ('dead', 'failed') \
            and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%'))) \
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
            and (j.state = 'queued' or (j.state in ('running', 'done') \
