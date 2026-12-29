@@ -1180,7 +1180,8 @@ async fn a_poll_without_space_waits_at_that_message_and_brings_the_rest_in_later
     Ok(())
 }
 
-/// A full disk and a done folder that refuses the handled mail: the poll waits for the disk.
+/// A full disk and a done folder that refuses the handled mail: the poll waits for the disk, and the source
+/// shows both causes.
 #[tokio::test]
 async fn a_poll_without_space_waits_also_when_the_done_folder_refuses() -> R {
     let env = Env::new().await?;
@@ -1190,11 +1191,30 @@ async fn a_poll_without_space_waits_also_when_the_done_folder_refuses() -> R {
     imap.deliver(lab_mail("space-1@labnorte.example", slip()));
     imap.deliver(lab_mail("full-2@labnorte.example", slip()));
     fill_the_disk(&env).await?;
-    let Err(e) = email::poll_mailbox(env.ctx.clone(), source).await else {
-        panic!("a poll without space must wait");
-    };
-    assert!(e.waits, "{}", e.text());
+    sources::register();
+    email::register();
+    let mut c = env.db.pool.acquire().await?;
+    sources::enqueue_poll(&mut c, source.id).await?;
+    let kinds = [sources::POLL_JOB.to_string()];
+    let ran = jobs::run_one(&env.ctx, "core", Some(&kinds)).await?.expect("a poll");
+    let (state, attempts): (String, i32) = sqlx::query_as("select state, attempts from job where id = $1")
+        .bind(ran.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!((state.as_str(), attempts), ("queued", 0));
     assert_eq!(env.n("select count(*) from document").await?, 1);
+    let shown: String = sqlx::query_scalar("select last_error from source where id = $1")
+        .bind(source.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert!(
+        shown.starts_with("StorageFullError: not enough free space for the database. "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("1 handled message(s) could not be moved") && shown.contains(email::DEFAULT_DONE_FOLDER),
+        "{shown}"
+    );
     Ok(())
 }
 

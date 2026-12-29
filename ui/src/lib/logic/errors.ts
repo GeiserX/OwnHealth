@@ -139,7 +139,9 @@ const DISKS: [string, StorageFull['disk']][] = [
 /** The full disk an error is about, by the type name of a job's error or the code of an answer, or null. */
 export function storageFull(message: string, code?: string | null): StorageFull | null {
 	const then = STORAGE_JOB[errorName(message) ?? ''] ?? (code === 'storage_full' ? 'nothing' : null);
-	const disk = DISKS.find(([name]) => message.includes(name));
+	// only the name right after these words: a mailbox adds the name of its folder, which can be any text
+	const [, named = ''] = message.split('not enough free space for ');
+	const disk = DISKS.find(([name]) => named.startsWith(name));
 	return then && disk ? { disk: disk[1], then } : null;
 }
 

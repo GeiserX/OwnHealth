@@ -1465,6 +1465,57 @@ async fn an_import_that_waited_checks_the_space_before_its_handler() -> R {
     Ok(())
 }
 
+/// Only the disk that stopped the import holds it back. One that waited for the database starts, because
+/// PostgreSQL's disk cannot be measured, and one whose error named no disk waits for both.
+#[tokio::test]
+async fn an_import_waits_only_for_the_disk_that_stopped_it() -> R {
+    use ownhealth_core::storage::{Full, RUNS_AGAIN, Space, Spaces, Volume};
+    register_handler("import.test_volume", |_ctx, _job| Box::pin(async { Ok(None) }));
+    let (db, ctx, _dir) = setup().await?;
+    let kind = only("import.test_volume");
+    const MB: u64 = 1 << 20;
+    // free MB for temporary files and for documents, on two disks
+    for (free, waited, expected) in [
+        ((1, 100), Volume::Temporary, "queued"),
+        ((1, 100), Volume::Documents, "done"),
+        ((100, 1), Volume::Temporary, "done"),
+        ((100, 1), Volume::Documents, "queued"),
+        ((1, 1), Volume::Database, "done"),
+        ((1, 100), Volume::Server, "queued"),
+        ((100, 1), Volume::Server, "queued"),
+        ((100, 100), Volume::Server, "done"),
+    ] {
+        let mut low = ctx.clone();
+        low.blobs = ctx.blobs.clone().with_spaces(move || {
+            let space = |volume, mb: u64| Space { volume, free: mb * MB };
+            Spaces {
+                temporary: space(1, free.0),
+                documents: space(2, free.1),
+            }
+        });
+        let id = add(&db.pool, "import.test_volume", json!({}), EnqueueOptions::default())
+            .await?
+            .expect("queued");
+        // the text a run on a full disk leaves
+        let full = JobError::from(ownhealth_core::Error::from(Full::unmeasured(waited)));
+        assert!(full.message.ends_with(RUNS_AGAIN), "{full:?}");
+        sqlx::query("update job set last_error = $2 where id = $1")
+            .bind(id)
+            .bind(full.text())
+            .execute(&db.pool)
+            .await?;
+        run_one(&low, "core", Some(&kind)).await?;
+        let s = state(&db.pool, id).await?;
+        assert_eq!(s.state, expected, "{free:?} MB free, waited for {waited}: {s:?}");
+        // it is not claimed again in this test
+        sqlx::query("update job set state = 'done' where id = $1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+    }
+    Ok(())
+}
+
 /// An import waits for space until it is 30 days old. Then it ends as a failed import does: one item for
 /// the person, with the storage and what to do, and a run on a full disk no more. A job that brings
 /// nothing in keeps waiting.

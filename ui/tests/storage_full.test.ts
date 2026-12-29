@@ -25,6 +25,13 @@ test('a refused request goes by its code and does not promise another run', () =
 	assert.equal(storageFull(message), null);
 });
 
+test('a mailbox folder named like a storage does not change which storage is full', () => {
+	for (const folder of ['document storage', 'not enough free space for temporary files']) {
+		const both = `StorageFullError: not enough free space for the database. ${AGAIN}. 1 handled message(s) could not be moved to the done folder "${folder}": NO refused`;
+		assert.deepEqual(storageFull(both), { disk: 'database', then: 'again' }, folder);
+	}
+});
+
 test('the same words in another error are not about space', () => {
 	assert.equal(storageFull('OSError: No space left on device'), null);
 	assert.equal(storageFull('OSError: not enough free space for document storage. The job runs again'), null);

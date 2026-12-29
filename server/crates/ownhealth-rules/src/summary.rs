@@ -1068,10 +1068,10 @@ mod tests {
             ("en", "Confidence: low", "Confidence: unconfirmed"),
             ("es", "Confianza: baja", "Confianza: sin confirmar"),
             ("de", "Sicherheit: niedrig", "Sicherheit: unbestätigt"),
-            ("fr", "Confiance : faible", "Confiance : non confirmé"),
+            ("fr", "Confiance : faible", "Confiance : non confirmée"),
             ("ca", "Confiança: baixa", "Confiança: sense confirmar"),
-            ("it", "Affidabilità: bassa", "Affidabilità: non confermato"),
-            ("pt", "Confiança: baixa", "Confiança: não confirmado"),
+            ("it", "Affidabilità: bassa", "Affidabilità: non confermata"),
+            ("pt", "Confiança: baixa", "Confiança: não confirmada"),
         ];
         assert_eq!(said.len(), LANGS.len());
         for (lang, low, unconfirmed) in said {

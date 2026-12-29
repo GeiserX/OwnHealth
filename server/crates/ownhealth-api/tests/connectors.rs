@@ -221,6 +221,46 @@ async fn a_person_connects_and_sees_the_connection_and_no_answer_carries_a_token
     Ok(())
 }
 
+/// The database's disk is full while the new grant is saved, at the write or only at the commit. The sign-in
+/// is used up by then, so the page is told to start it again, and nothing of the connection stays.
+#[tokio::test]
+async fn a_callback_on_a_full_disk_says_that_the_sign_in_starts_again() -> R {
+    let t = setup().await?;
+    let mut c = t.browser("alex").await?;
+    let alex = t.env.profile("alex");
+    sqlx::raw_sql(
+        "create function no_space() returns trigger language plpgsql as $$ begin \
+         raise exception 'x' using errcode = '53100'; end $$",
+    )
+    .execute(t.env.pool())
+    .await?;
+    for trigger in [
+        "create trigger no_space before insert on source for each row execute function no_space()",
+        "create constraint trigger no_space after insert on source deferrable initially deferred \
+         for each row execute function no_space()",
+    ] {
+        sqlx::raw_sql(trigger).execute(t.env.pool()).await?;
+        let r = t.launch(&mut c, alex).await?;
+        let url = r.json["authorize_url"].as_str().unwrap_or_default().to_string();
+        let back = t.callback(&mut c, &url).await?;
+        assert_eq!(back.status, StatusCode::FOUND, "{trigger}: {}", back.json);
+        assert_eq!(error_of(&back), "grant_not_saved", "{trigger}");
+        assert_eq!(t.count("select count(*) from source where kind = 'smart'").await?, 0);
+        assert_eq!(
+            t.count("select count(*) from audit_event where action = 'connector.connect'")
+                .await?,
+            0
+        );
+        sqlx::raw_sql("drop trigger no_space on source")
+            .execute(t.env.pool())
+            .await?;
+        // the same request does not work again, with space or without
+        assert_eq!(error_of(&t.callback(&mut c, &url).await?), "state_invalid");
+    }
+    t.connect(&mut c, alex).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_callback_counts_only_in_the_browser_and_the_session_that_started_it() -> R {
     let t = setup().await?;

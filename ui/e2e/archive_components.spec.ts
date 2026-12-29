@@ -101,7 +101,7 @@ test.describe('an answer in flight', () => {
 		const shown = await noteShown(page, { error: `${card} [role="alert"]`, off: `${card} button.pri:disabled` });
 		answer.release();
 		await asked.held;
-		await page.waitForTimeout(500);
+		await new Promise((done) => setTimeout(done, 500)); // no page.waitForTimeout: Playwright can ask the held page for its trace
 		expect(reads).toBe(before);
 		const again = page.waitForEvent('load');
 		load.release();

@@ -350,7 +350,7 @@ test.describe('another account', () => {
 		const shown = await noteShown(page, { result: '[data-testid="unit-group-result"]' });
 		answer.release();
 		await asked.held;
-		await page.waitForTimeout(500);
+		await new Promise((done) => setTimeout(done, 500)); // no page.waitForTimeout: Playwright can ask the held page for its trace
 		expect(server.accepts).toHaveLength(1);
 		load.release();
 		await expect(page.getByRole('link', { name: /Carmen Ortega/ })).toBeVisible();
@@ -367,7 +367,8 @@ test.describe('another account', () => {
 
 	test('after a decision for another account the page reads and shows nothing more until it has loaded again', async ({ page }) => {
 		const server = await routeTask(page, task);
-		const [late, asked, load] = [gate(), gate(), gate()];
+		const [answer, late, asked, load] = [gate(), gate(), gate(), gate()];
+		server.hold.accept = answer.held;
 		// a check of a row from a structured source: its answer is on its way when the decision is refused
 		const checked = itemOf('Potassium');
 		server.rows.set(checked.id, { ...checked, payload: { ...checked.payload, src: { kind: 'fhir_import' } } });
@@ -399,11 +400,13 @@ test.describe('another account', () => {
 		const shown = await noteShown(page, {
 			checks: `${potassium} [role="status"]`, refusal: `${glucose} [role="alert"]`, off: `${glucose} button[aria-label="Accept Glucose"]:disabled`
 		});
+		// the refusal waits for the end of the click: a click waits for a load that begins during it, and this one is held
 		await accept.click();
+		answer.release();
 		await asked.held;
 		late.release();
 		await expect.poll(() => answered).toBe(1);
-		await page.waitForTimeout(500);
+		await new Promise((done) => setTimeout(done, 500)); // no page.waitForTimeout: Playwright can ask the held page for its trace
 		expect(reads).toEqual({ review: 0, documents: 0 });
 		const again = page.waitForEvent('load');
 		load.release();

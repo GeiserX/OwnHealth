@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::blobs::BlobStore;
 use crate::config::Settings;
 use crate::review::{ReviewItemIn, create_item};
-use crate::storage::Full;
+use crate::storage::{Full, Volume};
 
 pub const LEASE_SECONDS: f64 = 300.0;
 /// `run_one` renews the lease this often while a handler runs.
@@ -509,6 +509,33 @@ async fn wait_or_end(conn: &mut PgConnection, job: &Job, err: &JobError) -> sqlx
     })
 }
 
+/// Whether the last `import.pdf` of a document ended because it waited too long for space
+/// ([`STORAGE_WAIT_OVER`]). Its document is there and unread, so the same file has to start the import
+/// again. The review item leads to the job, because no index finds a job by its document. The items of other
+/// kinds, such as a later OCR job, say nothing about the import.
+pub(crate) async fn pdf_import_stopped_waiting(conn: &mut PgConnection, document_id: Uuid) -> sqlx::Result<bool> {
+    let ended: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'job_id' from review_item where document_id = $1 and kind = 'job_failed' \
+           and payload->>'kind' = 'import.pdf'",
+    )
+    .bind(document_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let Some(last) = ended.iter().flatten().filter_map(|id| id.parse::<i64>().ok()).max() else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "select exists (select 1 from job where id = $1 and kind = 'import.pdf' and state in ('dead', 'failed') \
+           and starts_with(last_error, $3::text || ':')) \
+         and not exists (select 1 from job where id > $1 and kind = 'import.pdf' and payload->>'document_id' = $2)",
+    )
+    .bind(last)
+    .bind(document_id.to_string())
+    .bind(STORAGE_WAIT_OVER)
+    .fetch_one(conn)
+    .await
+}
+
 async fn record_failure(
     conn: &mut PgConnection,
     job: &Job,
@@ -841,26 +868,38 @@ pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
     Ok(reaped)
 }
 
-/// The volume that is still full for an import that last waited for space, before its work starts. Only
-/// the blob store's volumes can be measured: PostgreSQL tells about its own disk when it writes. A check
-/// that itself fails on a full disk is an answer too; any other failure of it lets the work start.
+/// The volume a job waited for, from the `last_error` that [`JobError::from`] writes for a full disk.
+fn waited_for(last_error: &str) -> Option<Volume> {
+    let message = last_error.strip_prefix(STORAGE_FULL)?.strip_prefix(": ")?;
+    Volume::ALL
+        .into_iter()
+        .find(|v| message.starts_with(&format!("{}. ", Full::unmeasured(*v))))
+}
+
+/// The volume that is still full for an import that last waited for space, before its work starts: the one
+/// its error names, because another full disk is no reason to hold it back. Only the blob store's volumes
+/// can be measured. PostgreSQL tells about its own disk when it writes, so an import that waited for it
+/// starts. An error that named no disk can mean either volume, so both are checked. A check that itself
+/// fails on a full disk is an answer too; any other failure of it lets the work start.
 async fn still_full(ctx: &JobContext, job: &Job) -> Option<Full> {
     if !is_import(&job.kind) {
         return None;
     }
-    let waited: sqlx::Result<bool> =
-        sqlx::query_scalar("select coalesce(starts_with(last_error, $2::text || ':'), false) from job where id = $1")
-            .bind(job.id)
-            .bind(STORAGE_FULL)
-            .fetch_one(&ctx.pool)
-            .await;
-    match waited {
-        Ok(true) => {}
-        Ok(false) => return None,
+    let last_error: sqlx::Result<Option<String>> = sqlx::query_scalar("select last_error from job where id = $1")
+        .bind(job.id)
+        .fetch_one(&ctx.pool)
+        .await;
+    let (temporary, documents) = match last_error {
+        Ok(error) => match waited_for(error.as_deref()?)? {
+            Volume::Temporary => (1, 0),
+            Volume::Documents => (0, 1),
+            Volume::Server => (1, 1),
+            Volume::Database => return None,
+        },
         Err(e) => return Full::find(&e),
-    }
+    };
     match ctx.blobs.spaces() {
-        Ok(spaces) => spaces.check(1, 1).err(),
+        Ok(spaces) => spaces.check(temporary, documents).err(),
         Err(e) => Full::find(&e),
     }
 }

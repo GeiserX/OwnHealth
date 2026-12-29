@@ -52,7 +52,7 @@ use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
 
 use super::auth::{Body, Fail, Meta, Params, R, answer, ok, set_cookie};
-use crate::error::ApiError;
+use crate::error::{ApiError, STORAGE_FULL};
 use crate::{Caller, SessionCaller};
 
 /// The browser binder of a launch: the callback counts only where its cookie comes back. Each launch
@@ -461,18 +461,35 @@ async fn callback(State(rt): State<Runtime>, meta: Meta, Query(q): Params, o: Op
     if q.get("error").is_some_and(|e| !e.is_empty()) || code.is_empty() {
         return Ok(back(&state, "denied"));
     }
+    match save_grant(&rt, &meta, &state, &pending, &code, &o).await {
+        // The state is used up, so the same request cannot work again, as a full disk says elsewhere. The
+        // code is not `storage_full`: the page has words of its own for that one.
+        Err(Fail::Api(e)) if e.code == STORAGE_FULL => Ok(back(&state, "grant_not_saved")),
+        done => done,
+    }
+}
+
+/// The callback after its state is used up: exchange the code, and save the connection whole or not at all.
+async fn save_grant(
+    rt: &Runtime,
+    meta: &Meta,
+    state: &str,
+    pending: &oauth::Pending,
+    code: &str,
+    o: &Option<Extension<EgressOverride>>,
+) -> R {
     // the person who started it, in the session that started it, who still manages the profile
     let mut conn = rt.pool.acquire().await?;
     let session = meta.cookie(sessions::COOKIE);
     let p = principal::resolve(&mut conn, &rt.settings, None, session.as_deref()).await?;
     let Some(p) = p.filter(|p| p.user_id == pending.user_id && sessions::session_id(p) == pending.session_id) else {
-        return Ok(back(&state, "wrong_user"));
+        return Ok(back(state, "wrong_user"));
     };
     let Ok(household) = manager(&mut conn, &p).await else {
-        return Ok(back(&state, "forbidden"));
+        return Ok(back(state, "forbidden"));
     };
     if manages_profile(&mut conn, &p, pending.profile_id).await.is_err() {
-        return Ok(back(&state, "forbidden"));
+        return Ok(back(state, "forbidden"));
     }
     let sb = SecretBox::from_settings(&rt.settings)?.with_keys(rt.blobs.keyring());
     let mut tx = conn.begin().await?;
@@ -485,25 +502,25 @@ async fn callback(State(rt): State<Runtime>, meta: Meta, Query(q): Params, o: Op
             .fetch_optional(&mut *tx)
             .await?;
     if kept.is_none() {
-        return Ok(back(&state, "client_gone"));
+        return Ok(back(state, "client_gone"));
     }
     let Some(client) = oauth::load_client(&mut tx, Some(&sb), household, pending.client)
         .await
         .map_err(fail)?
     else {
-        return Ok(back(&state, "client_gone"));
+        return Ok(back(state, "client_gone"));
     };
-    let tokens = match oauth::exchange(&pending, &client, &code, &egress(&rt, &o)).await {
+    let tokens = match oauth::exchange(pending, &client, code, &egress(rt, o)).await {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, profile_id = %pending.profile_id, "a connector code exchange failed");
-            return Ok(back(&state, exchange_refusal(&e)));
+            return Ok(back(state, exchange_refusal(&e)));
         }
     };
     let now = Utc::now();
-    let id = match oauth::save_connection(&mut tx, &sb, &pending, &client, &tokens, now).await {
+    let id = match oauth::save_connection(&mut tx, &sb, pending, &client, &tokens, now).await {
         Ok(id) => id,
-        Err(OAuthError::Refused { code, .. }) => return Ok(back(&state, code)),
+        Err(OAuthError::Refused { code, .. }) => return Ok(back(state, code)),
         Err(e) => return Err(fail(e)),
     };
     let action = if pending.source_id.is_some() {
@@ -517,7 +534,7 @@ async fn callback(State(rt): State<Runtime>, meta: Meta, Query(q): Params, o: Op
         sources::enqueue_grant_poll(&mut tx, id).await?;
     }
     tx.commit().await?;
-    Ok(redirect(&state, &format!("/connections?connected={id}")))
+    Ok(redirect(state, &format!("/connections?connected={id}")))
 }
 
 /// The code a failed exchange sends back to the Connections screen: a refusal that has its own words

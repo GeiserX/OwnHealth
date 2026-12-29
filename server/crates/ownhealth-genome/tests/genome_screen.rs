@@ -325,6 +325,40 @@ async fn a_refused_prs_tells_its_position_nowhere() -> R {
     Ok(())
 }
 
+/// The importer takes a condition's name of up to 2,000 characters. A refused score keeps one of at most 200, in the
+/// finding and in the list of withdrawn findings, and keeps the codes beside a longer one.
+#[tokio::test]
+async fn a_refused_prs_keeps_no_long_name_of_its_condition() -> R {
+    for (chars, stays) in [(200, true), (201, false)] {
+        let name = "é".repeat(chars);
+        let mut file = score_file(&json!({"matched_pct": 70.5}));
+        for f in file["facts"].as_array_mut().into_iter().flatten() {
+            if f["category"] == "prs" {
+                f["condition"] = json!({"name": name, "mondo": "MONDO:0005010", "inheritance": "complex"});
+            }
+        }
+        let mut kept = json!({"mondo": "MONDO:0005010", "inheritance": "complex"});
+        if stays {
+            kept["name"] = json!(name);
+        }
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let alex = e.profile("alex");
+        e.seed(&mut c, "alex", &file, &[]).await?;
+        let found = list_findings_typed(&mut c, alex, &Gate::new(true, false), &e4()).await?;
+        let f = score_of(&found.findings);
+        let id = f["id"].as_str().unwrap_or_default().to_string();
+        withdraw(&mut c, alex, &id, "made up", None).await?;
+        let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
+        for out in [&f, &score_of(&listed)] {
+            assert_eq!(out["prs"]["reason_code"], "low_variant_match", "{chars}: {out}");
+            assert_eq!(out["condition"], kept, "{chars}");
+            assert_eq!(out.to_string().contains(&name), stays, "{chars}: {out}");
+        }
+    }
+    Ok(())
+}
+
 /// The file's own words can quote the rank too: its limitations, and why it gives this evidence and this confidence. They
 /// stay away with the rest, whatever the reason of the refusal. The levels and the condition's name stay.
 #[tokio::test]

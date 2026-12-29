@@ -341,9 +341,10 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
             }
         }
         Cmd::QueueHealth { json } => {
-            let rt = Runtime::new(settings)?;
-            migrate::check_schema_known(&rt.pool).await?;
-            let mut conn = rt.pool.acquire().await?;
+            // the pool alone: the check has to work when the data folder does not
+            let pool = Runtime::lazy_pool(&settings)?;
+            migrate::check_schema_known(&pool).await?;
+            let mut conn = pool.acquire().await?;
             if !migrate::pending(&mut conn, &migrate::embedded()?).await?.is_empty() {
                 anyhow::bail!("the database is not migrated: run `ownhealth migrate` first");
             }

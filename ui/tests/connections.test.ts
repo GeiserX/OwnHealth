@@ -190,7 +190,7 @@ const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
 const routes = read('../../server/crates/ownhealth-api/src/routes/connectors.rs');
 const core = read('../../server/crates/ownhealth-core/src/connector_oauth.rs');
 const codes = new Set<string>();
-for (const m of routes.matchAll(/back\(&state, "([a-z_]+)"\)/g)) codes.add(m[1]);
+for (const m of routes.matchAll(/back\(&?state, "([a-z_]+)"\)/g)) codes.add(m[1]);
 for (const m of /fn exchange_refusal[\s\S]*?\n\}/.exec(routes)?.[0].matchAll(/"([a-z_]+)"/g) ?? []) codes.add(m[1]);
 for (const m of routes.matchAll(/ApiError::new\(\s*StatusCode::\w+,\s*"([a-z_]+)"/g)) codes.add(m[1]);
 for (const m of core.matchAll(/refused\(\s*"([a-z_]+)"/g)) codes.add(m[1]);
@@ -203,7 +203,7 @@ test('a sync-gap alert has a title in es and en, so Open in review lands on word
 
 test('every connector code reads in es and en', () => {
 	// the gate can fail: the callback codes PR 69 fixed are all found
-	for (const c of ['state_invalid', 'wrong_browser', 'denied', 'wrong_user', 'forbidden', 'client_gone', 'exchange_failed', 'wrong_household', 'source_changed', 'another_patient', 'reconsent_needed', 'vendor_unreachable']) {
+	for (const c of ['state_invalid', 'wrong_browser', 'denied', 'wrong_user', 'forbidden', 'client_gone', 'exchange_failed', 'grant_not_saved', 'wrong_household', 'source_changed', 'another_patient', 'reconsent_needed', 'vendor_unreachable']) {
 		assert.ok(codes.has(c), `the scan missed ${c}`);
 	}
 	const en = dict.en as Record<string, string>;
