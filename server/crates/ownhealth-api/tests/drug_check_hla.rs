@@ -1478,7 +1478,7 @@ async fn a_text_that_may_be_for_another_result_is_not_quoted_for_this_one() -> R
 
 /// Two files give the same phenotype and nothing else of the result, and cite the variant with one and with two
 /// copies. The text of one is for another genotype than that of the other, so it stays with its own file. The same
-/// holds for another site, another haplotype and a score that is written as a text.
+/// holds for any other difference between the two results, also in the spelling.
 #[tokio::test]
 async fn a_text_for_other_evidence_is_not_quoted_for_this_result() -> R {
     let site = |pos: i64, gt: &str, zygosity: &str| {
@@ -1516,8 +1516,14 @@ async fn a_text_for_other_evidence_is_not_quoted_for_this_result() -> R {
         ("no site", (plain(), json!([])), (plain(), one_copy()), false),
         (
             "another haplotype",
-            (with("haplotype", "one"), one_copy()),
-            (with("haplotype", "two"), one_copy()),
+            (with("haplotype", "*1"), one_copy()),
+            (with("haplotype", "*2"), one_copy()),
+            false,
+        ),
+        (
+            "another spelling",
+            (with("diplotype", "*1/*2"), one_copy()),
+            (with("diplotype", "*2/*1"), one_copy()),
             false,
         ),
         (

@@ -135,27 +135,6 @@ impl PgxResult {
     }
 }
 
-/// A drug gene's call as one file gives it.
-pub struct Call<'a> {
-    pub phenotype: Option<&'a str>,
-    pub score: Option<f64>,
-    pub diplotype: Option<&'a str>,
-    pub call_state: Option<&'a str>,
-}
-
-/// Whether two files say the same of a drug gene, so that a text written for one is right for the other. What only
-/// one file gives counts as a difference here, and so does another notation of the genotype: another score or allele
-/// can mean another dose. The caller compares the variants that the files cite. [`PgxResult::differs`] asks the
-/// opposite question, whether two files contradict each other.
-pub fn same_call(gene: &str, a: &Call, b: &Call) -> bool {
-    let of = |c: &Call| PgxResult::new(gene, c.phenotype, c.score, c.diplotype);
-    let (one, two) = (of(a), of(b));
-    (one.phenotype.is_some() || one.score.is_some() || one.genotype.is_some())
-        && one == two
-        && a.call_state == b.call_state
-        && alleles(gene, a.diplotype) == alleles(gene, b.diplotype)
-}
-
 /// Whether any two of the results differ. A result that gives less than the others does not join two that differ.
 pub fn any_differ(results: &[PgxResult]) -> bool {
     results
@@ -166,7 +145,7 @@ pub fn any_differ(results: &[PgxResult]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Call, PgxResult, any_differ, same_call};
+    use super::{PgxResult, any_differ};
 
     fn r(phenotype: &str, score: Option<f64>, diplotype: &str) -> PgxResult {
         let some = |v| Some(v).filter(|v: &&str| !v.is_empty());
@@ -227,57 +206,5 @@ mod tests {
         let blank = r("", None, "A/G");
         assert!(!blank.differs(&r("", None, "G/A")));
         assert!(blank.differs(&r("", None, "A/A")));
-    }
-
-    #[test]
-    fn a_text_goes_only_to_the_same_call() {
-        let call = |phenotype, score, diplotype, call_state| Call {
-            phenotype,
-            score,
-            diplotype,
-            call_state,
-        };
-        let normal = Some("Normal Metabolizer");
-        let (stars, alt) = (Some("*1/*2"), Some("alt"));
-        let a = call(normal, Some(2.0), stars, alt);
-        let same = |b: &Call| {
-            let one = same_call("CYP2D6", &a, b);
-            assert_eq!(one, same_call("CYP2D6", b, &a), "the same answer in both directions");
-            one
-        };
-        assert!(same(&call(
-            Some("CYP2D6 normal metabolizer"),
-            Some(2.0),
-            Some("CYP2D6*2/CYP2D6*1"),
-            alt
-        )));
-        for b in [
-            call(Some("Poor Metabolizer"), Some(2.0), stars, alt),
-            call(None, Some(2.0), stars, alt),
-            call(normal, Some(1.5), stars, alt),
-            call(normal, None, stars, alt),
-            call(normal, Some(2.0), Some("*1/*9"), alt),
-            call(normal, Some(2.0), Some("*1/*2+*10"), alt),
-            call(normal, Some(2.0), Some("*1/*2A"), alt),
-            call(normal, Some(2.0), Some("Reference/*2"), alt),
-            call(normal, Some(2.0), None, alt),
-            call(normal, Some(2.0), stars, Some("ref")),
-        ] {
-            assert!(
-                !same(&b),
-                "{:?} {:?} {:?} {:?}",
-                b.phenotype,
-                b.score,
-                b.diplotype,
-                b.call_state
-            );
-        }
-        let nothing = || call(None, None, None, alt);
-        assert!(
-            !same_call("VKORC1", &nothing(), &nothing()),
-            "two files that say nothing"
-        );
-        let genotype = || call(None, None, Some("A/G"), alt);
-        assert!(same_call("VKORC1", &genotype(), &genotype()));
     }
 }
