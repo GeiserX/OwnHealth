@@ -2,7 +2,7 @@
 //! the uploaded file as a document, then import it, in one transaction.
 
 use ownhealth_core::Error;
-use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, ImportHold};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{Job, JobContext, JobError};
@@ -121,7 +121,6 @@ pub async fn lock_profile_then_document_with_limit(
     }
 }
 
-use crate::apple_health::RecordingHold;
 use crate::py;
 
 fn uuid_field(payload: &Value, key: &str) -> Result<Uuid, JobError> {
@@ -408,7 +407,7 @@ async fn finish_apple_health_job(
 }
 
 pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
-    let mut recordings = RecordingHold::new(&ctx.pool);
+    let mut recordings = ImportHold::new(&ctx.pool);
     let result = run_apple_health_job(&ctx, &job, &mut recordings).await;
     recordings.end().await;
     result
@@ -417,7 +416,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
 async fn run_apple_health_job(
     ctx: &JobContext,
     job: &Job,
-    recordings: &mut RecordingHold<'_>,
+    recordings: &mut ImportHold<'_>,
 ) -> Result<Option<Value>, JobError> {
     if let Some(done) = kept_result(&ctx.pool, job).await? {
         return Ok(Some(done));
@@ -476,7 +475,7 @@ async fn run_apple_health_job(
         };
         if let Some(Ok(parsed)) = &parsed {
             recordings
-                .cover(household, profile_id, parsed)
+                .cover(household, profile_id, &parsed.recordings())
                 .await
                 .map_err(map_apple_health_err)?;
         }

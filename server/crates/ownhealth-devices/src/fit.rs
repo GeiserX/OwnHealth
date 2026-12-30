@@ -62,16 +62,19 @@ use fitparser::de::{FitObject, FitStreamProcessor};
 use fitparser::profile::MesgNum;
 use fitparser::{ErrorKind, Value as FitValue};
 use ownhealth_core::access::get_profile;
-use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::blobs::{
+    BlobOwner, BlobStore, ClaimMode, ImportHold, REMOVE_UPLOAD_JOB, Staged, claim_writes, land_staged_held,
+    queue_removal,
+};
 use ownhealth_core::documents::WEARABLES_DOC_TYPE;
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
 use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, saved_upload_result};
 use ownhealth_ingest_structured::retract::lock_stored_document;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
 
 use crate::store::{self, Conflict, Sample};
@@ -1130,9 +1133,49 @@ fn job_error(e: Error) -> JobError {
     }
 }
 
+/// Hold the file that an import of `profile_id` stores beside its upload, before the transaction that lands it
+/// ([`land_kept`]). A profile that is gone gets no hold: that transaction refuses it.
+pub(crate) async fn hold_kept(ctx: &JobContext, hold: &mut ImportHold<'_>, profile_id: Uuid, sha: &str) -> Result<()> {
+    let household: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(profile_id)
+        .fetch_optional(&ctx.pool)
+        .await?;
+    match household {
+        Some(household) => hold.cover(household, profile_id, &[sha]).await,
+        None => Ok(()),
+    }
+}
+
+/// Land the file that `hold` keeps ([`hold_kept`]) in the transaction whose rows will name it, under its write claim.
+/// The hold ends with that transaction's commit. When its time came first, nothing lands and the import runs again.
+/// Returns the file's sha256.
+pub(crate) async fn land_kept(
+    conn: &mut PgConnection,
+    hold: &ImportHold<'_>,
+    owner: BlobOwner,
+    kept: Staged,
+) -> std::result::Result<String, JobError> {
+    let sha = kept.sha256().to_string();
+    let claim = claim_writes(conn, &[(owner, sha.as_str())], ClaimMode::Write).await?;
+    if let Some(hold) = hold.held()
+        && land_staged_held(conn, claim, hold, &mut vec![kept]).await?.is_some()
+    {
+        return Ok(sha);
+    }
+    Err(JobError::retry(
+        "the import took too long to store its file; it runs again",
+    ))
+}
+
 /// A new upload: read it once, store the copy with no position as the document's file, import it,
-/// and delete the uploaded bytes.
-async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Option<Uuid>) -> jobs::HandlerResult {
+/// and delete the uploaded bytes. `hold` keeps that copy until the import commits.
+async fn import_upload(
+    ctx: &JobContext,
+    job: &Job,
+    channel: &str,
+    source_id: Option<Uuid>,
+    hold: &mut ImportHold<'_>,
+) -> jobs::HandlerResult {
     let payload = &job.payload;
     let filename = payload.get("filename").and_then(Value::as_str).unwrap_or_default();
     let (Some(profile_id), Some(sha)) = (
@@ -1172,10 +1215,15 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
     .await
     .map_err(job_error)?;
     let (all, reasons) = activity(&read).map_err(job_error)?;
-    // the write syncs the file to disk: off the async threads too; a disk error may heal on a retry. It
-    // lands under the write claim of the transaction that files it (`blobs::store_bytes`).
+    // the write syncs the file to disk: off the async threads too; a disk error may heal on a retry
+    let store = ctx.blobs.clone();
+    let kept = tokio::task::spawn_blocking(move || store.stage(owner, &kept[..]))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("blob write task failed: {e}")))?
+        .map_err(Error::from)?;
+    hold_kept(ctx, hold, profile_id, kept.sha256()).await?;
     let mut tx = ctx.pool.begin().await?;
-    let (kept_sha, _) = ownhealth_core::arrive::store_bytes(&mut tx, &ctx.blobs, owner, kept).await?;
+    let kept_sha = land_kept(&mut tx, hold, owner, kept).await?;
     let mut stored = payload.clone();
     stored["blob_sha256"] = json!(kept_sha);
     // the stored copy is the plain file: a .fit.gz upload keeps its name without .gz
@@ -1184,11 +1232,10 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
     }
     let doc = document_of_type(&mut tx, &ctx.blobs, &stored, FIT_MIME, channel, WEARABLES_DOC_TYPE).await?;
     // the document can wait for another run of this job, which saves its answer in one commit with it: look again,
-    // and leave nothing of this run, nor the copy it stored above
+    // and leave nothing of this run: the hold of the copy it stored above is back, and removes it
     if let Some(done) = saved_upload_result(&mut *tx, job).await? {
         tx.rollback().await?;
         forget_upload(ctx, profile_id, sha, job.id).await;
-        forget_upload(ctx, profile_id, &kept_sha, job.id).await;
         return Ok(Some(done));
     }
     let (summary, details) = import_read(&mut tx, profile_id, doc, &read, all, reasons, source_id)
@@ -1214,28 +1261,52 @@ async fn import_upload(ctx: &JobContext, job: &Job, channel: &str, source_id: Op
 /// row holds it at all (as `hae::prune_pushes`). The check and the delete run in the removal job
 /// (`blobs::queue_removal`), queued in the transaction that lets the bytes go: it never waits for a
 /// backup inside this import, and the backup's snapshot may still show a row that held the bytes.
+///
+/// It waits 500 ms at most for each row that somebody else holds. When that is not enough, or anything else fails,
+/// a hold of the upload lets it go an hour later: by then the job has ended, and no longer counts as a holder.
 pub(crate) async fn forget_upload(ctx: &JobContext, profile_id: Uuid, sha: &str, job_id: i64) {
-    let done: Result<()> = async {
-        let mut conn = ctx.pool.acquire().await?;
-        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        sqlx::query("update job set payload = payload || '{\"upload_released\": true}'::jsonb where id = $1")
-            .bind(job_id)
-            .execute(&mut *tx)
-            .await?;
-        let household: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
-            .bind(profile_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some(household) = household {
-            ownhealth_core::blobs::queue_removal(&mut tx, household, profile_id, sha).await?;
+    let Err(error) = let_go(ctx, profile_id, sha, job_id).await else {
+        return;
+    };
+    tracing::warn!(job = job_id, %error, "could not let go of an uploaded file; it goes in an hour");
+    let mut later = ImportHold::new(&ctx.pool);
+    if let Err(error) = hold_kept(ctx, &mut later, profile_id, sha).await {
+        tracing::warn!(job = job_id, %error, "could not delete an uploaded file");
+    }
+}
+
+async fn let_go(ctx: &JobContext, profile_id: Uuid, sha: &str, job_id: i64) -> Result<()> {
+    let mut tx = ctx.pool.begin().await?;
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await?;
+    // an import that let its upload go when it committed needs no lock here
+    sqlx::query(
+        "update job set payload = payload || '{\"upload_released\": true}'::jsonb \
+         where id = $1 and payload->'upload_released' is null",
+    )
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
+    let household: Option<Uuid> = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(profile_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(household) = household {
+        let mut sp = tx.begin().await?;
+        match queue_removal(&mut sp, household, profile_id, sha).await {
+            Ok(()) => sp.commit().await?,
+            // the removal that waits is held, perhaps by the job that runs it: queue one more, which waits for nobody
+            Err(Error::Db(sqlx::Error::Database(e))) if e.code().as_deref() == Some("55P03") => {
+                sp.rollback().await?;
+                let payload = json!({"household_id": household, "profile_id": profile_id, "blob": sha});
+                jobs::enqueue(&mut tx, REMOVE_UPLOAD_JOB, &payload, EnqueueOptions::default()).await?;
+            }
+            Err(error) => return Err(error),
         }
-        tx.commit().await?;
-        Ok(())
     }
-    .await;
-    if let Err(e) = done {
-        tracing::warn!(job = job_id, error = %e, "could not delete an uploaded FIT file");
-    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
@@ -1246,7 +1317,9 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         .to_string();
     let source_id = job.str("source_id").and_then(|s| Uuid::parse_str(s).ok());
     if !ownhealth_ingest_structured::py::truthy(job.payload.get("document_id")) {
-        let out = import_upload(&ctx, &job, &channel, source_id).await;
+        let mut hold = ImportHold::new(&ctx.pool);
+        let out = import_upload(&ctx, &job, &channel, source_id, &mut hold).await;
+        hold.end().await;
         // a refused upload keeps nothing: it may hold a route
         if let (Err(e), Some(sha), Some(profile_id)) = (
             &out,
