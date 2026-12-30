@@ -1381,6 +1381,21 @@ async fn job_row_is_free(pool: &sqlx::PgPool, id: i64) -> anyhow::Result<bool> {
     Ok(free.is_some())
 }
 
+/// Runs pass after pass of the reaper until job `id` has ended. A pass waits only a moment for a document that somebody
+/// holds and leaves the job to the next one, so while the document is held, nearly always one of them waits for it.
+async fn reap_until_ended(pool: &sqlx::PgPool, id: i64) -> R {
+    loop {
+        reap_expired(pool).await?;
+        let ended: bool = sqlx::query_scalar("select state in ('done', 'dead') from job where id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        if ended {
+            return Ok(());
+        }
+    }
+}
+
 /// The last attempt of an import of a document that is on file already, claimed and not yet run.
 struct LastAttempt {
     env: Env,
@@ -1447,17 +1462,16 @@ impl LastAttempt {
             .bind(self.job.id)
             .execute(pool)
             .await?;
-        let reaper = pool.clone();
-        let reaping = tokio::spawn(async move { reap_expired(&reaper).await });
+        let (reaper, id) = (pool.clone(), self.job.id);
+        let reaping = tokio::spawn(async move { reap_until_ended(&reaper, id).await });
         waiter_of(pool, import).await?;
         let free = job_row_is_free(pool, self.job.id).await?;
         gate.commit().await?;
         let answer = tokio::time::timeout(LIMIT, importing).await??;
-        let reaped = tokio::time::timeout(LIMIT, reaping).await??;
+        tokio::time::timeout(LIMIT, reaping).await???;
         // while the reaper kept the row, the two waited for each other and the database ended one of them
         if free {
             assert_eq!(job_result(pool, &self.job).await?, answer?);
-            assert_eq!(reaped?, 1);
         }
         Ok(free)
     }
@@ -1497,8 +1511,8 @@ async fn a_late_import_that_was_saved_is_not_reported_as_failed() -> R {
     Ok(())
 }
 
-/// A worker that reports its failure waits for the document in the same way, as long as somebody else holds it, and
-/// then files the item. A worker that stops during that wait leaves the job to the next pass.
+/// A worker that reports its failure waits for the document in the same way, and only a moment. The passes after it do
+/// so too while somebody else holds the document, and the first one that gets it files the item.
 #[tokio::test]
 async fn a_failing_worker_holds_no_job_while_it_waits_for_the_document() -> R {
     for (kind, bytes) in record_files() {
@@ -1510,7 +1524,8 @@ async fn a_failing_worker_holds_no_job_while_it_waits_for_the_document() -> R {
         let (workers, job, worker) = (pool.clone(), last.job.clone(), last.ctx.worker_id.clone());
         let ending = tokio::spawn(async move {
             let why = JobError::permanent("the stored file is damaged");
-            fail(&workers, &job, &why, &worker).await
+            fail(&workers, &job, &why, &worker).await?;
+            reap_until_ended(&workers, job.id).await
         });
         waiter_of(pool, holder).await?;
         assert!(
@@ -1523,7 +1538,7 @@ async fn a_failing_worker_holds_no_job_while_it_waits_for_the_document() -> R {
             "{kind}: recorded before the wait"
         );
         other.rollback().await?;
-        assert_eq!(tokio::time::timeout(LIMIT, ending).await???, "dead", "{kind}");
+        tokio::time::timeout(LIMIT, ending).await???;
         assert_eq!(last.end().await?, ("dead".into(), 1), "{kind}");
     }
     Ok(())

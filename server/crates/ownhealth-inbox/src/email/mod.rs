@@ -25,7 +25,7 @@ pub mod pdf_password;
 use chrono::{DateTime, Utc};
 use mail_parser::MessageParser;
 use ownhealth_core::arrive::{Arrival, Arrived, arrive, export_of, lock_arrival, store_bytes};
-use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, queue_removals};
 use ownhealth_core::dedup::{record_item, seen_item};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::error::{Error, Result};
@@ -509,6 +509,7 @@ fn tally(out: &mut MessageOutcome, n: usize, arrived: Arrived) {
     }
 }
 
+/// Store one attachment and hand it to `arrive`. Returns what became of it and its sha256.
 async fn arrive_bytes(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -516,9 +517,9 @@ async fn arrive_bytes(
     filename: Option<&str>,
     bytes: Vec<u8>,
     derived_from: Option<Uuid>,
-) -> Result<Arrived> {
+) -> Result<(Arrived, String)> {
     let (sha, size) = store_bytes(&mut *conn, blobs, BlobOwner::Profile(t.profile_id), bytes).await?;
-    arrive(
+    let arrived = arrive(
         conn,
         blobs,
         &Arrival {
@@ -529,7 +530,8 @@ async fn arrive_bytes(
             ..Arrival::new(t.source.household_id, t.profile_id, CHANNEL, &sha, size as i64)
         },
     )
-    .await
+    .await?;
+    Ok((arrived, sha))
 }
 
 async fn has_unlocked_copy(conn: &mut PgConnection, original: Uuid) -> Result<bool> {
@@ -551,7 +553,7 @@ async fn arrive_unlocked(
     pdf: Vec<u8>,
     original: Uuid,
 ) -> Result<Arrived> {
-    let arrived = arrive_bytes(&mut *conn, blobs, t, filename, pdf, Some(original)).await?;
+    let (arrived, _) = arrive_bytes(&mut *conn, blobs, t, filename, pdf, Some(original)).await?;
     sqlx::query(
         "update review_item set status = 'dismissed', decided_at = now(), decision_reason = 'unlocked' \
          where kind = 'encrypted_document' and document_id = $1 and status = 'open'",
@@ -815,6 +817,10 @@ fn filed(parts: &[Part]) -> impl Iterator<Item = &Part> {
         .filter(|part| skipped(part).is_none())
 }
 
+/// File the attachments of one message. An attachment that no import reads names no row (an attachment
+/// has no id of its own in the mailbox), so its copy goes in a removal job once the message commits: the
+/// stored message still holds it. The job reads who holds the bytes, so a file of a document or of a
+/// waiting import stays.
 async fn import_parts(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -824,6 +830,7 @@ async fn import_parts(
     out: &mut MessageOutcome,
 ) -> Result<()> {
     let total = parts.len();
+    let mut unread = Vec::new();
     for (i, part) in parts.into_iter().enumerate() {
         let n = i + 1;
         if i >= MAX_ATTACHMENTS {
@@ -842,10 +849,15 @@ async fn import_parts(
                 continue;
             }
         }
-        let arrived = arrive_bytes(&mut *conn, blobs, t, part.filename.as_deref(), part.bytes, None).await?;
+        let (arrived, sha) = arrive_bytes(&mut *conn, blobs, t, part.filename.as_deref(), part.bytes, None).await?;
+        if matches!(arrived, Arrived::Unsupported { .. }) {
+            unread.push((t.profile_id, sha));
+        }
         tally(out, n, arrived);
     }
-    Ok(())
+    // All at once and in one order, after the last attachment took its file: a removal takes its job row
+    // until the message commits, and two messages with the same attachments must not wait on each other.
+    queue_removals(conn, t.source.household_id, unread).await
 }
 
 /// One raw message from a mailbox: store, route, quarantine or arrive. `released_to` skips the
