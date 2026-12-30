@@ -8572,31 +8572,42 @@ async fn alex_opens_every_profile(a: &App, all: bool) -> R {
     Ok(())
 }
 
-/// The job, the document and the document list, as Alex reads them: what each tells of the import.
-async fn told_of_an_import(a: &App, job: i64, document: Uuid) -> anyhow::Result<[Value; 3]> {
+/// The result of the job, the document and its row in the document list, as Alex reads them.
+async fn import_as_alex_reads_it(a: &App, job: i64, document: Uuid) -> anyhow::Result<[Value; 3]> {
     let (s, jobs) = a.get("alex", &format!("/jobs?ids={job}")).await?;
     assert_eq!(s, StatusCode::OK, "{jobs}");
     let result = jobs["jobs"][0]["result"].clone();
     assert_eq!(result["document_id"], json!(document), "{jobs}");
     let (s, one) = a.get("alex", &format!("/documents/{document}")).await?;
     assert_eq!(s, StatusCode::OK, "{one}");
-    assert!(one["flags"].get("import").is_some(), "{one}");
     let (s, list) = a.get("alex", "/profiles/alex/documents").await?;
     assert_eq!(s, StatusCode::OK, "{list}");
     let row = list["items"]
         .as_array()
         .and_then(|rows| rows.iter().find(|d| d["id"] == json!(document)))
-        .ok_or_else(|| anyhow::anyhow!("the list leaves the document out: {list}"))?;
+        .ok_or_else(|| anyhow::anyhow!("the list leaves the document out: {list}"))?
+        .clone();
+    Ok([result, one, row])
+}
+
+/// The job, the document and the document list: what each tells Alex of an import that owes no second reading.
+async fn told_of_an_import(a: &App, job: i64, document: Uuid) -> anyhow::Result<[Value; 3]> {
+    let [result, one, row] = import_as_alex_reads_it(a, job, document).await?;
+    for (place, shown) in [("the document", &one), ("the document list", &row)] {
+        assert_eq!(shown.get("reading"), None, "{place} owes a reading: {shown}");
+        assert!(shown["flags"].get("import").is_some(), "{place}: {shown}");
+    }
     Ok([result, one["flags"].clone(), row["flags"].clone()])
 }
 
-/// Who opens every profile reads how many entries the import skipped, in all three places.
-async fn assert_shows_the_breakdown(a: &App, job: i64, document: Uuid, skipped: i64) -> R {
+/// Who opens every profile reads how many entries were skipped: `by_job` in the job, and `by_document` in the document
+/// and in the document list. The two differ once the document was read a second time.
+async fn assert_shows_the_breakdown(a: &App, job: i64, document: Uuid, by_job: i64, by_document: i64) -> R {
     let [result, one, row] = told_of_an_import(a, job, document).await?;
-    for (place, told) in [
-        ("the job", &result),
-        ("the document", &one["import"]),
-        ("the document list", &row["import"]),
+    for (place, told, skipped) in [
+        ("the job", &result, by_job),
+        ("the document", &one["import"], by_document),
+        ("the document list", &row["import"], by_document),
     ] {
         assert!(told["accepted"].is_i64() && told["queued"].is_i64(), "{place}: {told}");
         assert_eq!(told["skipped"], json!(skipped), "{place}: {told}");
@@ -8608,12 +8619,15 @@ async fn assert_shows_the_breakdown(a: &App, job: i64, document: Uuid, skipped: 
 
 /// Issue 631: what the import of `later` tells Alex, who may not open every profile, before and after `earlier` moves
 /// to Lucía's profile and Alex loses that one. Without `earlier` nothing moves.
+/// The move makes OwnHealth read `later` a second time when `read_again` is there (#683). It holds how many entries the
+/// import skipped, and how many the second reading skips. Then the answers while that reading waits come too.
 async fn told_of_a_structured_import(
     kind: &str,
     name: &str,
     earlier: Option<&[u8]>,
     later: &[u8],
-) -> anyhow::Result<Vec<String>> {
+    read_again: Option<(i64, i64)>,
+) -> anyhow::Result<(Vec<String>, Option<[Value; 3]>)> {
     ownhealth_ingest_structured::register();
     let a = app().await?;
     // the person the C-CDA sample is about; the other files are made for the same one
@@ -8652,13 +8666,23 @@ async fn told_of_a_structured_import(
     assert_eq!(skipped > 0, moved.is_some(), "{kind}: {skipped} skipped");
     let mut told = Vec::from(told_of_an_import(&a, job, document).await?);
     alex_opens_every_profile(&a, true).await?;
-    assert_shows_the_breakdown(&a, job, document, skipped).await?;
+    assert_shows_the_breakdown(&a, job, document, skipped, skipped).await?;
+    let mut waiting = None;
     if let Some(moved) = moved {
         let to = Some(json!({"profile": "lucia"}));
         let (s, v) = a.post("alex", &format!("/documents/{moved}/assign"), to).await?;
         assert_eq!(s, StatusCode::OK, "{kind}: {v}");
+        let mut by_document = skipped;
+        if let Some((by_job, again)) = read_again {
+            assert_eq!(skipped, by_job, "{kind}: the import");
+            alex_opens_every_profile(&a, false).await?;
+            waiting = Some(import_as_alex_reads_it(&a, job, document).await?);
+            ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&[kind.to_string()])).await?;
+            alex_opens_every_profile(&a, true).await?;
+            by_document = again;
+        }
         // the earlier file still opens to Alex, on Lucía's profile
-        assert_shows_the_breakdown(&a, job, document, skipped).await?;
+        assert_shows_the_breakdown(&a, job, document, skipped, by_document).await?;
     }
     alex_opens_every_profile(&a, false).await?;
     sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
@@ -8671,7 +8695,11 @@ async fn told_of_a_structured_import(
         assert_eq!(s, StatusCode::NOT_FOUND, "{kind}: {v}");
     }
     told.extend(told_of_an_import(&a, job, document).await?);
-    told.iter().map(ids_and_instants_normalized).collect()
+    let told = told
+        .iter()
+        .map(ids_and_instants_normalized)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((told, waiting))
 }
 
 /// The breakdown needs a profile that the reader manages and their own full rights on every profile: a reader who
@@ -8743,10 +8771,17 @@ async fn i631_the_breakdown_needs_a_managed_profile_and_own_rights() -> R {
 }
 
 /// To who may not open every profile the file reads the same with an earlier one as without any, before that one
-/// leaves the profile and after.
-async fn assert_tells_of_no_earlier_file(kind: &str, name: &str, earlier: &[u8], later: &[u8]) -> R {
-    let with = told_of_a_structured_import(kind, name, Some(earlier), later).await?;
-    let without = told_of_a_structured_import(kind, name, None, later).await?;
+/// leaves the profile and after. While a second reading waits (`read_again`), the file says so and tells no count but
+/// its total.
+async fn assert_tells_of_no_earlier_file(
+    kind: &str,
+    name: &str,
+    earlier: &[u8],
+    later: &[u8],
+    read_again: Option<(i64, i64)>,
+) -> R {
+    let (with, waiting) = told_of_a_structured_import(kind, name, Some(earlier), later, read_again).await?;
+    let (without, _) = told_of_a_structured_import(kind, name, None, later, read_again).await?;
     let places = [
         "the job, before the move",
         "the document, before the move",
@@ -8767,6 +8802,31 @@ async fn assert_tells_of_no_earlier_file(kind: &str, name: &str, earlier: &[u8],
         tell.is_empty(),
         "{kind}: an earlier file shows in {tell:?}: {with:#?} without it: {without:#?}"
     );
+    assert_eq!(waiting.is_some(), read_again.is_some(), "{kind}");
+    if let (Some([result, one, row]), Some((by_job, again))) = (waiting, read_again) {
+        // the import stored what the second reading skips
+        let total = by_job + again;
+        let alone = json!({"document_id": result["document_id"], "total": total, "reasons": {}});
+        assert_eq!(result, alone, "{kind}: the job, while the reading waits");
+        for (place, shown) in [("the document", &one), ("the document list", &row)] {
+            assert_eq!(
+                shown["reading"], "queued",
+                "{kind}: {place}, while the reading waits: {shown}"
+            );
+            assert_eq!(
+                shown["flags"].get("import"),
+                None,
+                "{kind}: {place}, while the reading waits"
+            );
+            let apple = &shown["flags"]["apple_health"];
+            let counts = (&apple["total"], apple.get("samples"), apple.get("duplicates"));
+            assert_eq!(
+                counts,
+                (&json!(total), None, None),
+                "{kind}: {place}, while the reading waits"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -8799,6 +8859,7 @@ async fn i631_a_fhir_import_tells_nothing_of_a_file_that_left_the_profile() -> R
         "bundle.json",
         earlier.as_bytes(),
         later.as_bytes(),
+        None,
     )
     .await
 }
@@ -8810,10 +8871,11 @@ async fn i631_a_ccda_import_tells_nothing_of_a_file_that_left_the_profile() -> R
     let earlier = std::fs::read(&path)?;
     let mut later = earlier.clone();
     later.extend_from_slice(b"\n<!-- exported again -->\n");
-    assert_tells_of_no_earlier_file(ownhealth_ingest_structured::ccda::JOB, "hp.xml", &earlier, &later).await
+    assert_tells_of_no_earlier_file(ownhealth_ingest_structured::ccda::JOB, "hp.xml", &earlier, &later, None).await
 }
 
-/// The later export holds the days of the earlier one and two more.
+/// The later export holds the days of the earlier one and two more. Its import stores 73 samples and skips 108. When the
+/// earlier export leaves, the second reading stores those 108 and skips the 73.
 #[tokio::test]
 async fn i631_an_apple_health_import_tells_nothing_of_a_file_that_left_the_profile() -> R {
     use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
@@ -8827,7 +8889,14 @@ async fn i631_an_apple_health_import_tells_nothing_of_a_file_that_left_the_profi
         write_export_to(&mut buf, &spec)?;
         Ok(buf.into_inner())
     };
-    assert_tells_of_no_earlier_file("import.apple_health", "export.zip", &export(3)?, &export(5)?).await
+    assert_tells_of_no_earlier_file(
+        "import.apple_health",
+        "export.zip",
+        &export(3)?,
+        &export(5)?,
+        Some((108, 73)),
+    )
+    .await
 }
 
 /// An answer as text with every id (a uuid, a source id) and instant replaced: two scenarios on two

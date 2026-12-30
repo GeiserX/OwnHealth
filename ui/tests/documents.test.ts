@@ -148,8 +148,13 @@ test('the Documents page prints that state, and tells who may upload the way bac
 	const docs = readFileSync(new URL('../src/routes/documents/+page.svelte', import.meta.url), 'utf8');
 	assert.match(docs, /\{@const docState = documentState\(d, jobs\[d\.id\]\?\.state\)\}/);
 	assert.match(docs, /\{#if d\.reading === 'failed' && canWrite\}<div[^>]*>\{t\('i2_reading_failed'\)\}<\/div>\{\/if\}/);
+	// nor does the pill carry the error of a job
+	assert.match(docs, /title=\{d\.reading \? '' : /);
 	const en = LANGS.find((l) => l.code === 'en')!.table.i2_reading_failed;
+	assert.equal(en, 'The last reading of this file failed, so some of its readings can be missing. Upload the same file again.');
 	for (const l of LANGS) {
+		// the words have no place for a file name or a count
+		for (const key of ['i2_job_queued', 'i2_job_dead', 'i2_reading_failed'] as const) assert.doesNotMatch(l.table[key] ?? '', /[{}\d]/, `${l.code}: ${key}`);
 		assert.ok(l.table.i2_reading_failed?.trim(), l.code);
 		if (l.code !== 'en') assert.notEqual(l.table.i2_reading_failed, en, `${l.code}: left in English`);
 	}

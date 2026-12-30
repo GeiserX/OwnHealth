@@ -221,3 +221,115 @@ Glucose Rate of Change (mg/dL/min),Transmitter Time (Long Integer),Transmitter I
     assert_eq!(a.count(&readings).await?, 2);
     Ok(())
 }
+
+/// The document in Alex's list and in its detail, and Alex's job list. The count of open review items is left out: a failed
+/// import has one.
+async fn told(a: &App, doc: Uuid) -> anyhow::Result<([Value; 2], Value)> {
+    let (s, detail) = a.get("alex", &format!("/documents/{doc}")).await?;
+    assert_eq!(s, StatusCode::OK, "{detail}");
+    let mut files = [listed(a, "alex", doc).await?, detail];
+    for file in &mut files {
+        if let Some(file) = file.as_object_mut() {
+            file.shift_remove("open_review");
+        }
+    }
+    let (s, jobs) = a.get("alex", "/jobs").await?;
+    assert_eq!(s, StatusCode::OK, "{jobs}");
+    Ok((files, jobs))
+}
+
+/// The second reading of an Apple Health export, for a reader who may not open every profile. The file says `queued` or
+/// `failed` and changes in nothing else but its missing summary. The job list never holds the job. So nothing tells why
+/// the file is read again, which file left, a count, or why the reading failed. The word goes when the reading ends, and
+/// after a failure when the same file is uploaded again, as the page says.
+#[tokio::test]
+async fn a_second_reading_is_told_as_a_state_alone() -> R {
+    use ownhealth_core::jobs::{self, JobError};
+    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
+    const JOB: &str = "import.apple_health";
+    let export = |days: i64| -> anyhow::Result<Vec<u8>> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let spec = ExportSpec {
+            days,
+            ..ExportSpec::default()
+        };
+        write_export_to(&mut buf, &spec)?;
+        Ok(buf.into_inner())
+    };
+    let (earlier, later) = (export(3)?, export(5)?);
+    let kinds = [JOB.to_string()];
+    ownhealth_ingest_structured::register();
+    for fails in [false, true] {
+        let a = app().await?;
+        let ctx = a.rt.job_context();
+        let mut docs = Vec::new();
+        for (name, bytes) in [("earlier.zip", &earlier), ("later.zip", &later)] {
+            let (s, v) = a
+                .upload("alex", &[("profile", "alex")], &[(name, bytes.as_slice())])
+                .await?;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            jobs::drain(&ctx, "core", 5, Some(&kinds)).await?;
+            let doc: Uuid = sqlx::query_scalar("select id from document where filename = $1")
+                .bind(name)
+                .fetch_one(&a.rt.pool)
+                .await?;
+            docs.push(doc);
+        }
+        let (left, kept) = (docs[0], docs[1]);
+        let (imported, _) = told(&a, kept).await?;
+        for file in &imported {
+            let mark = &file["flags"]["import"];
+            assert!(mark["total"].is_i64() && mark.get("skipped").is_none(), "{file}");
+        }
+        let owes = |state: &str| {
+            imported.clone().map(|mut file| {
+                file["reading"] = json!(state);
+                if let Some(flags) = file["flags"].as_object_mut() {
+                    flags.shift_remove("import");
+                }
+                file
+            })
+        };
+
+        let reason = Some(json!({"reason": "wrong file"}));
+        let (s, v) = a.post("alex", &format!("/documents/{left}/retract"), reason).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (again, payload): (i64, Value) = sqlx::query_as("select id, payload from job where dedupe_key = $1")
+            .bind(format!("{JOB}:reimport:{kept}"))
+            .fetch_one(&a.rt.pool)
+            .await?;
+        assert_eq!(
+            payload,
+            json!({"document_id": kept}),
+            "the job itself names no other file"
+        );
+        let asked = format!("/jobs?ids={again}");
+        let (files, listed_jobs) = told(&a, kept).await?;
+        assert_eq!(files, owes("queued"), "while it waits");
+        assert_eq!(a.get("alex", &asked).await?.1["jobs"], json!([]), "while it waits");
+
+        if fails {
+            let job = jobs::claim(&a.rt.pool, "core", &ctx.worker_id, Some(&kinds)).await?;
+            let job = job.ok_or_else(|| anyhow::anyhow!("no reading waits"))?;
+            assert_eq!(job.id, again);
+            let lost = JobError::permanent("made-up failure: earlier.zip left with 108 readings");
+            assert_eq!(jobs::fail(&a.rt.pool, &job, &lost, &ctx.worker_id).await?, "dead");
+            let (files, jobs_then) = told(&a, kept).await?;
+            assert_eq!(files, owes("failed"), "after it failed");
+            assert_eq!(a.get("alex", &asked).await?.1["jobs"], json!([]), "after it failed");
+            assert_eq!(jobs_then, listed_jobs, "after it failed");
+            let (s, v) = a
+                .upload("alex", &[("profile", "alex")], &[("later.zip", later.as_slice())])
+                .await?;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+        jobs::drain(&ctx, "core", 5, Some(&kinds)).await?;
+        let (files, jobs_then) = told(&a, kept).await?;
+        assert_eq!(files, imported, "after it ended, failed before: {fails}");
+        assert_eq!(a.get("alex", &asked).await?.1["jobs"], json!([]), "after it ended");
+        if !fails {
+            assert_eq!(jobs_then, listed_jobs, "after it ended");
+        }
+    }
+    Ok(())
+}
