@@ -408,6 +408,7 @@ async fn a_missing_score_does_not_hide_two_results_that_differ() -> R {
         let scores: Vec<_> = rows.iter().map(|r| r["activity_score"].clone()).collect();
         assert_eq!(scores, [json!("0.0"), Value::Null, json!("2.0")], "{}", out["pgx"]);
         assert!(notes(&out).contains("disagree on CYP2D6"), "{}", notes(&out));
+        assert!(!quotes(&out, "Avoid codeine").is_empty(), "{}", out["guidance"]);
         assert_eq!(
             quotes(&out, "Avoid codeine").len(),
             guidance(&out).len(),

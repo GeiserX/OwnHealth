@@ -27,6 +27,7 @@ struct Env {
     app: Router,
     fam: Family,
     token: String,
+    token_id: Uuid,
 }
 
 async fn env() -> anyhow::Result<Env> {
@@ -54,8 +55,7 @@ async fn env() -> anyhow::Result<Env> {
             units: "si",
         },
     )
-    .await?
-    .plaintext;
+    .await?;
     drop(c);
     Ok(Env {
         db,
@@ -63,7 +63,8 @@ async fn env() -> anyhow::Result<Env> {
         rt,
         app,
         fam,
-        token,
+        token: token.plaintext,
+        token_id: token.id,
     })
 }
 
@@ -292,8 +293,9 @@ impl Env {
         Ok(error)
     }
 
-    /// Log entries as a version before this rule wrote them: a page of genome results and an agent's read of
-    /// something else, each with the number of hidden results and their ids, and two sources opened by their id.
+    /// Log entries as a version before this rule wrote them: a page of genome results, an agent's reads of
+    /// genome results and of something else, each with the number of hidden results and their ids, and two sources
+    /// opened by their id. The agent is the one that asks here: an agent reads the numbers of its own entries only.
     async fn old_entries(&self, slug: &str, hidden: bool) -> R {
         let mut c = self.db.pool.acquire().await?;
         let mut ids = vec![fact_id("pgx", "TPMT", "TPMT")];
@@ -303,11 +305,12 @@ impl Env {
         let (rows, n) = (i32::try_from(ids.len())?, 2 * i32::from(hidden));
         let entry = |via: &str, tool: &str, withheld: Value| AuditEvent {
             actor_id: Some(self.fam.user("alex")),
+            token_id: (via == "mcp").then_some(self.token_id),
             tool: Some(tool.into()),
             profile_id: Some(self.fam.profile(slug)),
             rows_out: Some(4),
             withheld: Some(withheld),
-            ..AuditEvent::new("user", via, "read")
+            ..AuditEvent::new(if via == "mcp" { "token" } else { "user" }, via, "read")
         };
         let page = AuditEvent {
             resource_type: Some("genome_finding".into()),
@@ -322,6 +325,14 @@ impl Env {
             )
         };
         write_audit(&mut c, &page).await?;
+        let by_agent = AuditEvent {
+            resource_type: page.resource_type.clone(),
+            resource_ids: page.resource_ids.clone(),
+            src_ids: page.src_ids.clone(),
+            rows_out: page.rows_out,
+            ..entry("mcp", "get_genome_findings", json!({"sensitive": n, "minor_rule": n}))
+        };
+        write_audit(&mut c, &by_agent).await?;
         let mut cited = vec!["src_madeup".to_string()];
         if hidden {
             cited.push("src_g_madeup".into());
@@ -450,8 +461,14 @@ impl Env {
         assert!(body["result"].is_object(), "{name}: {body}");
         if name != "lookup_variant" {
             assert_ne!(body["result"]["isError"], true, "{name}: {body}");
-            assert!(body["result"]["structuredContent"].is_object(), "{name}: {body}");
+        } else if body["result"]["isError"] == true {
+            let code = body["result"]["structuredContent"]["code"].as_str().unwrap_or_default();
+            assert!(
+                !["", "internal", "internal_error", "bad_input"].contains(&code),
+                "{name}: {body}"
+            );
         }
+        assert!(body["result"]["structuredContent"].is_object(), "{name}: {body}");
         Ok(body["result"]["structuredContent"].clone())
     }
 
@@ -967,9 +984,15 @@ async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
         let none = json!([0, 0, null, null, null]);
         assert_eq!(json!(told), if counts { all } else { none }, "{who}: {on_the_page}");
         assert_eq!(on_the_page["resource_type"], "genome_finding");
-        let to_an_agent = entry(&log, 2, page);
-        let rows = if counts { json!(3) } else { Value::Null };
-        assert_eq!(to_an_agent["rows_out"], rows, "{who}: {to_an_agent}");
+        // an agent reads the numbers of its own entry, and for a child not those either
+        let own = entry(&log, 2, "get_genome_findings");
+        let told = json!([own["rows_out"], own["withheld"]]);
+        let all = json!([3, {"sensitive": 2, "minor_rule": 2}]);
+        assert_eq!(told, if counts { all } else { json!([null, null]) }, "{who}: {own}");
+        // the entry of a person shows an agent no number, whoever it is about
+        let of_a_person = entry(&log, 2, page);
+        assert_eq!(of_a_person["via"], "ui", "{who}: {of_a_person}");
+        assert_eq!(of_a_person["rows_out"], Value::Null, "{who}: {of_a_person}");
         // an entry about other data keeps its count, without what the rule kept back
         for at in [0, 2] {
             let labs = entry(&log, at, "get_labs");
@@ -999,7 +1022,7 @@ async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
     )
     .fetch_all(&e.db.pool)
     .await?;
-    assert_eq!(stored, [(Some(3), 3), (Some(3), 3)]);
+    assert_eq!(stored, [(Some(3), 3); 4]);
     Ok(())
 }
 

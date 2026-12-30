@@ -630,10 +630,11 @@ async fn the_grid_names_a_withheld_gene_only_for_a_hidden_pgx_call() -> R {
     }
     e.seed(&mut c, "alex", &facts, &[]).await?;
     let found = list_findings_typed(&mut c, e.profile("alex"), &Gate::new(false, true), &e4()).await?;
-    assert!(
-        found.withheld_minor > 0,
-        "the CFTR carrier result is withheld for a minor"
-    );
+    let on_file: i64 = sqlx::query_scalar("select count(*) from genome_finding where gene = 'CFTR' and carrier")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(on_file, 1, "the CFTR carrier result that is withheld for a minor");
+    assert!(found.findings.iter().all(|f| f["gene"] != "CFTR"));
     let grid = pgx_grid(&found, None);
     let cftr = grid.iter().find(|r| r["gene"] == "CFTR").cloned().unwrap_or_default();
     assert_eq!(cftr["status"], "not_assessed", "{cftr}");
