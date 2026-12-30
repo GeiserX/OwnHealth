@@ -46,13 +46,15 @@ fn bare(gene: &str, v: Option<&str>) -> Option<String> {
     (!v.is_empty()).then(|| v.to_string())
 }
 
-/// Whether the phenotype that a guidance entry is written for is the one of the result.
+/// Whether the phenotype that a guidance entry is written for is the one of the result. A label that names no
+/// phenotype fits none.
 pub fn label_fits(gene: &str, phenotype: Option<&str>, label: &str) -> bool {
-    bare(gene, Some(label)) == bare(gene, phenotype)
+    let label = bare(gene, Some(label));
+    label.is_some() && label == bare(gene, phenotype)
 }
 
 /// The phenotype that CPIC gives an activity score, for the genes it looks up by score.
-pub(crate) fn scored_as(gene: &str, score: f64) -> Option<&'static str> {
+pub fn scored_as(gene: &str, score: f64) -> Option<&'static str> {
     let is = |values: &[f64]| values.iter().any(|v| (v - score).abs() < 1e-9);
     match gene.to_uppercase().as_str() {
         "CYP2D6" if is(&[0.0]) => Some(POOR),
@@ -146,11 +148,26 @@ pub fn any_differ(results: &[PgxResult]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PgxResult, any_differ};
+    use super::{PgxResult, any_differ, label_fits};
 
     fn r(phenotype: &str, score: Option<f64>, diplotype: &str) -> PgxResult {
         let some = |v| Some(v).filter(|v: &&str| !v.is_empty());
         PgxResult::new("CYP2D6", some(phenotype), score, some(diplotype))
+    }
+
+    #[test]
+    fn a_label_that_names_no_phenotype_fits_no_result() {
+        for label in ["", " ", "CYP2D6", "cyp2d6 "] {
+            for phenotype in [None, Some(""), Some("CYP2D6"), Some("Poor Metabolizer")] {
+                assert!(!label_fits("CYP2D6", phenotype, label), "{label:?} {phenotype:?}");
+            }
+        }
+        assert!(label_fits(
+            "CYP2D6",
+            Some("Poor Metabolizer"),
+            "CYP2D6 poor metabolizer"
+        ));
+        assert!(!label_fits("CYP2D6", None, "Poor Metabolizer"));
     }
 
     #[test]

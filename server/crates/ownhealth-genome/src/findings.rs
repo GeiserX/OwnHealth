@@ -1599,7 +1599,11 @@ pub async fn pgx_for_drug_with(
         if !guidance_matches(g, cpic_drug_id, name.as_deref()) {
             return 0;
         }
-        quotable(g) * if g["source"] == "DPWG" { 2 } else { 1 }
+        // phenytoin: with no HLA-B result, or a score that contradicts the phenotype, the check quotes only a text with a
+        // label. With both results known a label still says which dose a text is for, so it comes first there too
+        let labelled = cpic_drug_id == "RxNorm:8183" && g["phenotype"].is_string();
+        let from_dpwg = if labelled { 3 } else { 2 };
+        quotable(g) * if g["source"] == "DPWG" { from_dpwg } else { 1 }
     };
     let rows = drug_rows(stored, &ids, &gate, rank);
     for r in &rows {

@@ -1733,6 +1733,108 @@ async fn a_phenytoin_text_fits_the_score() -> R {
     Ok(())
 }
 
+/// With no HLA-B result, or a CYP2C9 score that contradicts the phenotype, the drug check quotes only a labelled text
+/// for phenytoin. A newer text without a label does not hide an older one that is labelled for the result.
+#[tokio::test]
+async fn a_phenytoin_text_without_a_label_hides_no_labelled_one() -> R {
+    let marker = |present| hla("HLA-B*15:02", present);
+    let beside = |fact: &Value| Some(text_file(fact, "another-drug", "high", "Other text", "2026-03"));
+    let mut odd = cyp("alt");
+    odd["value"]["phenotype"] = json!("Normal Metabolizer");
+    let (poor, positive) = ("Poor Metabolizer", "HLA-B*15:02 positive");
+    // (case, the finding of both files, the label of the older text, a file with the other gene)
+    let cases = [
+        ("no HLA-B result", cyp("alt"), poor, None),
+        ("another phenotype", odd.clone(), poor, beside(&marker(false))),
+        ("a positive marker", marker(true), positive, beside(&odd)),
+        ("both genes known", cyp("alt"), poor, beside(&marker(false))),
+    ];
+    for (case, fact, label, other) in &cases {
+        for (old_level, new_level) in [("high", "medium"), ("medium", "high")] {
+            let old = labelled_file(fact, "phenytoin", old_level, "Older text", "2026-09", Some(label));
+            let new = labelled_file(fact, "phenytoin", new_level, "Newer text", "2026-12", None);
+            for in_order in [true, false] {
+                let e = Asked::new().await?;
+                if let Some(other) = other {
+                    e.seed(other).await?;
+                }
+                let [a, b] = seed_two(&e, [&old, &new], in_order).await?;
+                let (out, _) = e.ask("phenytoin").await?;
+                let based_on = if old_level == "high" { json!([a]) } else { json!([b, a]) };
+                assert_eq!(
+                    file_quotes(&out),
+                    [("Older text", based_on)],
+                    "{case}, older {old_level}, in order {in_order}: {out}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A CYP2C9 result can have a score and no phenotype. For phenytoin the text for the score is quoted then. While the
+/// files disagree, the one for the usual dose waits.
+#[tokio::test]
+async fn a_phenytoin_text_fits_a_score_without_a_phenotype() -> R {
+    let scored = |score: f64| {
+        let mut fact = cyp("alt");
+        fact["value"] = json!({"activity_score": score, "call_state": "alt"});
+        fact
+    };
+    let marker = text_file(
+        &hla("HLA-B*15:02", false),
+        "another-drug",
+        "high",
+        "Other text",
+        "2026-03",
+    );
+    let (poor, normal, less) = ("Poor Metabolizer", "Normal Metabolizer", "Intermediate Metabolizer");
+    // (the score and the label of the older file, those of the newer one, the text, whether the newer file gave it)
+    let cases = [
+        ((0.5, poor), (0.5, normal), "Older text", false),
+        ((0.5, normal), (0.5, poor), "Newer text", true),
+        ((1.0, less), (1.5, less), "Older text", false),
+    ];
+    for ((old_score, old_label), (new_score, new_label), text, newer) in cases {
+        let old = labelled_file(
+            &scored(old_score),
+            "phenytoin",
+            "high",
+            "Older text",
+            "2026-09",
+            Some(old_label),
+        );
+        let new = labelled_file(
+            &scored(new_score),
+            "phenytoin",
+            "medium",
+            "Newer text",
+            "2026-12",
+            Some(new_label),
+        );
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            e.seed(&marker).await?;
+            let [a, b] = seed_two(&e, [&old, &new], in_order).await?;
+            let (out, _) = e.ask("phenytoin").await?;
+            let based_on = if newer { json!([a, b]) } else { json!([a]) };
+            let what = format!("{old_score} {old_label}, {new_score} {new_label}, in order {in_order}: {out}");
+            assert_eq!(file_quotes(&out), [(text, based_on)], "{what}");
+            let held = out["pgx"].as_array().into_iter().flatten();
+            let held: Vec<_> = held
+                .filter(|r| r["usual_dose_not_quoted"] == true)
+                .map(|r| &r["src"])
+                .collect();
+            assert_eq!(
+                held,
+                if new_score == 1.5 { vec![&json!(b)] } else { Vec::new() },
+                "{what}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Two files can give the same phenotype with another score, and so another dose. The text of one is never quoted for
 /// the result of the other, also when the other has no text that fits. The findings list keeps to it too.
 #[tokio::test]
