@@ -33,7 +33,7 @@ use crate::forms::is_pgs_id;
 use crate::is_unread;
 use crate::pgx_result::{Call, PgxResult, any_differ, same_call};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
-use crate::sensitive::{is_carrier_gene, is_sensitive_gene};
+use crate::sensitive::{is_carrier_gene, is_sensitive_gene, norm_chrom};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
 
@@ -895,7 +895,50 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
         return false;
     }
     let gene = winner.gene.as_deref().unwrap_or_default();
-    known_result(source) && known_result(winner) && same_call(gene, &call_of(source), &call_of(winner))
+    known_result(source)
+        && known_result(winner)
+        && same_call(gene, &call_of(source), &call_of(winner))
+        && evidence_of(source) == evidence_of(winner)
+}
+
+/// What a result rests on beside the fields that [`same_call`] reads: the rest of its `value`, and the variants with
+/// their genotypes. One phenotype covers one copy and two copies of an allele, which can mean different doses.
+fn evidence_of(r: &FindingRow) -> (Map<String, Value>, Vec<String>) {
+    let mut value = r.fact.0["value"].as_object().cloned().unwrap_or_default();
+    // `same_call` reads a text and a number only, so any other form is compared here
+    value.retain(|k, v| {
+        let read = match k.as_str() {
+            "phenotype" | "diplotype" | "call_state" => v.is_string(),
+            "activity_score" => v.is_number(),
+            _ => false,
+        };
+        !read && !v.is_null()
+    });
+    let mut variants: Vec<String> = r.fact.0["variants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| {
+            let chrom = v["chrom"].as_str().and_then(norm_chrom);
+            let g = &v["genotype"];
+            json!([
+                chrom.map_or_else(|| v["chrom"].clone(), Value::from),
+                [
+                    &v["pos"],
+                    &v["end"],
+                    &v["ref"],
+                    &v["alt"],
+                    &v["rsid"],
+                    &v["sv_type"],
+                    &v["copy_number"]
+                ],
+                [&g["call_state"], &g["gt"], &g["zygosity"], &g["dosage"]],
+            ])
+            .to_string()
+        })
+        .collect();
+    variants.sort();
+    (value, variants)
 }
 
 fn call_of(r: &FindingRow) -> Call<'_> {

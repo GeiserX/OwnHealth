@@ -145,7 +145,8 @@ pub struct Call<'a> {
 
 /// Whether two files say the same of a drug gene, so that a text written for one is right for the other. What only
 /// one file gives counts as a difference here, and so does another notation of the genotype: another score or allele
-/// can mean another dose. [`PgxResult::differs`] asks the opposite question, whether two files contradict each other.
+/// can mean another dose. The caller compares the variants that the files cite. [`PgxResult::differs`] asks the
+/// opposite question, whether two files contradict each other.
 pub fn same_call(gene: &str, a: &Call, b: &Call) -> bool {
     let of = |c: &Call| PgxResult::new(gene, c.phenotype, c.score, c.diplotype);
     let (one, two) = (of(a), of(b));
@@ -239,7 +240,11 @@ mod tests {
         let normal = Some("Normal Metabolizer");
         let (stars, alt) = (Some("*1/*2"), Some("alt"));
         let a = call(normal, Some(2.0), stars, alt);
-        let same = |b: &Call| same_call("CYP2D6", &a, b) && same_call("CYP2D6", b, &a);
+        let same = |b: &Call| {
+            let one = same_call("CYP2D6", &a, b);
+            assert_eq!(one, same_call("CYP2D6", b, &a), "the same answer in both directions");
+            one
+        };
         assert!(same(&call(
             Some("CYP2D6 normal metabolizer"),
             Some(2.0),

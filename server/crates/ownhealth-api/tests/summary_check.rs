@@ -848,6 +848,9 @@ async fn a_withdrawn_finding_of_a_child_counts_beside_a_hidden_copy_of_it() -> R
         if let Some(all) = facts["facts"].as_array_mut() {
             all.retain(|f| f["gene"] == "TPMT");
         }
+        // the label of the hidden copy may cite no site outside the sensitive genes, so neither copy cites one
+        facts["facts"][0]["variants"] = json!([]);
+        facts["facts"][0]["value"]["call_state"] = json!("alt");
         let finding = facts["facts"][0]["id"].as_str().unwrap_or_default().to_string();
         let mut files = vec![facts.clone()];
         if hidden_copy {
