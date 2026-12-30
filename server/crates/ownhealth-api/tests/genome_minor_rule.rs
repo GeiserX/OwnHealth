@@ -457,16 +457,14 @@ impl Env {
         let body = self
             .agent("tools/call", name, json!({"name": name, "arguments": args}))
             .await?;
-        // two answers that are the same error compare nothing. Raw genotypes are the one thing not granted here
+        // two answers that are the same error compare nothing
         assert!(body["result"].is_object(), "{name}: {body}");
         if name != "lookup_variant" {
             assert_ne!(body["result"]["isError"], true, "{name}: {body}");
         } else if body["result"]["isError"] == true {
-            let code = body["result"]["structuredContent"]["code"].as_str().unwrap_or_default();
-            assert!(
-                !["", "internal", "internal_error", "bad_input"].contains(&code),
-                "{name}: {body}"
-            );
+            // the only refusal that this fixture gives: a position that nothing in the answer may tell of
+            let code = &body["result"]["structuredContent"]["code"];
+            assert_eq!(code, "rsid_unknown", "{name}: {body}");
         }
         assert!(body["result"]["structuredContent"].is_object(), "{name}: {body}");
         Ok(body["result"]["structuredContent"].clone())
@@ -986,6 +984,7 @@ async fn the_log_of_a_child_shows_no_count_of_genome_results() -> R {
         assert_eq!(on_the_page["resource_type"], "genome_finding");
         // an agent reads the numbers of its own entry, and for a child not those either
         let own = entry(&log, 2, "get_genome_findings");
+        assert_eq!(own["actor_kind"], "token", "{who}: the entry is there: {own}");
         let told = json!([own["rows_out"], own["withheld"]]);
         let all = json!([3, {"sensitive": 2, "minor_rule": 2}]);
         assert_eq!(told, if counts { all } else { json!([null, null]) }, "{who}: {own}");
