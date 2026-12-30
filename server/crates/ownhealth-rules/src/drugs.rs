@@ -1313,10 +1313,15 @@ pub async fn check_drug(
     let (mut same, mut other) = (Vec::new(), Vec::new());
     for gene in &pgx_disagree {
         let results = || findings.iter().enumerate().filter(|(_, (g, _))| g == gene);
-        let texts: Vec<_> = results().map(|(at, _)| quoted.get(&at)).collect();
-        if results().any(|(at, _)| held.contains(&at)) || texts.iter().any(|t| *t != texts[0]) {
+        // an unclear result has no text, which says nothing about the others
+        let unsure = results().any(|(at, _)| unclear.contains(&at));
+        let known: Vec<_> = results()
+            .filter(|(at, _)| !unclear.contains(at))
+            .map(|(at, _)| quoted.get(&at))
+            .collect();
+        if results().any(|(at, _)| held.contains(&at)) || known.iter().any(|t| *t != known[0]) {
             other.push(gene.as_str());
-        } else if texts[0].is_some() {
+        } else if !unsure && known.first().is_some_and(Option::is_some) {
             same.push(gene.as_str());
         }
     }

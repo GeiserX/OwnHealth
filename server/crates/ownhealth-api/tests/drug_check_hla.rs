@@ -2266,12 +2266,108 @@ async fn a_text_that_may_be_for_another_result_is_not_quoted_for_this_one() -> R
             let what = format!("case {n}, {drug}, in order {in_order}: {out}");
             let rows = out["pgx"].as_array().into_iter().flatten();
             assert_eq!(rows.filter(|r| r["gene"] == gene).count(), shown, "{what}");
+            // a result that fits two CPIC texts has none quoted, and that is no other text
+            if n == 0 {
+                let told = out["limitations"].to_string();
+                assert!(told.contains("disagree on CYP2C9"), "{what}");
+                assert!(!told.contains("the CPIC text is not the same"), "{what}");
+            }
             let want = if quotes {
                 vec![("Text two", json!([b]))]
             } else {
                 Vec::new()
             };
             assert_eq!(file_quotes(&out), want, "{what}");
+        }
+    }
+    Ok(())
+}
+
+/// Two files give the same phenotype and nothing else of the result, and cite the variant with one and with two
+/// copies. The text of one is for another genotype than that of the other, so it stays with its own file. The same
+/// holds for any other difference between the two results, also in the spelling.
+#[tokio::test]
+async fn a_text_for_other_evidence_is_not_quoted_for_this_result() -> R {
+    let site = |pos: i64, gt: &str, zygosity: &str| {
+        json!([{"chrom": "chr10", "pos": pos, "ref": "G", "alt": "A",
+            "genotype": {"call_state": "alt", "gt": gt, "zygosity": zygosity}}])
+    };
+    let one_copy = || site(94_781_859, "0/1", "het");
+    let plain = || json!({"phenotype": "Intermediate Metabolizer", "call_state": "alt"});
+    let with = |key: &str, v: &str| {
+        let mut value = plain();
+        value["diplotype"] = json!("*1/*2");
+        value[key] = json!(v);
+        value
+    };
+    // (case, the result and the variants of the first file, those of the second, whether the text is lent)
+    let cases = [
+        (
+            "the same",
+            (plain(), one_copy()),
+            (plain(), site(94_781_859, "0/1", "het")),
+            true,
+        ),
+        (
+            "two copies",
+            (plain(), site(94_781_859, "1/1", "hom")),
+            (plain(), one_copy()),
+            false,
+        ),
+        (
+            "another site",
+            (plain(), site(94_780_653, "0/1", "het")),
+            (plain(), one_copy()),
+            false,
+        ),
+        ("no site", (plain(), json!([])), (plain(), one_copy()), false),
+        (
+            "another haplotype",
+            (with("haplotype", "*1"), one_copy()),
+            (with("haplotype", "*2"), one_copy()),
+            false,
+        ),
+        (
+            "another spelling",
+            (with("diplotype", "*1/*2"), one_copy()),
+            (with("diplotype", "*2/*1"), one_copy()),
+            false,
+        ),
+        (
+            "a score as a text",
+            (with("activity_score", "1.0"), one_copy()),
+            (with("activity_score", "1.5"), one_copy()),
+            false,
+        ),
+    ];
+    for (case, first, second, lent) in cases {
+        let file = |(value, variants): (Value, Value), confidence: &str, text: &str, version: &str| {
+            let mut fact = cyp2d6();
+            fact["id"] = json!(fact_id("pgx", "CYP2C19", "CYP2C19"));
+            fact["gene"] = json!("CYP2C19");
+            fact["value"] = value;
+            fact["variants"] = variants;
+            text_file(&fact, "clopidogrel", confidence, text, version)
+        };
+        let mut one = file(first, "high", "Text one", "2026-12");
+        one["facts"][0]["drug_guidance"][0]["source"] = json!("CPIC");
+        let two = file(second, "medium", "Text two", "2026-09");
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            let (a, b) = if in_order {
+                let a = e.seed(&one).await?;
+                (a, e.seed(&two).await?)
+            } else {
+                let b = e.seed(&two).await?;
+                (e.seed(&one).await?, b)
+            };
+            let (out, _) = e.ask("clopidogrel").await?;
+            let want = if lent {
+                vec![("Text two", json!([a, b]))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(file_quotes(&out), want, "{case}, in order {in_order}: {out}");
         }
     }
     Ok(())

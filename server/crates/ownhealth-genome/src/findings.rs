@@ -31,7 +31,7 @@ use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::forms::is_pgs_id;
 use crate::is_unread;
-use crate::pgx_result::{self, Call, PgxResult, any_differ, same_call};
+use crate::pgx_result::{self, PgxResult, any_differ};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::sensitive::{is_carrier_gene, is_sensitive_gene};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
@@ -896,17 +896,15 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
     {
         return false;
     }
-    let gene = winner.gene.as_deref().unwrap_or_default();
-    known_result(source) && known_result(winner) && same_call(gene, &call_of(source), &call_of(winner))
-}
-
-fn call_of(r: &FindingRow) -> Call<'_> {
-    Call {
-        phenotype: r.phenotype.as_deref(),
-        score: r.activity_score,
-        diplotype: r.diplotype.as_deref(),
-        call_state: r.call_state.as_deref(),
-    }
+    // Another score, genotype or variant can mean another dose, so the two files must give the same result to the
+    // letter. A result without a phenotype, a score and a genotype says too little to compare.
+    let given = winner.phenotype.is_some() || winner.activity_score.is_some() || winner.diplotype.is_some();
+    let (from, to) = (&source.fact.0, &winner.fact.0);
+    given
+        && known_result(winner)
+        && source.call_state == winner.call_state
+        && from["value"] == to["value"]
+        && from["variants"] == to["variants"]
 }
 
 fn pgx_result_of(r: &FindingRow) -> PgxResult {
