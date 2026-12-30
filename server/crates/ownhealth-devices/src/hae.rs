@@ -4,7 +4,8 @@
 //! first (connectors.md 6.3 rule 1, `source_item` `push:<sha256>`), mapped to wearable metrics, and
 //! written idempotently: the `wearable_sample` key is (profile, metric, inbox, time), and a bucket the
 //! app re-sends with a larger value (the hour that was still open at the last push) is refreshed in
-//! place, so overlapping pushes add 0 duplicate samples.
+//! place, so overlapping pushes add 0 duplicate samples. A push that is not Health Auto Export JSON is
+//! refused, and its file is removed.
 //!
 //! Dates are `yyyy-MM-dd HH:mm:ss Z`; the offset is kept. Metrics we do not chart yet (workouts,
 //! nutrition, symptoms, ...) are skipped and logged by name only. Points of a metric we do chart that
@@ -563,27 +564,57 @@ pub async fn import_push_at(
     body: &[u8],
     now: DateTime<Utc>,
 ) -> Result<RunOutcome> {
-    // In a transaction of its own: a savepoint under the route's, a transaction under a bare connection.
+    // In a transaction of its own under the route's bare connection, a savepoint under a caller's.
     use sqlx::Connection as _;
     let mut tx = conn.begin().await?;
-    match import_push_in(&mut tx, blobs, source, body, now).await {
+    let mut unread = None;
+    match import_push_in(&mut tx, blobs, source, body, now, &mut unread).await {
         Ok(done) => {
             tx.commit().await?;
             Ok(done)
         }
         Err(e) => {
             tx.rollback().await?;
+            if let Some((profile, sha)) = unread {
+                remove_unread(&mut *conn, source, profile, &sha).await;
+            }
             Err(e)
         }
     }
 }
 
+/// Queue the removal of a push body that does not parse. The rollback took every row that named it, and
+/// the same body is refused each time it is sent, so nothing would name the file again. The job reads who
+/// holds the bytes, so a file that a row names stays. Call it after the rollback, when the push holds no
+/// lock: it can wait for the job row of an earlier removal of the same file, and keeps nobody waiting then.
+/// The phone gets the refusal of its body whatever happens here, so a failure is only logged.
+async fn remove_unread(conn: &mut PgConnection, source: &Source, profile: uuid::Uuid, sha: &str) {
+    use sqlx::Connection as _;
+    let queued = async {
+        let mut tx = conn.begin().await?;
+        ownhealth_core::blobs::queue_removal(&mut tx, source.household_id, profile, sha).await?;
+        tx.commit().await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(e) = queued {
+        tracing::warn!(
+            source = %source.id,
+            error = %e,
+            "health auto export: the removal of an unreadable push was not queued"
+        );
+    }
+}
+
+/// [`import_push_at`] in its transaction. `unread` names the profile and the stored body when the body does
+/// not parse, and stays empty for every other error: after one of those the phone can send it again.
 async fn import_push_in(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     source: &Source,
     body: &[u8],
     now: DateTime<Utc>,
+    unread: &mut Option<(uuid::Uuid, String)>,
 ) -> Result<RunOutcome> {
     if source.kind != "health_auto_export" {
         return Err(Error::Invalid("this source is not a Health Auto Export inbox".into()));
@@ -637,7 +668,14 @@ async fn import_push_in(
     let raw = body.to_vec();
     let parsed = tokio::task::spawn_blocking(move || parse_at(&raw, now))
         .await
-        .map_err(|e| Error::Other(anyhow::anyhow!("push parse task failed: {e}")))??;
+        .map_err(|e| Error::Other(anyhow::anyhow!("push parse task failed: {e}")))?;
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            *unread = Some((profile_id, sha));
+            return Err(e);
+        }
+    };
     // Report losses in charted metrics as run problems. Log metrics and sections we do not chart.
     let mut problems = Vec::new();
     let mut not_charted = Vec::new();

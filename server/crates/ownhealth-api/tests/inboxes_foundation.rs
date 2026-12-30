@@ -229,3 +229,65 @@ async fn a_push_whose_inbox_goes_while_it_waits_answers_not_found() -> R {
     assert_eq!((r.status, r.code()), (StatusCode::NOT_FOUND, "unknown"), "{}", r.json);
     Ok(())
 }
+
+/// A push that is not Health Auto Export JSON gets the same refusal each time and leaves no file: the
+/// route queues the removal after the push rolled back, through the one connection it holds.
+#[tokio::test]
+async fn a_push_that_does_not_parse_answers_the_same_twice_and_leaves_no_file() -> R {
+    use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, sha256_of};
+    let env = Env::new(true).await?;
+    ownhealth_auth::household::register();
+    let alex = env.profile("alex");
+    let mut conn = env.pool().acquire().await?;
+    let id = sources::create_source(
+        &mut conn,
+        &NewSource {
+            profile_id: Some(alex),
+            ..NewSource::new(env.fam().household_id, "health_auto_export", "iPhone de Alex")
+        },
+    )
+    .await?;
+    let token = sources::issue_token(&mut conn, id).await?;
+    drop(conn);
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&env.db.url)
+        .await?;
+    let mut c = env.anon_on(small);
+    let bearer = format!("Bearer {token}");
+    let body = json!({"data": {"metrics": {}}});
+    let sha = sha256_of(&serde_json::to_vec(&body)?);
+    let mut answers = Vec::new();
+    for time in ["first", "second"] {
+        let r = c
+            .send(
+                Method::POST,
+                "/api/ingest/health-auto-export",
+                Some(&body),
+                &[("authorization", &bearer)],
+            )
+            .await?;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.json);
+        answers.push(r.json);
+        let kinds = [REMOVE_UPLOAD_JOB.to_string()];
+        let ran = ownhealth_core::jobs::drain(&env.rt.job_context(), "core", 5, Some(&kinds)).await?;
+        assert!(
+            !env.rt.blobs.exists(BlobOwner::Profile(alex), &sha),
+            "the {time} push that does not parse left its file"
+        );
+        assert_eq!(ran, 1, "the {time} push queued its removal");
+    }
+    assert_eq!(answers[0], answers[1]);
+    let runs: Vec<(String, Option<String>)> =
+        sqlx::query_as("select status, error from source_run where source_id = $1 order by id")
+            .bind(id)
+            .fetch_all(env.pool())
+            .await?;
+    let refused = (
+        "error".to_string(),
+        Some("not Health Auto Export JSON: \"data.metrics\" must be a list".to_string()),
+    );
+    assert_eq!(runs, [refused.clone(), refused]);
+    Ok(())
+}

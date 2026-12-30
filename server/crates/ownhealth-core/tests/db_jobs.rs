@@ -1447,9 +1447,89 @@ async fn only_the_worker_that_holds_a_job_stores_a_run_of_it() -> R {
     Ok(())
 }
 
-/// The reaper ends a job for good while its late worker holds the document, so the reaper waits for that worker before
-/// it can file the `job_failed` item. The late worker must not wait for the reaper in turn: the database would end one
-/// of the two, and the job would be dead with no item.
+/// How long a pass of the reaper may take in these tests while somebody holds a row that it asks for.
+const PASS: Duration = Duration::from_secs(10);
+
+/// The state of job `id`, and how many `job_failed` items it has.
+async fn end_of(pool: &PgPool, id: i64) -> anyhow::Result<(String, i64)> {
+    Ok(sqlx::query_as(
+        "select state, (select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1::text) \
+         from job where id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// An import can outlive its lease by minutes and holds its document all that time. The pass that ends its job goes on
+/// to the expired job behind it. A later pass, once the document is free, tells one time that the import failed, or
+/// ends the job as done when the import was saved after all.
+#[tokio::test]
+async fn a_held_document_does_not_stop_the_pass_that_ends_its_job() -> R {
+    for (saved, end) in [(false, ("dead", 1)), (true, ("done", 0))] {
+        let (db, ctx, _dir) = setup().await?;
+        let (doc, _) = a_run(&db.pool, &ctx).await?;
+        let mut ids = Vec::new();
+        for (kind, payload) in [
+            ("import.fhir_bundle", json!({"document_id": doc.to_string()})),
+            ("test.behind", json!({})),
+        ] {
+            let once = EnqueueOptions {
+                max_attempts: 1,
+                ..Default::default()
+            };
+            let id = add(&db.pool, kind, payload, once).await?.expect("queued");
+            claim(&db.pool, "core", "w0", Some(&only(kind)))
+                .await?
+                .expect("claimed");
+            expire(&db.pool, id).await?;
+            ids.push(id);
+        }
+        let (held, behind) = (ids[0], ids[1]);
+
+        let mut import = db.pool.begin().await?;
+        sqlx::query("select id from document where id = $1 for update")
+            .bind(doc)
+            .execute(&mut *import)
+            .await?;
+        let pass = tokio::time::timeout(PASS, jobs::reap_expired(&db.pool)).await;
+        assert!(
+            matches!(pass, Ok(Ok(2))),
+            "saved {saved}: the pass waited for the document: {pass:?}"
+        );
+        assert_eq!(
+            end_of(&db.pool, behind).await?,
+            ("dead".to_string(), 1),
+            "saved {saved}"
+        );
+        assert_eq!(
+            end_of(&db.pool, held).await?,
+            ("failed".to_string(), 0),
+            "saved {saved}"
+        );
+
+        if saved {
+            sqlx::query("update job set result = $2 where id = $1")
+                .bind(held)
+                .bind(json!({"document_id": doc.to_string()}))
+                .execute(&mut *import)
+                .await?;
+            import.commit().await?;
+        } else {
+            import.rollback().await?;
+        }
+        for (pass, ended) in [("the next pass", 1), ("the one after it", 0)] {
+            assert_eq!(jobs::reap_expired(&db.pool).await?, ended, "saved {saved}, {pass}");
+            let (state, items) = end_of(&db.pool, held).await?;
+            assert_eq!((state.as_str(), items), end, "saved {saved}, {pass}");
+        }
+    }
+    Ok(())
+}
+
+/// The reaper ends a job for good while its late worker holds the document, so each pass waits a moment for that worker
+/// before it can file the `job_failed` item. The late worker must not wait for the reaper in turn: the database would
+/// end one of the two, and the job would be dead with no item.
 #[tokio::test]
 async fn a_late_import_does_not_cost_a_dead_job_its_item() -> R {
     let (db, ctx, _dir) = setup().await?;
@@ -1475,7 +1555,15 @@ async fn a_late_import_does_not_cost_a_dead_job_its_item() -> R {
         .fetch_one(&mut *import)
         .await?;
     let pool = db.pool.clone();
-    let reaper = tokio::spawn(async move { jobs::reap_expired(&pool).await });
+    // pass after pass, so that one of them waits whenever this test looks
+    let reaper = tokio::spawn(async move {
+        loop {
+            jobs::reap_expired(&pool).await?;
+            if state(&pool, jid).await?.state == "dead" {
+                return anyhow::Ok(());
+            }
+        }
+    });
     let mut waits = false;
     for _ in 0..2000 {
         waits = sqlx::query_scalar(
@@ -1492,7 +1580,7 @@ async fn a_late_import_does_not_cost_a_dead_job_its_item() -> R {
     }
     let late = ownhealth_core::review::record_run_job(&mut import, Some(run), jid, "w0").await;
     import.rollback().await?;
-    assert_eq!(reaper.await??, 1);
+    tokio::time::timeout(PASS, reaper).await???;
     assert!(waits, "the reaper did not wait for the document");
     let items: i64 =
         sqlx::query_scalar("select count(*) from review_item where kind = 'job_failed' and payload->>'job_id' = $1")

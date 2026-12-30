@@ -539,6 +539,21 @@ async fn reap(env: &Env, id: i64) -> R {
     Ok(())
 }
 
+/// Runs pass after pass of the reaper until job `id` has ended. A pass waits only a moment for a profile or a document
+/// that somebody holds and leaves the job to the next one. So while one is held, nearly always a pass waits for it.
+async fn reap_until_ended(pool: &sqlx::PgPool, id: i64) -> R {
+    loop {
+        jobs::reap_expired(pool).await?;
+        let ended: bool = sqlx::query_scalar("select state in ('done', 'dead') from job where id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        if ended {
+            return Ok(());
+        }
+    }
+}
+
 /// The state and result of job `id`, and how many items tell somebody that an import failed.
 async fn ended(env: &Env, id: i64) -> anyhow::Result<(String, Option<Value>, i64)> {
     Ok(sqlx::query_as(
@@ -828,9 +843,20 @@ async fn an_import_saved_before_its_item_was_filed_ends_done() -> R {
 
 /// A worker reports its failure while the transaction it gave up still holds the document for a moment. The job ends
 /// with the error the worker reports, and does not wait for its lease to run out. That transaction ends only when the
-/// report is seen to wait for it.
+/// report is seen to wait for it. The wait is short, so a slow machine can miss its end: one of five reports has to end
+/// its job by itself.
 #[tokio::test]
 async fn a_worker_waits_a_moment_to_tell_why_its_import_failed() -> R {
+    let mut ends = Vec::new();
+    while !ends.contains(&"dead") {
+        assert!(ends.len() < 5, "no report waited for the document: {ends:?}");
+        ends.push(report_beside_a_given_up_import().await?);
+    }
+    Ok(())
+}
+
+/// The state in which the report of the worker leaves its job: `failed` when it gave up its wait.
+async fn report_beside_a_given_up_import() -> anyhow::Result<&'static str> {
     let env = Env::new().await?;
     let pool = &env.db.pool;
     let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
@@ -849,7 +875,7 @@ async fn a_worker_waits_a_moment_to_tell_why_its_import_failed() -> R {
         jobs::fail(&workers, &failed, &why, &worker).await
     });
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
+    let seen = loop {
         let waits: bool = sqlx::query_scalar(
             "select exists (select 1 from pg_stat_activity where datname = current_database() \
              and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
@@ -857,33 +883,34 @@ async fn a_worker_waits_a_moment_to_tell_why_its_import_failed() -> R {
         .bind(holder)
         .fetch_one(pool)
         .await?;
-        if waits {
-            break;
-        }
-        if report.is_finished() {
-            let ended = report.await?;
-            panic!("the report was not seen to wait for the document: {ended:?}");
+        if waits || report.is_finished() {
+            break waits;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
             "the report neither waited for the document nor ended in 20 s"
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    };
     given_up.rollback().await?;
-    assert_eq!(report.await??, "dead");
+    let end = report.await??;
+    assert!(
+        seen || end == "failed",
+        "the report did not ask for the document: {end}"
+    );
     let error: Option<String> = sqlx::query_scalar("select last_error from job where id = $1")
         .bind(job.id)
         .fetch_one(pool)
         .await?;
     let error = error.expect("an error");
     assert!(error.ends_with("the stored readings are damaged"), "{error}");
-    Ok(())
+    Ok(end)
 }
 
 /// Somebody holds the document for longer than any time limit of the queue while a worker reports why its import
-/// failed. The reason is on the job at once. The job ends when the document is free: dead with that reason, or done
-/// when the other transaction saved the import. An attempt that is not the last one is queued again without any wait.
+/// failed. The reason is on the job at once, and the worker goes on to its next job. The pass after the document is
+/// free ends this one: dead with that reason, or done when the other transaction saved the import. An attempt that is
+/// not the last one is queued again without any wait.
 #[tokio::test]
 async fn a_worker_keeps_its_reason_however_long_the_document_is_held() -> R {
     let reason = "the stored readings are damaged";
@@ -901,36 +928,14 @@ async fn a_worker_keeps_its_reason_however_long_the_document_is_held() -> R {
                 .bind(stored.doc)
                 .execute(&mut *holder)
                 .await?;
-            let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
-                .fetch_one(&mut *holder)
-                .await?;
-            let (workers, worker, why) = (pool.clone(), env.ctx.worker_id.clone(), why.clone());
             let id = job.id;
-            let mut report = tokio::spawn(async move { jobs::fail(&workers, &job, &why, &worker).await });
-            // the 1.5 s below count from here: the report waits for the document, or it ended without that
-            let seen = tokio::time::timeout(LIMIT, async {
-                loop {
-                    let waits: bool = sqlx::query_scalar(
-                        "select exists (select 1 from pg_stat_activity where datname = current_database() \
-                         and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
-                    )
-                    .bind(pid)
-                    .fetch_one(pool)
-                    .await?;
-                    if waits || report.is_finished() {
-                        return Ok::<_, sqlx::Error>(());
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await;
-            assert!(matches!(seen, Ok(Ok(()))), "{case}: the report did not wait: {seen:?}");
-            // three times the limit of 500 ms
-            let held = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut report).await;
+            let report = jobs::fail(pool, &job, &why, &env.ctx.worker_id);
+            let report = tokio::time::timeout(LIMIT, report).await;
             assert!(
-                held.is_err(),
-                "{case}: the report ended while the document was held: {held:?}"
+                matches!(report, Ok(Ok("failed"))),
+                "{case}: the worker waited for the document: {report:?}"
             );
+            assert_eq!(jobs::reap_expired(pool).await?, 0, "{case}: the document is still held");
             let told = "select state, last_error from job where id = $1";
             let (state, error): (String, Option<String>) = sqlx::query_as(told).bind(id).fetch_one(pool).await?;
             assert_eq!(state, "failed", "{case}: {error:?}");
@@ -943,7 +948,7 @@ async fn a_worker_keeps_its_reason_however_long_the_document_is_held() -> R {
                 holder.rollback().await?;
                 "dead"
             };
-            assert_eq!(tokio::time::timeout(LIMIT, report).await???, end, "{case}");
+            assert_eq!(jobs::reap_expired(pool).await?, 1, "{case}");
             let (state, error): (String, Option<String>) = sqlx::query_as(told).bind(id).fetch_one(pool).await?;
             assert_eq!(state, end, "{case}");
             let items: Vec<String> =
@@ -1858,7 +1863,8 @@ async fn finish_deletion(mut deleting: sqlx::Transaction<'_, sqlx::Postgres>, pr
     Ok(())
 }
 
-/// Job `id` is dead, and its one item stays with the household and names neither the profile nor the document.
+/// Job `id` is dead, and its one item stays with the household and names neither the profile nor the document. It was
+/// filed at the first try: an item that names a profile which is gone is refused, and a later pass would hide that.
 async fn filed_after_the_deletion(env: &Env, id: i64) -> R {
     let state: String = sqlx::query_scalar("select state from job where id = $1")
         .bind(id)
@@ -1872,6 +1878,10 @@ async fn filed_after_the_deletion(env: &Env, id: i64) -> R {
         (state.as_str(), items),
         ("dead", vec![(Some(env.fam.household_id), None, None)])
     );
+    let tries: i64 = sqlx::query_scalar("select last_value from item_tried")
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(tries, 1, "an item was refused before this one");
     Ok(())
 }
 
@@ -1898,10 +1908,12 @@ async fn ends_beside_a_deletion(expired: bool) -> R {
     let (workers, worker) = (pool.clone(), env.ctx.worker_id.clone());
     let ending = tokio::spawn(async move {
         if expired {
-            jobs::reap_expired(&workers).await.map(|_| ())
+            reap_until_ended(&workers, id).await
         } else {
             let why = jobs::JobError::permanent("the stored readings are damaged");
-            jobs::fail(&workers, &job, &why, &worker).await.map(|_| ())
+            jobs::fail(&workers, &job, &why, &worker).await?;
+            // the worker gives up its wait after a moment too, and leaves the job to the passes
+            reap_until_ended(&workers, id).await
         }
     });
     let seen = tokio::time::timeout(LIMIT, async {

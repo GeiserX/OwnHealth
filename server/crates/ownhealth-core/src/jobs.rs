@@ -525,7 +525,8 @@ pub async fn complete(pool: &PgPool, job: &Job, worker_id: &str, result: Option<
 
 /// Record a failure while `worker_id` holds the lease. Returns the new state: `queued` (retry
 /// later), `dead`, `failed` (terminal, waiting for a maintenance pass to queue its file removals or
-/// to file its `job_failed` item), or `lost` when another worker or the reaper has the job now.
+/// to file its `job_failed` item, as when somebody holds its document), or `lost` when another worker or
+/// the reaper has the job now.
 pub async fn fail(pool: &PgPool, job: &Job, err: &JobError, worker_id: &str) -> sqlx::Result<&'static str> {
     let mut tx = pool.begin().await?;
     let state = record_failure(&mut tx, job, err, Guard::Worker(worker_id)).await?;
@@ -535,7 +536,7 @@ pub async fn fail(pool: &PgPool, job: &Job, err: &JobError, worker_id: &str) -> 
     if !["failed", "lost"].contains(&state) {
         return Ok(state);
     }
-    let ended = end_failed(pool, job.id, Wait::ForRows).await;
+    let ended = end_failed(pool, job.id).await;
     Ok(ended.filter(|_| state == "failed").unwrap_or(state))
 }
 
@@ -926,15 +927,6 @@ fn database_error(error: crate::Error) -> sqlx::Error {
     }
 }
 
-/// How long [`end_failed`] waits for the profile and the document of its item.
-#[derive(Clone, Copy)]
-enum Wait {
-    /// As long as somebody holds them. Whoever just recorded the failure files the item as soon as it can.
-    ForRows,
-    /// 500 ms: a pass over every job that ended before does not stop at one of them.
-    AMoment,
-}
-
 /// Do what the end of the `failed` job `id` still owes, in one transaction of its own. An import can outlive its lease
 /// and be saved after the failure was recorded: then the job is done and has no item ([`end_saved`]). Else queue the
 /// removals of its files, file its `job_failed` item with its last error unless it has one, and make it `dead`.
@@ -943,10 +935,12 @@ enum Wait {
 /// removal queued a second time folds into the first, or finds the file gone or held.
 ///
 /// The rows of the item come before the job's row, as in an import that holds its document and then saves its answer on
-/// its job. So whoever waits here for that import holds nothing that the import can ask for, however long either takes.
-/// Under the job's row nothing waits longer than 500 ms.
-async fn end_failed(pool: &PgPool, id: i64, wait: Wait) -> Option<&'static str> {
-    match try_end_failed(pool, id, wait).await {
+/// its job. So whoever waits here for that import holds nothing that the import can ask for.
+///
+/// No wait for a row is longer than 500 ms. A late import or a slow upload can hold the document for minutes, and the
+/// caller is a worker that takes no other job meanwhile, or a pass of [`reap_expired`] with more jobs to end.
+async fn end_failed(pool: &PgPool, id: i64) -> Option<&'static str> {
+    match try_end_failed(pool, id).await {
         Ok(state) => state,
         Err(error) => {
             tracing::warn!(job = id, %error, "could not finish a failed job; keeping it for the next pass");
@@ -955,8 +949,7 @@ async fn end_failed(pool: &PgPool, id: i64, wait: Wait) -> Option<&'static str> 
     }
 }
 
-async fn try_end_failed(pool: &PgPool, id: i64, wait: Wait) -> sqlx::Result<Option<&'static str>> {
-    let limit = "set local lock_timeout = '500ms'";
+async fn try_end_failed(pool: &PgPool, id: i64) -> sqlx::Result<Option<&'static str>> {
     let mut tx = pool.begin().await?;
     let payload: Option<Value> = sqlx::query_scalar("select payload from job where id = $1 and state = 'failed'")
         .bind(id)
@@ -965,11 +958,10 @@ async fn try_end_failed(pool: &PgPool, id: i64, wait: Wait) -> sqlx::Result<Opti
     let Some(payload) = payload else {
         return Ok(None);
     };
-    if matches!(wait, Wait::AMoment) {
-        sqlx::query(limit).execute(&mut *tx).await?;
-    }
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await?;
     let rows = lock_item_rows(&mut tx, &payload).await.map_err(database_error)?;
-    sqlx::query(limit).execute(&mut *tx).await?;
     // another pass may have ended it during the wait, or be doing it now
     let Some(job) = sqlx::query_as::<_, Job>(
         "select id, queue, kind, payload, attempts, max_attempts, dedupe_key from job \
@@ -1023,7 +1015,7 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
         .await?;
     let mut finalized = 0;
     for id in ids {
-        if end_failed(pool, id, Wait::AMoment).await.is_some() {
+        if end_failed(pool, id).await.is_some() {
             finalized += 1;
         }
     }
@@ -1035,6 +1027,9 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
 /// The kind of a job that ends dead here can queue its repair ([`register_lost_hook`]).
 /// Also retries finalization for terminal jobs left in `failed`, whose file removals or review item are
 /// still owed. Each job runs in its own transaction so removal-key locks are never retained across jobs.
+///
+/// A late import can hold the document of its job for minutes. The pass gives up its wait after a moment
+/// ([`end_failed`]) and leaves the job `failed`, so a later pass files its item.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
     // a cleanup pass that cannot run leaves the expired leases to be reaped all the same
     let mut reaped = match finalize_failed_jobs(pool).await {
@@ -1084,7 +1079,7 @@ pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
         tx.commit().await?;
         reaped += 1;
         if state == "failed" {
-            end_failed(pool, job.id, Wait::ForRows).await;
+            end_failed(pool, job.id).await;
         }
     }
     Ok(reaped)
