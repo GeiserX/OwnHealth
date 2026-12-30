@@ -50,13 +50,9 @@ async fn health_auto_export(
         }
         Err(err) => return Err(err.into()),
     };
-    let result = async {
-        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        let o = hae::import_push(&mut tx, &rt.blobs, &source, &body).await?;
-        tx.commit().await?;
-        Ok::<_, Error>(o)
-    }
-    .await;
+    // the import is a transaction of its own on this connection: after a rollback it can still queue the
+    // removal of a body that does not parse
+    let result = hae::import_push(&mut conn, &rt.blobs, &source, &body).await;
     let finished = match &result {
         Ok(o) => finish_run(&mut conn, run, Ok(o)).await,
         // a refusal records its reason (a stale push says its inbox changed while it waited)

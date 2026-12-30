@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::blobs::BlobStore;
 use crate::config::Settings;
+use crate::lock_set::{RowMode, lock_document, lock_profile, try_share_document};
 use crate::review::{ReviewItemIn, create_item};
 use crate::storage::{Full, Volume};
 
@@ -53,8 +54,8 @@ const STORAGE_WAKE_MINUTES: i64 = 30;
 pub const STORAGE_WAIT_DAYS: i32 = 30;
 
 /// The import kinds that save their result on the job in the transaction that saves the entries. A saved
-/// result (it names the document) says that the import is complete, whatever happened to its worker after. The
-/// last three save it only for an upload: a job that reads a stored file again has none until it is done.
+/// result (it names the document) says that the import is complete, whatever happened to its worker after. Those of
+/// [`MARKS_ITS_FILE`] save it only for an upload: a job that reads a stored file again has none until it is done.
 const SAVES_ITS_RESULT: [&str; 6] = [
     "import.apple_health",
     "import.fhir_bundle",
@@ -63,6 +64,15 @@ const SAVES_ITS_RESULT: [&str; 6] = [
     "import.gadgetbridge",
     "import.fit",
 ];
+
+/// The imports of [`SAVES_ITS_RESULT`] whose document says whether a job that reads it again is complete, as that of an
+/// export ZIP does ([`stored_file_is_done`]).
+const MARKS_ITS_FILE: [&str; 3] = ["import.cgm_csv", "import.gadgetbridge", "import.fit"];
+
+/// The imports whose job lets its uploaded file go in the transaction that saves the entries (`upload_released` in
+/// its payload). One that an older version saved did not, so [`complete`] does it for them. The other kinds let
+/// their file go at the end of their own run.
+const LETS_ITS_FILE_GO: [&str; 3] = ["import.apple_health", "import.fhir_bundle", "import.ccda"];
 
 /// The export ZIPs that save their result in that transaction too, each with what says so there. A Garmin or
 /// Strava export without readings has no document to name. The count of the files it read is written there and
@@ -75,13 +85,6 @@ static EXPORT_ZIPS: [(&str, &str); 3] = [
         "result->'fitbit_takeout'->>'files_imported' <> '0'",
     ),
 ];
-
-/// What says that a job which imports a stored export again (after a move, or after a retraction of another
-/// export) is complete: its saved result, while its document is marked imported or no longer active. A
-/// retraction clears the mark and counts on a job that is still queued to import the document once more, so the
-/// result an earlier attempt saved does not tell that this was done.
-const STORED_EXPORT: &str = "exists (select 1 from document d where d.id = (job.result->>'document_id')::uuid \
-     and (d.status <> 'active' or d.flags ? 'import'))";
 
 /// Whether `kind` brings data in. Only these are checked for space before they run, and only their wait
 /// ends: a job that removes files must run on a full disk.
@@ -309,8 +312,8 @@ pub fn handler_for(kind: &str) -> Option<Handler> {
     HANDLERS.read().ok().and_then(|m| m.get(kind).copied())
 }
 
-/// What a job kind does when [`reap_expired`] ends one of its jobs, `dead` or `failed`: it runs in that
-/// transaction, after the job is marked, so either both happen or neither.
+/// What a job kind does when [`reap_expired`] ends one of its jobs: it runs in the transaction that marks the job
+/// `failed`, after the mark, so either both happen or neither. It does not wait for the job's item.
 pub type LostHook = for<'c> fn(&'c mut PgConnection, &'c Job) -> BoxFuture<'c, sqlx::Result<()>>;
 
 static LOST_HOOKS: LazyLock<RwLock<HashMap<String, LostHook>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -486,36 +489,74 @@ pub async fn claim(pool: &PgPool, queue: &str, worker_id: &str, kinds: Option<&[
 }
 
 /// Mark the job done, only while `worker_id` still holds its lease. False when the lease was lost.
+///
+/// A FHIR, C-CDA or Apple Health import whose `result` names a document, and that has not let its file go yet, queues
+/// the removal of the file here: the document can have moved away while the job kept the file. When something holds
+/// that removal, this is an error and the job stays running. Its import is saved, so [`reap_expired`] ends it as done
+/// once the lease is over. That pass asks for the document too, so a job whose result names none queues nothing.
 pub async fn complete(pool: &PgPool, job: &Job, worker_id: &str, result: Option<&Value>) -> sqlx::Result<bool> {
-    let n = sqlx::query(
+    let mut tx = pool.begin().await?;
+    let payload: Option<Value> = sqlx::query_scalar(
         "update job set state = 'done', finished_at = now(), locked_by = null, locked_until = null, \
-         result = $3, last_error = null where id = $1 and locked_by = $2 and state = 'running'",
+         result = $3, last_error = null where id = $1 and locked_by = $2 and state = 'running' returning payload",
     )
     .bind(job.id)
     .bind(worker_id)
     .bind(result)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if n == 0 {
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(payload) = payload else {
+        tx.rollback().await?;
         tracing::warn!(job = job.id, kind = %job.kind, "lease lost before it finished, result dropped");
+        return Ok(false);
+    };
+    // the row says whether the file was let go: the job in hand is as it was when it was claimed
+    let saved = result.is_some_and(|r| r["document_id"].is_string());
+    if saved && LETS_ITS_FILE_GO.contains(&job.kind.as_str()) && payload.get("upload_released").is_none() {
+        sqlx::query("set local lock_timeout = '500ms'")
+            .execute(&mut *tx)
+            .await?;
+        let ended = Job { payload, ..job.clone() };
+        release_dead_job_files(&mut tx, &ended).await?;
     }
-    Ok(n > 0)
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Record a failure while `worker_id` holds the lease. Returns the new state: `queued` (retry
 /// later), `dead`, `failed` (terminal, waiting for a maintenance pass to queue its file removals or
-/// to file its `job_failed` item), or `lost` when another worker or the reaper has the job now.
+/// to file its `job_failed` item, as when somebody holds its document), or `lost` when another worker or
+/// the reaper has the job now.
 pub async fn fail(pool: &PgPool, job: &Job, err: &JobError, worker_id: &str) -> sqlx::Result<&'static str> {
     let mut tx = pool.begin().await?;
     let state = record_failure(&mut tx, job, err, Guard::Worker(worker_id)).await?;
     tx.commit().await?;
-    Ok(state)
+    // `lost` too: an import that recorded its own end in its transaction ([`JobContext::record_wait`]) is no longer
+    // this worker's, and its item is owed all the same
+    if !["failed", "lost"].contains(&state) {
+        return Ok(state);
+    }
+    let ended = end_failed(pool, job.id).await;
+    Ok(ended.filter(|_| state == "failed").unwrap_or(state))
 }
 
+/// Who ends a job, and so which row it may end.
 enum Guard<'a> {
     Worker(&'a str),
     Expired,
+    /// [`end_failed`], for a job whose failure is recorded and whose item is not filed yet.
+    Owed,
+}
+
+impl Guard<'_> {
+    /// The condition on the job's row, with the worker as `$3`.
+    fn sql(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Guard::Worker(w) => ("state = 'running' and locked_by = $3", Some(w)),
+            Guard::Expired => ("state = 'running' and locked_until < now() and $3::text is null", None),
+            Guard::Owed => ("state = 'failed' and $3::text is null", None),
+        }
+    }
 }
 
 /// The error to record for `err`: its own, or the end of the wait of an import that is too old to wait
@@ -581,6 +622,102 @@ pub(crate) async fn pdf_import_stopped_waiting(
     .await
 }
 
+/// Whether a new run of a job that imports a stored file again (after a move, or after a retraction of another
+/// export) would find nothing to do: the document is marked imported, no longer active, or on another profile than
+/// the job names. An import writes the mark with its readings, so the document says it and the job's result does not:
+/// a job that a stopped worker left has none, and ends as done without one.
+///
+/// A document answers only for the import that stores documents of its type ([`crate::documents::stored_job`]). The
+/// import refuses every other one before it looks at anything else, so such a job has failed, whatever the mark of
+/// another import, the status or the profile of that document say.
+///
+/// An import that is still open holds the document, so its row is asked for first and the mark is read by a
+/// statement of its own, which sees what the import committed. Who holds the row when the lease is over keeps the job
+/// running until a later pass; `ownhealth queue-health` shows it as expired meanwhile.
+///
+/// Known limit: a retraction of another export clears the mark. When that happens after the import and before the
+/// job ends, a job on its last attempt ends dead although its import was saved. The retraction queued the next import.
+async fn stored_file_is_done(conn: &mut PgConnection, job: &Job) -> sqlx::Result<bool> {
+    let Ok(doc) = job.uuid("document_id") else {
+        return Ok(false);
+    };
+    // only the answer is needed, so the lock and its time limit end with this savepoint
+    let mut look = conn.begin().await?;
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *look)
+        .await?;
+    let held = try_share_document(&mut look, doc).await.map_err(database_error)?;
+    let queued_for = job.str("profile_id").and_then(|p| Uuid::parse_str(p).ok());
+    let answer: Option<(String, bool)> = sqlx::query_as(
+        "select mime, status <> 'active' or coalesce(jsonb_typeof(flags->'import') = 'object', false) \
+           or ($2::uuid is not null and profile_id is distinct from $2) from document where id = $1",
+    )
+    .bind(doc)
+    .bind(queued_for)
+    .fetch_optional(&mut *look)
+    .await?;
+    look.rollback().await?;
+    if !held && answer.is_some() {
+        return Err(sqlx::Error::Protocol(format!(
+            "the document of job {} is in use, so whether it was imported is not known yet",
+            job.id
+        )));
+    }
+    let own = |mime: &str| crate::documents::stored_job(mime) == Some(job.kind.as_str());
+    Ok(answer.is_some_and(|(mime, done)| own(&mime) && done))
+}
+
+/// Ends `job` as done when its import was saved, and says whether it did. The one rule for it: whoever is about to
+/// record or to report that a job failed asks here. `dead`: the job would not run again.
+///
+/// For a stored file, a worker gets no answer here: somebody can hold the document for long, and the worker's error
+/// must not wait for that. It is recorded first, and [`end_failed`] asks once it holds the document.
+async fn end_saved(conn: &mut PgConnection, job: &Job, dead: bool, guard: &Guard<'_>) -> sqlx::Result<bool> {
+    // An upload's import commits its entries and the job's result in one transaction. A replacement worker
+    // or the final-attempt reaper can acknowledge that receipt even after the original lease ends.
+    let export = EXPORT_ZIPS.iter().find(|(kind, _)| *kind == job.kind);
+    let reads_again = job.str("document_id").is_some_and(|id| !id.is_empty());
+    let saved = match export {
+        // a job of a stored file: its document says whether the import is complete
+        _ if reads_again && (export.is_some() || MARKS_ITS_FILE.contains(&job.kind.as_str())) => {
+            let asks = dead && !matches!(guard, Guard::Worker(_));
+            (asks && stored_file_is_done(&mut *conn, job).await?).then_some("true")
+        }
+        // an earlier attempt runs again, answers from its result and lets go of its ZIP
+        Some((_, saved)) => dead.then_some(*saved),
+        None => SAVES_ITS_RESULT
+            .contains(&job.kind.as_str())
+            .then_some("result->>'document_id' is not null"),
+    };
+    let Some(saved) = saved else {
+        return Ok(false);
+    };
+    let (guard_sql, worker) = guard.sql();
+    let ended = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "update job set state = 'done', finished_at = now(), locked_by = null, locked_until = null,
+         last_error = null where id = $1 and {saved} and $2::text = kind and {guard_sql}"
+    )))
+    .bind(job.id)
+    .bind(&job.kind)
+    .bind(worker)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if ended == 0 {
+        return Ok(false);
+    }
+    // While the job ran, it kept its file from every removal, and one that skipped the file then does not
+    // come back: that of a document which moved away meanwhile, or the one an export's import queues for
+    // its ZIP after its commit. The removal reads the holders again, so a file that a document names stays.
+    // An error here leaves the job as it was, for the next pass.
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *conn)
+        .await?;
+    release_dead_job_files(&mut *conn, job).await?;
+    sqlx::query("reset lock_timeout").execute(&mut *conn).await?;
+    Ok(true)
+}
+
 async fn record_failure(
     conn: &mut PgConnection,
     job: &Job,
@@ -589,48 +726,10 @@ async fn record_failure(
 ) -> sqlx::Result<&'static str> {
     let err = &wait_or_end(&mut *conn, job, err).await?;
     let dead = !err.waits && (job.attempts >= job.max_attempts || err.permanent);
-    let (guard_sql, worker) = match guard {
-        Guard::Worker(w) => ("locked_by = $3", Some(w)),
-        Guard::Expired => ("locked_until < now() and $3::text is null", None),
-    };
-    // These imports commit their entries and the job's result in one transaction. A replacement worker
-    // or the final-attempt reaper can acknowledge that receipt even after the original lease ends.
-    let export = EXPORT_ZIPS.iter().find(|(kind, _)| *kind == job.kind);
-    let saved = match export {
-        // an earlier attempt runs again, answers from its result and lets go of its ZIP
-        Some((_, saved)) => dead.then_some(match job.str("document_id") {
-            Some(stored) if !stored.is_empty() => STORED_EXPORT,
-            _ => *saved,
-        }),
-        None => SAVES_ITS_RESULT
-            .contains(&job.kind.as_str())
-            .then_some("result->>'document_id' is not null"),
-    };
-    if let Some(saved) = saved
-        && sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update job set state = 'done', finished_at = now(), locked_by = null, locked_until = null,
-             last_error = null where id = $1 and state = 'running' and {saved}
-               and $2::text = kind and {guard_sql}"
-        )))
-        .bind(job.id)
-        .bind(&job.kind)
-        .bind(worker)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected()
-            > 0
-    {
-        // While the job ran, it kept its file from every removal, and one that skipped the file then does not
-        // come back: that of a document which moved away meanwhile, or the one an export's import queues for
-        // its ZIP after its commit. The removal reads the holders again, so a file that a document names stays.
-        // An error here leaves the job running, for the next pass over the expired leases.
-        sqlx::query("set local lock_timeout = '500ms'")
-            .execute(&mut *conn)
-            .await?;
-        release_dead_job_files(&mut *conn, job).await?;
-        sqlx::query("reset lock_timeout").execute(&mut *conn).await?;
+    if end_saved(&mut *conn, job, dead, &guard).await? {
         return Ok("done");
     }
+    let (guard_sql, worker) = guard.sql();
     let text = err.text();
     if !dead {
         // a wait gives back the attempt the claim took; a worker of the current version can take a job an
@@ -648,7 +747,7 @@ async fn record_failure(
         let n = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update job set state = 'queued', locked_by = null, locked_until = null, last_error = $2, \
              run_after = clock_timestamp() + make_interval(secs => $4), attempts = attempts - $5 \
-             where id = $1 and state = 'running' and {guard_sql}"
+             where id = $1 and {guard_sql}"
         )))
         .bind(job.id)
         .bind(&text)
@@ -660,9 +759,11 @@ async fn record_failure(
         .rows_affected();
         return Ok(if n > 0 { "queued" } else { "lost" });
     }
+    // What the end still owes comes in a transaction of its own ([`end_failed`]): the item waits for the profile and
+    // the document, and an import that holds them can be about to write to this row.
     let n = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "update job set state = 'dead', finished_at = now(), locked_by = null, locked_until = null, \
-         last_error = $2 where id = $1 and state = 'running' and {guard_sql}"
+        "update job set state = 'failed', finished_at = now(), locked_by = null, locked_until = null, \
+         last_error = $2 where id = $1 and {guard_sql}"
     )))
     .bind(job.id)
     .bind(&text)
@@ -670,45 +771,7 @@ async fn record_failure(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    if n == 0 {
-        return Ok("lost");
-    }
-    let mut released_files = true;
-    if needs_file_release(job) {
-        let mut sp = conn.begin().await?;
-        let released: sqlx::Result<()> = async {
-            sqlx::query("set local lock_timeout = '500ms'")
-                .execute(&mut *sp)
-                .await?;
-            release_dead_job_files(&mut sp, job).await?;
-            sqlx::query("reset lock_timeout").execute(&mut *sp).await?;
-            Ok(())
-        }
-        .await;
-        match released {
-            Ok(()) => sp.commit().await?,
-            Err(error) => {
-                sp.rollback().await?;
-                tracing::warn!(
-                    job = job.id,
-                    %error,
-                    "could not queue dead job file removals; keeping terminal failure for cleanup retry"
-                );
-                released_files = false;
-            }
-        }
-    }
-    // the job has ended for the person now, also when its file removals are still owed
-    let filed = job_failed_item(conn, job, &text).await;
-    if released_files && filed {
-        return Ok("dead");
-    }
-    // `finalize_failed_jobs` does what is owed. Without its item nobody would learn that the job ended.
-    sqlx::query("update job set state = 'failed' where id = $1")
-        .bind(job.id)
-        .execute(conn)
-        .await?;
-    Ok("failed")
+    Ok(if n > 0 { "failed" } else { "lost" })
 }
 
 /// `value` when it is a uuid of a row in `table`, else None: a payload is not trusted for an FK.
@@ -729,9 +792,53 @@ async fn existing_id(conn: &mut PgConnection, table: &str, value: Option<&Value>
         .await
 }
 
-async fn try_job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) -> crate::Result<()> {
-    // In a savepoint: the job has ended either way, and in reap_expired one bad insert must not roll back
-    // what the transaction recorded of it. The caller leaves a job without its item `failed`.
+/// The rows that the item of a failed job refers to, as far as they still exist.
+struct ItemRows {
+    household: Option<Uuid>,
+    profile: Option<Uuid>,
+    document: Option<Uuid>,
+}
+
+/// Finds the rows that the payload `p` names for its item, and holds the profile and then the document until the
+/// transaction ends. The item refers to both, and PostgreSQL may check either first: a restored database can check
+/// them in another order than a new one. The lock order wants the profile first. A profile that was deleted meanwhile
+/// is left out, and so is its document, which is asked for after the wait. The document is held `for share`: no
+/// import of it is open then, so what the last one saved can be read.
+async fn lock_item_rows(conn: &mut PgConnection, p: &Value) -> crate::Result<ItemRows> {
+    let mut profile = existing_id(&mut *conn, "profile", p.get("profile_id")).await?;
+    if let Some(id) = profile
+        && !lock_profile(&mut *conn, id, RowMode::KeyShare).await?
+    {
+        profile = None;
+    }
+    let mut document = existing_id(&mut *conn, "document", p.get("document_id")).await?;
+    if let Some(id) = document
+        && !lock_document(&mut *conn, id, RowMode::Share).await?.taken()
+    {
+        document = None;
+    }
+    let mut household = existing_id(&mut *conn, "household", p.get("household_id")).await?;
+    for (table, id) in [("profile", profile), ("document", document)] {
+        if household.is_none()
+            && let Some(id) = id
+        {
+            let sql = format!("select household_id from {table} where id = $1");
+            household = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(ItemRows {
+        household,
+        profile,
+        document,
+    })
+}
+
+async fn try_job_failed_item(conn: &mut PgConnection, job: &Job, error: &str, rows: &ItemRows) -> crate::Result<()> {
+    // In a savepoint: the job has ended either way, and one bad insert must not roll back the removals of its files.
+    // The caller leaves a job without its item `failed`.
     let mut sp = conn.begin().await?;
     let exists: bool = sqlx::query_scalar(
         "select exists(select 1 from review_item where kind = 'job_failed' and payload->>'job_id' = $1)",
@@ -744,30 +851,11 @@ async fn try_job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) ->
         return Ok(());
     }
     let p = &job.payload;
-    let profile_id = existing_id(&mut sp, "profile", p.get("profile_id")).await?;
-    let mut household_id = existing_id(&mut sp, "household", p.get("household_id")).await?;
-    let document_id = existing_id(&mut sp, "document", p.get("document_id")).await?;
-    if household_id.is_none()
-        && let Some(pid) = profile_id
-    {
-        household_id = sqlx::query_scalar("select household_id from profile where id = $1")
-            .bind(pid)
-            .fetch_optional(&mut *sp)
-            .await?;
-    }
-    if household_id.is_none()
-        && let Some(did) = document_id
-    {
-        household_id = sqlx::query_scalar("select household_id from document where id = $1")
-            .bind(did)
-            .fetch_optional(&mut *sp)
-            .await?;
-    }
     let item = ReviewItemIn {
         kind: "job_failed".into(),
-        household_id,
-        profile_id,
-        document_id,
+        household_id: rows.household,
+        profile_id: rows.profile,
+        document_id: rows.document,
         payload: json!({
             "job_id": job.id,
             "kind": job.kind,
@@ -783,8 +871,8 @@ async fn try_job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) ->
 }
 
 /// Whether the item of an ended job is on file now.
-async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str) -> bool {
-    match try_job_failed_item(conn, job, error).await {
+async fn job_failed_item(conn: &mut PgConnection, job: &Job, error: &str, rows: &ItemRows) -> bool {
+    match try_job_failed_item(conn, job, error, rows).await {
         Ok(()) => true,
         Err(e) => {
             tracing::error!(job = job.id, error = %e, "could not file its job_failed item; keeping it for cleanup retry");
@@ -829,65 +917,107 @@ async fn release_dead_job_files(conn: &mut PgConnection, job: &Job) -> sqlx::Res
     };
     crate::blobs::queue_dead_job_removals(conn, household, profile, p)
         .await
-        .map_err(|e| match e {
-            crate::Error::Db(db) => db,
-            other => sqlx::Error::Protocol(other.to_string()),
-        })
+        .map_err(database_error)
 }
 
-/// Retry what is owed for terminal jobs left in `failed`, when their file removals could not be queued
-/// or their `job_failed` item could not be filed. Each job runs in its own transaction: on success it
-/// queues its removals, transitions to `dead`, and files its item with its original error unless it has
-/// one; on failure it rolls back and stays `failed` for the next pass without blocking other jobs. A
+fn database_error(error: crate::Error) -> sqlx::Error {
+    match error {
+        crate::Error::Db(db) => db,
+        other => sqlx::Error::Protocol(other.to_string()),
+    }
+}
+
+/// Do what the end of the `failed` job `id` still owes, in one transaction of its own. An import can outlive its lease
+/// and be saved after the failure was recorded: then the job is done and has no item ([`end_saved`]). Else queue the
+/// removals of its files, file its `job_failed` item with its last error unless it has one, and make it `dead`.
+///
+/// Returns the state it ended in, or None when something is still owed: the job stays `failed` for the next pass. A
 /// removal queued a second time folds into the first, or finds the file gone or held.
+///
+/// The rows of the item come before the job's row, as in an import that holds its document and then saves its answer on
+/// its job. So whoever waits here for that import holds nothing that the import can ask for.
+///
+/// No wait for a row is longer than 500 ms. A late import or a slow upload can hold the document for minutes, and the
+/// caller is a worker that takes no other job meanwhile, or a pass of [`reap_expired`] with more jobs to end.
+async fn end_failed(pool: &PgPool, id: i64) -> Option<&'static str> {
+    match try_end_failed(pool, id).await {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(job = id, %error, "could not finish a failed job; keeping it for the next pass");
+            None
+        }
+    }
+}
+
+async fn try_end_failed(pool: &PgPool, id: i64) -> sqlx::Result<Option<&'static str>> {
+    let mut tx = pool.begin().await?;
+    let payload: Option<Value> = sqlx::query_scalar("select payload from job where id = $1 and state = 'failed'")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await?;
+    let rows = lock_item_rows(&mut tx, &payload).await.map_err(database_error)?;
+    // another pass may have ended it during the wait, or be doing it now
+    let Some(job) = sqlx::query_as::<_, Job>(
+        "select id, queue, kind, payload, attempts, max_attempts, dedupe_key from job \
+         where id = $1 and state = 'failed' for update skip locked",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let error: Option<String> = sqlx::query_scalar("select last_error from job where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if end_saved(&mut tx, &job, true, &Guard::Owed).await? {
+        tx.commit().await?;
+        return Ok(Some("done"));
+    }
+    // each in a savepoint: the person learns of the failure also while a removal is owed, and the files go also while
+    // the item is
+    let mut sp = tx.begin().await?;
+    let released = match release_dead_job_files(&mut sp, &job).await {
+        Ok(()) => {
+            sp.commit().await?;
+            true
+        }
+        Err(error) => {
+            sp.rollback().await?;
+            tracing::warn!(job = id, %error, "could not queue dead job file removals; keeping them for the next pass");
+            false
+        }
+    };
+    let filed = job_failed_item(&mut tx, &job, error.as_deref().unwrap_or(""), &rows).await;
+    let ended = released && filed;
+    if ended {
+        sqlx::query("update job set state = 'dead', finished_at = coalesce(finished_at, now()) where id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(ended.then_some("dead"))
+}
+
+/// Retry what is owed for terminal jobs left in `failed` ([`end_failed`]), each in its own transaction, so one that
+/// stays owed does not block the others.
 async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
     let ids: Vec<i64> = sqlx::query_scalar("select id from job where state = 'failed' order by id")
         .fetch_all(pool)
         .await?;
     let mut finalized = 0;
     for id in ids {
-        let mut tx = pool.begin().await?;
-        let Some(job) = sqlx::query_as::<_, Job>(
-            "select id, queue, kind, payload, attempts, max_attempts, dedupe_key from job \
-             where id = $1 and state = 'failed' for update skip locked",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        let last_error: Option<String> = sqlx::query_scalar("select last_error from job where id = $1")
-            .bind(job.id)
-            .fetch_one(&mut *tx)
-            .await?;
-        let step: sqlx::Result<()> = async {
-            sqlx::query("set local lock_timeout = '500ms'")
-                .execute(&mut *tx)
-                .await?;
-            // the bound stays on through the failure item below: its profile-bound insert can wait on a
-            // profile row lock as well; `set local` ends with this transaction
-            release_dead_job_files(&mut tx, &job).await?;
-            sqlx::query("update job set state = 'dead', finished_at = coalesce(finished_at, now()) where id = $1")
-                .bind(job.id)
-                .execute(&mut *tx)
-                .await?;
-            Ok(())
+        if end_failed(pool, id).await.is_some() {
+            finalized += 1;
         }
-        .await;
-        if let Err(error) = step {
-            tracing::warn!(job = job.id, %error, "retrying dead job file release failed");
-            tx.rollback().await?;
-            continue;
-        }
-        if let Err(error) = try_job_failed_item(&mut tx, &job, last_error.as_deref().unwrap_or("")).await {
-            tracing::warn!(job = job.id, %error, "filing job_failed item during finalize failed");
-            tx.rollback().await?;
-            continue;
-        }
-        tx.commit().await?;
-        finalized += 1;
     }
     Ok(finalized)
 }
@@ -897,6 +1027,9 @@ async fn finalize_failed_jobs(pool: &PgPool) -> sqlx::Result<usize> {
 /// The kind of a job that ends dead here can queue its repair ([`register_lost_hook`]).
 /// Also retries finalization for terminal jobs left in `failed`, whose file removals or review item are
 /// still owed. Each job runs in its own transaction so removal-key locks are never retained across jobs.
+///
+/// A late import can hold the document of its job for minutes. The pass gives up its wait after a moment
+/// ([`end_failed`]) and leaves the job `failed`, so a later pass files its item.
 pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
     // a cleanup pass that cannot run leaves the expired leases to be reaped all the same
     let mut reaped = match finalize_failed_jobs(pool).await {
@@ -925,22 +1058,29 @@ pub async fn reap_expired(pool: &PgPool) -> sqlx::Result<usize> {
             continue;
         };
         // one job that cannot be recorded leaves the others to this pass: it stays expired for the next
-        let recorded: sqlx::Result<()> = async {
+        let recorded: sqlx::Result<&'static str> = async {
             let state = record_failure(&mut tx, &job, &err, Guard::Expired).await?;
             match lost_hook_for(&job.kind) {
-                // `failed` is as final: the pass that makes it `dead` later calls no hook
-                Some(hook) if ["dead", "failed"].contains(&state) => hook(&mut tx, &job).await,
-                _ => Ok(()),
+                // `failed` is final: what makes it `dead` calls no hook
+                Some(hook) if state == "failed" => hook(&mut tx, &job).await?,
+                _ => {}
             }
+            Ok(state)
         }
         .await;
-        if let Err(error) = recorded {
-            tracing::warn!(job = job.id, %error, "reaping an expired job failed");
-            tx.rollback().await?;
-            continue;
-        }
+        let state = match recorded {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::warn!(job = job.id, %error, "reaping an expired job failed");
+                tx.rollback().await?;
+                continue;
+            }
+        };
         tx.commit().await?;
         reaped += 1;
+        if state == "failed" {
+            end_failed(pool, job.id).await;
+        }
     }
     Ok(reaped)
 }

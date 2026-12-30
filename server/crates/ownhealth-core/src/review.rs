@@ -268,8 +268,8 @@ pub async fn finish_extraction_run(
 /// and not stored beside that worker's. The job row stays locked until the commit: nobody else can take the job before
 /// this run is stored, so the newest run of a job is that of the worker that held it last.
 ///
-/// The lock never waits. The import holds its document here, and the reaper waits for that document with the job row
-/// locked `for update`. A job row locked that way has an expired lease and is lost. The worker's own heartbeat takes a
+/// The lock never waits. The import holds its document here, and the lock order wants no wait for a job row after it.
+/// A job row that the reaper locked `for update` has an expired lease and is lost. The worker's own heartbeat takes a
 /// weaker lock, which `for key share` lets through.
 pub async fn record_run_job(conn: &mut PgConnection, run_id: Option<Uuid>, job: i64, worker: &str) -> Result<()> {
     let held: Option<i64> = sqlx::query_scalar(

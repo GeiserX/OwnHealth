@@ -310,3 +310,92 @@ async fn an_upload_without_a_saved_answer_still_ends_dead() -> R {
     }
     Ok(())
 }
+
+/// The stored file of an upload whose import is done, as a move or a retraction leaves it: without its readings and
+/// its import mark. What the first import wrote about the file stays. The job that reads it again has one attempt and
+/// is given to this worker.
+async fn read_again(env: &Env, kind: &str, bytes: &[u8]) -> anyhow::Result<(Uuid, Job)> {
+    let first = upload(env, kind, bytes).await?;
+    let answer = run(env, &first).await?;
+    jobs::complete(&env.db.pool, &first, &env.ctx.worker_id, Some(&answer)).await?;
+    let doc: Uuid = answer["document_id"].as_str().expect("document").parse()?;
+    sqlx::query("update document set flags = flags - 'import' where id = $1")
+        .bind(doc)
+        .execute(&env.db.pool)
+        .await?;
+    sqlx::query("delete from wearable_sample where document_id = $1")
+        .bind(doc)
+        .execute(&env.db.pool)
+        .await?;
+    let mut again = start(env, kind, &json!({"document_id": doc.to_string()})).await?;
+    sqlx::query("update job set max_attempts = attempts where id = $1")
+        .bind(again.id)
+        .execute(&env.db.pool)
+        .await?;
+    again.max_attempts = again.attempts;
+    Ok((doc, again))
+}
+
+async fn readings(env: &Env, doc: Uuid) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("select count(*) from wearable_sample where document_id = $1")
+            .bind(doc)
+            .fetch_one(&env.db.pool)
+            .await?,
+    )
+}
+
+/// A stored file is read again, and the worker stops on the last attempt after the commit that saved the readings, or
+/// fails there: the job is done and nobody is told that it failed. Without that commit it ends dead, and what the first
+/// import wrote about the file does not hide it.
+#[tokio::test]
+async fn a_last_attempt_that_saved_a_stored_file_again_ends_done() -> R {
+    for (what, kind, bytes) in uploads()? {
+        for (saved, expired) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("{what}, saved {saved}, expired {expired}");
+            let env = Env::new().await?;
+            let (doc, last) = read_again(&env, kind, &bytes).await?;
+            let (_, _, items) = ended(&env, &last).await?;
+            if saved {
+                run(&env, &last).await?;
+            }
+            assert_eq!(readings(&env, doc).await? > 0, saved, "{case}: the readings");
+            if expired {
+                let_the_lease_end(&env, &last).await?;
+            } else {
+                let lost = jobs::JobError::permanent("the connection was lost");
+                jobs::fail(&env.db.pool, &last, &lost, &env.ctx.worker_id).await?;
+            }
+            let (state, told) = if saved { ("done", 0) } else { ("dead", 1) };
+            assert_eq!(
+                ended(&env, &last).await?,
+                (state.to_string(), None, items + told),
+                "{case}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The run saved the readings, and before its job ends another change takes them away and clears the mark. The import
+/// is owed again, so the job does not end as done for what it saved before.
+#[tokio::test]
+async fn readings_that_left_a_stored_file_again_do_not_end_its_job_as_done() -> R {
+    for (what, kind, bytes) in uploads()? {
+        let env = Env::new().await?;
+        let (doc, last) = read_again(&env, kind, &bytes).await?;
+        run(&env, &last).await?;
+        let mut tx = env.db.pool.begin().await?;
+        ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut tx, doc, "read again").await?;
+        tx.commit().await?;
+        assert_eq!(readings(&env, doc).await?, 0, "{what}");
+        let (_, _, items) = ended(&env, &last).await?;
+        let_the_lease_end(&env, &last).await?;
+        assert_eq!(
+            ended(&env, &last).await?,
+            ("dead".to_string(), None, items + 1),
+            "{what}"
+        );
+    }
+    Ok(())
+}

@@ -99,7 +99,7 @@ https://github.com/paperless-ngx/paperless-ngx/pull/14559
 - **Quarantine.** Mail from anyone else is stored as a blob with `status: quarantined` and is not classified, extracted or indexed. The UI shows the quarantine list with sender, subject and attachment names. Actions: release once, release and add sender, delete.
 - **Per-sender PDF passwords.** Many Spanish portals mail PDFs encrypted with a password derived from the patient's ID document number. The password lives in the secrets table, encrypted at rest, referenced by id from the sender rule. We try only that sender's passwords, never a global list. Passwords never appear in logs, job payloads, audit rows or error messages. A PDF that will not open goes to review as `encrypted_unknown_password`.
 - We store the decrypted PDF as a second blob linked to the encrypted original (`derived_from`), so the original bytes stay intact.
-- Limits: 25 MB per attachment, 50 attachments per message, MIME types `application/pdf`, `image/*`, `application/zip` (structured exports), `application/fhir+json`, `application/json`, `text/xml`. Anything else is stored and listed, not processed.
+- Limits: 25 MB per attachment, 50 attachments per message, MIME types `application/pdf`, `image/*`, `application/zip` (structured exports), `application/fhir+json`, `application/json`, `text/xml`. Anything else is listed, not processed. It stays inside the stored `.eml` and has no copy of its own, also when only its content shows that no import reads it.
 - Dedup on `Message-ID` in addition to blob hash.
 
 ### 3.3 Structured imports

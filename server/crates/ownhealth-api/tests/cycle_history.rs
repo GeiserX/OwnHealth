@@ -8278,3 +8278,65 @@ async fn cycle_374_daily_list_transitive_successor_and_moved_date_collision() ->
     let _ = alex_cookie;
     Ok(())
 }
+
+/// The period came with a file that was retracted since, and a second file supports it through a link alone. Moving
+/// that file would take the period along: Sam, who has no Cycle access, is told only that the file cannot move, and
+/// Alex is told why.
+#[tokio::test]
+async fn a_period_that_names_a_file_only_through_a_link_holds_it() -> R {
+    use ownhealth_core::blobs::BlobOwner;
+    use ownhealth_core::documents::{NewDocument, WEARABLES_DOC_TYPE, create_document};
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let a = app().await?;
+    let (alex, user) = (a.family.profile("alex"), a.family.user("alex"));
+    let (first, period) = period_saved_from_a_file(&a, false).await?;
+    let bytes = b"date,glucose\n2026-08-20,108\n";
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+    let mut tx = a.rt.pool.begin().await?;
+    let linked = create_document(
+        &mut tx,
+        &NewDocument {
+            filename: Some("linked-period.csv"),
+            doc_type: Some(WEARABLES_DOC_TYPE),
+            ..NewDocument::upload(a.family.household_id, Some(alex), &sha, "text/csv", bytes.len() as i64)
+        },
+    )
+    .await?
+    .id;
+    let source = SrcIn {
+        document_id: Some(linked),
+        profile_id: Some(alex),
+        ..SrcIn::manual(Some(user))
+    };
+    let source = create_src(&mut tx, &source).await?;
+    sqlx::query("insert into cycle_source_link (profile_id, interval_id, src_id) values ($1, $2, $3)")
+        .bind(alex)
+        .bind(period)
+        .bind(&source)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let uri = format!("/documents/{first}/retract");
+    let (s, body) = post_as(&a, "alex", &uri, json!({"reason": "wrong file"})).await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let kept = (Some(alex), "current".to_string());
+    assert_eq!(file_and_period(&a, linked, period).await?, kept, "the link keeps it");
+
+    for profile in ["alex", "lucia"] {
+        set_grant(&a, "sam", profile, "caregiver", &["read:wearables"]).await?;
+    }
+    let uri = format!("/documents/{linked}/assign");
+    let (s, body) = post_as(&a, "sam", &uri, json!({"profile": "lucia"})).await?;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"]["code"], "insufficient_scope", "{body}");
+    assert_eq!(
+        body["detail"]["message"], "This document cannot be moved with your current access.",
+        "{body}"
+    );
+    let (s, body) = post_as(&a, "alex", &uri, json!({"profile": "lucia"})).await?;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("saved from this file"), "{body}");
+    assert_eq!(file_and_period(&a, linked, period).await?, kept);
+    Ok(())
+}

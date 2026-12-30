@@ -67,6 +67,7 @@ use ownhealth_core::documents::WEARABLES_DOC_TYPE;
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_ingest_structured::fhir::mark_imported;
 use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, saved_upload_result};
 use ownhealth_ingest_structured::retract::lock_stored_document;
 use serde_json::{Value, json};
@@ -1018,7 +1019,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 /// Write a read file's samples for its document, and keep on the document what the file holds
-/// (`flags.fit`) and when its first activity started (`collected_at`).
+/// (`flags.fit`), that it was imported (`flags.import`) and when its first activity started (`collected_at`).
 async fn import_read(
     conn: &mut PgConnection,
     profile_id: Uuid,
@@ -1108,6 +1109,8 @@ async fn import_read(
     summary.accepted = new.values().sum();
     summary.skipped = reasons.values().sum();
     summary.reasons = reasons.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+    // with the readings, and gone when they leave the document: `flags.fit` stays then, so it does not say it
+    mark_imported(conn, document_id, &summary, None).await?;
     let details = json!({
         "activities": read.sessions.len(),
         "heart_rate_minutes": new["hr"],

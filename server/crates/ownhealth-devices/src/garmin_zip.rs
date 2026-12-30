@@ -1178,32 +1178,9 @@ async fn import_document(
     }
     let mut out = summary.to_value();
     out[export.flag] = details;
-    save_result(&mut tx, job.id, &ctx.worker_id, &out).await?;
+    // the mark on the document says that this is done, also for a worker that stops right after the commit
     tx.commit().await?;
     Ok(Some(out))
-}
-
-/// Put the result of a stored export's import on its job, in the transaction that saves the readings: the
-/// worker can stop after the commit and before the job is marked done. Only while `worker` holds the job, and
-/// without waiting for anyone who holds the job's row: that one can wait for the document, which this import
-/// holds. The lock is the one that the update needs, so the update does not wait either. The import is stored
-/// either way.
-async fn save_result(conn: &mut PgConnection, job: i64, worker: &str, result: &Value) -> Result<()> {
-    let held: Option<i64> = sqlx::query_scalar(
-        "select id from job where id = $1 and locked_by = $2 and state = 'running' for no key update skip locked",
-    )
-    .bind(job)
-    .bind(worker)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if held.is_some() {
-        sqlx::query("update job set result = $2 where id = $1")
-            .bind(job)
-            .bind(result)
-            .execute(conn)
-            .await?;
-    }
-    Ok(())
 }
 
 fn archive_result(export: &ExportSettings, out: Value) -> jobs::HandlerResult {

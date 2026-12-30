@@ -4258,12 +4258,13 @@ async fn i584_two_reapers_and_a_start_at_once_queue_one_repair_each() -> R {
     let f = family(&mut c).await?;
     for round in 0..10 {
         sqlx::query("delete from job").execute(&mut *c).await?;
-        let mut expected = Vec::new();
+        let (mut jobs, mut expected) = (Vec::new(), Vec::new());
         for slug in ["alex", "sam", "carmen"] {
             let profile = f.profile(slug);
             let key = format!("normalize.rederive:identity:{profile}");
             let lost = past_job(&mut c, profile, Some(&key), "running", 30, None).await?;
             worker_died(&mut c, lost, 5).await?;
+            jobs.push(lost);
             expected.push(format!("{key}:repair:{lost}"));
         }
         let mut start = db.pool.acquire().await?;
@@ -4273,7 +4274,19 @@ async fn i584_two_reapers_and_a_start_at_once_queue_one_repair_each() -> R {
             enqueue_outdated(&mut start)
         );
         started?;
-        assert_eq!(one? + two?, 3, "round {round}");
+        let (one, two) = (one?, two?);
+        // a pass can end a job that the other one has just recorded as lost, and then each of them counts it
+        assert!((3..=6).contains(&(one + two)), "round {round}: {one} and {two}");
+        // a pass leaves a job whose row the other one holds at that moment to the next pass
+        reap_expired(&db.pool).await?;
+        let ended: Vec<(String, i64)> = sqlx::query_as(
+            "select state, (select count(*) from review_item where kind = 'job_failed' \
+               and payload->>'job_id' = job.id::text) from job where id = any($1) order by id",
+        )
+        .bind(&jobs)
+        .fetch_all(&mut *c)
+        .await?;
+        assert_eq!(ended, vec![("dead".to_string(), 1); 3], "round {round}");
         let queued: Vec<String> = sqlx::query_scalar("select dedupe_key from job where state <> 'dead' order by id")
             .fetch_all(&mut *c)
             .await?;
