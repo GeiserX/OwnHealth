@@ -70,8 +70,12 @@ const SAVES_ITS_RESULT: [&str; 6] = [
 const MARKS_ITS_FILE: [&str; 3] = ["import.cgm_csv", "import.gadgetbridge", "import.fit"];
 
 /// The imports whose job lets its uploaded file go in the transaction that saves the entries (`upload_released` in
-/// its payload). One that an older version saved did not, so [`complete`] does it for them. The other kinds let
-/// their file go at the end of their own run.
+/// its payload). One that an older version saved did not, so [`complete`] does it for them.
+///
+/// The [`EXPORT_ZIPS`] set the mark in that transaction too, and are not here: their own run queues the removal of the
+/// ZIP right after its commit, before [`complete`]. When the worker stops between the two, [`end_saved`] queues it on
+/// the last attempt, and on an earlier one the next run does. The other kinds let their file go at the end of
+/// their own run.
 const LETS_ITS_FILE_GO: [&str; 3] = ["import.apple_health", "import.fhir_bundle", "import.ccda"];
 
 /// The export ZIPs that save their result in that transaction too, each with what says so there. A Garmin or

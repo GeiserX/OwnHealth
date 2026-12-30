@@ -129,7 +129,7 @@ pub async fn stop_on_the_last_attempt(
         if let Err(refused) = handler(env.ctx.clone(), last.clone()).await {
             lost = refused;
         }
-        // as it was at the commit: the ZIP is not let go yet
+        // as an older version left it at the commit: the ZIP is not let go yet
         sqlx::query("delete from job where kind = $1")
             .bind(REMOVE_UPLOAD_JOB)
             .execute(pool)

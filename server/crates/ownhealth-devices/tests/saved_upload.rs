@@ -240,7 +240,7 @@ async fn a_run_that_waited_for_the_import_answers_from_it() -> R {
 
 /// Who ends a job holds its row and can wait for the document, which the import holds. The import does not wait for
 /// the row: it commits its readings and saves no answer. A FIT file with a route lets its upload go after that commit,
-/// when it holds nothing, so that step may wait.
+/// when it holds nothing, and that step waits a moment only.
 #[tokio::test]
 async fn an_upload_never_waits_for_who_holds_its_job() -> R {
     for (what, kind, bytes) in uploads()? {

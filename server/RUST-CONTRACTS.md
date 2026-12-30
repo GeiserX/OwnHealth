@@ -154,6 +154,9 @@ blobs::hold_for_copy(conn) / blobs::end_copy(conn) / blobs::claim_folders(tx) ->
 // transaction commits; a file is unlinked only under an exclusive claim of its owner copy and plain copy
 blobs::claim(tx, owner, sha, ClaimMode::{Write, WriteAlone, Remove, RemoveForgotten}) -> Claim::{Write, Remove, BackupCopying}
 blobs::land_claimed / land_all_claimed / store_claimed (tx, ..); blobs::queue_removal(tx, household, profile, sha)
+// a file an import stores beside its upload: cover() commits a hold before the file lands, land_staged_held ends it
+// in the import's transaction, end() after every outcome (a failed import's files go at once)
+blobs::ImportHold::new(&pool) .cover(household, profile, &[sha]) .held() .end()
 // keys: KEK = HKDF-SHA256(OWNHEALTH_SECRETS_KEY); a random DEK per profile, wrapped in profile_key, and per
 // pending item (Slot::Pending), wrapped in pending_key
 Kek::from_settings / .fingerprint(); Keyring::new(kek, url) .dek(profile, create) .dek_for(slot, create);

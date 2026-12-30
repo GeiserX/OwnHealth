@@ -4277,6 +4277,13 @@ async fn i584_two_reapers_and_a_start_at_once_queue_one_repair_each() -> R {
         let (one, two) = (one?, two?);
         // a pass can end a job that the other one has just recorded as lost, and then each of them counts it
         assert!((3..=6).contains(&(one + two)), "round {round}: {one} and {two}");
+        // each lost job was recorded by one of the two. Asked here, because the pass below would end one they left
+        let running: Vec<i64> =
+            sqlx::query_scalar("select id from job where id = any($1) and state = 'running' order by id")
+                .bind(&jobs)
+                .fetch_all(&mut *c)
+                .await?;
+        assert!(running.is_empty(), "round {round}: {running:?} left running");
         // a pass leaves a job whose row the other one holds at that moment to the next pass
         reap_expired(&db.pool).await?;
         let ended: Vec<(String, i64)> = sqlx::query_as(
