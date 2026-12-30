@@ -29,11 +29,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The server (server/): format, lints, every crate's tests against a throwaway Postgres, and the
-  # deploy checks (crates/ownhealth/tests/deploy.rs: the app role, the compose files).
-  server:
+  # Server lints (server/): formatting, fuzz formatting, clippy, helper script tests, and the
+  # wording gate (crates/ownhealth/tests/wording_all.rs).
+  server-lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17.11
@@ -77,11 +77,184 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server
-          # PRs read main's caches and never write their own: a per-PR cache evicts main's (10 GB repo cap)
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # PRs read main's caches and never write their own: a per-PR cache evicts main's (10 GB repo cap).
+          # All server jobs share the `-server` cache; shard 1 of server-test saves it on main.
+          save-if: false
           # rust-cache hashes Cargo.lock and the member manifests, not this root one, so a [profile]
           # change would never reach main's cache; its hash in the key gives a fresh cache instead
-          key: ${{ hashFiles('server/Cargo.toml') }}
+          key: ${{ hashFiles('server/Cargo.toml') }}-server
+          add-job-id-key: false
+      - name: PDFium (pinned, sha256-checked; wording_all reads generated PDF text layers)
+        working-directory: .
+        run: bash scripts/fetch-pdfium.sh
+      - run: mkdir -p static # the UI build is embedded only in release builds; tests serve their own
+      - run: cargo fmt --all --check
+      - name: cargo fmt of server/fuzz (a workspace of its own)
+        working-directory: server/fuzz
+        run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: CI shard helper tests
+        working-directory: .
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      # Information, never advice: 0 imperative phrases outside attributed quotes in everything we
+      # write (crates/ownhealth/tests/wording_all.rs), as its own step so a wording failure is named.
+      - name: Wording lint
+        run: |
+          python3 -u ../.github/scripts/server-shards.py run-single \
+            --package ownhealth --test wording_all --name lint \
+            --report "$RUNNER_TEMP/server-reports/lint.json"
+      - name: Upload lint test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-report-lint
+          path: ${{ runner.temp }}/server-reports/*.json
+          retention-days: 30 # as long as GitHub lets a failed job run again
+          if-no-files-found: ignore
+
+  # The deploy checks (crates/ownhealth/tests/deploy.rs: the app role, the compose files) in their
+  # own job so the 4 test shards do not pay for building the app Docker image.
+  server-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.11
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: server
+    env:
+      OWNHEALTH_TEST_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:55432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Each test creates, migrates and drops its own database, and no data outlives the job, so the
+      # crash-safety settings go off, as scripts/test-db.sh sets them for a local run
+      - name: Postgres without crash safety, as in scripts/test-db.sh
+        working-directory: .
+        env:
+          PG_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          for setting in fsync synchronous_commit full_page_writes; do
+            docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qc "alter system set $setting = off"
+          done
+          docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qAtc "select pg_reload_conf()"
+          sleep 1
+          for setting in fsync synchronous_commit full_page_writes; do
+            test "$(docker exec "$PG_CONTAINER_ID" psql -U postgres -qAtc "show $setting")" = off
+          done
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+          save-if: false
+          key: ${{ hashFiles('server/Cargo.toml') }}-server
+          add-job-id-key: false
+      - name: PostgreSQL 17 client (deploy.rs runs psql against the test Postgres)
+        working-directory: .
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+      - run: mkdir -p static
+      - name: Build the app image for the deploy tests
+        working-directory: .
+        shell: bash
+        run: |
+          # Both Compose files pin the same app image, even before the release tag is published.
+          image=$(awk '$1 == "image:" && $2 ~ /^drumsergio\/ownhealth:/ && $2 !~ /-ocr$/ { print $2 }' \
+            compose.yaml deploy/compose.homelab.yaml | sort -u)
+          if [[ -z "$image" || "$image" == *$'\n'* ]]; then
+            echo "::error::Expected one shared OwnHealth app image tag in the Compose files"
+            exit 1
+          fi
+          docker build --target app --tag "$image" .
+      - name: Deploy tests
+        run: |
+          python3 -u ../.github/scripts/server-shards.py run-single \
+            --package ownhealth --test deploy --name deploy \
+            --report "$RUNNER_TEMP/server-reports/deploy.json"
+      - name: Upload deploy test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-report-deploy
+          path: ${{ runner.temp }}/server-reports/*.json
+          retention-days: 30 # as long as GitHub lets a failed job run again
+          if-no-files-found: ignore
+
+  # Every remaining crate's tests split across 4 balanced shards from Cargo's own build JSON.
+  # Shard 1 also runs workspace doc-tests and, once all shard binaries end, the MCP latency budget alone.
+  server-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.11
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: server
+    env:
+      OWNHEALTH_TEST_ADMIN_URL: postgresql://postgres:postgres@127.0.0.1:55432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Each test creates, migrates and drops its own database, and no data outlives the job, so the
+      # crash-safety settings go off, as scripts/test-db.sh sets them for a local run
+      - name: Postgres without crash safety, as in scripts/test-db.sh
+        working-directory: .
+        env:
+          PG_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          for setting in fsync synchronous_commit full_page_writes; do
+            docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qc "alter system set $setting = off"
+          done
+          docker exec "$PG_CONTAINER_ID" psql -U postgres -v ON_ERROR_STOP=1 -qAtc "select pg_reload_conf()"
+          sleep 1
+          for setting in fsync synchronous_commit full_page_writes; do
+            test "$(docker exec "$PG_CONTAINER_ID" psql -U postgres -qAtc "show $setting")" = off
+          done
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+          # PRs read main's caches and never write their own: a per-PR cache evicts main's (10 GB repo cap).
+          # Only shard 1 saves the shared `-server` cache on main, avoiding duplicate cache writes.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          # rust-cache hashes Cargo.lock and the member manifests, not this root one, so a [profile]
+          # change would never reach main's cache; its hash in the key gives a fresh cache instead
+          key: ${{ hashFiles('server/Cargo.toml') }}-server
+          add-job-id-key: false
       - name: PostgreSQL 17 client and restic 0.18.0, the versions the image ships (ownhealth-ops tests)
         working-directory: .
         run: |
@@ -109,34 +282,65 @@ jobs:
           version: "0.11.29"
           enable-cache: true
           cache-dependency-glob: server/crates/ownhealth-mcp/tests/py/mcp_client.py.lock
-      - run: mkdir -p static # the UI build is embedded only in release builds; tests serve their own
-      - run: cargo fmt --all --check
-      - name: cargo fmt of server/fuzz (a workspace of its own)
-        working-directory: server/fuzz
-        run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # Information, never advice: 0 imperative phrases outside attributed quotes in everything we
-      # write (crates/ownhealth/tests/wording_all.rs), as its own step so a wording failure is named.
-      - name: Wording lint
-        run: cargo test -p ownhealth --test wording_all --locked
-      - name: Build the app image for the deploy tests
-        working-directory: .
-        shell: bash
+      - run: mkdir -p static
+      - name: Build workspace tests and plan shards
+        id: plan
         run: |
-          # Both Compose files pin the same app image, even before the release tag is published.
-          image=$(awk '$1 == "image:" && $2 ~ /^drumsergio\/ownhealth:/ && $2 !~ /-ocr$/ { print $2 }' \
-            compose.yaml deploy/compose.homelab.yaml | sort -u)
-          if [[ -z "$image" || "$image" == *$'\n'* ]]; then
-            echo "::error::Expected one shared OwnHealth app image tag in the Compose files"
-            exit 1
-          fi
-          docker build --target app --tag "$image" .
+          python3 -u ../.github/scripts/server-shards.py plan \
+            --shards 4 \
+            --output "$RUNNER_TEMP/plan.json"
       # one run names every failing test, not only those of the first test binary that fails
-      - run: cargo test --workspace --locked --no-fail-fast
-      # A latency budget measures wall time, so it runs alone, after the parallel suite above
+      - name: Run shard ${{ matrix.shard }} tests
+        run: |
+          python3 -u ../.github/scripts/server-shards.py run-shard \
+            --plan "$RUNNER_TEMP/plan.json" \
+            --shard "${{ matrix.shard }}" \
+            --report "$RUNNER_TEMP/server-reports/shard-${{ matrix.shard }}.json"
+      # A latency budget measures wall time, so it runs alone, after the shard suite above ends
       # (ignored by default: under load it fails with no code change)
       - name: MCP latency budget (alone)
-        run: cargo test -p ownhealth-mcp --test audit_chain --locked -- --ignored
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.plan.outcome == 'success' }}
+        run: |
+          python3 -u ../.github/scripts/server-shards.py run-latency \
+            --plan "$RUNNER_TEMP/plan.json" \
+            --report "$RUNNER_TEMP/server-reports/mcp-latency.json"
+      - name: Upload shard test report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-report-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/server-reports/*.json
+          retention-days: 30 # as long as GitHub lets a failed job run again
+          if-no-files-found: ignore
+
+  # Final server gate: keeps the `server` check name for branch rules and people, fails on any
+  # non-success upstream job, and proves the executed program set equals Cargo's exact workspace list.
+  server:
+    needs: [server-lint, server-deploy, server-test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/server-reports
+          pattern: server-report-*
+          merge-multiple: true
+      - name: Verify all server jobs and Cargo test coverage
+        env:
+          LINT_RESULT: ${{ needs.server-lint.result }}
+          DEPLOY_RESULT: ${{ needs.server-deploy.result }}
+          TEST_RESULT: ${{ needs.server-test.result }}
+        run: |
+          python3 -u .github/scripts/server-shards.py verify \
+            --reports-dir "$RUNNER_TEMP/server-reports" \
+            --shards 4 \
+            --job-result "server-lint=$LINT_RESULT" \
+            --job-result "server-deploy=$DEPLOY_RESULT" \
+            --job-result "server-test=$TEST_RESULT"
 
   # Positive controls for shared relatives from files (docs/design/shared-ancestor-sources.md 10.6):
   # OWNHEALTH_MUTANT swaps in one broken part (the resolver reads it, the tests replace the
