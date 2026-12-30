@@ -319,15 +319,15 @@ class ServerShardsTests(unittest.TestCase):
             ],
         )
 
-    def test_parse_doctest_output_handles_interleaved_headers_and_ansi(self) -> None:
+    def test_parse_doctest_output_handles_headers_and_ansi(self) -> None:
         expected_docs = [
             {"id": "ownhealth-imaging:doc:ownhealth_imaging", "package": "ownhealth-imaging", "crate_name": "ownhealth_imaging"},
             {"id": "ownhealth-inbox:doc:ownhealth_inbox", "package": "ownhealth-inbox", "crate_name": "ownhealth_inbox"},
         ]
         lines = [
             "\x1b[1m\x1b[32m   Doc-tests\x1b[0m ownhealth_imaging\n",
-            "\x1b[1m\x1b[32m   Doc-tests\x1b[0m ownhealth_inbox\n",
             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+            "\x1b[1m\x1b[32m   Doc-tests\x1b[0m ownhealth_inbox\n",
             "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
         ]
         parsed = server_shards.parse_doctest_output(lines, expected_docs, returncode=0)
@@ -336,6 +336,122 @@ class ServerShardsTests(unittest.TestCase):
         self.assertEqual(parsed[1]["id"], "ownhealth-inbox:doc:ownhealth_inbox")
         self.assertEqual(parsed[1]["ignored"], 1)
         self.assertTrue(all(r["ok"] for r in parsed))
+
+    def test_parse_doctest_output_adds_up_several_summaries_of_one_crate(self) -> None:
+        docs = [{"id": f"{c}:doc:{c}", "package": c, "crate_name": c} for c in ("one", "two")]
+        line = "test result: {}. {} passed; {} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        header = "   Doc-tests {}\n"
+        out = [header.format("one"), line.format("ok", 3, 0), line.format("ok", 2, 0)]
+        out += [header.format("two"), line.format("ok", 4, 0)]
+        self.assertEqual([r["passed"] for r in server_shards.parse_doctest_output(out, docs, 0)], [5, 4])
+        # the first of two summaries fails: the crate fails
+        out[1] = line.format("FAILED", 2, 1)
+        self.assertEqual([r["ok"] for r in server_shards.parse_doctest_output(out, docs, 101)], [False, True])
+        # as many summaries as headers, but both belong to the second crate: the first did not run
+        parsed = server_shards.parse_doctest_output(
+            [header.format("one"), header.format("two"), line.format("ok", 3, 0), line.format("ok", 1, 0)], docs, 0
+        )
+        self.assertEqual([(r["id"], r["ok"], r["passed"]) for r in parsed], [("one:doc:one", False, 0), ("two:doc:two", True, 4)])
+
+    def test_doctest_crates_must_have_different_names(self) -> None:
+        target = {"name": "same", "kind": ["lib"], "doctest": True}
+        packages = [{"id": i, "name": i, "targets": [target]} for i in ("a", "b")]
+        with self.assertRaisesRegex(ValueError, "share a name"):
+            server_shards.discover_doctests({"workspace_members": ["a", "b"], "packages": packages})
+
+    def test_a_program_without_a_summary_fails(self) -> None:
+        summary = "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def run(body: str, min_passed: int = 0) -> bool:
+                exe = Path(tmp) / "bin"
+                exe.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                exe.chmod(0o755)
+                entry = {"id": "a:test:a", "executable": str(exe), "manifest_dir": tmp, "env": {}}
+                return server_shards.execute_test_binary(entry, tmp, "", min_passed=min_passed)["ok"]
+
+            # a test that calls std::process::exit(0) ends the program before its summary
+            self.assertFalse(run("echo 'running 2 tests'; exit 0"))
+            # a target with no tests still prints one
+            self.assertTrue(run(f"echo '{summary.format(0)}'"))
+            # a dedicated suite must run something
+            self.assertFalse(run(f"echo '{summary.format(0)}'", min_passed=1))
+            self.assertTrue(run(f"echo '{summary.format(1)}'", min_passed=1))
+
+    def test_plan_and_run_single_with_a_fake_cargo(self) -> None:
+        summary = "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        names = [("ownhealth", "wording_all"), ("ownhealth", "deploy"), ("ownhealth-mcp", "audit_chain"), ("ownhealth", "app")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "exe"
+            exe.write_text(f"#!/bin/sh\necho '{summary.format(1)}'\n", encoding="utf-8")
+            exe.chmod(0o755)
+            packages = [
+                {
+                    "id": pkg,
+                    "name": pkg,
+                    "version": "1.0.0",
+                    "manifest_path": str(root / "Cargo.toml"),
+                    "targets": [{"name": t, "kind": ["test"], "test": True} for p, t in names if p == pkg],
+                }
+                for pkg in ("ownhealth", "ownhealth-mcp")
+            ]
+            gated = {"name": "gated", "kind": ["test"], "test": True, "required-features": ["x"]}
+            packages[0]["targets"].append(gated)
+            metadata = {
+                "workspace_root": tmp,
+                "target_directory": str(root / "target"),
+                "workspace_members": ["ownhealth", "ownhealth-mcp"],
+                "packages": packages,
+            }
+            (root / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+            built = [
+                json.dumps(
+                    {
+                        "reason": "compiler-artifact",
+                        "package_id": pkg,
+                        "profile": {"test": True},
+                        "target": {"name": t, "kind": ["test"]},
+                        "executable": str(exe),
+                    }
+                )
+                for pkg, t in names
+            ]
+            done = json.dumps({"reason": "build-finished", "success": True})
+            cargo = root / "bin" / "cargo"
+            cargo.parent.mkdir()
+            cargo.write_text(
+                f'#!/bin/sh\n[ "$1" = metadata ] && exec cat "{root}/metadata.json"\ncat "{root}/messages"\n', encoding="utf-8"
+            )
+            cargo.chmod(0o755)
+            env = {**os.environ, "PATH": f"{cargo.parent}{os.pathsep}{os.environ['PATH']}"}
+
+            def run(lines: list[str], *args: str) -> subprocess.CompletedProcess[str]:
+                (root / "messages").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                cmd = [sys.executable, str(SCRIPT_PATH), *args, "--workspace", tmp]
+                return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+            plan = ["plan", "--shards", "4", "--output", str(root / "plan.json")]
+            good = run([*built, done], *plan)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertIn("ownhealth:test:gated", good.stdout)
+            self.assertEqual(len(json.loads((root / "plan.json").read_text(encoding="utf-8"))["expected_programs"]), 5)
+            # one message cut short, one lost, and a build that did not finish: no plan
+            for lines, words in (
+                ([*built[:3], built[3][:-9], done], "could not be read"),
+                ([*built[:3], done], "built no test program for: ownhealth:test:app"),
+                (built, "did not report a finished build"),
+            ):
+                bad = run(lines, *plan)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn(words, bad.stderr)
+
+            single = ["run-single", "--name", "deploy", "--package", "ownhealth", "--test", "deploy"]
+            single += ["--report", str(root / "deploy.json")]
+            ran = run([built[1], done], *single)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            exe.write_text(f"#!/bin/sh\necho '{summary.format(0)}'\n", encoding="utf-8")
+            self.assertEqual(run([built[1], done], *single).returncode, 1)
 
     def test_cli_verify_and_run_shard_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

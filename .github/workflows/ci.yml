@@ -109,7 +109,7 @@ jobs:
         with:
           name: server-report-lint
           path: ${{ runner.temp }}/server-reports/*.json
-          retention-days: 1
+          retention-days: 30 # as long as GitHub lets a failed job run again
           if-no-files-found: ignore
 
   # The deploy checks (crates/ownhealth/tests/deploy.rs: the app role, the compose files) in their
@@ -193,7 +193,7 @@ jobs:
         with:
           name: server-report-deploy
           path: ${{ runner.temp }}/server-reports/*.json
-          retention-days: 1
+          retention-days: 30 # as long as GitHub lets a failed job run again
           if-no-files-found: ignore
 
   # Every remaining crate's tests split across 4 balanced shards from Cargo's own build JSON.
@@ -310,7 +310,7 @@ jobs:
         with:
           name: server-report-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/server-reports/*.json
-          retention-days: 1
+          retention-days: 30 # as long as GitHub lets a failed job run again
           if-no-files-found: ignore
 
   # Final server gate: keeps the `server` check name for branch rules and people, fails on any

@@ -274,16 +274,20 @@ def build_runtime_env(
     target_directory: str,
     rustc_sysroot_lib: str,
 ) -> dict[str, str]:
-    """Merge Cargo's test runtime variables and library search paths onto base_env."""
+    """Merge Cargo's test runtime variables and library search paths onto base_env.
+
+    Not covered, because no workspace crate has a build script: the variables and native library
+    directories that a build script sets.
+    """
     env = dict(base_env)
     env["CARGO"] = shutil.which("cargo") or env.get("CARGO", "cargo")
     env.update(bin_env)
 
-    # Prepend Cargo's dynamic library search paths just like `cargo test`.
+    # Prepend Cargo's dynamic library search paths, in its order.
     lib_var = "DYLD_FALLBACK_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     extra_dirs = [
-        str(Path(target_directory) / "debug" / "deps"),
         str(Path(target_directory) / "debug"),
+        str(Path(target_directory) / "debug" / "deps"),
     ]
     if rustc_sysroot_lib:
         extra_dirs.append(rustc_sysroot_lib)
@@ -315,7 +319,33 @@ def discover_doctests(metadata: dict[str, Any]) -> list[dict[str, str]]:
                 }
             )
     docs.sort(key=lambda item: item["id"])
+    names = [doc["crate_name"] for doc in docs]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        # Cargo's `Doc-tests <crate>` header names the crate only, so its results would be ambiguous.
+        raise ValueError(f"doc-test crates share a name: {twice}")
     return docs
+
+
+def unbuilt_test_targets(metadata: dict[str, Any], bins: dict[str, dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Test targets of the workspace manifests that Cargo built no program for.
+
+    Returns (missing, not built because the target has required-features). The plan fails on the first
+    list, so a lost Cargo message cannot take a program out of every shard's list.
+    """
+    members = set(metadata.get("workspace_members") or [])
+    missing: list[str] = []
+    gated: list[str] = []
+    for pkg in metadata.get("packages") or []:
+        if members and pkg["id"] not in members:
+            continue
+        for target in pkg.get("targets") or []:
+            if not target.get("test", False):
+                continue
+            prog_id = f"{pkg['name']}:{canonical_kind(list(target.get('kind') or []))}:{target['name']}"
+            if prog_id not in bins:
+                (gated if target.get("required-features") else missing).append(prog_id)
+    return sorted(missing), sorted(gated)
 
 
 def parse_cargo_messages(
@@ -435,36 +465,49 @@ def parse_doctest_output(
     expected_docs: list[dict[str, str]],
     returncode: int,
 ) -> list[dict[str, Any]]:
-    """Pair `Doc-tests <crate>` headers with `test result:` summaries in FIFO order."""
+    """Pair `Doc-tests <crate>` headers with `test result:` summaries.
+
+    Cargo runs rustdoc for one crate after the other, so a summary belongs to the header above it.
+    rustdoc can print several for one crate (merged and standalone doc-tests); they are added up. A
+    header without a summary fails.
+    """
     by_crate = {doc["crate_name"]: doc["id"] for doc in expected_docs}
     headers: list[str] = []
-    results: list[dict[str, Any]] = []
+    by_header: list[dict[str, Any] | None] = []
 
     for raw in lines:
         clean = strip_ansi(raw).rstrip("\r\n")
         mh = DOC_TEST_HEADER_RE.match(clean)
         if mh:
             headers.append(mh.group(1))
+            by_header.append(None)
             continue
         mr = TEST_RESULT_RE.match(clean.strip())
-        if mr:
-            results.append(
-                {
-                    "status": mr.group(1),
-                    "passed": int(mr.group(2)),
-                    "failed": int(mr.group(3)),
-                    "ignored": int(mr.group(4)),
-                    "measured": int(mr.group(5)),
-                    "filtered": int(mr.group(6)),
-                    "secs": float(mr.group(7)),
-                }
-            )
+        if not mr:
+            continue
+        if not headers:
+            raise ValueError("a doc-test summary came before any `Doc-tests` header")
+        total = by_header[-1]
+        if total is None:
+            total = by_header[-1] = {
+                "status": "ok",
+                "passed": 0,
+                "failed": 0,
+                "ignored": 0,
+                "measured": 0,
+                "filtered": 0,
+                "secs": 0.0,
+            }
+        if mr.group(1) != "ok":
+            total["status"] = mr.group(1)
+        for group, key in enumerate(("passed", "failed", "ignored", "measured", "filtered"), start=2):
+            total[key] += int(mr.group(group))
+        total["secs"] += float(mr.group(7))
 
     ran: list[dict[str, Any]] = []
-    for idx, crate_name in enumerate(headers):
+    for crate_name, res in zip(headers, by_header):
         prog_id = by_crate.get(crate_name, f"unknown:doc:{crate_name}")
-        if idx < len(results):
-            res = results[idx]
+        if res is not None:
             ok = res["status"] == "ok" and res["failed"] == 0
             ran.append(
                 {
@@ -506,13 +549,9 @@ def run_cargo_metadata(workspace: Path) -> dict[str, Any]:
 
 
 def get_rustc_sysroot_lib(workspace: Path) -> str:
+    """The directory of the standard library of the host target, which Cargo adds to the search path."""
     try:
-        sysroot = subprocess.check_output(
-            ["rustc", "--print", "sysroot"],
-            cwd=workspace,
-            text=True,
-        ).strip()
-        return str(Path(sysroot) / "lib") if sysroot else ""
+        return subprocess.check_output(["rustc", "--print", "target-libdir"], cwd=workspace, text=True).strip()
     except (OSError, subprocess.CalledProcessError):
         return ""
 
@@ -539,6 +578,7 @@ def run_cargo_no_run(workspace: Path, extra_args: list[str]) -> list[dict[str, A
     )
     assert proc.stdout is not None
     messages: list[dict[str, Any]] = []
+    damaged = 0
     for line in proc.stdout:
         stripped = line.strip()
         if not stripped:
@@ -546,6 +586,8 @@ def run_cargo_no_run(workspace: Path, extra_args: list[str]) -> list[dict[str, A
         try:
             msg = json.loads(stripped)
         except json.JSONDecodeError:
+            if stripped.startswith("{"):
+                damaged += 1
             sys.stdout.write(line)
             sys.stdout.flush()
             continue
@@ -558,6 +600,10 @@ def run_cargo_no_run(workspace: Path, extra_args: list[str]) -> list[dict[str, A
     rc = proc.wait()
     if rc != 0:
         raise SystemExit(rc)
+    if damaged:
+        raise SystemExit(f"::error::{damaged} Cargo message(s) could not be read; a program could be missing")
+    if not any(m.get("reason") == "build-finished" and m.get("success") is True for m in messages):
+        raise SystemExit("::error::Cargo did not report a finished build; the program list may be incomplete")
     return messages
 
 
@@ -610,9 +656,13 @@ def execute_test_binary(
     ignored = summary["ignored"] if summary else 0
     measured = summary["measured"] if summary else 0
     filtered = summary["filtered"] if summary else 0
-    status_ok = (summary["status"] == "ok") if summary else True
+    # Every program here uses Rust's test harness, which prints a summary even for no tests. Without one
+    # the program ended early (`std::process::exit(0)` in a test), so tests are missing.
+    status_ok = summary is not None and summary["status"] == "ok"
     ok = rc == 0 and failed == 0 and status_ok and passed >= min_passed
-    if ok is False and rc == 0 and passed < min_passed:
+    if summary is None:
+        print(f"::error::{prog_id} ended without a test summary", file=sys.stderr, flush=True)
+    elif rc == 0 and passed < min_passed:
         print(
             f"::error::{prog_id} ran {passed} passed tests, expected at least {min_passed}",
             file=sys.stderr,
@@ -650,6 +700,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+
+    unbuilt, gated = unbuilt_test_targets(metadata, bins)
+    if unbuilt:
+        print(f"::error::Cargo built no test program for: {', '.join(unbuilt)}", file=sys.stderr)
+        return 1
+    if gated:
+        print(f"Not built, needs a feature that is off: {', '.join(gated)}", flush=True)
 
     shardable_ids = sorted(pid for pid in bins if pid not in DEDICATED_PROGRAMS)
     shards = assign_shards(shardable_ids, args.shards)
@@ -810,6 +867,7 @@ def cmd_run_single(args: argparse.Namespace) -> int:
         entry=bins[prog_id],
         target_directory=str(metadata["target_directory"]),
         rustc_sysroot_lib=get_rustc_sysroot_lib(workspace),
+        min_passed=1,
     )
     duration = round(time.monotonic() - start, 2)
     report = {
