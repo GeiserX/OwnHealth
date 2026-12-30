@@ -56,10 +56,13 @@ fn bare(gene: &str, v: Option<&str>) -> Option<String> {
     (!v.is_empty()).then(|| v.to_string())
 }
 
+/// A phenotype that says there is no result, in the spelling of `bare`.
+const NO_RESULT: [&str; 3] = ["unknown", "no result", "indeterminate"];
+
 /// Whether the phenotype that a guidance entry is written for is the one of the result. A label that names no
-/// phenotype fits none.
+/// phenotype, or that says there is no result, fits none.
 pub fn label_fits(gene: &str, phenotype: Option<&str>, label: &str) -> bool {
-    let label = bare(gene, Some(label));
+    let label = bare(gene, Some(label)).filter(|l| !NO_RESULT.contains(&l.as_str()));
     label.is_some() && label == bare(gene, phenotype)
 }
 
@@ -74,7 +77,8 @@ fn alleles(gene: &str, diplotype: Option<&str>) -> Vec<String> {
 
 /// The phenotype that CPIC gives an activity score, for the genes it looks up by score.
 pub fn scored_as(gene: &str, score: f64) -> Option<&'static str> {
-    let is = |values: &[f64]| values.iter().any(|v| (v - score).abs() < 1e-9);
+    // the CPIC lookup takes a score only when it parses to the key exactly, so this reading is exact too
+    let is = |values: &[f64]| values.contains(&score);
     match gene.to_uppercase().as_str() {
         "CYP2D6" if is(&[0.0]) => Some(POOR),
         "CYP2D6" if score > 0.0 && score < 1.25 => Some(INTERMEDIATE),
@@ -161,7 +165,7 @@ mod tests {
 
     #[test]
     fn a_label_that_names_no_phenotype_fits_no_result() {
-        for label in ["", " ", "CYP2D6", "cyp2d6 "] {
+        for label in ["", " ", "CYP2D6", "cyp2d6 ", "Unknown", "Indeterminate", "No result"] {
             for phenotype in [None, Some(""), Some("CYP2D6"), Some("Poor Metabolizer")] {
                 assert!(!label_fits("CYP2D6", phenotype, label), "{label:?} {phenotype:?}");
             }
@@ -172,6 +176,18 @@ mod tests {
             "CYP2D6 poor metabolizer"
         ));
         assert!(!label_fits("CYP2D6", None, "Poor Metabolizer"));
+    }
+
+    #[test]
+    fn a_score_is_read_as_a_phenotype_only_when_it_is_the_score_itself() {
+        use super::{INTERMEDIATE, POOR, scored_as};
+        assert_eq!(scored_as("CYP2C9", 0.5), Some(POOR));
+        assert_eq!(scored_as("CYP2C9", 0.5000000001), None);
+        assert_eq!(scored_as("DPYD", 1.0), Some(INTERMEDIATE));
+        assert_eq!(scored_as("DPYD", 0.9999999999), None);
+        // CYP2D6 reads a band, not one score
+        assert_eq!(scored_as("CYP2D6", 0.0), Some(POOR));
+        assert_eq!(scored_as("CYP2D6", 0.0000000001), Some(INTERMEDIATE));
     }
 
     #[test]

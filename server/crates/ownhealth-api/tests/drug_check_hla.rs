@@ -1746,6 +1746,7 @@ async fn a_phenytoin_text_without_a_label_hides_no_labelled_one() -> R {
     let cases = [
         ("no HLA-B result", cyp("alt"), poor, None),
         ("another phenotype", odd.clone(), poor, beside(&marker(false))),
+        ("another phenotype, no HLA-B result", odd.clone(), poor, None),
         ("a positive marker", marker(true), positive, beside(&odd)),
         ("both genes known", cyp("alt"), poor, beside(&marker(false))),
     ];
@@ -1820,16 +1821,270 @@ async fn a_phenytoin_text_fits_a_score_without_a_phenotype() -> R {
             let based_on = if newer { json!([a, b]) } else { json!([a]) };
             let what = format!("{old_score} {old_label}, {new_score} {new_label}, in order {in_order}: {out}");
             assert_eq!(file_quotes(&out), [(text, based_on)], "{what}");
-            let held = out["pgx"].as_array().into_iter().flatten();
-            let held: Vec<_> = held
+            let rows = out["pgx"].as_array().into_iter().flatten();
+            let held: Vec<Value> = rows
                 .filter(|r| r["usual_dose_not_quoted"] == true)
-                .map(|r| &r["src"])
+                .map(|r| r["src"].clone())
                 .collect();
+            let waits = if new_score == 1.5 { vec![json!(b)] } else { Vec::new() };
+            assert_eq!(held, waits, "{what}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue #595 case 2: the file gives a score and no phenotype, the older text has no label and the newer one is
+/// labelled for the phenotype of the score. The check accepts the newer text and names its file and its version.
+#[tokio::test]
+async fn a_phenytoin_text_labelled_for_the_score_is_quoted() -> R {
+    let mut fact = cyp("alt");
+    fact["value"] = json!({"activity_score": 0.5, "call_state": "alt"});
+    // phenytoin also reads this marker
+    let marker = text_file(
+        &hla("HLA-B*15:02", false),
+        "another-drug",
+        "high",
+        "Other text",
+        "2026-03",
+    );
+    let old = labelled_file(&fact, "phenytoin", "high", "Older text", "2026-09", None);
+    let new = labelled_file(
+        &fact,
+        "phenytoin",
+        "medium",
+        "Newer text",
+        "2026-12",
+        Some("Poor Metabolizer"),
+    );
+    for in_order in [true, false] {
+        let e = Asked::new().await?;
+        e.seed(&marker).await?;
+        let [a, b] = seed_two(&e, [&old, &new], in_order).await?;
+        let (out, audits) = e.ask("phenytoin").await?;
+        let what = format!("in order {in_order}: {out}");
+        assert_eq!(file_quotes(&out), [("Newer text", json!([a, b]))], "{what}");
+        let rows = out["pgx"].as_array().into_iter().flatten();
+        let row = rows
+            .filter(|r| r["gene"] == "CYP2C9")
+            .cloned()
+            .next()
+            .unwrap_or_default();
+        assert_eq!(
+            (&row["guidance_src"], &row["guidance_cpic_version"]),
+            (&json!(b), &json!("2026-12")),
+            "{what}"
+        );
+        for audit in &audits {
+            assert!(audit.contains(&a) && audit.contains(&b), "{audit:?} {what}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue #595: when no visible file has a text that the check accepts, the answer says that the text is missing and
+/// the result names no file and no version for one. A hidden file lends nothing and is named nowhere.
+#[tokio::test]
+async fn a_phenytoin_answer_without_an_accepted_text_names_no_file() -> R {
+    let fact = cyp("alt");
+    // with no HLA-B result the check quotes only a labelled text, so neither file below has one it accepts
+    for hidden_label in [None, Some("Poor Metabolizer")] {
+        let own = text_file(&fact, "another-drug", "high", "Own text", "2026-09");
+        let mut other = labelled_file(&fact, "phenytoin", "medium", "Hidden text", "2026-12", hidden_label);
+        other["facts"][0]["sensitivity"]["level"] = json!("sensitive");
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            let [a, b] = seed_two(&e, [&own, &other], in_order).await?;
+            let (out, audits) = e.ask("phenytoin").await?;
+            let what = format!("hidden label {hidden_label:?}, in order {in_order}: {out}");
+            assert!(file_quotes(&out).is_empty(), "{what}");
+            assert!(out["not_assessed"].to_string().contains("DPWG"), "{what}");
+            let rows = out["pgx"].as_array().into_iter().flatten();
+            let row = rows
+                .filter(|r| r["gene"] == "CYP2C9")
+                .cloned()
+                .next()
+                .unwrap_or_default();
+            assert_eq!(row["guidance"], json!([]), "{what}");
             assert_eq!(
-                held,
-                if new_score == 1.5 { vec![&json!(b)] } else { Vec::new() },
+                (&row["guidance_src"], &row["guidance_cpic_version"]),
+                (&Value::Null, &Value::Null),
                 "{what}"
             );
+            let told = out.to_string();
+            assert!(!told.contains(&b) && !told.contains("Hidden text"), "{what}");
+            for audit in &audits {
+                assert!(audit.contains(&a) && !audit.contains(&b), "{audit:?} {what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A text written for another phenotype stays in the full findings answer with its label, as the file wrote it, but
+/// the result takes no drug name from it. The drug check finds the text that fits in the older file.
+#[tokio::test]
+async fn a_text_for_another_result_names_no_drug_of_this_one() -> R {
+    let older = labelled_file(
+        &cyp2d6(),
+        "codeine",
+        "high",
+        "Older text",
+        "2026-09",
+        Some("Poor Metabolizer"),
+    );
+    let mut newer = labelled_file(
+        &cyp2d6(),
+        "codeine",
+        "medium",
+        "Newer text",
+        "2026-12",
+        Some("Normal Metabolizer"),
+    );
+    // the newer file also has a text that fits, for another drug, so it is the file the list quotes
+    if let Some(all) = newer["facts"][0]["drug_guidance"].as_array_mut() {
+        all.push(json!({"drug": "another-drug", "source": "DPWG", "level": "A",
+                        "phenotype": "Poor Metabolizer", "recommendation": "Other text"}));
+    }
+    for in_order in [true, false] {
+        let e = Asked::new().await?;
+        let [a, b] = seed_two(&e, [&older, &newer], in_order).await?;
+        let (found, told) = e.listed().await?;
+        let what = format!("in order {in_order}: {found}");
+        assert_eq!(
+            (&found["src"], &found["guidance_src"]),
+            (&json!(a), &json!(b)),
+            "{what}"
+        );
+        let texts = found["drug_guidance"].as_array().into_iter().flatten();
+        let texts: Vec<_> = texts.filter_map(|g| g["recommendation"]["text"].as_str()).collect();
+        assert_eq!(texts, ["Newer text", "Other text"], "{what}");
+        assert_eq!(found["drugs"], json!(["another-drug"]), "{what}");
+        for (answer, _) in &told {
+            assert!(answer.contains("another-drug"), "{answer}");
+        }
+        let (out, _) = e.ask("codeine").await?;
+        assert_eq!(file_quotes(&out), [("Older text", json!([a]))], "{what} {out}");
+    }
+    Ok(())
+}
+
+/// A label that says there is no result fits no finding, not even one that gives the same words as its result: the
+/// check quotes no text for it, and the result takes no drug name from it.
+#[tokio::test]
+async fn a_label_without_a_result_fits_nothing() -> R {
+    for label in ["Unknown", "Indeterminate", "No result"] {
+        let e = Asked::new().await?;
+        let mut fact = cyp2d6();
+        // the file says the same of the result, so only the words themselves can keep the text out
+        fact["value"] = json!({"diplotype": "*4/*4", "phenotype": label, "call_state": "alt"});
+        let doc = labelled_file(&fact, "codeine", "high", "Own text", "2026-09", Some(label));
+        let a = e.seed(&doc).await?;
+        let (out, _) = e.ask("codeine").await?;
+        assert!(file_quotes(&out).is_empty(), "{label}: {out}");
+        let (found, _) = e.listed().await?;
+        assert_eq!(
+            (&found["src"], &found["drugs"]),
+            (&json!(a), &json!([])),
+            "{label}: {found}"
+        );
+        assert_eq!(found["drug_guidance"][0]["phenotype"], label, "{label}: {found}");
+    }
+    Ok(())
+}
+
+/// An activity score says which phenotype the result is, so a text labelled for another one does not make the gene
+/// actionable, in the gene grid or in the drug check.
+#[tokio::test]
+async fn a_label_decides_no_status_beside_a_score() -> R {
+    let mut fact = cyp("alt");
+    fact["value"] = json!({"activity_score": 2.0, "call_state": "alt"});
+    let e = Asked::new().await?;
+    e.seed(&labelled_file(
+        &fact,
+        "phenytoin",
+        "high",
+        "Own text",
+        "2026-09",
+        Some("Poor Metabolizer"),
+    ))
+    .await?;
+    let page = e.page("/api/profiles/alex/genome").await?;
+    let boxes = page["pgx_grid"].as_array().into_iter().flatten();
+    let boxed = boxes
+        .filter(|r| r["gene"] == "CYP2C9")
+        .cloned()
+        .next()
+        .unwrap_or_default();
+    assert_eq!(boxed["actionable"], false, "{page}");
+    let (out, _) = e.ask("phenytoin").await?;
+    let rows = out["pgx"].as_array().into_iter().flatten();
+    let row = rows
+        .filter(|r| r["gene"] == "CYP2C9")
+        .cloned()
+        .next()
+        .unwrap_or_default();
+    assert_eq!(row["actionable"], false, "{out}");
+    assert!(file_quotes(&out).is_empty(), "{out}");
+    Ok(())
+}
+
+/// Two files hold the same polygenic score with another share of the panel matched: neither lends its text to the
+/// other. A score that is refused for the person shows no text and names no file for one.
+#[tokio::test]
+async fn a_score_with_another_match_lends_no_text() -> R {
+    let score = |matched: f64| {
+        json!({
+            "id": fact_id("prs", "", "PGS000018"), "category": "prs",
+            "value": {"pgs_id": "PGS000018", "phenotype": "High", "matched_pct": matched, "most_similar_pop": "EUR",
+                      "evaluated_in": ["EUR"]},
+            "summary": "Synthetic.", "evidence": {"level": "E2", "native": "synthetic"},
+            "confidence": {"level": "medium", "basis": "synthetic"}, "sensitivity": {"level": "normal"}
+        })
+    };
+    for (own, other) in [(97.2, 70.5), (70.5, 97.2)] {
+        let e = Asked::new().await?;
+        let a = e
+            .seed(&text_file(
+                &score(own),
+                "codeine",
+                "high",
+                "Text of the result",
+                "2026-09",
+            ))
+            .await?;
+        let b = e
+            .seed(&text_file(
+                &score(other),
+                "codeine",
+                "medium",
+                "Text of the other",
+                "2026-12",
+            ))
+            .await?;
+        let (found, told) = e.listed().await?;
+        let refused = own < 90.0;
+        let what = format!("matched {own}: {found}");
+        assert_eq!(found["prs"]["status"] == "not_interpretable", refused, "{what}");
+        assert_eq!(found["src"], json!(a), "{what}");
+        let from = if refused { Value::Null } else { json!(&a) };
+        assert_eq!(found.get("guidance_src"), Some(&from), "{what}");
+        let texts = found["drug_guidance"].as_array().into_iter().flatten();
+        let texts: Vec<_> = texts.filter_map(|g| g["recommendation"]["text"].as_str()).collect();
+        assert_eq!(
+            texts,
+            if refused {
+                Vec::new()
+            } else {
+                vec!["Text of the result"]
+            },
+            "{what}"
+        );
+        for (answer, srcs) in &told {
+            assert!(
+                !answer.contains(&b) && !answer.contains("Text of the other"),
+                "{what} {answer}"
+            );
+            assert!(srcs.contains(&a) && !srcs.contains(&b), "{srcs:?} {what}");
         }
     }
     Ok(())

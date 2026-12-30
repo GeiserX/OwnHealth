@@ -778,9 +778,10 @@ pub fn finding_out(row: &FindingRow) -> Value {
                 "native": ev.get("native").cloned().unwrap_or(Value::Null),
             })
         });
-    // One name per drug, in first-seen order: CPIC and DPWG can both cover the same drug.
+    // One name per drug, in first-seen order: CPIC and DPWG can both cover the same drug. A text written for another
+    // result keeps its place and its label here, because it is what the file says, but it names no drug of this result.
     let mut drugs: Vec<Value> = Vec::new();
-    for g in &guidance {
+    for g in guidance.iter().filter(|g| !label_contradicts(row, g)) {
         if !drugs.contains(&g["drug"]) {
             drugs.push(g["drug"].clone());
         }
@@ -928,6 +929,23 @@ fn guidance_rank(r: &FindingRow, rank: impl Fn(&Value) -> u8) -> u8 {
     entries.into_iter().flatten().map(rank).max().unwrap_or(0)
 }
 
+/// Whether a guidance entry is written for another result than the row's, by the rule that [`label_fits`] uses. An
+/// entry without a label, and one that the row gives no phenotype, score or marker to compare with, contradicts
+/// nothing: it is then the only thing the file says about the result.
+fn label_contradicts(row: &FindingRow, g: &Value) -> bool {
+    if g.get("phenotype").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    let comparable = if is_hla(row) {
+        marker_result(row).is_some()
+    } else {
+        let gene = row.gene.as_deref().unwrap_or_default();
+        let scored = row.activity_score.and_then(|score| pgx_result::scored_as(gene, score));
+        row.phenotype.is_some() || scored.is_some()
+    };
+    comparable && !label_fits(row, g)
+}
+
 /// Whether a guidance entry is written for the result of `winner`. An entry without a label is. The drug check reads
 /// phenytoin by the CYP2C9 score, so a phenotype that the file gives beside another score does not count there.
 fn label_fits(winner: &FindingRow, g: &Value) -> bool {
@@ -938,9 +956,11 @@ fn label_fits(winner: &FindingRow, g: &Value) -> bool {
         return marker_result(winner).is_none_or(|(m, positive)| crate::hla_label_fits(&m, positive, Some(label)));
     }
     let gene = winner.gene.as_deref().unwrap_or_default();
+    // the score stands in for a phenotype the file does not give, and for phenytoin it decides
+    let phenytoin = gene == "CYP2C9" && guidance_matches(g, "RxNorm:8183", Some("phenytoin"));
     let by_score = winner
         .activity_score
-        .filter(|_| gene == "CYP2C9" && guidance_matches(g, "RxNorm:8183", Some("phenytoin")))
+        .filter(|_| phenytoin || winner.phenotype.is_none())
         .and_then(|score| pgx_result::scored_as(gene, score));
     pgx_result::label_fits(gene, by_score.or(winner.phenotype.as_deref()), label)
 }
@@ -1470,6 +1490,12 @@ fn actionable(f: &Value, guidance: &[Value]) -> bool {
         .filter(|p| !p.is_empty())
         .map(str::to_string)
         .or_else(|| {
+            // an activity score says which phenotype the result is; a label of the file cannot overrule it
+            let gene = f["gene"].as_str().unwrap_or_default();
+            let score = f["activity_score"].as_f64();
+            score.and_then(|s| pgx_result::scored_as(gene, s)).map(str::to_string)
+        })
+        .or_else(|| {
             guidance
                 .iter()
                 .find_map(|g| g.get("phenotype").and_then(Value::as_str).filter(|p| !p.is_empty()))
@@ -1644,7 +1670,10 @@ pub async fn pgx_for_drug_with(
                 .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
                 .cloned()
                 .collect();
-            let quoted_version = if is_hla(r) && !guidance.is_empty() {
+            // a row without guidance for this drug names no file and no version for one
+            let quoted_version = if guidance.is_empty() {
+                Value::Null
+            } else if is_hla(r) {
                 json!(Some(source.cpic_version()).filter(|v| !v.is_empty()))
             } else {
                 f["guidance_cpic_version"].clone()
@@ -1666,7 +1695,7 @@ pub async fn pgx_for_drug_with(
                 "actionable": actionable(&f, &guidance),
                 "guidance": guidance,
                 "guidance_cpic_version": quoted_version,
-                "guidance_src": source.guidance_src.as_ref().unwrap_or(&source.src_id),
+                "guidance_src": (!guidance.is_empty()).then(|| source.guidance_src.as_ref().unwrap_or(&source.src_id)),
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],

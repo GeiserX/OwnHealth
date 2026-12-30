@@ -1,0 +1,3 @@
+### Fixed
+
+- **Phenytoin: a guideline text that the drug check accepts is now found (#595).** The step that chooses the genome file follows the same rules as the check, so the answer no longer reports a text as missing while another file has one it accepts. With no HLA-B result, or a CYP2C9 score that contradicts the phenotype, an older labelled text is quoted instead of a newer one without a label. A CYP2C9 result with a score and no phenotype takes the text written for the score. The answer names the file and the version of the text it quotes, and a row without guidance for the drug names no file and no version at all.
