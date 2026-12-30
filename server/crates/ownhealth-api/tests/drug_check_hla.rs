@@ -2354,8 +2354,8 @@ async fn a_text_of_another_file_needs_the_same_score() -> R {
             let for_result: Vec<_> = quotes.iter().filter(|(_, srcs)| srcs[0] == *a).collect();
             let wanted: Vec<_> = text.iter().map(|t| (*t, named.clone())).collect();
             assert_eq!(for_result, wanted.iter().collect::<Vec<_>>(), "{what}");
-            let others = quotes.iter().filter(|(_, srcs)| srcs[0] != *a);
-            assert!(others.into_iter().all(|q| *q == ("Other text", json!([b]))), "{what}");
+            let mut others = quotes.iter().filter(|(_, srcs)| srcs[0] != *a);
+            assert!(others.all(|q| *q == ("Other text", json!([b]))), "{what}");
             let answers = |src: &String| out["pgx"].as_array().into_iter().flatten().any(|r| r["src"] == **src);
             for audit in &audits {
                 assert!(audit.contains(&a), "{audit:?} {what}");

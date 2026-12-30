@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn a_label_that_names_no_phenotype_fits_no_result() {
         for label in ["", " ", "CYP2D6", "cyp2d6 ", "Unknown", "Indeterminate", "No result"] {
-            for phenotype in [None, Some(""), Some("CYP2D6"), Some("Poor Metabolizer")] {
+            for phenotype in [None, Some(""), Some("CYP2D6"), Some("Poor Metabolizer"), Some(label)] {
                 assert!(!label_fits("CYP2D6", phenotype, label), "{label:?} {phenotype:?}");
             }
         }
