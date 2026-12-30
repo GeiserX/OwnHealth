@@ -5,8 +5,12 @@
 //! vocabulary of es/en/de/fr. Both find a header line with name and value columns, cut the page into
 //! column ranges from the header word positions, group words into lines by vertical overlap, and turn
 //! each line below the header into a result row, a pending ("ordered but missing") line, a section
-//! title, or a continuation of the row above (wrapped names, two-line ranges). A line inside the table
-//! that does not read cleanly still becomes a low-confidence row for review: nothing is dropped.
+//! title, or a continuation of the row above (wrapped names, two-line ranges). Ordinary tables keep unclear
+//! lines as low-confidence rows. Centred tables propose only unambiguous rows and flag the page
+//! for review so the reader can check the rest against the original.
+
+mod spaced;
+pub(crate) use spaced::sparse as sparse_ocr_rows;
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -296,6 +300,10 @@ impl TableSpec {
             .unwrap_or(&[])
     }
 
+    fn is_generic(&self) -> bool {
+        self.extractor == GENERIC.extractor
+    }
+
     fn is_flag(&self, t: &str) -> bool {
         self.flag_tokens.contains(t)
     }
@@ -472,6 +480,27 @@ fn separated_result(row: &[PWord], right_edge: f64) -> Option<f64> {
     })
 }
 
+fn results_title(line: &[PWord]) -> bool {
+    line.len() == 2 && matches!(fold(&line_text(line)).as_str(), "examination results" | "test results")
+}
+
+fn has_birth_label(body: &[Vec<PWord>]) -> bool {
+    body.iter()
+        .take(12)
+        .any(|row| label_values(&line_text(row)).iter().any(|(k, _)| *k == "birth"))
+}
+
+fn demographic(line: &[PWord]) -> bool {
+    let Some(first) = line.first() else { return false };
+    let label = fold(&first.text);
+    match label.trim_end_matches(':') {
+        "age" | "id" => true,
+        // Keep multi-word test names such as "Sex hormone binding globulin".
+        "sex" | "gender" => label.ends_with(':') || line.len() == 2 || line.get(1).is_some_and(|w| w.text == ":"),
+        _ => false,
+    }
+}
+
 pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Header)> {
     let mut found = Vec::new();
     for (li, line) in lines.iter().enumerate() {
@@ -595,6 +624,24 @@ pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Heade
                 },
             ));
         }
+    }
+    // A report title over patient details is not a header. A birth label alone
+    // does not decide this: a real two-column table can start below that label.
+    if spec.is_generic() {
+        let mut end = lines.len();
+        found.reverse();
+        found.retain(|(li, _)| {
+            let body = &lines[*li + 1..end];
+            end = *li;
+            let line = &lines[*li];
+            !results_title(line)
+                || !has_birth_label(body)
+                || body.iter().take_while(|row| !spaced::header(row)).any(|row| {
+                    let split = row.partition_point(|w| w.x0 < line[1].x0 - COL_MARGIN);
+                    split > 0 && split < row.len() && !demographic(row) && !is_metadata(&line_text(row))
+                })
+        });
+        found.reverse();
     }
     found
 }
@@ -965,12 +1012,37 @@ fn max_bottom(ws: &[PWord]) -> f64 {
 pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
     let lines = group_lines(&page.table_words(), 0.5);
     let headers = find_headers(&lines, spec);
+    // Parse centred tables only up to the next ordinary header. Keep the original
+    // inference boundary when the centred parser could not recover a row.
+    let centred = |block: &[Vec<PWord>]| {
+        if !spec.is_generic() {
+            return None;
+        }
+        let start = block.iter().position(|line| spaced::header(line))?;
+        Some((start, spaced::extract(page, &block[start..])))
+    };
     let mut rows = Vec::new();
     let mut in_tables = 0;
     let mut needs_review = false;
+    let generic_ocr = page.flags.contains_key("ocr") && spec.is_generic();
+    let mut first_header = headers.first().map(|(_, h)| h.top);
+    let mut header_count = headers.len();
+    if let Some((_, table)) = centred(&lines[..headers.first().map_or(lines.len(), |(li, _)| *li)]) {
+        first_header = table.first_header.or(first_header);
+        header_count += table.headers;
+        in_tables += table.lines_in_tables;
+        needs_review = true;
+        rows.extend(table.rows);
+    }
     for (hi, (li, header)) in headers.iter().enumerate() {
         let end = headers.get(hi + 1).map_or(lines.len(), |(l, _)| *l);
         let body = &lines[li + 1..end];
+        let following = centred(body);
+        let body = &body[..following.as_ref().map_or(body.len(), |(start, _)| *start)];
+        // "Test Results" can introduce patient details before the actual results.
+        // Keep the header and exclude demographic lines, even if they span both columns.
+        let patient_block = spec.is_generic() && results_title(&lines[*li]) && has_birth_label(body);
+        let parameters = generic_ocr && fold(&line_text(&lines[*li])).starts_with("parameter result ");
         let starts: Vec<f64> = header
             .regions
             .iter()
@@ -981,6 +1053,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
             let x_hi = starts.get(ri + 1).map_or(1e9, |s| s - COL_MARGIN);
             let segs: Vec<Vec<PWord>> = body
                 .iter()
+                .filter(|line| !patient_block || !demographic(line))
                 .map(|line| {
                     line.iter()
                         .filter(|w| x_lo <= w.x0 && w.x0 < x_hi)
@@ -989,7 +1062,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
-            let (region_rows, n, skipped_result) = rows_in_region(
+            let (mut region_rows, n, skipped_result) = rows_in_region(
                 segs.iter().map(|seg| (seg.as_slice(), cols)),
                 spec,
                 page.page_no,
@@ -997,16 +1070,34 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
                     implicit_columns: header.implicit_columns,
                 },
             );
+            // Limit the footer filter to this table. Other tables on the page
+            // may contain free-text results or have a different layout.
+            if parameters {
+                let before = region_rows.len();
+                region_rows.retain(spaced::is_parameter);
+                needs_review |= region_rows.len() != before;
+            }
+            if generic_ocr {
+                for r in &mut region_rows {
+                    spaced::repair_range(r);
+                }
+            }
             rows.extend(region_rows);
             in_tables += n;
             needs_review |= skipped_result;
         }
+        if let Some((_, table)) = following {
+            header_count += table.headers;
+            in_tables += table.lines_in_tables;
+            needs_review = true;
+            rows.extend(table.rows);
+        }
     }
     PageResult {
         rows,
-        headers: headers.len(),
+        headers: header_count,
         lines_in_tables: in_tables,
-        first_header: headers.first().map(|(_, h)| h.top),
+        first_header,
         needs_review,
     }
 }

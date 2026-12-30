@@ -214,6 +214,8 @@ out.entry(r.try_get("alias_group")?).or_default().push(old_obs(r)?);
 -- names the generic extractor
 pub extractor: String,
 extractor: "rules:generic-table".into(),
+-- selects the generic table reading rules without displaying the extractor name
+self.extractor == GENERIC.extractor
 
 == ownhealth-ingest-pdf/src/templates.rs
 -- loads a vendor template, named after its lab; shown only through issuer::parser_shown
