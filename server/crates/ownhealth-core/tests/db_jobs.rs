@@ -634,6 +634,38 @@ async fn a_partition_wait_starts_its_delay_when_it_is_recorded() -> R {
     Ok(())
 }
 
+/// An import that waited too long for space can record its end in its own transaction, where its item is not filed. The
+/// report of the same error comes right after it and files the item, so nobody waits for the next pass to learn of it.
+#[tokio::test]
+async fn an_end_recorded_inside_an_import_files_its_item_with_the_report() -> R {
+    let (db, ctx, _dir) = setup().await?;
+    let id = add(&db.pool, "import.pdf", json!({}), EnqueueOptions::default())
+        .await?
+        .expect("queued");
+    sqlx::query("update job set created_at = now() - make_interval(days => $2 + 1) where id = $1")
+        .bind(id)
+        .bind(jobs::STORAGE_WAIT_DAYS)
+        .execute(&db.pool)
+        .await?;
+    let job = claim(&db.pool, "core", &ctx.worker_id, Some(&only("import.pdf")))
+        .await?
+        .expect("claimed");
+    let full = JobError {
+        waits: true,
+        ..JobError::typed(jobs::STORAGE_FULL, "not enough free space for document storage")
+    };
+    let mut import = db.pool.begin().await?;
+    ctx.record_wait(&mut import, &job, &full).await?;
+    import.commit().await?;
+    let items = "select count(*) from review_item where kind = 'job_failed'";
+    let filed: i64 = sqlx::query_scalar(items).fetch_one(&db.pool).await?;
+    assert_eq!((state(&db.pool, id).await?.state.as_str(), filed), ("failed", 0));
+    assert_eq!(jobs::fail(&db.pool, &job, &full, &ctx.worker_id).await?, "lost");
+    let filed: i64 = sqlx::query_scalar(items).fetch_one(&db.pool).await?;
+    assert_eq!((state(&db.pool, id).await?.state.as_str(), filed), ("dead", 1));
+    Ok(())
+}
+
 /// A dead job keeps its dedupe key: a kind that waits after a dead run before queueing another (the
 /// imaging rebuild's cooldown) finds that run by its key.
 #[tokio::test]
@@ -677,10 +709,10 @@ async fn a_job_the_reaper_cannot_record_does_not_stop_the_jobs_after_it() -> R {
         claim(&db.pool, "core", "w", Some(&only("test.crashloop"))).await?;
         expire(&db.pool, jid).await?;
     }
-    // the update that marks a dead fails, so its record_failure returns an error
+    // the update that ends a fails, so its record_failure returns an error
     let fail_a = format!(
         "create function fail_dead_a() returns trigger language plpgsql as $$ begin \
-         if new.id = {a} and new.state = 'dead' then perform 1/0; end if; return new; end $$"
+         if new.id = {a} and new.state in ('dead', 'failed') then perform 1/0; end if; return new; end $$"
     );
     sqlx::query(sqlx::AssertSqlSafe(fail_a)).execute(&db.pool).await?;
     sqlx::query("create trigger fail_dead_a before update on job for each row execute function fail_dead_a()")

@@ -207,8 +207,32 @@ async fn kept_result(pool: &sqlx::PgPool, job: &Job) -> Result<Option<Value>, Jo
 /// its answer is saved, that answer stays and is returned, whatever this worker found: the file imported
 /// already, or withdrawn since. The condition is part of the update, so it is checked again after a wait
 /// for the other worker's commit.
+///
+/// A worker can also come here after its lease ended and somebody was told that the import failed. Then this is an
+/// error, so its transaction ends without the entries and what that person read stays true. A job that is `failed`
+/// and has no `job_failed` item yet still takes the answer, and the pass that would file the item ends it as done.
 pub(crate) async fn keep_result(conn: &mut PgConnection, job: &Job, summary: ImportSummary) -> Result<Value, JobError> {
     let result = summary.to_value();
+    // the row first and the item by a statement of its own, which sees what the holder of the row committed
+    sqlx::query("select id from job where id = $1 and kind = $2 for no key update")
+        .bind(job.id)
+        .bind(&job.kind)
+        .execute(&mut *conn)
+        .await?;
+    let reported: bool = sqlx::query_scalar(
+        "select exists (select 1 from job j where j.id = $1 and j.kind = $2 and j.result->>'document_id' is null \
+           and (j.state = 'dead' or (j.state = 'failed' and exists (select 1 from review_item r \
+             where r.kind = 'job_failed' and r.payload->>'job_id' = j.id::text))))",
+    )
+    .bind(job.id)
+    .bind(&job.kind)
+    .fetch_one(&mut *conn)
+    .await?;
+    if reported {
+        return Err(JobError::retry(
+            "the job was reported as failed before its import was saved",
+        ));
+    }
     let written = sqlx::query(
         "update job set result = $3, \
          payload = case when $3::jsonb->>'document_id' is null then payload \
