@@ -946,6 +946,10 @@ pub async fn check_drug(
                     if !not_assessed.contains(&line) {
                         not_assessed.push(line);
                     }
+                    // while the files disagree, the file's own text for this result waits too: it can be the usual dose
+                    if pgx_disagree.iter().any(|g| g == "CYP2C9") {
+                        held.extend(at_of(reading, "CYP2C9"));
+                    }
                     rows.clear();
                 } else {
                     rows.retain(|r| {

@@ -896,11 +896,13 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
     {
         return false;
     }
-    // the same phenotype with another score can mean another dose, and a file without a score does not say which
+    // the same phenotype with another score can mean another dose, and a file without a score does not say which. Two
+    // files that give no phenotype, score or genotype can hold opposite calls, so neither lends its text
     let (from, to) = (pgx_result_of(source), pgx_result_of(winner));
     known_result(source)
         && known_result(winner)
         && same_phenotype(source, winner)
+        && to.says_something()
         && from.same_score(&to)
         && !from.differs(&to)
 }
