@@ -516,3 +516,43 @@ fn centred_rows_do_not_use_a_second_number_as_a_unit() {
     assert_eq!(ext.results()[0].1.text("name"), "Ferritin");
     assert_eq!(ext.no_table_pages, [1]);
 }
+
+#[test]
+fn sparse_rows_do_not_use_a_second_number_as_a_unit() {
+    let ext = run(
+        &[
+            &[(30., "HGB"), (310., "131"), (421., "110-150"), (520., "g/L")],
+            &[(30., "PLT"), (314., "220"), (424., "150-450"), (520., "10^9/L")],
+            &[(30., "MCV"), (310., "88"), (520., "56")],
+        ],
+        true,
+    );
+    let results = ext.results();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].1.text("name"), "HGB");
+    assert_eq!(results[1].1.text("unit"), "10^9/L");
+}
+
+#[test]
+fn range_repair_does_not_turn_a_number_into_a_unit() {
+    let ext = run(
+        &[
+            &[
+                (30., "Parameter"),
+                (240., "Result"),
+                (330., "Unit"),
+                (430., "Reference"),
+                (480., "range"),
+            ],
+            &[(35., "Glucose"), (251., "83"), (330., "56"), (365., "(70-105)")],
+        ],
+        true,
+    );
+    let results = ext.results();
+    assert_eq!(results.len(), 1);
+    let r = results[0].1;
+    assert_eq!(
+        [r.text("value"), r.text("unit"), r.text("ref_range")],
+        ["83", "56 (70-105)", ""]
+    );
+}

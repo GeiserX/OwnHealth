@@ -19,7 +19,9 @@ static INTERVAL: LazyLock<Regex> =
 static COUNT_UNIT: LazyLock<Regex> = LazyLock::new(|| rx(r"^\*?(?:1000|10\^\d{1,2})/(?:mm3|L)$"));
 
 fn unit(text: &str) -> bool {
+    // UCUM accepts numeric factors, but a second number could be another result.
     text.len() <= 32
+        && !NUMBER.is_match(text)
         && (read_unit(Some(text), UnitOrigin::DisplayUcum).is_some()
             || COUNT_UNIT.is_match(text)
             || matches!(text, "AU/mL" | "mkmol/l" | "sec." | "fl." | "mm/h" | "U/l"))
@@ -114,8 +116,7 @@ fn headed(page: i32, line: &[PWord], heading: &[PWord]) -> Option<Row> {
             .is_some_and(|w| matches!(w.text.as_str(), "H" | "L" | "HH" | "LL" | "↑" | "↓"));
         let rest = &line[end + usize::from(flag)..];
         let (units, range) = match rest.split_first() {
-            // UCUM accepts numeric factors, but a second number could be another result.
-            Some((u, after)) if !NUMBER.is_match(&u.text) && unit(&u.text) => (&rest[..1], after),
+            Some((u, after)) if unit(&u.text) => (&rest[..1], after),
             _ => (&[][..], rest),
         };
         if (units.is_empty() && range.is_empty()) || (!range.is_empty() && !INTERVAL.is_match(&line_text(range))) {
