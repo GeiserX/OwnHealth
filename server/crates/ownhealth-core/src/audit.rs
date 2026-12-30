@@ -32,8 +32,9 @@ const ANSWERS_WITH_GENOME: [&str; 9] = [
 
 /// A log entry of a minor as it shows (#561). The entries are from every version of the app, and an old one can
 /// hold the number or the id of a result that the minor rule hides. So an entry about genome results shows no
-/// count, id or source, whether a result is hidden or not, and no other entry names a genome source or says what
-/// the rule kept back. The stored log keeps everything. `resource_type` is passed because not every view shows it.
+/// count, id, source or argument, whether a result is hidden or not, and no other entry names a genome source or says
+/// what the rule kept back. A change of the switches for sensitive results keeps its arguments, which are those
+/// switches. The stored log keeps everything. `resource_type` is passed because not every view shows it.
 pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
     let genome = resource_type.is_some_and(|t| t.starts_with("genome") || t == "src")
         || entry["action"] == "resources/read"
@@ -52,7 +53,17 @@ pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
                 *shown = nothing;
             }
         }
+        if entry["action"] != "consent_change"
+            && let Some(args) = entry.get_mut("args_summary")
+        {
+            *args = Value::Null;
+        }
         return;
+    }
+    if let Some(args) = entry.get_mut("args_summary")
+        && let Some(stored) = args.as_str()
+    {
+        *args = json!(without_genome_sources(stored));
     }
     if let Some(sources) = entry.get_mut("src_ids").and_then(Value::as_array_mut) {
         sources.retain(|id| {
@@ -64,6 +75,21 @@ pub fn show_for_a_minor(entry: &mut Value, resource_type: Option<&str>) {
         withheld.shift_remove("minor_rule");
         withheld.shift_remove("sensitive");
     }
+}
+
+/// The arguments of a call without the ids of genome sources. A list or the whole text can end inside an id, because
+/// both have a longest length.
+fn without_genome_sources(args: &str) -> String {
+    let genome = |id: &&str| id.contains("src_g_") || id.contains("src_gd_") || ["src_g", "src_gd"].contains(id);
+    let kept = args.split(' ').filter_map(|arg| {
+        if !arg.contains("src_g") {
+            return Some(arg.to_string());
+        }
+        let (key, values) = arg.split_once('=')?;
+        let others: Vec<&str> = values.split(',').filter(|id| !genome(id)).collect();
+        (!key.contains("src_g") && !others.is_empty()).then(|| format!("{key}={}", others.join(",")))
+    });
+    kept.collect::<Vec<_>>().join(" ")
 }
 
 /// One audit row. `actor_kind`: user | token | share | system; `via`: ui | api | mcp | job | share |
@@ -457,6 +483,54 @@ mod tests {
             Some("10.0.0.1".into())
         );
         assert_eq!(parse_ip(Some("::1")).map(|a| a.to_string()), Some("::1".into()));
+    }
+
+    /// The arguments of a stored entry as a minor's log shows them.
+    fn args_of_a_minor(tool: &str, action: &str, args: &str) -> Value {
+        let mut entry = json!({"tool": tool, "action": action, "args_summary": args});
+        show_for_a_minor(&mut entry, None);
+        entry["args_summary"].take()
+    }
+
+    #[test]
+    fn the_arguments_of_a_minor_s_entry_name_no_genome_source() {
+        // an entry about genome results shows no argument, whatever it was
+        for (tool, args) in [
+            ("get_source", "src_id=src_g_ab12cd34ef_k7m2p9qr"),
+            ("get_source", "src_id=src_k7m2p9qr"),
+            ("get_source", "h:0123456789ab src_id=src_gd_k7m2p9qr"),
+            ("get_genome_findings", "gene=CFTR profile=lucia"),
+            ("lookup_variant", "rsid=rs999000559"),
+        ] {
+            assert_eq!(args_of_a_minor(tool, "read", args), Value::Null, "{tool} {args}");
+        }
+        assert_eq!(
+            args_of_a_minor(
+                "POST /api/profiles/{p}/genome/consent",
+                "consent_change",
+                "ui=True agents=None"
+            ),
+            "ui=True agents=None"
+        );
+        // any other entry loses the ids of genome sources and nothing else; a list can end inside an id
+        for (args, shown) in [
+            (
+                "based_on=src_g_ab12cd34ef_k7m2p9qr,src_k7m2p9qr kind=note",
+                "based_on=src_k7m2p9qr kind=note",
+            ),
+            ("based_on=src_k7m2p9qr,src_gd_k7m2p9qr", "based_on=src_k7m2p9qr"),
+            ("a=1 based_on=src_g_ab12cd34ef_k7m2p9qr,src_gd_k7m2p9qr z=2", "a=1 z=2"),
+            ("based_on=src_k7m2p9qr,src_g_ab1", "based_on=src_k7m2p9qr"),
+            ("based_on=src_k7m2p9qr,src_g", "based_on=src_k7m2p9qr"),
+            ("a=1 src_id=src_gd", "a=1"),
+            ("h:0123456789ab based_on=src_g_ab12cd34ef_k7m2p9qr", "h:0123456789ab"),
+            ("h:0123456789ab categories=lab", "h:0123456789ab categories=lab"),
+            // an ordinary source can have a g there
+            ("src_id=src_gk7m2p9q", "src_id=src_gk7m2p9q"),
+            ("", ""),
+        ] {
+            assert_eq!(args_of_a_minor("propose_note", "propose", args), shown, "{args}");
+        }
     }
 
     // ------------------------------------------------------------ hash chain tests ----

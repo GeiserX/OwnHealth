@@ -1336,13 +1336,13 @@ const TRACES: [&str; 6] = ["", "-CHANGE", "-WITHDRAWN", "-NOTE", "-REVIEW", "-LO
 fn assert_genome(all: &str, genes: &[&str], file: bool, who: &str) {
     for (fact, gene, ..) in FINDINGS {
         let shown = genes.contains(&gene);
-        // only a minor's archive shows one finding alone. Its log keeps every entry, without the ids
+        // only a minor's archive shows one finding alone. Its log keeps every entry, without the ids and the arguments
         let minor = genes.len() == 1;
         assert_eq!(all.contains(fact), shown, "{who}: the fact id of {gene}");
         for trace in TRACES {
             assert_eq!(
                 all.contains(&format!("\"{gene}{trace}\"")),
-                shown || (minor && trace == "-LOG"),
+                shown && !(minor && trace == "-LOG"),
                 "{who}: {gene}{trace}"
             );
         }

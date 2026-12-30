@@ -410,7 +410,7 @@ Safety envelope, enforced in the server, not left to prompts:
 - **No silent negatives.** Absence is answered with a call_state or a coverage state.
 - **No write or delete.** No MCP tool imports, edits or deletes genome data or creates an export. An agent cannot propose a finding's status (no writer applies one); it can propose a note attached to the finding, which lands in the review queue (for example, a clinical report confirms a chip variant).
 - **Untrusted text.** Every free-text field from the facts file (`summary`, `evidence.native`, `confidence.basis`, `limitations[]`, coverage `note`, guidance text) is returned in the wrapper of [mcp.md section 9.1](mcp.md#91-untrusted-text) with `origin: genome_facts`.
-- **Audit.** Every genome call logs token, tool, profile, the query (rsID, gene or region) and the fact ids returned, never genotypes. The profile's access history shows it, for a minor without counts and ids (section 7).
+- **Audit.** Every genome call logs token, tool, profile, the query (rsID, gene or region) and the fact ids returned, never genotypes. The profile's access history shows it, for a minor without counts, ids and arguments (section 7).
 - **Budget.** Genome answers obey the 4k default and 15k maximum token budget; `get_genome_findings` without filters returns category counts plus E1 and E2 facts first.
 
 `get_source(src_id)` on a genome `src` returns the source assay, OwnGenome version, the contract file the fact came from (`origin.file`), db_versions and the import time.
