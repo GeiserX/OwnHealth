@@ -1146,3 +1146,89 @@ async fn the_source_of_a_child_s_profile_says_that_the_rule_applies() -> R {
     assert_eq!(json!(told), json!([["child", 1], ["self", 0]]), "{list}");
     Ok(())
 }
+
+/// The archive of a child holds the entries of the page, those about a hidden result too: a missing one would tell of
+/// that result. An entry that also names a record the guardian may not read stays out.
+#[tokio::test]
+async fn the_log_in_the_archive_of_a_child_misses_no_entry_about_a_hidden_result() -> R {
+    use ownhealth_core::provenance::{SrcIn, create_src};
+
+    let e = env().await?;
+    e.child(true).await?;
+    let (alex, lucia) = (e.fam.user("alex"), e.fam.profile("lucia"));
+    let mut c = e.db.pool.acquire().await?;
+    let mut sources: Vec<String> = Vec::new();
+    for (gene, kept_back) in [("CFTR", true), ("TPMT", false)] {
+        let source: String = sqlx::query_scalar(
+            "select src_id from genome_finding where profile_id = $1 and gene = $2 \
+             and (sensitive or adult_onset or carrier) = $3 order by src_id limit 1",
+        )
+        .bind(lucia)
+        .bind(gene)
+        .bind(kept_back)
+        .fetch_one(&mut *c)
+        .await?;
+        sources.push(source);
+    }
+    let (hidden, shown) = (&sources[0], &sources[1]);
+    let record = SrcIn {
+        profile_id: Some(lucia),
+        import_ref: Some("made-up".into()),
+        ..SrcIn::new("fhir_import")
+    };
+    let closed = create_src(&mut c, &record).await?;
+    sqlx::query(
+        "insert into condition (profile_id, text, src_id, fhir, sensitivity) \
+         values ($1, 'A made-up condition', $2, '{}', '{mental_health}')",
+    )
+    .bind(lucia)
+    .bind(&closed)
+    .execute(&mut *c)
+    .await?;
+    let mut reads = all_scopes();
+    reads.remove("read:sensitive");
+    set_grant(&mut c, alex, lucia, "guardian", Some(&reads), None, None).await?;
+    for (tool, args) in [
+        ("get_source", format!("src_id={hidden}")),
+        ("get_source", format!("src_id={shown}")),
+        (
+            "propose_note",
+            format!("based_on={hidden},{shown},src_k7m2p9qr kind=journal"),
+        ),
+        ("propose_note", format!("based_on={hidden} kind=journal")),
+        ("propose_note", format!("based_on={hidden},{closed} kind=journal")),
+    ] {
+        let entry = AuditEvent {
+            actor_id: Some(alex),
+            token_id: Some(e.token_id),
+            tool: Some(tool.into()),
+            profile_id: Some(lucia),
+            args_summary: Some(args),
+            ..AuditEvent::new("token", "mcp", "stored_before")
+        };
+        write_audit(&mut c, &entry).await?;
+    }
+    drop(c);
+    let stored = |rows: &[Value]| -> Vec<Value> {
+        let mut rows: Vec<&Value> = rows.iter().filter(|row| row["action"] == "stored_before").collect();
+        rows.sort_by_key(|row| row["id"].as_i64());
+        rows.iter()
+            .map(|row| json!([row["tool"], row["args_summary"]]))
+            .collect()
+    };
+    let (_, page) = e.app("alex", None, "/api/audit?limit=500&profile=lucia").await?;
+    let page = stored(page["items"].as_array().map(Vec::as_slice).unwrap_or_default());
+    let want = json!([
+        ["get_source", null],
+        ["get_source", null],
+        ["propose_note", "based_on=src_k7m2p9qr kind=journal"],
+        ["propose_note", "kind=journal"],
+        ["propose_note", format!("based_on={closed} kind=journal")]
+    ]);
+    assert_eq!(json!(page), want, "the page");
+    let archive = e.archive("lucia").await?;
+    let log = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
+    let log = stored(log.map(|(_, rows)| rows.as_slice()).unwrap_or_default());
+    assert_eq!(log, page[..4], "the archive");
+    Ok(())
+}
