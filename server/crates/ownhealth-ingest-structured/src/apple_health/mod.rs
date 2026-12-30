@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::get_profile;
-use ownhealth_core::blobs::{BlobOwner, BlobStore, Hold, hold_request_files};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, Hold};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::lock_set::{RowMode, lock_document};
@@ -43,7 +43,7 @@ use ownhealth_core::review_locks;
 use ownhealth_core::storage::{Full, HEADROOM, Room, Volume};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use tokio::io::AsyncBufReadExt as _;
 use uuid::Uuid;
 use zip::result::ZipError;
@@ -255,6 +255,11 @@ impl ParsedExport {
     pub(crate) fn carries_relatives(&self) -> bool {
         fhir::carries_relatives(&self.entries)
     }
+
+    /// The files its import stores beside the upload: the recordings.
+    pub(crate) fn recordings(&self) -> Vec<&str> {
+        self.ecgs.iter().map(|(_, _, _, sha)| sha.as_str()).collect()
+    }
 }
 
 /// `error` of a write to the store's tmp folder, naming the volume when it is full.
@@ -318,49 +323,6 @@ impl<'a> SpoolSpace<'a> {
         unlocked?;
         self.held += bytes;
         Ok(())
-    }
-}
-
-/// Keeps the recordings the import of an uploaded file stores until its rows commit: a file lands before
-/// the row that names it, and an import that stops after that leaves the file to nobody else. The import of
-/// a stored document takes none: it runs in its caller's transaction, and its next run writes the same
-/// files.
-pub(crate) struct RecordingHold<'a> {
-    pool: &'a PgPool,
-    hold: Option<Hold>,
-}
-
-impl<'a> RecordingHold<'a> {
-    pub(crate) fn new(pool: &'a PgPool) -> RecordingHold<'a> {
-        RecordingHold { pool, hold: None }
-    }
-
-    /// Hold the recordings of `parsed`, committed on a connection of its own before any of them lands.
-    pub(crate) async fn cover(&mut self, household: Uuid, profile: Uuid, parsed: &ParsedExport) -> Result<()> {
-        if !parsed.ecgs.is_empty() {
-            let files: Vec<&str> = parsed.ecgs.iter().map(|(_, _, _, sha)| sha.as_str()).collect();
-            let mut conn = self.pool.acquire().await?;
-            self.hold = Some(hold_request_files(&mut conn, household, profile, &files).await?);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn held(&self) -> Option<&Hold> {
-        self.hold.as_ref()
-    }
-
-    /// The import ended. A committed one released the hold; after any other its files go now, not when
-    /// the hold's time comes, so the next run finds their space free.
-    pub(crate) async fn end(self) {
-        let Some(hold) = self.hold else { return };
-        let ended: Result<()> = async {
-            let mut conn = self.pool.acquire().await?;
-            hold.give_up(&mut conn).await
-        }
-        .await;
-        if let Err(error) = ended {
-            tracing::warn!(%error, "the recordings of an import that failed stay until their hold ends");
-        }
     }
 }
 
@@ -926,7 +888,7 @@ pub(crate) async fn import_apple_health_for_profile(
 /// Locks the ECG files the import will file, the documents the profile holds for them and the export's
 /// row in the lock order, then reads the row again, so a concurrent retraction, move, or duplicate
 /// import stops cleanly before writing, and filing an ECG waits for no lock while the row is held.
-/// `held` keeps the ECG files until the caller's transaction commits ([`RecordingHold`]).
+/// `held` keeps the ECG files until the caller's transaction commits ([`ownhealth_core::blobs::ImportHold`]).
 pub(crate) async fn import_apple_health_parsed(
     conn: &mut PgConnection,
     blobs: &BlobStore,

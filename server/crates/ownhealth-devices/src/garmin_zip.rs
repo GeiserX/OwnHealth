@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Seek, Write};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
-use ownhealth_core::blobs::BlobOwner;
+use ownhealth_core::blobs::{BlobOwner, ImportHold};
 use ownhealth_core::documents::{GARMIN_READINGS_MIME, GarminMember, WEARABLES_DOC_TYPE};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
@@ -1227,6 +1227,15 @@ impl LockPlan for ReadingsFiling<'_> {
 }
 
 pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jobs::HandlerResult {
+    let pool = ctx.pool.clone();
+    let mut hold = ImportHold::new(&pool);
+    let out = import(ctx, job, export, &mut hold).await;
+    hold.end().await;
+    out
+}
+
+/// One run of an export's job. `hold` keeps the readings file until the import commits.
+async fn import(ctx: JobContext, job: Job, export: ExportSettings, hold: &mut ImportHold<'_>) -> jobs::HandlerResult {
     let channel = job
         .str("channel")
         .filter(|c| !c.is_empty())
@@ -1272,6 +1281,9 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
         }
         Err(error) => return Err(error.into()),
     };
+    if let Some(kept) = &kept {
+        fit::hold_kept(&ctx, hold, profile, kept.sha256()).await?;
+    }
     let mut tx = ctx.pool.begin().await?;
     // The profile, the export key and the readings file's claim, through one plan: filing the readings
     // document (`create_document`) takes them again, and must find them held.
@@ -1288,11 +1300,7 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
     }
     // the readings file lands under the claim just taken, held until this transaction ends
     let kept_sha = match kept {
-        Some(kept) => Some(
-            ownhealth_core::blobs::land_claimed(&mut tx, BlobOwner::Profile(profile), kept)
-                .await?
-                .0,
-        ),
+        Some(kept) => Some(fit::land_kept(&mut tx, hold, BlobOwner::Profile(profile), kept).await?),
         None => None,
     };
     let (mut out, document) = if let Some(kept) = kept_sha {
@@ -1315,7 +1323,8 @@ pub(crate) async fn run(ctx: JobContext, job: Job, export: ExportSettings) -> jo
     };
     out[export.flag] = details;
     release_source_items(&mut tx, profile, sha, document).await?;
-    sqlx::query("update job set result = $2 where id = $1")
+    // the job lets the ZIP go with its result: from this commit on, every run answers from the result
+    sqlx::query("update job set result = $2, payload = payload || '{\"upload_released\": true}'::jsonb where id = $1")
         .bind(job.id)
         .bind(&out)
         .execute(&mut *tx)
