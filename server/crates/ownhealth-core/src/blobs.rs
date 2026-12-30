@@ -1575,6 +1575,48 @@ pub async fn hold_request_files(
     hold_files(conn, household, profile, shas, until).await
 }
 
+/// Keeps the files that the import of an upload stores beside it until its rows commit: a file lands before
+/// the row that names it, and an import that stops after that leaves the file to nobody else. The import of a
+/// stored document takes none: it stores no other file, or its next run writes the same ones.
+#[must_use = "end it after every outcome of the import"]
+pub struct ImportHold<'a> {
+    pool: &'a sqlx::PgPool,
+    hold: Option<Hold>,
+}
+
+impl<'a> ImportHold<'a> {
+    pub fn new(pool: &'a sqlx::PgPool) -> ImportHold<'a> {
+        ImportHold { pool, hold: None }
+    }
+
+    /// Hold `profile`'s copies of `shas`, committed on a connection of its own before any of them lands.
+    pub async fn cover(&mut self, household: Uuid, profile: Uuid, shas: &[&str]) -> crate::Result<()> {
+        if !shas.is_empty() {
+            let mut conn = self.pool.acquire().await?;
+            self.hold = Some(hold_request_files(&mut conn, household, profile, shas).await?);
+        }
+        Ok(())
+    }
+
+    pub fn held(&self) -> Option<&Hold> {
+        self.hold.as_ref()
+    }
+
+    /// The import ended. A committed one released the hold; after any other its files go now, not when
+    /// the hold's time comes, so the next run finds their space free.
+    pub async fn end(self) {
+        let Some(hold) = self.hold else { return };
+        let ended: crate::Result<()> = async {
+            let mut conn = self.pool.acquire().await?;
+            hold.give_up(&mut conn).await
+        }
+        .await;
+        if let Err(error) = ended {
+            tracing::warn!(%error, "the files of an import that failed stay until their hold ends");
+        }
+    }
+}
+
 /// Put dead [`REMOVE_UPLOAD_JOB`]s and [`HOLD_JOB`]s back in the queue (for `profile`, or across all
 /// profiles when `None`), each at most once a day. A removal whose unlink kept failing (a disk fault)
 /// ends `dead` with a `job_failed` review item, and its job row is then the only record of a file no

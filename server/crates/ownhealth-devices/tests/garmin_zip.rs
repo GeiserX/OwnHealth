@@ -394,7 +394,7 @@ async fn a_last_attempt_that_saved_its_readings_ends_done_and_lets_go_of_the_zip
             let handler = jobs::handler_for(&last.kind).expect("Garmin handler");
             let answer = handler(env.ctx.clone(), last.clone()).await?.expect("Garmin result");
             assert_eq!(answer.get("document_id").is_some(), rows == &day, "{case}: {answer}");
-            // as it was at the commit: the ZIP is not let go yet
+            // as an older version left it at the commit: the ZIP is not let go yet
             sqlx::query("delete from job where kind = $1")
                 .bind(REMOVE_UPLOAD_JOB)
                 .execute(pool)
