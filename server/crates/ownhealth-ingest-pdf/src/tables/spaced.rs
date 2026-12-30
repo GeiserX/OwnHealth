@@ -6,6 +6,7 @@
 use super::{
     Cell, Cells, MAX_INFERRED_LINE_WORDS, PWord, PageModel, PageResult, Row, boxes, fold, is_metadata, line_text, rx,
 };
+use ownhealth_normalize::units::{UnitOrigin, read_unit};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -19,7 +20,7 @@ static COUNT_UNIT: LazyLock<Regex> = LazyLock::new(|| rx(r"^\*?(?:1000|10\^\d{1,
 
 fn unit(text: &str) -> bool {
     text.len() <= 32
-        && (ownhealth_normalize::to_ucum(text).is_some()
+        && (read_unit(Some(text), UnitOrigin::DisplayUcum).is_some()
             || COUNT_UNIT.is_match(text)
             || matches!(text, "AU/mL" | "mkmol/l" | "sec." | "fl." | "mm/h" | "U/l"))
 }

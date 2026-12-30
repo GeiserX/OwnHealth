@@ -300,6 +300,10 @@ impl TableSpec {
             .unwrap_or(&[])
     }
 
+    fn is_generic(&self) -> bool {
+        self.extractor == GENERIC.extractor
+    }
+
     fn is_flag(&self, t: &str) -> bool {
         self.flag_tokens.contains(t)
     }
@@ -617,7 +621,7 @@ pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Heade
     }
     // A report title over patient details is not a header. A birth label alone
     // does not decide this: a real two-column table can start below that label.
-    if spec.extractor == GENERIC.extractor {
+    if spec.is_generic() {
         let mut end = lines.len();
         found.reverse();
         found.retain(|(li, _)| {
@@ -1005,7 +1009,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
     // Parse centred tables only up to the next ordinary header. Keep the original
     // inference boundary when the centred parser could not recover a row.
     let centred = |block: &[Vec<PWord>]| {
-        if spec.extractor != GENERIC.extractor {
+        if !spec.is_generic() {
             return None;
         }
         let start = block.iter().position(|line| spaced::header(line))?;
@@ -1014,7 +1018,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
     let mut rows = Vec::new();
     let mut in_tables = 0;
     let mut needs_review = false;
-    let generic_ocr = page.flags.contains_key("ocr") && spec.extractor == GENERIC.extractor;
+    let generic_ocr = page.flags.contains_key("ocr") && spec.is_generic();
     let mut first_header = headers.first().map(|(_, h)| h.top);
     let mut header_count = headers.len();
     if let Some((_, table)) = centred(&lines[..headers.first().map_or(lines.len(), |(li, _)| *li)]) {
@@ -1031,7 +1035,7 @@ pub fn extract_page(page: &PageModel, spec: &TableSpec) -> PageResult {
         let body = &body[..following.as_ref().map_or(body.len(), |(start, _)| *start)];
         // "Test Results" can introduce patient details before the actual results.
         // Keep the header and exclude demographic lines, even if they span both columns.
-        let patient_block = spec.extractor == GENERIC.extractor && results_title(&lines[*li]) && has_birth_label(body);
+        let patient_block = spec.is_generic() && results_title(&lines[*li]) && has_birth_label(body);
         let parameters = generic_ocr && fold(&line_text(&lines[*li])).starts_with("parameter result ");
         let starts: Vec<f64> = header
             .regions
