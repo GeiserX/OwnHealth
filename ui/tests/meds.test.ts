@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { appliesToGene, speaksOf, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, uncalledGenes, type MedRecord } from '../src/lib/logic/meds.ts';
+import { appliesToGene, otherTextSrc, speaksOf, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, uncalledGenes, type MedRecord } from '../src/lib/logic/meds.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
@@ -277,6 +277,24 @@ test('two results of one gene do not share a key on the medicines page or in the
 	assert.match(card, /\{#each c\.pgx as x, i \(`\$\{x\.gene\}:\$\{i\}`\)\}/);
 	assert.match(card, /x\.usual_dose_not_quoted \? 'i2_usual_not_quoted' : 'i2_no_recs'/);
 	assert.equal(card.match(/speaksOf\(gd, x\)/g)?.length, 2);
+});
+
+test('the drug check shows the activity score of a result, in every language', () => {
+	const card = readFileSync(new URL('../src/lib/components/DrugCheckCard.svelte', import.meta.url), 'utf8');
+	assert.match(card, /\{#if x\.activity_score != null\}[^\n]*t\('i2_activity_score'\)[^\n]*\{labValue\(x\.activity_score\)\}/);
+	const said: Record<string, string> = { es: 'Puntuación de actividad', en: 'Activity score', de: 'Aktivitätsscore', fr: "Score d'activité", ca: "Puntuació d'activitat", it: 'Punteggio di attività', pt: 'Pontuação de atividade' };
+	for (const l of LANGS) assert.equal((l.table as Record<string, string>).i2_activity_score, said[l.code], l.code);
+});
+
+test('a DPWG text from another genome file than the result names that file', () => {
+	const result = { src: 'src_1' };
+	assert.equal(otherTextSrc({ based_on: ['src_1', 'src_2'] }, result), 'src_2');
+	assert.equal(otherTextSrc({ based_on: ['src_1'] }, result), null);
+	assert.equal(otherTextSrc({}, result), null);
+	const card = readFileSync(new URL('../src/lib/components/DrugCheckCard.svelte', import.meta.url), 'utf8');
+	assert.match(card, /\{@const other = otherTextSrc\(gd, x\)\}/);
+	assert.match(card, /\{#if other\}[^\n]*t\('med_dpwg_other_file'\)[^\n]*<SourceChip label="OwnGenome" src=\{other\} onopen=\{openSource\} \/>/);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).med_dpwg_other_file, l.code);
 });
 
 test('a drug with a result for only some of its CPIC genes names the others as not assessed', () => {

@@ -15,7 +15,7 @@ use ownhealth_core::access::{Scopes, today_utc};
 use ownhealth_core::records::active_medications;
 use ownhealth_core::{Error, Result};
 use ownhealth_genome::forms::{is_guidance_level, is_guideline_url};
-use ownhealth_genome::pgx_result::{PgxResult, any_differ};
+use ownhealth_genome::pgx_result::{PgxResult, any_differ, scored_as};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -71,7 +71,7 @@ fn dpwg_row(gene: &str, phenotype: Option<&str>, d: &Value) -> Option<Value> {
         });
         let fits = match call {
             Some((marker, positive)) => ownhealth_genome::hla_label_fits(marker, positive, Some(p)),
-            None => norm_value(gene, Some(p)) == norm_value(gene, phenotype),
+            None => ownhealth_genome::pgx_result::label_fits(gene, phenotype, p),
         };
         if !fits {
             return None;
@@ -475,9 +475,12 @@ fn confidence_rank(f: &Finding) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+fn score_of(f: &Finding) -> Option<f64> {
+    f.activity_score.and_then(|s| num(&s).parse().ok())
+}
+
 fn pgx_result(gene: &str, f: &Finding) -> PgxResult {
-    let score = f.activity_score.and_then(|s| num(&s).parse().ok());
-    PgxResult::new(gene, f.phenotype.as_deref(), score, f.diplotype.as_deref())
+    PgxResult::new(gene, f.phenotype.as_deref(), score_of(f), f.diplotype.as_deref())
 }
 
 /// Whether the result is the one that CPIC's usual dose is written for. The score decides where CPIC looks the gene up by score.
@@ -1138,6 +1141,10 @@ pub async fn check_drug(
         for (at, entry, text_src) in &file_guidance {
             let (gene, f) = &findings[*at];
             let mut phenotype = f.phenotype.as_deref();
+            // the text was picked by the score, so a result without a phenotype is read by its score here too
+            if key == "phenytoin" && gene == "CYP2C9" && phenotype.is_none() {
+                phenotype = score_of(f).and_then(|score| scored_as(gene, score));
+            }
             if guarded {
                 if entry["phenotype"].as_str().is_none() {
                     continue;

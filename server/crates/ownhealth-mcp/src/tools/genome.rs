@@ -32,7 +32,7 @@ nothing was looked up. Never read this as a negative result. A call without gene
 /// What an agent reads of a coverage row: fixed words and a number. The row's note is the file's free text and
 /// can tell of a result, so it stays out.
 const COVERAGE_FIELDS: [&str; 5] = ["target", "panel", "state", "reason", "fraction_callable"];
-const SUMMARY_FIELDS: [&str; 23] = [
+const SUMMARY_FIELDS: [&str; 24] = [
     "id",
     "category",
     "gene",
@@ -56,6 +56,7 @@ const SUMMARY_FIELDS: [&str; 23] = [
     "chip_note",
     "phase_note",
     "src",
+    "guidance_src",
 ];
 /// Checked as vocabulary at import (genome/schema.py).
 const VALIDATED_VALUE_KEYS: [&str; 2] = ["phenotype", "diplotype"];

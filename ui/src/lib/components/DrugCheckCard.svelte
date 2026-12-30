@@ -19,7 +19,7 @@
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable, withheldBy } from '#lib/logic/health';
-	import { speaksOf } from '#lib/logic/meds';
+	import { otherTextSrc, speaksOf } from '#lib/logic/meds';
 	import { statusParts } from '#lib/logic/manual_entry';
 	import { currentProfile } from '#lib/state/app.svelte';
 
@@ -144,6 +144,7 @@
 						<div><div class="dim" style="font-size:11px">{t('i2_g_gene')}</div><div style="font-size:18px;font-weight:650">{x.gene}</div></div>
 						<div><div class="dim" style="font-size:11px">{t('i2_diplotype')}</div><div style="font-size:18px;font-weight:650" class="mono">{x.diplotype ?? '—'}</div></div>
 						<div><div class="dim" style="font-size:11px">{t('i2_phenotype')}</div><div style="font-size:15px;font-weight:600;color:{act ? 'var(--watch)' : 'var(--text)'}">{phenotypeText(x.phenotype, t) ?? '—'}</div></div>
+						{#if x.activity_score != null}<div><div class="dim" style="font-size:11px">{t('i2_activity_score')}</div><div style="font-size:15px;font-weight:600" class="num">{labValue(x.activity_score)}</div></div>{/if}
 						<div style="margin-left:auto;text-align:right">
 							{#if x.evidence}<span class="pgx ev-{x.evidence}">{x.evidence}</span>{/if}
 							{#if x.confidence}<span class="pill {x.confidence === 'high' ? 'p-ok' : x.confidence === 'medium' ? 'p-watch' : 'p-stale'}"><i aria-hidden="true"></i>{t('i2_conf_' + x.confidence)}</span>{/if}
@@ -162,10 +163,12 @@
 						{#if recs.length > 1}<div class="note" style="margin-top:8px">{t('i2_indication')}</div>{/if}
 					{/if}
 					{#each dpwg as gd, i (i)}
+						{@const other = otherTextSrc(gd, x)}
 						<div class="dpwg">
 							<div class="dim" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em">DPWG{gd.level ? ' ' + gd.level : ''} · {gd.applies_to}</div>
 							<blockquote>“{quoteText(gd.quote)}” <span class="chip untrusted" title={t('med_dpwg_from_file')}>{t('fu_untrusted_chip')}</span></blockquote>
 							<div class="dim" style="font-size:11px">{t('med_dpwg_from_file')}{#if gd.url}{' · '}<span style="overflow-wrap:anywhere">{gd.url}</span>{/if}</div>
+							{#if other}<div class="dim" style="font-size:11px">{t('med_dpwg_other_file')} <SourceChip label="OwnGenome" src={other} onopen={openSource} /></div>{/if}
 						</div>
 					{/each}
 				</section>

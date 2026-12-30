@@ -636,7 +636,10 @@ fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option
         node.get(field)
             .and_then(|refs| src_values(refs).into_iter().find_map(|id| hidden.get(&id)))
     };
-    cited("src").or_else(|| if v2 { cited("based_on") } else { None })
+    // the drug guidance of a finding can come from another source than the finding
+    cited("src")
+        .or_else(|| cited("guidance_src"))
+        .or_else(|| if v2 { cited("based_on") } else { None })
 }
 
 fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: bool) -> Value {
@@ -827,4 +830,23 @@ pub async fn page_refusal(
         return Ok(Some(PageRefusal::Minor));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_finding_with_guidance_from_a_hidden_source_is_withheld() {
+        let hidden = HashMap::from([("src_b".to_string(), Why::Sensitive)]);
+        let finding = |guidance_src: Value| json!({"src": "src_a", "guidance_src": guidance_src});
+        for cut in [prune, prune_v2] {
+            let mut withheld = Withheld::default();
+            let all = [finding(json!("src_b")), finding(json!("src_c")), finding(Value::Null)];
+            let left = cut(json!({"findings": all}), &hidden, &mut withheld);
+            assert_eq!(left, json!({"findings": all[1..]}));
+            assert_eq!(withheld.sensitive, 1);
+        }
+    }
 }

@@ -808,6 +808,8 @@ export interface GenomeFindingFull extends Omit<GenomeFinding, 'call_state'> {
 	sensitive: boolean;
 	confirm_clinically: boolean;
 	limitations: UntrustedText[];
+	/** The source of the drug guidance, which can be another file than `src`; null without guidance. */
+	guidance_src?: string | null;
 	variants: { rsid: string | null; call_state: CallState; gt: string | null; zygosity: string | null }[];
 	source: { assay: string; tool: string; sample_id: string | null } | null;
 	/** A PGx call made against an older CPIC or PharmCAT release (null when current). */
@@ -972,7 +974,7 @@ export interface DrugCheckView {
 		gene: string;
 		diplotype: string | null;
 		phenotype: string | null;
-		activity_score: number | null;
+		activity_score: string | null;
 		evidence: string;
 		confidence: string;
 		call_state: CallState | null;

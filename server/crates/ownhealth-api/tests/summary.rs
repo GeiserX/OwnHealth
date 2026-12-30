@@ -180,6 +180,118 @@ async fn a_caregiver_prints_and_a_viewer_gets_labs_records_and_genome_withheld()
     Ok(())
 }
 
+/// A genome file with one made-up CYP2D6 result, and a text about codeine when `text` is given.
+fn cyp2d6_file(confidence: &str, version: &str, text: Option<&str>, sensitive: bool) -> Value {
+    let mut doc = synthetic::sam_facts();
+    doc["subject"]["sample_id"] = json!(format!("SHEET-{version}"));
+    doc["provenance"]["db_versions"]["cpic"] = json!(version);
+    let guidance: Vec<Value> = text
+        .iter()
+        .map(|t| json!({"drug": "codeine", "source": "DPWG", "level": "A", "recommendation": t}))
+        .collect();
+    doc["facts"] = json!([{
+        "id": ownhealth_genome::fact_id("pgx", "CYP2D6", "CYP2D6"), "category": "pgx", "gene": "CYP2D6",
+        "value": {"diplotype": "*4/*4", "phenotype": "Poor Metabolizer", "activity_score": 0.0, "call_state": "alt"},
+        "summary": "Made up.", "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": confidence, "basis": "synthetic"},
+        "sensitivity": {"level": if sensitive { "sensitive" } else { "normal" }},
+        "drug_guidance": guidance,
+    }]);
+    doc
+}
+
+/// The drug names of a genome row can come from another file than its result. The row, the printed sheet and its
+/// audit entry name each file that gives something, once, whichever file came first, and never a hidden one. The
+/// patient summary has no genome section, so it names none of them.
+#[tokio::test]
+async fn a_genome_row_names_the_source_of_its_drug_names() -> R {
+    let result = |text| cyp2d6_file("high", "2026-09", text, false);
+    let other = |sensitive| cyp2d6_file("medium", "2026-12", Some("Text of the other"), sensitive);
+    let newer = cyp2d6_file("high", "2027-06", Some("Text of the result"), false);
+    // (case, the file with the result, the other file, the row prints codeine, the row names the other file)
+    let cases = [
+        (
+            "the other file gives the text",
+            result(Some("Older text")),
+            other(false),
+            true,
+            true,
+        ),
+        ("only the other file has a text", result(None), other(false), true, true),
+        ("one file gives both", newer, other(false), true, false),
+        (
+            "the other file is hidden",
+            result(Some("Older text")),
+            other(true),
+            true,
+            false,
+        ),
+        ("the only text is hidden", result(None), other(true), false, false),
+    ];
+    for (case, result, other, drug, named) in &cases {
+        for result_first in [true, false] {
+            let env = Env::new(true).await?;
+            let mut c = env.pool().acquire().await?;
+            let (home, pid) = (env.fam().household_id, env.profile("alex"));
+            let mut src = Vec::new();
+            for doc in if result_first { [result, other] } else { [other, result] } {
+                let name = "genome-facts.json";
+                let (id, _) = synthetic::seed_genome(&mut c, &env.rt.blobs, home, pid, doc, &[], name, None).await?;
+                let own = "select f.src_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+                           where d.document_id = $1";
+                src.push(sqlx::query_scalar::<_, String>(own).bind(id).fetch_one(&mut *c).await?);
+            }
+            if !result_first {
+                src.reverse();
+            }
+            let (a, b) = (&src[0], &src[1]);
+            let what = format!("{case}, result first: {result_first}");
+
+            let opts = ownhealth_rules::summary::Options {
+                lang: "en".into(),
+                specialty: "gp".into(),
+                sensitive_open: false,
+                as_of: Utc::now().date_naive(),
+            };
+            let scopes = ownhealth_core::access::all_scopes();
+            let model = ownhealth_rules::summary::build(&mut c, pid, &scopes, &opts).await?;
+            drop(c);
+            let row = &model["genome"][0];
+            assert_eq!(
+                row["drugs"],
+                if *drug { json!(["codeine"]) } else { json!([]) },
+                "{what}"
+            );
+            assert_eq!(row["src"], if *named { json!([a, b]) } else { json!([a]) }, "{what}");
+            assert_eq!(model.to_string().contains(b.as_str()), *named, "{what}");
+
+            let mut alex = env.as_user(env.user("alex")).await?;
+            let body = json!({"lang": "en", "specialty": "gp"});
+            let r = alex.post("/api/profiles/alex/summary.pdf", &body).await?;
+            assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+            let text = lines(&r.bytes).concat();
+            assert!(text.contains(a.as_str()), "{what}: {text}");
+            assert_eq!(text.contains(b.as_str()), *named, "{what}: {text}");
+            let audited = "select coalesce(src_ids, '{}') from audit_event where via = 'export' \
+                           order by id desc limit 1";
+            let srcs: Vec<String> = sqlx::query_scalar(audited).fetch_one(env.pool()).await?;
+            for (id, n) in [(a, 1), (b, usize::from(*named))] {
+                assert_eq!(srcs.iter().filter(|s| *s == id).count(), n, "{what}: {srcs:?}");
+            }
+
+            let body = json!({"fmt": "ips", "lang": "en"});
+            let r = alex.post("/api/profiles/alex/export", &body).await?;
+            assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+            let text = String::from_utf8(r.bytes.to_vec())?;
+            let srcs: Vec<String> = sqlx::query_scalar(audited).fetch_one(env.pool()).await?;
+            for id in [a, b] {
+                assert!(!text.contains(id.as_str()) && !srcs.contains(id), "{what}: {srcs:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_sensitive_finding_prints_only_when_ticked_and_never_for_a_minor() -> R {
     let env = env().await?;

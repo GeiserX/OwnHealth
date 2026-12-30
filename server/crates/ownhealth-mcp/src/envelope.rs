@@ -333,8 +333,9 @@ fn walk(v: &Value, f: &mut dyn FnMut(&Value)) {
 }
 
 /// The fields that cite a source: a fact's own, the others it rests on (`based_on`, such as the earlier
-/// import of a day two imports share), and the ones that say the same.
-const SOURCE_FIELDS: [&str; 3] = ["src", "based_on", "corroborating_sources"];
+/// import of a day two imports share), the ones that say the same, and the one a finding's drug guidance
+/// comes from.
+const SOURCE_FIELDS: [&str; 4] = ["src", "based_on", "corroborating_sources", "guidance_src"];
 
 /// Every src id cited anywhere in `v`, in first-seen order: the one collector for every form of call, so
 /// the audit log names each source an answer cites (issue 557).
@@ -443,5 +444,7 @@ mod tests {
         assert_eq!(count_facts(&v), 2);
         let day = json!({"src": "src_new", "based_on": ["src_old"], "corroborating_sources": ["src_same"]});
         assert_eq!(collect_src_ids(&day), vec!["src_new", "src_old", "src_same"]);
+        let finding = json!([{"src": "src_a", "guidance_src": "src_b"}, {"src": "src_c", "guidance_src": null}]);
+        assert_eq!(collect_src_ids(&finding), vec!["src_a", "src_b", "src_c"]);
     }
 }

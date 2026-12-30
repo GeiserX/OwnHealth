@@ -31,7 +31,7 @@ use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::forms::is_pgs_id;
 use crate::is_unread;
-use crate::pgx_result::{PgxResult, any_differ};
+use crate::pgx_result::{self, PgxResult, any_differ};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::sensitive::{is_carrier_gene, is_sensitive_gene};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
@@ -677,6 +677,7 @@ pub fn finding_out(row: &FindingRow) -> Value {
         r.phenotype = None;
         r.activity_score = None;
         r.guidance_cpic_version = None;
+        r.guidance_src = None;
         if let Some(fact) = r.fact.0.as_object_mut() {
             fact.shift_remove("summary");
             fact.shift_remove("limitations");
@@ -777,9 +778,10 @@ pub fn finding_out(row: &FindingRow) -> Value {
                 "native": ev.get("native").cloned().unwrap_or(Value::Null),
             })
         });
-    // One name per drug, in first-seen order: CPIC and DPWG can both cover the same drug.
+    // One name per drug, in first-seen order: CPIC and DPWG can both cover the same drug. A text written for another
+    // result keeps its place and its label here, because it is what the file says, but it names no drug of this result.
     let mut drugs: Vec<Value> = Vec::new();
-    for g in &guidance {
+    for g in guidance.iter().filter(|g| !label_contradicts(row, g)) {
         if !drugs.contains(&g["drug"]) {
             drugs.push(g["drug"].clone());
         }
@@ -821,6 +823,7 @@ pub fn finding_out(row: &FindingRow) -> Value {
         "drugs": drugs,
         "drug_guidance": guidance,
         "guidance_cpic_version": row.guidance_cpic_version,
+        "guidance_src": row.guidance_src,
         "related_loinc": get(fact, "related_loinc").cloned().unwrap_or_else(|| json!([])),
         "source": {"assay": row.assay, "tool": row.owngenome_version, "sample_id": row.sample_id},
         "prs": prs,
@@ -926,11 +929,47 @@ fn guidance_rank(r: &FindingRow, rank: impl Fn(&Value) -> u8) -> u8 {
     entries.into_iter().flatten().map(rank).max().unwrap_or(0)
 }
 
+/// Whether a guidance entry is written for another result than the row's, by the rule that [`label_fits`] uses. An
+/// entry without a label, and one that the row gives no phenotype, score or marker to compare with, contradicts
+/// nothing: it is then the only thing the file says about the result.
+fn label_contradicts(row: &FindingRow, g: &Value) -> bool {
+    if g.get("phenotype").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    let comparable = if is_hla(row) {
+        marker_result(row).is_some()
+    } else {
+        let gene = row.gene.as_deref().unwrap_or_default();
+        let scored = row.activity_score.and_then(|score| pgx_result::scored_as(gene, score));
+        row.phenotype.is_some() || scored.is_some()
+    };
+    comparable && !label_fits(row, g)
+}
+
+/// Whether a guidance entry is written for the result of `winner`. An entry without a label is. The drug check reads
+/// phenytoin by the CYP2C9 score, so a phenotype that the file gives beside another score does not count there.
+fn label_fits(winner: &FindingRow, g: &Value) -> bool {
+    let Some(label) = g.get("phenotype").and_then(Value::as_str) else {
+        return true;
+    };
+    if is_hla(winner) {
+        return marker_result(winner).is_none_or(|(m, positive)| crate::hla_label_fits(&m, positive, Some(label)));
+    }
+    let gene = winner.gene.as_deref().unwrap_or_default();
+    // the score stands in for a phenotype the file does not give, and for phenytoin it decides
+    let phenytoin = gene == "CYP2C9" && guidance_matches(g, "RxNorm:8183", Some("phenytoin"));
+    let by_score = winner
+        .activity_score
+        .filter(|_| phenytoin || winner.phenotype.is_none())
+        .and_then(|score| pgx_result::scored_as(gene, score));
+    pgx_result::label_fits(gene, by_score.or(winner.phenotype.as_deref()), label)
+}
+
 /// One row per fact id across sources: a call wins over a site that was not read, then the higher
 /// confidence wins, then the newer import. The count of sources is
 /// kept. Drug guidance is quoted from the source with the newest CPIC version that carries guidance
 /// for the winning result (genomics.md 4), so an older call never brings older guidance with it. A source
-/// whose guidance has no text to quote never hides one that has.
+/// whose guidance has no text to quote, or only texts written for another result, never hides one that has.
 pub fn dedupe(rows: Vec<FindingRow>) -> Vec<FindingRow> {
     dedupe_with(rows, |_| true, quotable)
 }
@@ -976,10 +1015,11 @@ fn dedupe_with(
         let winner = &group[bi];
         let mut r = winner.clone();
         r.n_sources = group.len();
-        // a text that can be quoted first, then the newest CPIC version
+        // a text that can be quoted for this result first, then the newest CPIC version
         // on a tie the winning call's own guidance (Python's max keeps the
         // first maximal element)
         let mut source: Option<(usize, (u8, String, bool))> = None;
+        let fitting = |e: &Value| if label_fits(winner, e) { rank_entry(e) } else { 0 };
         for (i, g) in group.iter().enumerate() {
             if !visible(g)
                 || !g.fact.0.get("drug_guidance").is_some_and(truthy)
@@ -987,7 +1027,7 @@ fn dedupe_with(
             {
                 continue;
             }
-            let k = (guidance_rank(g, &rank_entry), g.cpic_version(), i == bi);
+            let k = (guidance_rank(g, fitting), g.cpic_version(), i == bi);
             if source.as_ref().is_none_or(|(_, cur)| k > *cur) {
                 source = Some((i, k));
             }
@@ -1147,6 +1187,10 @@ pub struct Findings {
     /// the gene grid never reads them as "no finding".
     #[serde(skip)]
     pub withheld_genes: Vec<String>,
+    /// Category and gene of each finding counted in `withheld_sensitive`, for the locked rows of the
+    /// Genome page. Never in an answer to an agent.
+    #[serde(skip)]
+    pub locked: Vec<(String, Option<String>)>,
 }
 
 /// Gated findings, strongest evidence first. `min_evidence` is the weakest level included (E2 shows
@@ -1264,6 +1308,7 @@ pub async fn collect_findings(
         }
         if why.is_some() {
             result.withheld_sensitive += 1;
+            result.locked.push((r.category, r.gene));
             continue;
         }
         if below(&r) {
@@ -1445,6 +1490,12 @@ fn actionable(f: &Value, guidance: &[Value]) -> bool {
         .filter(|p| !p.is_empty())
         .map(str::to_string)
         .or_else(|| {
+            // an activity score says which phenotype the result is; a label of the file cannot overrule it
+            let gene = f["gene"].as_str().unwrap_or_default();
+            let score = f["activity_score"].as_f64();
+            score.and_then(|s| pgx_result::scored_as(gene, s)).map(str::to_string)
+        })
+        .or_else(|| {
             guidance
                 .iter()
                 .find_map(|g| g.get("phenotype").and_then(Value::as_str).filter(|p| !p.is_empty()))
@@ -1519,12 +1570,7 @@ fn guidance_row<'a>(r: &'a FindingRow, rows: &[&'a FindingRow], rank: impl Fn(&V
     let Some((marker, positive)) = is_hla(r).then(|| marker_result(r)).flatten() else {
         return r;
     };
-    let quotes = |o: &FindingRow| {
-        guidance_rank(o, |g| {
-            let fits = crate::hla_label_fits(&marker, positive, g.get("phenotype").and_then(Value::as_str));
-            if fits { rank(g) } else { 0 }
-        })
-    };
+    let quotes = |o: &FindingRow| guidance_rank(o, |g| if label_fits(r, g) { rank(g) } else { 0 });
     rows.iter()
         .copied()
         .filter(|o| marker_result(o).is_some_and(|(m, p)| m == marker && p == positive) && quotes(o) > 0)
@@ -1574,7 +1620,11 @@ pub async fn pgx_for_drug_with(
         if !guidance_matches(g, cpic_drug_id, name.as_deref()) {
             return 0;
         }
-        quotable(g) * if g["source"] == "DPWG" { 2 } else { 1 }
+        // phenytoin: with no HLA-B result, or a score that contradicts the phenotype, the check quotes only a text with a
+        // label. With both results known a label still says which dose a text is for, so it comes first there too
+        let labelled = cpic_drug_id == "RxNorm:8183" && g["phenotype"].is_string();
+        let from_dpwg = if labelled { 3 } else { 2 };
+        quotable(g) * if g["source"] == "DPWG" { from_dpwg } else { 1 }
     };
     let rows = drug_rows(stored, &ids, &gate, rank);
     for r in &rows {
@@ -1620,7 +1670,10 @@ pub async fn pgx_for_drug_with(
                 .filter(|g| guidance_matches(g, cpic_drug_id, name.as_deref()))
                 .cloned()
                 .collect();
-            let quoted_version = if is_hla(r) && !guidance.is_empty() {
+            // a row without guidance for this drug names no file and no version for one
+            let quoted_version = if guidance.is_empty() {
+                Value::Null
+            } else if is_hla(r) {
                 json!(Some(source.cpic_version()).filter(|v| !v.is_empty()))
             } else {
                 f["guidance_cpic_version"].clone()
@@ -1642,7 +1695,7 @@ pub async fn pgx_for_drug_with(
                 "actionable": actionable(&f, &guidance),
                 "guidance": guidance,
                 "guidance_cpic_version": quoted_version,
-                "guidance_src": source.guidance_src.as_ref().unwrap_or(&source.src_id),
+                "guidance_src": (!guidance.is_empty()).then(|| source.guidance_src.as_ref().unwrap_or(&source.src_id)),
                 "coverage": coverage,
                 "stale": stale_of(r, day_of(as_of)),
                 "src": f["src"],

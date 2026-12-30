@@ -228,6 +228,11 @@ export function speaksOf(row: { applies_to: string; results?: Record<string, str
 	return appliesToGene(row.applies_to, result.gene) && (!own || own === result.src);
 }
 
+/** The source of a DPWG text that another genome file gave than the result: `based_on` then names both. */
+export function otherTextSrc(row: { based_on?: string[] }, result: { src: string }): string | null {
+	return row.based_on?.find((src) => src !== result.src) ?? null;
+}
+
 /**
  * The drug-check answer behind a current row's PGx badges: only from answers asked for this profile, and
  * never for a supplement (supplements are not in CPIC). Answers left from another profile show nothing.

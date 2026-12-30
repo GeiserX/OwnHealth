@@ -150,6 +150,12 @@
           "string"
         ]
       },
+      "guidance_src": {
+        "|": [
+          "null",
+          "src_id"
+        ]
+      },
       "hgvs": {
         "|": [
           "null",
