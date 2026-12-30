@@ -1,3 +1,3 @@
 ### Fixed
 
-- When two genome files give the same phenotype but not the same score, the text of one file is no longer shown for the result of the other. The same holds when the star alleles differ, or when the files give no phenotype, score or genotype to compare, so a text that was shown before can now be missing. HLA results are compared by the marker alone. This applies to the drug check, the findings list and the drug names in the doctor summary (#590).
+- A guideline text from one genome file is shown for the result of another file only when both files say the same: the phenotype, the score, the genotype and the call. Before, the phenotype was enough, although another score or genotype can mean another dose. So a text that was shown before can now be missing. HLA results are compared by the marker alone. This applies to the drug check, the findings list and the drug names in the doctor summary (#590).

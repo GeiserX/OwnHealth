@@ -31,7 +31,7 @@ use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
 use crate::forms::is_pgs_id;
 use crate::is_unread;
-use crate::pgx_result::{PgxResult, any_differ};
+use crate::pgx_result::{Call, PgxResult, any_differ, same_call};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
 use crate::sensitive::{is_carrier_gene, is_sensitive_gene};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
@@ -894,15 +894,17 @@ fn guidance_matches_call(source: &FindingRow, winner: &FindingRow, own: bool) ->
     {
         return false;
     }
-    // the same phenotype with another score can mean another dose, and a file without a score does not say which. Two
-    // files that give no phenotype, score or genotype can hold opposite calls, so neither lends its text
-    let (from, to) = (pgx_result_of(source), pgx_result_of(winner));
-    known_result(source)
-        && known_result(winner)
-        && same_phenotype(source, winner)
-        && to.says_something()
-        && from.same_score(&to)
-        && !from.differs(&to)
+    let gene = winner.gene.as_deref().unwrap_or_default();
+    known_result(source) && known_result(winner) && same_call(gene, &call_of(source), &call_of(winner))
+}
+
+fn call_of(r: &FindingRow) -> Call<'_> {
+    Call {
+        phenotype: r.phenotype.as_deref(),
+        score: r.activity_score,
+        diplotype: r.diplotype.as_deref(),
+        call_state: r.call_state.as_deref(),
+    }
 }
 
 fn pgx_result_of(r: &FindingRow) -> PgxResult {
@@ -912,11 +914,6 @@ fn pgx_result_of(r: &FindingRow) -> PgxResult {
         r.activity_score,
         r.diplotype.as_deref(),
     )
-}
-
-fn same_phenotype(a: &FindingRow, b: &FindingRow) -> bool {
-    a.phenotype.as_deref().unwrap_or_default().to_lowercase()
-        == b.phenotype.as_deref().unwrap_or_default().to_lowercase()
 }
 
 /// 1 for a guidance entry with a text that can be quoted, else 0: a missing, empty or blank text says nothing.
