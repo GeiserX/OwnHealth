@@ -26,6 +26,20 @@ pub trait ResultReader: Sized + Send + Sync {
     /// The same for its sensitive data.
     fn reads_sensitive(&self, scope: &str) -> bool;
 
+    /// Whether they open this file, on whichever profile it is. A reader of this profile alone has the files on it.
+    fn opens_file(&self, conn: &mut PgConnection, file: Uuid) -> impl Future<Output = Result<bool>> + Send {
+        let profile = self.profile_id();
+        async move {
+            Ok(
+                sqlx::query_scalar("select exists (select 1 from document where id = $1 and profile_id = $2)")
+                    .bind(file)
+                    .bind(profile)
+                    .fetch_one(conn)
+                    .await?,
+            )
+        }
+    }
+
     /// The same reader without the emergency access they have. None when they have none.
     fn without_emergency(&self) -> Option<Self> {
         None
@@ -50,6 +64,10 @@ impl ResultReader for Permission {
 
     fn reads_sensitive(&self, scope: &str) -> bool {
         self.may_read_sensitive(scope)
+    }
+
+    async fn opens_file(&self, conn: &mut PgConnection, file: Uuid) -> Result<bool> {
+        ownhealth_core::documents::file_opens_anywhere(conn, self, file).await
     }
 
     fn without_emergency(&self) -> Option<Self> {
@@ -122,6 +140,35 @@ pub async fn show_held_judgement<R: ResultReader>(
         }
     }
     Ok(())
+}
+
+/// The range the card of a waiting result shows `reader`, when it hides the one accepting it now would store
+/// ([`show_held_judgement`]). None when it shows that one, or holds no single result.
+pub async fn hidden_card_range<R: ResultReader>(
+    conn: &mut PgConnection,
+    reader: &R,
+    payload: &Value,
+) -> Result<Option<Value>> {
+    let Some(mut payload) = payload.as_object().cloned() else {
+        return Ok(None);
+    };
+    if !payload.get("observation").is_some_and(Value::is_object) {
+        return Ok(None);
+    }
+    // the range alone: no check is shown, so none is read
+    review::settle_legacy_checks(&mut payload);
+    payload.shift_remove("checks");
+    let mut item = Map::from_iter([("payload".to_string(), Value::Object(payload))]);
+    let mut stored = item.clone();
+    show_held_judgement(&mut *conn, Some(reader), &mut item).await?;
+    show_held_judgement(&mut *conn, None::<&R>, &mut stored).await?;
+    let range = |item: &Map<String, Value>| {
+        let shown = &item["payload"]["observation"];
+        json!({"ref_low": shown["ref_low"], "ref_high": shown["ref_high"],
+            "printed_ref_range": shown["printed_ref_range"]})
+    };
+    let shown = range(&item);
+    Ok((shown != range(&stored)).then_some(shown))
 }
 
 /// What the results of one item leave of its reasons once range checks are withheld from a reviewer:

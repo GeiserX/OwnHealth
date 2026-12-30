@@ -213,7 +213,9 @@ async fn tool_accounting_uses_only_the_releases_sent() -> R {
         let r = cl.call("get_genome_findings", json!({"profile": "me"})).await?;
         let env = r.ok();
         assert_eq!(env["db_versions"]["clinvar"], "2026-10-28");
-        assert_eq!(env["db_versions"].get("operator").is_some(), mode == "full");
+        // a name that is no database comes only in full mode, as text from the file
+        assert!(env["db_versions"].get("operator").is_none(), "{mode}");
+        assert_eq!(env["db_versions"].get("other").is_some(), mode == "full");
         let sent = (ownhealth_mcp::envelope::dumps(&env).len() + r.text.len()) as i64;
         assert_eq!(charged(&w, &tok).await?, (1, sent), "{mode}");
         let audited: i32 = sqlx::query_scalar(

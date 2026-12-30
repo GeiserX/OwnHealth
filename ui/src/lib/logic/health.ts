@@ -20,6 +20,16 @@ export function sliceSources(series: { device?: string | null }[]): string[] {
 	return out;
 }
 
+/** How many days on screen show a source with data in clearly fewer hours than another one (`partial_day`). */
+export function partialDays(series: { partial_day?: unknown }[]): number {
+	return series.filter((p) => p.partial_day != null).length;
+}
+
+/** The hours a day's source lacks as text: '12:00–21:00, 22:00–24:00'. */
+export function gapText(gaps: { from: string; to: string }[]): string {
+	return gaps.map((g) => `${g.from}–${g.to}`).join(', ');
+}
+
 /** Average and coverage of the days on screen: days with a value, their mean, and the share of days covered. */
 export function sliceStats(vals: (number | null)[]): { avg: number | null; days: number; coverage: number } {
 	const nums = vals.filter((v): v is number => v != null);

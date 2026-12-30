@@ -4,6 +4,7 @@
 use ownhealth_core::Error;
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
+use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{Job, JobContext, JobError};
 use ownhealth_core::lock_set::{RowMode, lock_document};
 use serde_json::Value;
@@ -120,6 +121,7 @@ pub async fn lock_profile_then_document_with_limit(
     }
 }
 
+use crate::apple_health::RecordingHold;
 use crate::py;
 
 fn uuid_field(payload: &Value, key: &str) -> Result<Uuid, JobError> {
@@ -189,6 +191,68 @@ pub async fn document_of_type(
     Ok(doc.id)
 }
 
+/// The answer an earlier attempt of this job left, read before a retry does anything. It belongs to
+/// the job, even when its document has moved or was removed since.
+async fn kept_result(pool: &sqlx::PgPool, job: &Job) -> Result<Option<Value>, JobError> {
+    if job.attempts <= 1 {
+        return Ok(None);
+    }
+    saved_result(pool, job.id, &job.kind).await
+}
+
+/// Puts the import's answer on its job, in the transaction that saves the entries: a worker can die
+/// after the commit and before the job is marked done. From that commit on the document holds the file, so the
+/// job lets it go in the same update (`upload_released`): a move of the document right after it takes the old
+/// copy along, and no later run of the job reads the file. When another worker took the job meanwhile and
+/// its answer is saved, that answer stays and is returned, whatever this worker found: the file imported
+/// already, or withdrawn since. The condition is part of the update, so it is checked again after a wait
+/// for the other worker's commit.
+///
+/// A worker can also come here after its lease ended and somebody was told that the import failed. Then this is an
+/// error, so its transaction ends without the entries and what that person read stays true. A job that is `failed`
+/// and has no `job_failed` item yet still takes the answer, and the pass that would file the item ends it as done.
+pub(crate) async fn keep_result(conn: &mut PgConnection, job: &Job, summary: ImportSummary) -> Result<Value, JobError> {
+    let result = summary.to_value();
+    // the row first and the item by a statement of its own, which sees what the holder of the row committed
+    sqlx::query("select id from job where id = $1 and kind = $2 for no key update")
+        .bind(job.id)
+        .bind(&job.kind)
+        .execute(&mut *conn)
+        .await?;
+    let reported: bool = sqlx::query_scalar(
+        "select exists (select 1 from job j where j.id = $1 and j.kind = $2 and j.result->>'document_id' is null \
+           and (j.state = 'dead' or (j.state = 'failed' and exists (select 1 from review_item r \
+             where r.kind = 'job_failed' and r.payload->>'job_id' = j.id::text))))",
+    )
+    .bind(job.id)
+    .bind(&job.kind)
+    .fetch_one(&mut *conn)
+    .await?;
+    if reported {
+        return Err(JobError::retry(
+            "the job was reported as failed before its import was saved",
+        ));
+    }
+    let written = sqlx::query(
+        "update job set result = $3, \
+         payload = case when $3::jsonb->>'document_id' is null then payload \
+         else payload || '{\"upload_released\": true}' end \
+         where id = $1 and kind = $2 and result->>'document_id' is null",
+    )
+    .bind(job.id)
+    .bind(&job.kind)
+    .bind(&result)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if written == 0
+        && let Some(done) = saved_result(&mut *conn, job.id, &job.kind).await?
+    {
+        return Ok(done);
+    }
+    Ok(result)
+}
+
 pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
     let ndjson = job.payload.get("format").and_then(Value::as_str) == Some("ndjson");
     let mime = if ndjson {
@@ -219,6 +283,11 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
         // point that imports them takes it (#305 review round 4)
         lock_history_then_profile(&mut tx, pid).await?;
     }
+    // another worker may have finished this job while this one waited for the lock, and the document
+    // may be gone since: to look later would bring it back
+    if let Some(done) = saved_result(&mut *tx, job.id, &job.kind).await? {
+        return Ok(Some(done));
+    }
     let doc = document_for(&mut tx, &ctx.blobs, &job.payload, mime, "fhir").await?;
     let reviewed = approved_profile.map(|profile| (profile, ndjson));
     let summary = crate::fhir::import_fhir_for_profile(&mut tx, &ctx.blobs, doc, reviewed)
@@ -228,8 +297,9 @@ pub async fn import_fhir_job(ctx: JobContext, job: Job) -> Result<Option<Value>,
             Error::Invalid(m) => JobError::permanent(format!("not a readable FHIR file: {m}")),
             other => JobError::from(other),
         })?;
+    let result = keep_result(&mut tx, &job, summary).await?;
     tx.commit().await?;
-    Ok(Some(summary.to_value()))
+    Ok(Some(result))
 }
 
 fn map_apple_health_err(e: Error) -> JobError {
@@ -241,14 +311,50 @@ fn map_apple_health_err(e: Error) -> JobError {
 }
 
 /// A committed result belongs to the job even after its document moves or is removed.
-async fn apple_health_result<'c>(executor: impl sqlx::PgExecutor<'c>, job_id: i64) -> Result<Option<Value>, JobError> {
-    Ok(sqlx::query_scalar(
-        "select result from job where id = $1 and kind = 'import.apple_health' \
-         and result->>'document_id' is not null",
+pub(crate) async fn saved_result<'c>(
+    executor: impl sqlx::PgExecutor<'c>,
+    job_id: i64,
+    kind: &str,
+) -> Result<Option<Value>, JobError> {
+    Ok(
+        sqlx::query_scalar("select result from job where id = $1 and kind = $2 and result->>'document_id' is not null")
+            .bind(job_id)
+            .bind(kind)
+            .fetch_optional(executor)
+            .await?,
     )
-    .bind(job_id)
-    .fetch_optional(executor)
-    .await?)
+}
+
+/// The answer that an upload's import saved on its job ([`keep_upload_result`]). None for a job that reads a stored
+/// document again: a retraction can count on that job to run once more, so nothing may answer for it.
+pub async fn saved_upload_result<'c>(
+    executor: impl sqlx::PgExecutor<'c>,
+    job: &Job,
+) -> Result<Option<Value>, JobError> {
+    if py::truthy(job.payload.get("document_id")) {
+        return Ok(None);
+    }
+    saved_result(executor, job.id, &job.kind).await
+}
+
+/// Puts an upload's answer on its job and lets its file go, as [`keep_result`] does, for an import that never waits
+/// for the job's row: who holds that row can wait for the document, which this import holds. It is the last statement
+/// before the commit. When somebody holds the row, the job keeps no answer, and a later run imports the file again.
+pub async fn keep_upload_result(conn: &mut PgConnection, job: &Job, result: &Value) -> Result<(), JobError> {
+    if py::truthy(job.payload.get("document_id")) {
+        return Ok(());
+    }
+    sqlx::query(
+        "update job set result = $3, payload = payload || '{\"upload_released\": true}' \
+         where id = (select id from job where id = $1 and kind = $2 and result->>'document_id' is null \
+           and $3::jsonb->>'document_id' is not null for no key update skip locked)",
+    )
+    .bind(job.id)
+    .bind(&job.kind)
+    .bind(result)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Hold the job row through apply so the receipt or a partition wait settles before the reaper.
@@ -278,11 +384,17 @@ async fn finish_apple_health_job(
 ) -> Result<Option<Value>, JobError> {
     match result {
         Ok(summary) => {
-            sqlx::query("update job set result = $2 where id = $1")
-                .bind(job.id)
-                .bind(&summary)
-                .execute(&mut *tx)
-                .await?;
+            // the job lets its file go with the answer, as in `keep_result`
+            sqlx::query(
+                "update job set result = $2, \
+                 payload = case when $2::jsonb->>'document_id' is null then payload \
+                 else payload || '{\"upload_released\": true}' end \
+                 where id = $1 and kind = 'import.apple_health'",
+            )
+            .bind(job.id)
+            .bind(&summary)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             Ok(Some(summary))
         }
@@ -296,9 +408,18 @@ async fn finish_apple_health_job(
 }
 
 pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option<Value>, JobError> {
-    if job.attempts > 1
-        && let Some(done) = apple_health_result(&ctx.pool, job.id).await?
-    {
+    let mut recordings = RecordingHold::new(&ctx.pool);
+    let result = run_apple_health_job(&ctx, &job, &mut recordings).await;
+    recordings.end().await;
+    result
+}
+
+async fn run_apple_health_job(
+    ctx: &JobContext,
+    job: &Job,
+    recordings: &mut RecordingHold<'_>,
+) -> Result<Option<Value>, JobError> {
+    if let Some(done) = kept_result(&ctx.pool, job).await? {
         return Ok(Some(done));
     }
     if py::truthy(job.payload.get("document_id")) {
@@ -309,7 +430,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
             .get("profile_id")
             .map(|_| uuid_field(&job.payload, "profile_id"))
             .transpose()?;
-        if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
+        if let Some(done) = lock_apple_health_job(&mut tx, job).await? {
             return Ok(Some(done));
         }
         let mut apply = tx.begin().await?;
@@ -322,7 +443,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         } else {
             apply.rollback().await?;
         }
-        return finish_apple_health_job(&ctx, &job, tx, result).await;
+        return finish_apple_health_job(ctx, job, tx, result).await;
     }
     let household = uuid_field(&job.payload, "household_id")?;
     let profile_id = uuid_field(&job.payload, "profile_id")?;
@@ -353,6 +474,12 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
         } else {
             None
         };
+        if let Some(Ok(parsed)) = &parsed {
+            recordings
+                .cover(household, profile_id, parsed)
+                .await
+                .map_err(map_apple_health_err)?;
+        }
         let mut tx = ctx.pool.begin().await?;
         // an export whose clinical records hold a relative may publish shared family history: the
         // history head before the profile then (#305 review round 4)
@@ -362,7 +489,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
             ownhealth_core::access::lock_profile_for_update(&mut tx, profile_id).await?;
         }
         // A different lease may have committed while this worker was staging, even if staging failed.
-        if let Some(done) = lock_apple_health_job(&mut tx, &job).await? {
+        if let Some(done) = lock_apple_health_job(&mut tx, job).await? {
             return Ok(Some(done));
         }
         let saved = saved_apple_health_import(&mut tx, household, profile_id, &hash).await?;
@@ -370,17 +497,23 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
             (Some(done), _) => {
                 // A fresh job records an arrival even when the document is already imported.
                 document_for(&mut tx, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-                Ok(done)
+                Ok(crate::fhir::repeat_of(&done).to_value())
             }
             (None, Some(parsed)) => {
                 let parsed = parsed?;
                 let mut apply = tx.begin().await?;
                 let doc = document_for(&mut apply, &ctx.blobs, &job.payload, "application/zip", "apple_health").await?;
-                let result =
-                    crate::apple_health::import_apple_health_parsed(&mut apply, &ctx.blobs, doc, profile_id, parsed)
-                        .await
-                        .map(|summary| summary.to_value())
-                        .map_err(map_apple_health_err);
+                let result = crate::apple_health::import_apple_health_parsed(
+                    &mut apply,
+                    &ctx.blobs,
+                    doc,
+                    profile_id,
+                    parsed,
+                    recordings.held(),
+                )
+                .await
+                .map(|summary| summary.to_value())
+                .map_err(map_apple_health_err);
                 if result.is_ok() {
                     apply.commit().await?;
                 } else {
@@ -395,7 +528,7 @@ pub async fn import_apple_health_job(ctx: JobContext, job: Job) -> Result<Option
                 continue;
             }
         };
-        return finish_apple_health_job(&ctx, &job, tx, result).await;
+        return finish_apple_health_job(ctx, job, tx, result).await;
     }
 }
 

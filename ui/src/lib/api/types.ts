@@ -1,6 +1,7 @@
 // REST API types. This file mirrors CONTRACTS.md "REST API": change both together.
 // Ids are UUID strings, dates ISO 8601 strings, decimals arrive as JSON numbers or strings.
 
+import type { PrintedValue } from '#lib/logic/cited';
 import type { Features } from '#lib/logic/features';
 import type { Lang, Localized, McpLang } from '../i18n/langs';
 
@@ -97,6 +98,28 @@ export interface SourceDetail {
 	created_at: IsoDateTime;
 	text: UntrustedText | null;
 	content_withheld?: SourceContentWithheld;
+	/** The page a corrected value was first read from; absent when the reader cannot open one. */
+	printed?: {
+		document: { id: Uuid; doc_type: string | null; mime: string; pages: number | null };
+		location: { page: number; bbox: [number, number, number, number] | null; units: 'pt' };
+	};
+	/** Each edit of the value up to this version, oldest first. */
+	corrections?: {
+		recorded_at: IsoDateTime;
+		reason: string | null;
+		from: { value: string | null; unit: string | null };
+		to: { value: string | null; unit: string | null };
+	}[];
+}
+
+/** What is printed on file behind a citation, and what became of it. */
+export interface SourcePrinted {
+	/** Of the source as a whole; null for one with no printed value. A source can stand behind several results. */
+	state: 'unchanged' | 'corrected' | 'withdrawn' | null;
+	/** Each result, with what became of it. */
+	printed: (PrintedValue & { state: 'unchanged' | 'corrected' | 'withdrawn' })[];
+	/** The versions in use now that this reader can open. `replaces` is the index in `printed` of the result that each came after. */
+	in_use: (PrintedValue & { src_id: string; replaces: number })[];
 }
 
 export interface Check {
@@ -186,6 +209,8 @@ export interface ReviewItem {
 	profile_id: Uuid | null;
 	status: 'open' | 'accepted' | 'rejected' | 'dismissed';
 	reasons: string[];
+	/** A token of what this card shows, on an open item that holds results. Its accept sends it back. */
+	seen?: string;
 	document_id: Uuid | null;
 	candidate_row_id: Uuid | null;
 	observation_id: Uuid | null;
@@ -412,6 +437,16 @@ export interface VariantLookup {
 
 // ---------------------------------------------------- lane C: wearables, records ----
 
+/** Only on a day of a continuous metric whose source has data in at least 3 hours fewer than another source. */
+export interface PartialDay {
+	hours_with_data: number;
+	other_source_id: number;
+	other_device: string;
+	other_hours_with_data: number;
+	/** the hours in which only the other source has data, local HH:MM (24:00 is the end of the day) */
+	gaps: { from: string; to: string }[];
+}
+
 export interface WearableMetric {
 	metric: string;
 	label: string;
@@ -424,7 +459,7 @@ export interface WearableMetric {
 	avg_30d: number | null;
 	avg_30d_days: number;
 	/** each day comes from the highest-priority source that has data, named on the day */
-	series: { date: IsoDate; value: number | null; min: number | null; max: number | null; source_id: number | null; device: string | null }[];
+	series: { date: IsoDate; value: number | null; min: number | null; max: number | null; source_id: number | null; device: string | null; partial_day?: PartialDay }[];
 	coverage_pct: number;
 	/** the one source of the days read, or null when several (or none) gave them */
 	source: string | null;
@@ -456,6 +491,7 @@ export interface WearableSeries {
 		coverage: number;
 		source_id: number;
 		device: string | null;
+		partial_day?: PartialDay;
 	}[];
 	/** only when an HRV source was left out of this series */
 	limitations?: string[];
@@ -464,6 +500,8 @@ export interface WearableSeries {
 export interface WearablesSummary {
 	metrics: WearableMetric[];
 	devices: { source_id: number; provider: string; device: string | null; device_id: string | null; last_sample: IsoDateTime | null; coverage_pct: number }[];
+	/** Only when a push feed went silent: when its last new readings came in. */
+	no_new_readings?: { kind: string; name: string; since: IsoDateTime }[];
 }
 
 export interface RecordOut {
@@ -1033,13 +1071,14 @@ export interface Calculators {
 // v0.3 document gaps (GET /profiles/{p}/gaps): ownhealth.gaps/v1 in one language, trimmed to the caller's scopes.
 export interface GapItem {
 	key: string;
-	rule: 'visit_without_report' | 'records_hole';
+	rule: 'visit_without_report' | 'records_hole' | 'claim_without_report';
 	source: string;
 	cite: string;
 	src: string[];
 	documents?: Uuid[];
 	labs?: boolean;
-	/** visit_without_report: the visit day, its provider and the letter of the profile's country, if any */
+	/** visit_without_report: the visit day, its provider and the letter of the profile's country, if any;
+	 * claim_without_report: the first day of the claim and its provider, when the claim names one */
 	date?: IsoDate;
 	provider?: string;
 	letter?: string;
@@ -1065,6 +1104,8 @@ export interface Gaps {
 	hidden?: GapItem[];
 	withheld: number;
 	withheld_scopes: string[];
+	/** A claims file this caller may open could not be read, so visits can be missing; absent otherwise. */
+	claims_unread?: true;
 	/** Absent for a caller without read:records. */
 	gaps_hash?: string;
 }

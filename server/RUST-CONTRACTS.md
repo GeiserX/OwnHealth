@@ -102,7 +102,11 @@ The Python rules (CONTRACTS.md section 3) hold, with these Rust names:
     `result`) is not a read of health data, so it is named in no row, except a DICOM import, which is
     named for every caller with read:records on its profile, whatever it shows; a response that names no
     job writes no row (an empty response still writes one row with no profile). A response that shows a
-    job's filename, error or result writes one row per profile it read, naming those jobs.
+    job's filename, error or result writes one row per profile it read, naming those jobs. A PDF import's
+    counts leave out the changed values its own run wrote when those do not show (`extraction_run.job_id`; the
+    last run, when a job ran again after its worker died). An
+    import from before that column which overlapped another one of the same document has a null `result` for
+    every caller.
   - `GET /api/inboxes/health` and `GET /api/inboxes/{id}/health`, for a person or an agent, in either
     format: a response that shows at least one source writes one row per profile it shows (no profile
     for the household's own sources), naming those sources, since a source's kind names a device. A
@@ -137,6 +141,7 @@ BlobStore::for_settings(&settings) / ::new(root) (plain) / ::with_keys(root, Arc
         .write_bytes(&claim, owner, &[u8]) -> String .write_reader / .write_async / .write_file -> (String, u64)
         // tests (feature testing): .put_bytes(owner, &[u8]) and the rest without the claim, .rekey(from, to, sha)
         .open_seek / .open_async / .with_local_copy / .get_bytes / .exists / .size (owner, sha)
+        .spaces() -> storage::Spaces   // free space of tmp and of the stored files; .check(temporary, documents), .role(Volume)
         .rekey_claimed(&claim, from, to, sha) .delete(owner, sha) .forget_profile(id) .forget_pending(item)
         .sweep_unkeyed(conn)   // removes enc/ and pending/ folders whose key row is gone or a tombstone
         .forget_settled(conn, slot)   // a settled item's or deleted profile's folder, unless a backup copies
@@ -194,6 +199,7 @@ Check::pass(name) / Check::fail(name, reason); REASON_CODES, SOURCE_ALLOWANCES
 // review
 route_fact(conn, RouteFact::new(&obs, effective_precision, &src, &checks, row_conf, allowance, identity) { threshold, provisional, ... })
 create_extraction_run(conn, document_id, extractor, version, config_hash, engine, engine_version) -> Uuid
+record_run_job(conn, ImportSummary::run, job_id, worker_id)   // the job handler, last before each commit; an error once the worker lost the job
 submit_candidate(conn, run_id, &CandidateIn, allowance, identity, threshold, provisional) -> RouteResult
 create_item(conn, &ReviewItemIn) -> Uuid; get_item; list_items(conn, &ItemQuery); count_open
 accept(conn, item, user, edits) -> Vec<Uuid>; reject(reason); reopen; dismiss; bulk_accept
@@ -208,6 +214,7 @@ write_audit(conn, &AuditEvent) -> i64; hash_arg(value) -> "h:<12 hex>"; list_aud
 // jobs
 enqueue(conn, kind, &payload, EnqueueOptions { queue, dedupe_key, priority, run_after, max_attempts }) -> Option<i64>
 register_handler(kind, Handler); claim / complete / fail / reap_expired / run_one / drain / start_workers
+queue_health::check(conn) -> QueueHealth { checked_at, kinds }; .state() / .ok() / .json() / .text()   // read only; check_at(conn, now, kinds) takes the clock
 JobError::retry(msg) / ::permanent(msg) / ::typed(type_name, msg)    // last_error = "<Type>: <msg>"[:500]
 // ingest, text, demo
 ImportSummary { document_id, accepted, queued, skipped, reasons }; .count(&RouteResult)
@@ -244,12 +251,14 @@ Each crate's `src/lib.rs` documents them. The shapes:
 | ingest-pdf (B) | `import_pdf(conn, blobs, document_id, force) -> Result<ImportSummary>` | job `import.pdf` |
 | | `page_words(conn, blobs, document_id, page_no) -> Result<Vec<Word>>` | F, I |
 | | `render_page_png(blobs, sha, page_no, scale) -> Result<Vec<u8>>` (blocking) | I |
+| | `pages::OpenPdf::open(blobs, owner, sha) -> Result<OpenPdf>`; `render_png(page_no, scale)`, `render_rgb(page_no, scale) -> Result<(Vec<u8>, u32, u32)>`: one open for several pages (blocking) | ocr |
 | | `ground_value(conn, blobs, document_id, page_no, name, value) -> Result<Option<[f64; 4]>>` | F |
 | ingest-structured (C) | `fhir::import_fhir`, `apple_health::import_apple_health` `-> Result<ImportSummary>` | jobs |
 | | `fhir::import_pull(conn, blobs, source_id, document_id) -> Result<PullSummary>`: a connector's stored bundle; `source_item` keyed `<type>/<id>@<versionId or sha>` (the sha leaves out `meta.lastUpdated`, `versionId`, `source`), an Observation keyed row by row (`#component<n>`), a medicine named by reference keyed with its Medication's sha (or `unresolved`), one `fhir_unmapped_summary` per type with no table; `flags.unprojected` and `flags.sensitive` (any entry labelled or mapped sensitive, read before the ledger skips it) make the bundle sensitive. The caller owns the transaction and runs one pull per source at a time (the `source.poll` dedupe key) | connector pollers |
 | | `apple_health::rebuild_rollups(conn, profile, metric) -> Result<i64>` | H |
 | | `manual::add_manual_observation(conn, &ManualObservation) -> Result<Committed>` | I |
 | | `wearables::series(conn, profile, metric, since, until, resolution) -> Result<Value>`; `metric_info(key)` | E, I |
+| | `partial_days::partial_days(conn, profile, metric, points, reader) -> Result<Vec<PartialDay>>`: the shown days of a continuous feed that another one covers in at least 3 more hours, with the hours only the other has; it never chooses a source | F, I |
 | genome (D) | `gate_for(&Permission, surface, on, age_of_majority) -> Result<Gate>` | E, F, I |
 | | `validate_facts(&Value) -> Result<Vec<String>>`; `import_genome_facts(conn, blobs, doc, attachments, actor)` | job |
 | | `list_findings(conn, profile, &Gate, &FindingsQuery) -> Result<Value>` | E, F, I |
@@ -342,7 +351,7 @@ failed attempt (`RuntimeError: handler panicked: ...`), never a dead worker.
 | secret | `secret.ciphertext` version 1 = `1` + nonce12 + AES-256-GCM(secrets key, aad = secret uuid 16 bytes + purpose); version 2, for `connector_refresh_token` = `2` + profile uuid 16 bytes + nonce12 + AES-256-GCM(HKDF-SHA256(ikm DEK, no salt, info `"ownhealth profile secret v1"`), aad = secret uuid 16 bytes + purpose + profile uuid 16 bytes). A read takes both; a write of a profile's refresh token makes version 2. Client secrets are household-wide and stay version 1 |
 | src id | `^src_[a-z0-9_]+$`, `src_` + 8 random chars from the core alphabet |
 | state_hash | `sha256:` + hex sha256 of RFC 8785 canonical JSON of the body without `state_hash` |
-| job | kinds in `jobs::JOB_KINDS`; backoff 2^attempts x 30 s; lease 300 s, heartbeat 60 s, reaper every 60 s; `last_error` `"<Type>: <message>"` cut at 500 chars; a dead job files one `job_failed` review item |
+| job | kinds in `jobs::JOB_KINDS`; backoff 2^attempts x 30 s; lease 300 s, heartbeat 60 s, reaper every 60 s; `last_error` `"<Type>: <message>"` cut at 500 chars; a dead job files one `job_failed` review item, and one whose item or file removals fail to be written, or whose document somebody holds for longer than 500 ms, stays `failed` until the reaper wrote them; a full disk (`storage::Full::of`: a `Full`, ENOSPC or EDQUOT anywhere in the error's chain, or PostgreSQL 53100; a write that names no disk is `Volume::Server`) waits `storage_wait_seconds(id)` (30 to 60 minutes, by job id) and spends no attempt; an `import.*` job that last waited for space is checked for `storage::HEADROOM` before its handler runs, on the volume its error names (both for `Volume::Server`, none for `Volume::Database`), and one older than `STORAGE_WAIT_DAYS` ends `dead` with a `StorageWaitError` instead of waiting; the same PDF or image uploaded or arriving again then starts `import.pdf` once more (`duplicate: false`), unless one with its dedupe key is still queued or running (`duplicate: true`), and a PDF of a clinical archive (`archive_source`) only through archive intake (else `duplicate: true`) |
 | audit | one `audit_event` row per read; free-text arguments only as `hash_arg` |
 | JSON numbers | Decimal columns print as FastAPI did (`pyjson::decimal_json`: integer when the scale is 0, else float); real (float4) columns with the shortest repr |
 | JSON datetimes | as the Python route sent them, field by field: a datetime object returned from a route annotated `-> dict` went through pydantic's JSON mode, `Z` for UTC (`pyjson::pydantic_datetime`, `validate::pydantic_datetimes`); one from an unannotated route, or a string Python built with `isoformat()`, is `+00:00` (`pyjson::py_isoformat`). Micros only when non-zero. The contract goldens record which field is which |
@@ -482,6 +491,17 @@ source_for_token(conn, token) -> Result<Option<Source>>  // constant time; push 
 begin_run(conn, source_id, trigger: "poll"|"push"|"manual", job_id) -> Result<i64>
 finish_run(conn, run_id, Ok(&RunOutcome) | Err(&str)) -> Result<()>   // problems => "partial", still a success
 source_health(conn, household_id) -> Result<Vec<SourceHealth>>        // last_success_at, consecutive_failures, stale
+register_gap_check(kind, GapCheck) / register_gap_check_with(kind, GapCheck, ItemFailures)   // a polled kind's sync gap
+register_feed_notice(kind, FeedNotice)                   // a push feed's: core::feeds measures the silence
+// update_source stamps source.resumed_at (migration 1925) when it switches a source back on
+
+// core::feeds: push feeds that go silent (Health Auto Export). Silence runs from the last run with
+// items_new > 0, or from created_at / resumed_at when later; a push without new readings does not end it.
+FEED_KINDS / feed_name(kind) -> Option<&'static str>
+check_config(&config) -> Result<(), String>              // config.expected_hours: 6..=720; absent or null: no notice
+silent_feeds(conn, profile, until, now) -> Result<Vec<Silence>>   // the caller holds read:wearables
+limitation(name, since) -> String                        // get_wearables limitations
+// GET /profiles/{p}/wearables/summary adds no_new_readings [{kind, name, since}] only when a feed is silent
 pub type Poller = fn(JobContext, Source) -> BoxFuture<'static, Result<RunOutcome, JobError>>;
 register_poller(kind, Poller)                            // one per source kind, from the lane's register()
 schedule_due(conn) -> Result<Vec<i64>> / enqueue_poll(conn, source_id) -> Result<Option<i64>>
@@ -564,7 +584,10 @@ fit job "import.fit" (core sniffs the .FIT header, gzipped or not, as fit or fit
 fit::import_fit(conn, &BlobStore, document_id, source_id) -> Result<(ImportSummary, Value)>
 fit::strip(bytes, &Read::position_fields) -> Result<Vec<u8>>    // the stored copy: every position the invalid value
 cgm::summarize(&[(DateTime, f64)], start, end, interval_minutes) -> Result<CgmSummary>
-cgm::cgm_summary(conn, profile_id, end, days) -> Result<CgmSummary>
+cgm::cgm_summary(conn, profile_id, end, days) -> Result<CgmSummary>   // with outside_range: Some(OutsideRange)
+cgm::OutsideRange { below: Option<i64>, above: Option<i64>, exports_not_counted: i64 }   // Low and High marks no figure counts; None = not known, never 0
+cgm_marker(document_id, profile_id, provider, device, external_id, t, side)   // 1920; the sensor named as in wearable_source, which gets no row for a mark; each export's own marks, written by import_cgm_csv, deleted by retract_locked_document_facts
+document.flags.cgm_csv.markers {below, above, untimed}    // set when an export's marks are stored; absent = read before marks were kept
 
 // E: ownhealth_auth::oauth (canonical_resource and pkce_s256 are implemented)
 fetch_client(conn, client_id: &str) -> Result<ClientMetadata>   // CIMD through core::net, cached in oauth_client

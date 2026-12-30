@@ -13,20 +13,21 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, RwLock};
 
 use crate::review_locks::{self, Decision, DocumentState, LockedDecision};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
-use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, observation_tail, reviewed_version};
+use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, received_identity, reviewed_version};
 use crate::observations::{
-    CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation,
-    supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation, get_observation,
+    only_derived_again, supersede_observation_with_options,
 };
 use crate::provenance::{SrcIn, SrcRef, region_label};
 use crate::pyjson::row;
@@ -258,6 +259,41 @@ pub async fn finish_extraction_run(
     Ok(())
 }
 
+/// Notes on the run an import made which job ran it: the counts of that job leave out the changed values of its own
+/// runs only. An import that made no run has nothing to note.
+///
+/// A job handler calls this last in the transaction that stores its import, with or without a run, and in any earlier
+/// transaction of the job that writes about the document. It fails unless
+/// `worker` still holds the job, as `jobs::complete` asks, so an import whose job went to another worker is rolled back
+/// and not stored beside that worker's. The job row stays locked until the commit: nobody else can take the job before
+/// this run is stored, so the newest run of a job is that of the worker that held it last.
+///
+/// The lock never waits. The import holds its document here, and the lock order wants no wait for a job row after it.
+/// A job row that the reaper locked `for update` has an expired lease and is lost. The worker's own heartbeat takes a
+/// weaker lock, which `for key share` lets through.
+pub async fn record_run_job(conn: &mut PgConnection, run_id: Option<Uuid>, job: i64, worker: &str) -> Result<()> {
+    let held: Option<i64> = sqlx::query_scalar(
+        "select id from job where id = $1 and locked_by = $2 and state = 'running' for key share skip locked",
+    )
+    .bind(job)
+    .bind(worker)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if held.is_none() {
+        return Err(Error::Lifecycle(
+            "this worker no longer holds the job, so its import is not stored".into(),
+        ));
+    }
+    if let Some(run_id) = run_id {
+        sqlx::query("update extraction_run set job_id = $2 where id = $1")
+            .bind(run_id)
+            .bind(job)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
 // -------------------------------------------------------------------- routing ----
 
 pub async fn create_item(conn: &mut PgConnection, item: &ReviewItemIn) -> Result<Uuid> {
@@ -412,23 +448,33 @@ pub fn held_result(payload: &Value) -> Option<(ObservationIn, EffectiveTiming, O
 }
 
 /// `obs`, the result of `payload`, as its review card shows it, for the edits its reviewer made there
-/// ([`crate::observations::ObservationEdit::against_shown`]).
+/// ([`crate::observations::ObservationEdit::against_shown`]), and those edits as they apply to it.
 pub async fn shown_for_edit(
     conn: &mut PgConnection,
     payload: &Value,
     obs: ObservationIn,
-    edit: &crate::observations::ObservationEdit,
-) -> Result<ObservationIn> {
+    edit: crate::observations::ObservationEdit,
+) -> Result<(ObservationIn, crate::observations::ObservationEdit)> {
     if !edit.reads_shown_range() {
-        return Ok(obs);
+        return Ok((obs, edit));
     }
     let Some((held, timing, part)) = held_result(payload) else {
-        return Ok(obs);
+        return Ok((obs, edit));
     };
+    let hidden: Option<crate::observations::ShownRange> = payload
+        .get(CARD_RANGE)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
     let as_it_stands = crate::observations::Edited::default();
     match crate::observations::judged(conn, held, timing, part, &as_it_stands).await {
-        Ok(now) => edit.against_shown(obs, now),
-        Err(Error::Invalid(_)) => Ok(obs),
+        Ok(now) => edit.against_shown(obs, now, hidden),
+        // the card shows a result that cannot be judged as it was queued
+        Err(Error::Invalid(_)) if hidden.is_some() => {
+            let now = obs.clone();
+            edit.against_shown(obs, now, hidden)
+        }
+        Err(Error::Invalid(_)) => Ok((obs, edit)),
         Err(e) => Err(e),
     }
 }
@@ -534,6 +580,40 @@ pub const HIDDEN_CHECKS: &str = "hidden_checks";
 /// they may read, in place of the row's own checks, and an archive holds the same. Never shown under this name.
 pub const STORED_MATCHES: &str = "stored_matches";
 
+/// The field of a changed value that the chosen date order moved to another day (#647): the earlier result it would
+/// have replaced. The row was read as the newer edition of that result, so it shows only to who may read that one.
+/// It decides who sees the item, and never shows.
+pub const MOVED_FROM: &str = "moved_from_result";
+
+/// The field [`accept_on_card`] gives the item it accepts, in memory only: the range its reviewer's card shows in
+/// place of the one it hides (issue 586). One a stored item has is never read.
+const CARD_RANGE: &str = "card_range";
+
+/// The field [`accept_on_card`] gives an `amended_report`, or an update from the source, that it accepts, in memory
+/// only: the version of the earlier result that the reviewer knows ([`OnCard`]), which the accept replaces. One a
+/// stored item has is never read.
+pub const SEEN_VERSION: &str = "seen_version";
+
+/// The field of a row a PDF import holds that says how the printed value that gave the row its day was read (#655):
+/// [`DATE_CLEAR`], or the order it was read in, `day_first` or `month_first`. Only the import and the answer to the
+/// question about the date order write it. It stays with the row, as the document's printed dates can be those of a
+/// page read later.
+///
+/// On a closed row it still says how the page was read. An accept that names the day does not change it, and nobody
+/// reads it again: only a rejected row can be reopened, so nobody is asked about a day that a person named.
+pub const DATE_READ_IN: &str = "date_read_in";
+
+/// The value of [`DATE_READ_IN`] for a printed value that gives one day only, whichever order is chosen.
+pub const DATE_CLEAR: &str = "clear";
+
+/// How the date of a held row was read ([`DATE_READ_IN`]). None for a row held before the field was there, and for a
+/// value nobody knows: the day of the row then decides alone.
+pub fn date_read_in(payload: &Value) -> Option<&str> {
+    payload[DATE_READ_IN]
+        .as_str()
+        .filter(|read| matches!(*read, DATE_CLEAR | "day_first" | "month_first"))
+}
+
 /// The field of a proposed change that says which sources its agent could read when it proposed it. It decides who
 /// sees the item, and never shows.
 pub const RECORD_SOURCE_ACCESS: &str = "record_source_access";
@@ -554,6 +634,8 @@ pub async fn accept_archive_link(
     if !archive_pdf(&locked) || locked.payload != item.payload {
         return Err(Error::Review("The source row changed. Refresh the preview.".into()));
     }
+    // the link says that the row is a result of the target's day
+    refuse_guessed_date(&mut *conn, &locked, None).await?;
     let mut source: SrcIn = serde_json::from_value(locked.payload["src"].clone())?;
     source.actor_kind = "user".into();
     source.actor_id = Some(user);
@@ -756,13 +838,491 @@ fn reconcile_fhir(mut obs: ObservationIn, edited: &BTreeSet<String>) -> Observat
     obs
 }
 
+/// The code of the refusal of a guessed date, for a page to lead to the question.
+pub const DATE_ORDER_UNANSWERED: &str = "date_order_unanswered";
+
+/// Its message. It names no date: the card shows them.
+pub const DATE_ORDER_UNANSWERED_MESSAGE: &str = "The collection date of this result is not settled. \
+     Choose the date order of the document first, or accept the result with its collection date.";
+
+/// The code of the refusal of a result that has no collection date, for a page to ask for one.
+pub const COLLECTION_DATE_MISSING: &str = "collection_date_missing";
+
+/// Its message.
+pub const COLLECTION_DATE_MISSING_MESSAGE: &str = "No collection date was read for this result. Accept it with the \
+     day the sample was taken.";
+
+/// The words that the `dates` check of the PDF import writes in its detail when it read no date at all. The row then
+/// holds the moment of the import in place of a date (#648). An earlier version left them out on a page that mixes
+/// day-first and month-first dates: [`NO_DATE_KEY`] tells such a row.
+pub const NO_COLLECTION_DATE: &str = "no collection date";
+
+/// What the PDF import writes in place of the day in the `report_key` (`provider:day:tail`) of a row when it read no
+/// date at all. It did so before it knew pages of mixed formats, so every row held on one has it. An answer about the
+/// date order that dates the row writes its day there.
+pub const NO_DATE_KEY: &str = "nodate";
+
+/// The `dates` check of a held row. Only the PDF import writes it: no other row takes its date from the printed ones.
+fn dates_check(payload: &Value) -> Option<&Value> {
+    payload["checks"].as_array()?.iter().find(|c| c["name"] == "dates")
+}
+
+/// Whether no date was read for a held row, so that its day is not one the report gives (#648). The page asks the
+/// same (`undated` in ui/src/lib/logic/date_problems.ts): change both.
+pub fn undated(payload: &Value) -> bool {
+    dates_check(payload).is_some_and(|dates| {
+        let said = dates["detail"].as_str().is_some_and(|d| d.contains(NO_COLLECTION_DATE));
+        let key = payload["observation"]["report_key"].as_str();
+        dates["ok"] == false && (said || key.and_then(|k| k.rsplit(':').nth(1)) == Some(NO_DATE_KEY))
+    })
+}
+
+/// Whether the edits of an accept name the collection date, also when it is the one the card shows.
+fn names_a_date(edits: Option<&Value>) -> bool {
+    edits
+        .and_then(|e| e.get("effective_at"))
+        .and_then(Value::as_str)
+        .is_some_and(|at| !at.trim().is_empty())
+}
+
+/// The calendar day the edits of an accept name, at the offset they write it with. An edit to an equal instant
+/// at another offset changes no date-only result, so that day can be another one than the result is stored on.
+pub fn named_day(edits: Option<&Value>) -> Option<NaiveDate> {
+    let at = edits?.get("effective_at")?.as_str()?;
+    Some(crate::pyjson::parse_datetime(at).ok()?.date_naive())
+}
+
+/// The calendar day a stored result shows, or None when it is gone.
+pub async fn stored_day(conn: &mut PgConnection, observation: Uuid) -> Result<Option<NaiveDate>> {
+    Ok(sqlx::query_scalar(
+        "select coalesce(effective_date, (effective_at at time zone 'UTC')::date) \
+         from observation where id = $1",
+    )
+    .bind(observation)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// The value of a result: what its report prints, and the reading that is stored beside it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ResultValue {
+    pub printed_value: String,
+    #[serde(default)]
+    pub printed_unit: Option<String>,
+    #[serde(
+        default,
+        serialize_with = "row::decimal",
+        deserialize_with = "crate::pyjson::opt_decimal::deserialize"
+    )]
+    pub value_num: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub value_cmp: Option<String>,
+    #[serde(default)]
+    pub value_text: Option<String>,
+    #[serde(default)]
+    pub unit_ucum: Option<String>,
+}
+
+/// A value with its codes: the one of a result in words, and the one of the unit that a source or a person gave, when
+/// the printed unit does not say the same.
+#[derive(sqlx::FromRow)]
+struct GivenValue {
+    #[sqlx(flatten)]
+    value: ResultValue,
+    /// The code of a result in words. A person can correct it and nothing else. A derivation keeps it. The card does
+    /// not show it with the earlier value, so it is not in [`ResultValue`].
+    value_code: Option<String>,
+    /// `ref_basis.carried_ucum`. An archive approval can change it and nothing else of the value.
+    given_ucum: Option<String>,
+    /// Whether the result says how it was read (`ref_basis`). One stored or queued before that was kept does not name
+    /// the code its source sent.
+    has_basis: bool,
+}
+
+impl GivenValue {
+    /// Whether this is another value than `read`. `unit_ucum` does not count: the server derives it, so it can
+    /// change when nobody corrected the result. Neither does a given code when `read` cannot name its own: the next
+    /// version writes down the one the source sent, also when a person changed only the date.
+    fn differs_from(&self, read: &GivenValue) -> bool {
+        let (now, then) = (&self.value, &read.value);
+        read.has_basis && self.given_ucum != read.given_ucum
+            || now.printed_value != then.printed_value
+            || now.printed_unit != then.printed_unit
+            || now.value_num != then.value_num
+            || now.value_cmp != then.value_cmp
+            || now.value_text != then.value_text
+            || other_code(
+                &now.printed_value,
+                self.value_code.as_deref(),
+                read.value_code.as_deref(),
+            )
+    }
+}
+
+/// Whether a result in words, printed as `printed` in both versions, has another code than the one it was read with. An
+/// import can store such a result without a code, and a correction by hand reads one from the printed value. So that very
+/// code beside no code is no correction: nobody changed the value. Any other code beside none is one.
+fn other_code(printed: &str, now: Option<&str>, then: Option<&str>) -> bool {
+    match (now, then) {
+        (Some(code), None) | (None, Some(code)) => crate::titre::manual_text_code(printed) != Some(code),
+        (now, then) => now != then,
+    }
+}
+
+/// A stored result as it is now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredNow {
+    /// The version that `value` was read from.
+    pub id: Uuid,
+    /// Whether it is on file. When not, that version was withdrawn or replaced, and nothing can replace it.
+    pub on_file: bool,
+    pub day: NaiveDate,
+    pub value: ResultValue,
+    /// Whether a person gave it another value than its report prints or its source sent last, in its review or in a
+    /// later correction. An update from the source that a person accepted is no correction.
+    pub corrected: bool,
+}
+
+/// The result `observation` as it is stored now: its current version, or the named one when none is on file any more.
+/// Without `later` always the named one. None when it is gone. A caller shows it only when the reader may read the
+/// result in its later versions, and checks that after this read: a version can be stored in between.
+pub async fn stored_now(conn: &mut PgConnection, observation: Uuid, later: bool) -> Result<Option<StoredNow>> {
+    #[derive(sqlx::FromRow)]
+    struct Live {
+        id: Uuid,
+        profile_id: Uuid,
+        document_id: Option<Uuid>,
+        candidate_row_id: Option<Uuid>,
+        on_file: bool,
+        day: NaiveDate,
+        #[sqlx(flatten)]
+        given: GivenValue,
+    }
+    let live: Option<Live> = sqlx::query_as(
+        "with recursive line (id, depth) as ( \
+           select id, 0 from observation where id = $1 \
+           union all select o.id, line.depth + 1 from line join observation o on $2 and o.supersedes = line.id) \
+         select o.id, o.profile_id, o.document_id, o.candidate_row_id, \
+           o.status in ('current', 'provisional') as on_file, \
+           coalesce(o.effective_date, (o.effective_at at time zone 'UTC')::date) as day, \
+           o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.value_code, o.unit_ucum, \
+           o.ref_basis->>'carried_ucum' as given_ucum, o.ref_basis is not null as has_basis \
+         from line join observation o on o.id = line.id \
+         order by o.status in ('current', 'provisional') desc, line.depth limit 1",
+    )
+    .bind(observation)
+    .bind(later)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(live) = live else { return Ok(None) };
+    // the review of the row keeps what was read, also when the accept changed it
+    let reviewed: Option<Value> = sqlx::query_scalar(
+        "select payload->'observation' from review_item \
+         where document_id = $1 and candidate_row_id = $2 and status = 'accepted' \
+           and payload->'observation'->>'printed_value' is not null \
+         order by decided_at limit 1",
+    )
+    .bind(live.document_id)
+    .bind(live.candidate_row_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    // A result of a structured source has no row of a report. The last item accepted as one of its versions keeps
+    // what the source sent then: it is an item of that version's own document, whose items an index gives. An archive
+    // row that only cites the result names it too, and has a row of its own. `offset 0` keeps the planner from opening
+    // the payload of an item before it knows that the item names the version.
+    let from_report = reviewed.is_some();
+    let reviewed = match reviewed {
+        None if live.candidate_row_id.is_none() => {
+            sqlx::query_scalar(
+                "with recursive line (id, depth) as ( \
+                   select $1::uuid, 0 \
+                   union all select o.supersedes, line.depth + 1 from line join observation o on o.id = line.id \
+                     where o.supersedes is not null and o.candidate_row_id is null) \
+                 select item.payload->'observation' from line join observation o on o.id = line.id \
+                 cross join lateral ( \
+                   select r.payload, r.decided_at from review_item r \
+                   where r.document_id = o.document_id and o.id = any(r.result_ids) and r.profile_id = $2 \
+                     and r.status = 'accepted' and r.kind = 'candidate_row' and r.candidate_row_id is null \
+                   offset 0) item \
+                 where item.payload->'observation'->>'printed_value' is not null \
+                 order by line.depth, item.decided_at limit 1",
+            )
+            .bind(live.id)
+            .bind(live.profile_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        reviewed => reviewed,
+    };
+    // one of another shape counts as not there: it must not take the whole review list with it
+    let reviewed = reviewed.and_then(|read: Value| {
+        let given_ucum = read["ref_basis"]["carried_ucum"].as_str().map(str::to_string);
+        let value_code = read["value_code"].as_str().map(str::to_string);
+        // a report's row has only the code that a person gave it, so none is named when there is none
+        let has_basis = from_report || read["ref_basis"].is_object();
+        let value = serde_json::from_value(read).ok()?;
+        Some(GivenValue {
+            value,
+            value_code,
+            given_ucum,
+            has_basis,
+        })
+    });
+    let read: GivenValue = match reviewed {
+        Some(read) => read,
+        // a row that needed no review: its first version is what was read
+        None => {
+            sqlx::query_as(
+                "with recursive line (id, depth) as ( \
+                   select $1::uuid, 0 \
+                   union all select earlier.id, line.depth + 1 from line join observation o on o.id = line.id \
+                     join observation earlier on earlier.id = o.supersedes \
+                       and earlier.candidate_row_id is not distinct from o.candidate_row_id) \
+                 select o.printed_value, o.printed_unit, o.value_num, o.value_cmp, o.value_text, o.value_code, o.unit_ucum, \
+                   o.ref_basis->>'carried_ucum' as given_ucum, o.ref_basis is not null as has_basis \
+                 from line join observation o on o.id = line.id order by line.depth desc limit 1",
+            )
+            .bind(live.id)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+    };
+    Ok(Some(StoredNow {
+        id: live.id,
+        on_file: live.on_file,
+        day: live.day,
+        corrected: live.given.differs_from(&read),
+        value: live.given.value,
+    }))
+}
+
+/// Refuse to store the date of a held result while it is only a guess (#647): its `dates` check failed,
+/// the document's printed dates read as two different days (`flags.date_order.unclear`), nobody chose the
+/// order, and the accept names no `effective_at`. An accept that names the date the card shows confirms it.
+/// Once an order is chosen, a row on another day than it gives is refused when its check failed, or when its date
+/// was read in the order that was not chosen, also after a page read later replaced the printed dates (#655). A row
+/// that does not say how it was read is refused on the day of that other order: an earlier version did not date
+/// every row again. A clear date that passed its check is not refused. The same answer, given once more, dates the
+/// row.
+///
+/// A row without any date is refused too, until the accept names its day (#648). The question about the order comes
+/// first, as its answer can give the row a date. An item outlives a document that was moved and then deleted: nobody can
+/// be asked about its order any more, and a row without a date is refused all the same.
+///
+/// Call it under the decision's locks: a choice locks the document against every decision on its rows, so
+/// an accept sees either no answer, or the answer together with the row's new date.
+async fn refuse_guessed_date(conn: &mut PgConnection, item: &ReviewItem, edits: Option<&Value>) -> Result<()> {
+    if names_a_date(edits) || !matches!(item.kind.as_str(), "candidate_row" | "amended_report") {
+        return Ok(());
+    }
+    let Some(dates) = dates_check(&item.payload) else {
+        return Ok(());
+    };
+    let order: Option<Value> = match item.document_id {
+        Some(document_id) => sqlx::query_scalar("select flags->'date_order' from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(conn)
+            .await?
+            .flatten(),
+        None => None,
+    };
+    let stored = item.payload["observation"]["effective_at"].as_str().unwrap_or_default();
+    if order.is_some_and(|order| guessed_day(&order, stored, dates["ok"] == false, date_read_in(&item.payload))) {
+        return Err(Error::coded(
+            DATE_ORDER_UNANSWERED,
+            DATE_ORDER_UNANSWERED_MESSAGE,
+            json!({}),
+            true,
+        ));
+    }
+    if undated(&item.payload) {
+        return Err(Error::coded(
+            COLLECTION_DATE_MISSING,
+            COLLECTION_DATE_MISSING_MESSAGE,
+            json!({}),
+            true,
+        ));
+    }
+    Ok(())
+}
+
+/// The code of the question whether a corrected archive reading is another result than a saved one.
+pub const RESULT_MAY_BE_SAVED: &str = "result_may_be_saved";
+
+/// Its message.
+pub const RESULT_MAY_BE_SAVED_MESSAGE: &str = "A saved result may already hold this value, so nothing was stored. \
+     Reject the row, or save it as a separate result.";
+
+/// What a person decided on when they corrected an archive row: the preview, and the question they answered.
+#[derive(Clone, Copy)]
+pub struct ArchiveAnswer<'a> {
+    pub version: &'a str,
+    /// The `question` of the refusal that the person answered with "this is a separate result".
+    pub separate_for: Option<&'a str>,
+}
+
+/// The identity of a question to a person: its kind and what it is about, whatever the order of the keys. It
+/// keeps a "yes" from counting for another question. It is no secret and gives no access.
+fn question_id(kind: &str, mut about: Value) -> String {
+    about.sort_all_objects();
+    format!("v1:{}", hex::encode(Sha256::digest(json!([kind, about]).to_string())))
+}
+
+/// Ask before a corrected archive reading is stored beside a saved result that is, or may be, the same one
+/// (#652), by the rule of the import. A correction can give the row the value, the unit or the test of a saved
+/// result, so `obs` is the reading as it would be stored. `replaced` is the version this accept replaces.
+/// The reading is stored when `answer` is the answer to exactly this question: this row, these edits, this
+/// preview and these saved results.
+///
+/// Only a caller who may read every lab result can correct an archive row, and only lab results count here, as
+/// in the preview: the question tells nobody about a result that they may not see.
+async fn ask_if_saved(
+    conn: &mut PgConnection,
+    item: &ReviewItem,
+    edits: Option<&Value>,
+    answer: ArchiveAnswer<'_>,
+    obs: &ObservationIn,
+    replaced: Option<Uuid>,
+) -> Result<()> {
+    use crate::archive::PrintedTiming;
+    use crate::dedup::{ObservationMatch, lock_manual_entry, match_observations};
+    // a result typed by hand at the same time is either found here or waits
+    lock_manual_entry(&mut *conn, obs.profile_id, &obs.alias_group).await?;
+    let lab: Option<String> = sqlx::query_scalar("select provider_name from document where id = $1")
+        .bind(item.document_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    let time_known = PrintedTiming::of_payload(&item.payload) == PrintedTiming::Exact;
+    let matches: Vec<Uuid> = match_observations(&mut *conn, obs, lab.as_deref(), time_known)
+        .await?
+        .into_iter()
+        .filter_map(|found| match found {
+            ObservationMatch::Same { observation_id } | ObservationMatch::Review { observation_id, .. } => {
+                Some(observation_id)
+            }
+            ObservationMatch::New => None,
+        })
+        .collect();
+    let saved: Vec<Uuid> = sqlx::query_scalar(
+        "select id from observation where id = any($1) and category = 'laboratory'
+         and id is distinct from $2 order by id",
+    )
+    .bind(&matches)
+    .bind(replaced)
+    .fetch_all(conn)
+    .await?;
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let question = question_id(
+        "separate",
+        json!({"row": item.id, "edits": edits, "version": answer.version, "matches": saved}),
+    );
+    if answer.separate_for != Some(question.as_str()) {
+        return Err(Error::coded(
+            RESULT_MAY_BE_SAVED,
+            RESULT_MAY_BE_SAVED_MESSAGE,
+            json!({"result_ids": saved, "question": question}),
+            true,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the day of `stored` (an ISO instant) is only one of the days the printed date can mean.
+/// `order` is the document's `flags.date_order`. In each order the date is the one the import takes: the
+/// collection date, or the report date when no collection date reads in that order. Not a guess when every
+/// order that reads one gives the stored day. Without readings nothing shows that they agree, so it is one.
+/// Once an order is chosen, only its own day counts.
+///
+/// A page read later (OCR) can settle the order of a document that nobody was asked about yet. The rows read
+/// before it keep the first reading, so they are held to that order as to a chosen one.
+///
+/// `failed` says that the row's `dates` check failed. For a date that passed, `read_in` ([`date_read_in`]) says how it
+/// was read. A clear one is no guess. Once an order is chosen, a date read in that order is no guess either, and one
+/// read in the other order is, when the chosen one now gives another day. Without `read_in`, a date that passed is a
+/// guess only on the day of the order that was not chosen: any other day comes from another page of the document.
+fn guessed_day(order: &Value, stored: &str, failed: bool, read_in: Option<&str>) -> bool {
+    let day_in = |o: &str| {
+        let read = &order["readings"][o];
+        read["collected"].as_str().or_else(|| read["reported"].as_str())
+    };
+    let day = stored.get(..10).unwrap_or_default();
+    let settled = match order["chosen"].as_str() {
+        None if order["unclear"] == false => order["read_as"].as_str(),
+        chosen => chosen,
+    };
+    if let Some(settled) = settled {
+        let other = if settled == "day_first" {
+            "month_first"
+        } else {
+            "day_first"
+        };
+        let misread = match read_in {
+            Some(DATE_CLEAR) => false,
+            Some(used) if order["chosen"].is_string() => used != settled,
+            _ => day_in(other) == Some(day),
+        };
+        return day_in(settled).is_some_and(|d| d != day) && (failed || misread);
+    }
+    if !failed || order["unclear"] != true {
+        return false;
+    }
+    let read: Vec<&str> = ["day_first", "month_first"].into_iter().filter_map(day_in).collect();
+    read.is_empty() || read.iter().any(|d| *d != day)
+}
+
 fn accept_candidate_boxed<'c>(
     conn: &'c mut PgConnection,
     item: &'c ReviewItem,
     user_id: Uuid,
     edits: Option<&'c Value>,
 ) -> BoxFuture<'c, Result<Vec<Uuid>>> {
-    Box::pin(accept_candidate(conn, item, user_id, edits, false))
+    Box::pin(accept_candidate(conn, item, user_id, edits, false, None))
+}
+
+/// The version that an update of the withdrawn result `old` comes after, and its labels: `old`, or the last of the
+/// updates accepted since when that one was withdrawn too. None when `old` was not withdrawn, or when one of those
+/// updates is on file: a result has one version on file.
+async fn last_withdrawn(conn: &mut PgConnection, old: Uuid, profile: Uuid) -> Result<Option<(Uuid, Vec<String>)>> {
+    let mut version = old;
+    loop {
+        // an insert of the next version waits for this lock, or it is over and the query below finds it
+        let row: Option<(String, Vec<String>)> =
+            sqlx::query_as("select status, sensitivity from observation where id = $1 and profile_id = $2 for update")
+                .bind(version)
+                .bind(profile)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let next: Option<Uuid> = sqlx::query_scalar("select id from observation where supersedes = $1")
+            .bind(version)
+            .fetch_optional(&mut *conn)
+            .await?;
+        match (row, next) {
+            (Some((status, _)), _) if version == old && status != "retracted" => return Ok(None),
+            (Some(_), Some(next)) => version = next,
+            (Some((status, labels)), None) if status == "retracted" => return Ok(Some((version, labels))),
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// The version that an update of the stored result `named` replaces, held until the request ends. It is the newest one
+/// when `named` was only derived again since the import and still reads the same (#651), or when it is `seen`, a
+/// version that the caller checked for its reader ([`OnCard`]). Otherwise it is `named` itself, which the write
+/// refuses when another version replaced it.
+async fn updated_version(conn: &mut PgConnection, named: Uuid, seen: Option<&str>) -> Result<Uuid> {
+    let newest = review_locks::hold_newest_version(&mut *conn, named).await?;
+    if newest == named || seen == Some(newest.to_string().as_str()) {
+        return Ok(newest);
+    }
+    let earlier = get_observation(&mut *conn, named).await?;
+    let later = get_observation(&mut *conn, newest).await?;
+    let same = earlier
+        .zip(later)
+        .is_some_and(|(earlier, later)| only_derived_again(&earlier, &later));
+    Ok(if same { newest } else { named })
 }
 
 async fn accept_candidate(
@@ -771,6 +1331,7 @@ async fn accept_candidate(
     user_id: Uuid,
     edits: Option<&Value>,
     archive_reexpression: bool,
+    ask: Option<ArchiveAnswer<'_>>,
 ) -> Result<Vec<Uuid>> {
     let payload = &item.payload;
     let received = payload
@@ -782,7 +1343,7 @@ async fn accept_candidate(
     let edit = crate::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(Value::Object(received.clone()))?;
     let precision = payload_precision(payload)?;
-    let obs = shown_for_edit(conn, payload, obs, &edit).await?;
+    let (obs, edit) = shown_for_edit(conn, payload, obs, edit).await?;
     let (mut obs, edited, reread) = edit.apply_with_archive(obs, precision, archive_reexpression)?;
     let mut timing = payload_timing(payload, &obs, precision, edited.contains("effective_at"));
     // Recover a legacy measurement time without replacing a reviewer edit or promoting issued.
@@ -807,14 +1368,7 @@ async fn accept_candidate(
         .filter(|s| !s.is_empty())
     {
         Version::Changed(Uuid::parse_str(old).map_err(|e| Error::Invalid(e.to_string()))?)
-    } else if src.kind == "fhir_import"
-        && let Some(resource) = received.get("fhir").filter(|r| r["resourceType"] == "Observation")
-        && let Some(tail) = src
-            .import_ref
-            .as_deref()
-            .and_then(|reference| observation_tail(reference, src.fhir_bundle_key.as_deref(), resource))
-    {
-        // The source reference distinguishes components of the same received resource.
+    } else if let Some((tail, resource)) = received_identity(payload) {
         let identity = ResourceIdentity {
             table: "observation",
             tail: &tail,
@@ -836,10 +1390,13 @@ async fn accept_candidate(
     let received =
         (src.kind == "fhir_import").then(|| crate::fhir::ValuePart::of_import_ref(src.import_ref.as_deref()));
     let obs = crate::observations::judged(&mut *conn, obs, timing, received, &reread).await?;
+    if let Some(answer) = ask {
+        ask_if_saved(&mut *conn, item, edits, answer, &obs, previous).await?;
+    }
     // the edited value and code parts of the resource are built from the edited columns; the
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received
-    let obs = reconcile_fhir(obs, &edited);
+    let mut obs = reconcile_fhir(obs, &edited);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {
@@ -849,28 +1406,35 @@ async fn accept_candidate(
     }
     .with_timing(&timing);
     let mut committed = None;
-    if let Some(old) = previous {
-        // A changed upstream version replaces the value it corrects; if that one left the current
-        // view meanwhile (retracted), the correction is committed as a new fact. Any other refusal
+    let mut withdrawn = None;
+    if let Some(named) = previous {
+        let old = updated_version(&mut *conn, named, payload[SEEN_VERSION].as_str()).await?;
+        // A changed upstream version replaces the value it corrects. If that one was withdrawn meanwhile,
+        // the correction becomes the version after it, and the withdrawn one stays withdrawn. Any other refusal
         // (superseded by another correction, missing, another profile) stands: falling back there
         // would leave the fact with two current versions.
         match supersede_observation_with_options(&mut *conn, old, &obs, &src, "updated at the source", &options).await {
             Ok(c) => committed = Some(c),
             Err(e @ Error::Lifecycle(_)) => {
-                let status: Option<String> = sqlx::query_scalar("select status from observation where id = $1")
-                    .bind(old)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-                if status.as_deref() != Some("retracted") {
+                let Some((last, labels)) = last_withdrawn(&mut *conn, old, obs.profile_id).await? else {
                     return Err(e);
-                }
+                };
+                crate::observations::keep_labels(&mut obs, labels);
+                withdrawn = Some(last);
             }
             Err(e) => return Err(e),
         }
     }
     let committed = match committed {
         Some(c) => c,
-        None => commit_observation(&mut *conn, &obs, &src, options).await?,
+        // linked to the withdrawn version, so that a sensitive label on this one or a later one closes that one too
+        None => {
+            let options = CommitOptions {
+                supersedes: withdrawn,
+                ..options
+            };
+            commit_observation(&mut *conn, &obs, &src, options).await?
+        }
     };
     if let Some(row_id) = item.candidate_row_id {
         sqlx::query("update candidate_row set state = 'confirmed', observation_id = $1 where id = $2")
@@ -883,9 +1447,24 @@ async fn accept_candidate(
 }
 
 #[derive(Default)]
-struct AcceptOpts {
+struct AcceptOpts<'a> {
     archive_reexpression: bool,
+    ask_if_saved: Option<ArchiveAnswer<'a>>,
     can_touch_cycle: bool,
+    card: OnCard,
+}
+
+/// What an accept takes from the card its reviewer saw.
+#[derive(Default)]
+pub struct OnCard {
+    /// The range the card shows in place of the one it hides (`ownhealth_normalize::hidden_card_range`). Edits of
+    /// the range are made on it (issue 586).
+    pub range: Option<Value>,
+    /// The newest version of the earlier result of an `amended_report`, or of the result that an update from the source
+    /// names. The caller holds it ([`review_locks::hold_newest_version`]) and checked that it is the one on the card
+    /// its reviewer saw, or that it shows them the same result as the version the item names. The card of an update
+    /// does not show that result, so there only the second counts.
+    pub seen_version: Option<Uuid>,
 }
 
 /// Accept an open item (with optional edits). Returns the ids of the rows it created. A kind whose
@@ -894,13 +1473,31 @@ pub async fn accept(conn: &mut PgConnection, item_id: Uuid, user_id: Uuid, edits
     accept_in(conn, None, item_id, user_id, edits, None, AcceptOpts::default()).await
 }
 
+/// [`accept`] with what the reviewer saw on the card.
+pub async fn accept_on_card(
+    conn: &mut PgConnection,
+    item_id: Uuid,
+    user_id: Uuid,
+    edits: Option<&Value>,
+    card: OnCard,
+) -> Result<Vec<Uuid>> {
+    let opts = AcceptOpts {
+        card,
+        ..AcceptOpts::default()
+    };
+    accept_in(conn, None, item_id, user_id, edits, None, opts).await
+}
+
 /// [`accept`] for the clinical archive PDF approval route, opting into archive re-expression rules
 /// (bound conversion on unit scale changes, analyte-change bound clearing, and keeping chosen identity).
+/// With `ask`, a reading that a saved result may already hold is stored only with the answer to that question
+/// ([`RESULT_MAY_BE_SAVED`]).
 pub async fn accept_archive_pdf(
     conn: &mut PgConnection,
     item_id: Uuid,
     user_id: Uuid,
     edits: Option<&Value>,
+    ask: Option<ArchiveAnswer<'_>>,
 ) -> Result<Vec<Uuid>> {
     accept_in(
         conn,
@@ -911,7 +1508,8 @@ pub async fn accept_archive_pdf(
         None,
         AcceptOpts {
             archive_reexpression: true,
-            can_touch_cycle: false,
+            ask_if_saved: ask,
+            ..AcceptOpts::default()
         },
     )
     .await
@@ -937,8 +1535,8 @@ pub async fn accept_with(
         edits,
         prelocked,
         AcceptOpts {
-            archive_reexpression: false,
             can_touch_cycle,
+            ..AcceptOpts::default()
         },
     )
     .await
@@ -1054,11 +1652,13 @@ async fn accept_in(
     user_id: Uuid,
     edits: Option<&Value>,
     prelocked: Option<&DocumentState>,
-    opts: AcceptOpts,
+    opts: AcceptOpts<'_>,
 ) -> Result<Vec<Uuid>> {
     let AcceptOpts {
         archive_reexpression,
+        ask_if_saved,
         can_touch_cycle,
+        card,
     } = opts;
     let mut decision = conn.begin().await?;
     let conn = &mut *decision;
@@ -1067,8 +1667,18 @@ async fn accept_in(
     if let Some(existing) = get_item(&mut *conn, item_id).await? {
         lock_history_for(&mut *conn, &existing).await?;
     }
-    let LockedDecision { item, change } =
+    let LockedDecision { mut item, change } =
         lock_item_with(&mut *conn, item_id, "open", Decision::Accept(edits), prelocked).await?;
+    if let Some(payload) = item.payload.as_object_mut() {
+        payload.shift_remove(CARD_RANGE);
+        payload.shift_remove(SEEN_VERSION);
+        if let Some(range) = card.range {
+            payload.insert(CARD_RANGE.into(), range);
+        }
+        if let Some(version) = card.seen_version {
+            payload.insert(SEEN_VERSION.into(), json!(version));
+        }
+    }
     if archive_reexpression && !archive_pdf(&item) {
         return Err(Error::Review(
             "archive approval only applies to clinical archive PDF review items".into(),
@@ -1097,6 +1707,7 @@ async fn accept_in(
             return Err(Error::Review(format!("edits cannot change {}", fixed.join(", "))));
         }
     }
+    refuse_guessed_date(&mut *conn, &item, edits).await?;
     let created = match (moving, handler, blobs) {
         (Some(h), _, Some(blobs)) => {
             h(
@@ -1118,7 +1729,7 @@ async fn accept_in(
         }
         (None, Some(h), _) => {
             if archive_reexpression {
-                accept_candidate(&mut *conn, &item, user_id, edits, true).await?
+                accept_candidate(&mut *conn, &item, user_id, edits, true, ask_if_saved).await?
             } else {
                 h(&mut *conn, &item, user_id, edits).await?
             }
@@ -1509,5 +2120,161 @@ mod tests {
             dated(json!({"resourceType": "Observation", "issued": late})).as_deref(),
             Some("2026-03-01")
         );
+    }
+
+    /// #648: the words of the check, or the key of a row that an earlier version held on a page of mixed formats.
+    #[test]
+    fn a_row_without_a_date_is_known_by_its_check_or_its_key() {
+        let row = |ok: bool, detail: &str, key: Value| {
+            undated(&json!({
+                "observation": {"report_key": key},
+                "checks": [{"name": "loinc", "ok": true}, {"name": "dates", "ok": ok, "detail": detail}],
+            }))
+        };
+        let mixed = "the page mixes day-first and month-first dates";
+        assert!(row(false, "no collection date found", Value::Null));
+        assert!(row(false, mixed, json!("generic:nodate:ab12cd34")));
+        assert!(!row(false, mixed, json!("generic:2025-03-11:ab12cd34")));
+        // only the place of the day counts
+        assert!(!row(false, mixed, json!("nodate:2025-03-11:ab12cd34")));
+        assert!(!row(false, mixed, json!("nodate")));
+        assert!(!row(false, mixed, Value::Null));
+        assert!(!row(true, "", json!("generic:nodate:ab12cd34")));
+        assert!(!undated(
+            &json!({"observation": {"report_key": "generic:nodate:ab12cd34"}})
+        ));
+    }
+
+    /// #647: which dates of an unclear order are a guess. `11/03/2025` is one. A value that reads as the
+    /// same day in both orders, or in one order only, is not, and neither is the day of the chosen order.
+    #[test]
+    fn a_date_is_a_guess_only_when_it_can_be_another_day() {
+        // rows held before #655 do not say how their date was read
+        fn guessed_day(order: &Value, stored: &str, failed: bool) -> bool {
+            super::guessed_day(order, stored, failed, None)
+        }
+        let order = |collected: [Value; 2], reported: [Value; 2]| {
+            let [c_day, c_month] = collected;
+            let [r_day, r_month] = reported;
+            json!({"unclear": true, "chosen": null, "readings": {
+                "day_first": {"collected": c_day, "reported": r_day},
+                "month_first": {"collected": c_month, "reported": r_month},
+            }})
+        };
+        let none = || [Value::Null, Value::Null];
+        let two = || [json!("2025-03-11"), json!("2025-11-03")];
+        let same = || [json!("2025-03-11"), json!("2025-03-11")];
+        let stored = "2025-03-11T08:15:00+00:00";
+        assert!(guessed_day(&order(two(), none()), stored, true));
+        assert!(!guessed_day(&order(same(), none()), stored, true));
+        assert!(!guessed_day(
+            &order([json!("2025-03-11"), Value::Null], none()),
+            stored,
+            true
+        ));
+        // the only day that reads is not the one stored
+        assert!(guessed_day(
+            &order([Value::Null, json!("2025-11-03")], none()),
+            stored,
+            true
+        ));
+        // the report date counts only in an order that reads no collection date
+        assert!(guessed_day(&order(none(), two()), stored, true));
+        assert!(!guessed_day(&order(same(), two()), stored, true));
+        let day_first_only = || [json!("2025-03-11"), Value::Null];
+        assert!(guessed_day(
+            &order(day_first_only(), [Value::Null, json!("2025-03-12")]),
+            stored,
+            true
+        ));
+        assert!(!guessed_day(
+            &order(day_first_only(), [json!("2025-12-03"), json!("2025-03-11")]),
+            stored,
+            true
+        ));
+        // a day is read, but nothing says which days it can be
+        assert!(guessed_day(&json!({"unclear": true, "chosen": null}), stored, true));
+
+        let mut chosen = order(two(), none());
+        chosen["chosen"] = json!("day_first");
+        assert!(!guessed_day(&chosen, stored, true));
+        // a row that an earlier version left on the other day
+        chosen["chosen"] = json!("month_first");
+        assert!(guessed_day(&chosen, stored, true));
+        // the same row after its date passed in a first answer, and a row dated by another page
+        assert!(guessed_day(&chosen, stored, false));
+        assert!(!guessed_day(&chosen, "2025-05-05T00:00:00+00:00", false));
+        assert!(!guessed_day(&order(two(), none()), stored, false));
+        // the chosen order reads no day, or the document kept no readings: nothing says that the row is wrong
+        let mut unread = order(day_first_only(), none());
+        unread["chosen"] = json!("month_first");
+        assert!(!guessed_day(&unread, stored, true));
+        assert!(!guessed_day(
+            &json!({"unclear": true, "chosen": "month_first"}),
+            stored,
+            true
+        ));
+        let mut clear = order(two(), none());
+        clear["unclear"] = json!(false);
+        assert!(!guessed_day(&clear, stored, true));
+        // a page read later settled the order, and can print other dates too
+        clear["read_as"] = json!("day_first");
+        assert!(!guessed_day(&clear, stored, true));
+        clear["read_as"] = json!("month_first");
+        assert!(guessed_day(&clear, stored, true));
+        assert!(!guessed_day(&clear, "2025-11-03T08:15:00+00:00", true));
+        assert!(guessed_day(&clear, "2025-05-05T00:00:00+00:00", true));
+        assert!(!guessed_day(&clear, "2025-05-05T00:00:00+00:00", false));
+        assert!(!guessed_day(&Value::Null, stored, true));
+    }
+
+    /// #655: a page read later replaced the printed dates of the document, so neither order reads the day of the
+    /// row. How the row was read says whether the day is that of the order that was not chosen.
+    #[test]
+    fn a_day_read_in_the_order_not_chosen_is_a_guess_whatever_is_printed_now() {
+        let order = |chosen: Value| {
+            json!({"unclear": true, "read_as": "month_first", "chosen": chosen, "readings": {
+                "day_first": {"collected": "2025-05-06", "reported": null},
+                "month_first": {"collected": "2025-06-05", "reported": null},
+            }})
+        };
+        let chosen = order(json!("month_first"));
+        let stored = "2025-03-11T00:00:00+00:00";
+        assert!(guessed_day(&chosen, stored, false, Some("day_first")));
+        assert!(!guessed_day(&chosen, stored, false, Some("month_first")));
+        assert!(!guessed_day(&chosen, stored, false, Some(DATE_CLEAR)));
+        assert!(!guessed_day(&chosen, stored, false, None));
+        // it has the day of the chosen order already
+        let same = "2025-06-05T00:00:00+00:00";
+        assert!(!guessed_day(&chosen, same, false, Some("day_first")));
+        // a clear date can be the day of the other order
+        let other = "2025-05-06T00:00:00+00:00";
+        assert!(!guessed_day(&chosen, other, false, Some(DATE_CLEAR)));
+        // and so can a day that was read in the chosen order
+        assert!(!guessed_day(&chosen, other, false, Some("month_first")));
+        assert!(guessed_day(&chosen, other, false, Some("day_first")));
+        assert!(guessed_day(&chosen, other, false, None));
+        // a check that failed waits, however the date was read
+        assert!(guessed_day(&chosen, stored, true, Some(DATE_CLEAR)));
+        // nobody chose an order
+        let mut settled = order(Value::Null);
+        assert!(!guessed_day(&settled, stored, false, Some("day_first")));
+        settled["unclear"] = json!(false);
+        assert!(!guessed_day(&settled, stored, false, Some("day_first")));
+
+        // a value nobody knows is no value: the question is not skipped
+        for unknown in [
+            json!("both"),
+            json!(""),
+            json!(true),
+            json!({"clear": true}),
+            Value::Null,
+        ] {
+            let payload = json!({"date_read_in": unknown});
+            assert_eq!(date_read_in(&payload), None, "{payload}");
+            assert!(guessed_day(&chosen, other, false, date_read_in(&payload)));
+        }
+        assert_eq!(date_read_in(&json!({})), None);
+        assert_eq!(date_read_in(&json!({"date_read_in": "clear"})), Some(DATE_CLEAR));
     }
 }

@@ -48,8 +48,10 @@ use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::storage::{Full, Volume};
 use ownhealth_ingest_structured::fhir::mark_imported;
-use ownhealth_ingest_structured::jobs::document_of_type;
+use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, saved_upload_result};
+use ownhealth_ingest_structured::retract::lock_stored_document;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -158,14 +160,18 @@ fn columns(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
 }
 
 fn sql_err(e: rusqlite::Error) -> Error {
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        return Full::unmeasured(Volume::Temporary).into();
+    }
     not_gadgetbridge(&e.to_string())
 }
 
 /// Read a Gadgetbridge database file. Blocking: call it from `spawn_blocking`.
 pub fn read_db(path: &Path) -> Result<Read> {
-    let dir = tempfile::tempdir()?;
+    let copied = |e| Volume::Temporary.tag(e);
+    let dir = tempfile::tempdir().map_err(copied)?;
     let copy = dir.path().join("gadgetbridge.db");
-    std::fs::copy(path, &copy)?;
+    std::fs::copy(path, &copy).map_err(copied)?;
     let db = Connection::open_with_flags(
         &copy,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -452,6 +458,15 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         .to_string();
     let source_id = job.str("source_id").and_then(|s| Uuid::parse_str(s).ok());
     let mut tx = ctx.pool.begin().await?;
+    // before the file: the document may have moved since an earlier run saved it, and its file with it
+    if let Some(done) = saved_upload_result(&mut *tx, &job).await? {
+        return Ok(Some(done));
+    }
+    if ownhealth_ingest_structured::py::truthy(job.payload.get("document_id"))
+        && let Some(left) = lock_stored_document(&mut tx, &job).await?
+    {
+        return Ok(Some(left.to_value()));
+    }
     let doc = document_of_type(
         &mut tx,
         &ctx.blobs,
@@ -461,6 +476,12 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         ownhealth_core::documents::WEARABLES_DOC_TYPE,
     )
     .await?;
+    // the document can wait for another run of this job, which saves its answer in one commit with it: look again,
+    // and leave nothing of this run
+    if let Some(done) = saved_upload_result(&mut *tx, &job).await? {
+        tx.rollback().await?;
+        return Ok(Some(done));
+    }
     let summary = import_gadgetbridge(&mut tx, &ctx.blobs, doc, source_id)
         .await
         .map_err(|e| match e {
@@ -468,8 +489,10 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
             Error::Invalid(m) => JobError::permanent(format!("not a readable Gadgetbridge database: {m}")),
             other => JobError::from(other),
         })?;
+    let out = summary.to_value();
+    keep_upload_result(&mut tx, &job, &out).await?;
     tx.commit().await?;
-    Ok(Some(summary.to_value()))
+    Ok(Some(out))
 }
 
 pub fn register() {

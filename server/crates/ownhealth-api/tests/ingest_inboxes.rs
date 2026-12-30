@@ -17,6 +17,7 @@ use axum::routing::get;
 use http::{Request, StatusCode, header};
 use lane_i::{App, R};
 use ownhealth_core::Runtime;
+use ownhealth_core::blobs::Step;
 use ownhealth_core::demo::create_rivera_family;
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::jobs::{self, JobContext};
@@ -549,6 +550,51 @@ async fn documents_tagged_in_bulk_before_the_cursor_still_arrive() -> R {
     let o = paperless::poll_paperless(job_ctx(&a), source).await?;
     assert_eq!((o.seen, o.new), (0, 0), "{o:?}");
     assert_eq!(fake.downloads.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// A full disk is not a failed pull: the poll's job waits with its attempts and its cursor, and brings the
+/// document in once there is space.
+#[tokio::test]
+async fn a_poll_without_space_waits_and_brings_the_document_in_later() -> R {
+    let a = app().await?;
+    let fake = Fake::default();
+    fake.add(meta(7, &[HEALTH_TAG], "2026-09-14T09:00:00+02:00"), report("LN-PL-S7"));
+    let base = serve(fake.clone()).await?;
+    let (source, _) = paperless_source(
+        &a,
+        json!({"base_url": base, "health_tag": "health", "allow_private": true}),
+        PL_TOKEN,
+    )
+    .await?;
+    sources::register();
+    paperless::register();
+    let mut full = job_ctx(&a);
+    full.blobs = full.blobs.failing(Step::Stage, 28);
+    let mut c = a.conn().await?;
+    sources::enqueue_poll(&mut c, source.id).await?;
+    let kinds = [sources::POLL_JOB.to_string()];
+    let ran = jobs::run_one(&full, "core", Some(&kinds)).await?.expect("a poll");
+    let (state, attempts, error): (String, i32, String) =
+        sqlx::query_as("select state, attempts, last_error from job where id = $1")
+            .bind(ran.id)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!((state.as_str(), attempts), ("queued", 0), "{error}");
+    assert!(error.starts_with("StorageFullError: "), "{error}");
+    let s = sources::get_source(&mut c, source.id).await?.expect("source");
+    assert!(s.cursor.is_none(), "{:?}", s.cursor);
+
+    sqlx::query("update job set run_after = now() where id = $1")
+        .bind(ran.id)
+        .execute(&a.rt.pool)
+        .await?;
+    let again = jobs::run_one(&job_ctx(&a), "core", Some(&kinds)).await?;
+    assert_eq!(again.map(|j| j.id), Some(ran.id));
+    let docs: i64 = sqlx::query_scalar("select count(*) from document_source where channel = 'paperless'")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(docs, 1);
     Ok(())
 }
 

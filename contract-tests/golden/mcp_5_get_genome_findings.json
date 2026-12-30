@@ -11,13 +11,21 @@
       "generated_utc": "datetime_Z",
       "imported_at": "datetime_offset",
       "mean_depth": "float",
-      "platform": "string",
+      "platform": {
+        "origin": "=genome_facts",
+        "text": "string",
+        "trust": "=untrusted_text"
+      },
       "raw_files": {
         "chip_sites": "bool",
         "gvcf": "bool",
         "vcf": "bool"
       },
-      "source_tool": "string",
+      "source_tool": {
+        "origin": "=genome_facts",
+        "text": "string",
+        "trust": "=untrusted_text"
+      },
       "src": "src_id",
       "type": "=wgs"
     },
@@ -49,7 +57,11 @@
           "|": [
             "null",
             {
-              "native": "string",
+              "native": {
+                "origin": "=genome_facts",
+                "text": "string",
+                "trust": "=untrusted_text"
+              },
               "stars": "int",
               "variation_id": "int"
             }
@@ -69,7 +81,11 @@
           ]
         },
         "confidence": "string",
-        "confidence_basis": "string",
+        "confidence_basis": {
+          "origin": "=genome_facts",
+          "text": "string",
+          "trust": "=untrusted_text"
+        },
         "confirm_clinically": "bool",
         "diplotype": {
           "|": [
@@ -101,7 +117,11 @@
             "=E2"
           ]
         },
-        "evidence_native": "string",
+        "evidence_native": {
+          "origin": "=genome_facts",
+          "text": "string",
+          "trust": "=untrusted_text"
+        },
         "gene": "string",
         "guidance_cpic_version": {
           "|": [
@@ -145,7 +165,11 @@
         "source": {
           "assay": "=wgs",
           "sample_id": "string",
-          "tool": "string"
+          "tool": {
+            "origin": "=genome_facts",
+            "text": "string",
+            "trust": "=untrusted_text"
+          }
         },
         "src": "src_id",
         "stale": {
@@ -154,13 +178,6 @@
             {
               "by": {
                 "[]": "string"
-              },
-              "rerun_steps": {
-                "[]": {
-                  "cite": "string",
-                  "name": "string",
-                  "step": "int"
-                }
               },
               "since": "date"
             }
@@ -278,6 +295,13 @@
             "null"
           ]
         }
+      }
+    },
+    "rerun_steps": {
+      "[]": {
+        "cite": "string",
+        "name": "string",
+        "step": "int"
       }
     }
   },

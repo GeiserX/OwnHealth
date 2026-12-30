@@ -8,6 +8,7 @@
 	import { LANGS, type Lang } from '#lib/i18n/langs';
 
 	let open = $state(false);
+	let failed = $state(false);
 	let root = $state<HTMLElement>();
 	let btn = $state<HTMLButtonElement>();
 	let opts: HTMLButtonElement[] = [];
@@ -16,17 +17,20 @@
 
 	async function show(at: 'current' | 'first' | 'last' = 'current') {
 		open = true;
+		failed = false;
 		await tick();
 		const i = at === 'first' ? 0 : at === 'last' ? opts.length - 1 : LANGS.findIndex((l) => l.code === i18n.lang);
 		opts[Math.max(0, i)]?.focus();
 	}
 	function close(refocus = false) {
-		open = false;
+		open = failed = false;
 		if (refocus) btn?.focus();
 	}
-	function pick(code: Lang) {
-		setLang(code);
+	async function pick(code: Lang) {
 		close(true);
+		const done = await setLang(code);
+		// a later pick took over, and says itself how it went
+		if (done !== 'replaced') failed = done === 'failed';
 	}
 	function onBtnKey(e: KeyboardEvent) {
 		if (e.key === 'ArrowDown') {
@@ -35,7 +39,7 @@
 		} else if (e.key === 'ArrowUp') {
 			e.preventDefault();
 			show('last');
-		} else if (e.key === 'Escape' && open) close(true);
+		} else if (e.key === 'Escape' && (open || failed)) close(true);
 	}
 	function onMenuKey(e: KeyboardEvent) {
 		const i = opts.findIndex((o) => o === document.activeElement);
@@ -57,7 +61,7 @@
 		} else if (e.key === 'Tab') close();
 	}
 	function onWindowClick(e: MouseEvent) {
-		if (open && root && !root.contains(e.target as Node)) close();
+		if ((open || failed) && root && !root.contains(e.target as Node)) close();
 	}
 </script>
 
@@ -100,6 +104,8 @@
 				</button>
 			{/each}
 		</div>
+	{:else if failed}
+		<div class="lmenu lfail" role="alert">{t('lg_failed')}</div>
 	{/if}
 </div>
 
@@ -141,6 +147,12 @@
 		box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 		display: flex;
 		flex-direction: column;
+	}
+	.lfail {
+		width: max-content;
+		max-width: 240px;
+		padding: 8px 10px;
+		font-size: 12px;
 	}
 	.lmenu button {
 		display: flex;

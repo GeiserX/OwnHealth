@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { CHOICES, FIELDS, FRESH_CHOICES, MANUAL_RESULT_MAX_LENGTH, applyLabelledTitreComparator, askLater, changedMeanwhile, conditionEndMax, correctionLab, correctionValue, rangeClearing, displayComparator, draftAfterSave, fieldText, fieldsOf, manualValueToSend, medStatus, observationEffectiveAt, inlineComparator, parseManualValue, stripInlineComparator, pendingKind, recordBody, statusParts, switchKind, validateRefRange, type EntryKind, type Fields, toggleNoLonger, scheduleOf, scheduleLine, toggleDay, visitDayMax } from '../src/lib/logic/manual_entry.ts';
 import { courseDates, historyGroups, medicationState, type MedRecord } from '../src/lib/logic/meds.ts';
 
-import { tableOf, type Lang } from '../src/lib/i18n/langs.ts';
+import type { Lang } from '../src/lib/i18n/langs.ts';
+import { tableOf } from '../src/lib/i18n/tables.ts';
 
 const today = '2026-11-10';
 const required = (k: EntryKind) => FIELDS[k].filter(([, , , req]) => req).map(([f]) => f);

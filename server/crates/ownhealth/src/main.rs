@@ -1,5 +1,5 @@
 //! `ownhealth serve | migrate | demo-seed | worker | healthcheck | backup | restore | verify-restore |
-//! clinvar-diff | seal-legacy | partition`.
+//! clinvar-diff | seal-legacy | partition | queue-health`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ownhealth::app;
 use ownhealth_core::config::Settings;
-use ownhealth_core::{Runtime, demo, jobs, migrate};
+use ownhealth_core::{Runtime, demo, jobs, migrate, queue_health};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Parser)]
@@ -20,7 +20,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the web app, MCP server and job loop. Needs OWNHEALTH_DATABASE_URL and OWNHEALTH_SECRET_KEY.
-    /// Every command but migrate and healthcheck also needs OWNHEALTH_SECRETS_KEY.
+    /// Every command but migrate, healthcheck, partition and queue-health also needs OWNHEALTH_SECRETS_KEY.
     Serve,
     /// Apply pending database migrations. Needs OWNHEALTH_DATABASE_URL.
     Migrate,
@@ -116,6 +116,15 @@ enum Cmd {
         #[arg(long, value_name = "YYYY-MM-DD")]
         drop_pushed_from: Option<ownhealth_ops::partition::NaiveDate>,
     },
+    /// Tell whether the job queue is draining: counts and ages per job kind, and one state each (idle,
+    /// working, waiting, retrying, delayed, failed, stalled). It names job kinds only, never a person, a
+    /// file or an error, and changes nothing. Exits 1 when a kind is failed or stalled; deploy/README.md
+    /// says what each state means and what to do. Needs OWNHEALTH_DATABASE_URL.
+    QueueHealth {
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `host:port` of a database URL, for an error a person can act on (never the password).
@@ -178,8 +187,12 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
     // hashes, and the minor rule in them must match the server's.
     ownhealth_core::access::set_env_majority(settings.age_of_majority);
     // Every profile's files are sealed under a key made from OWNHEALTH_SECRETS_KEY, so nothing that
-    // reads or writes them starts without it. migrate, healthcheck and partition never open a blob.
-    if !matches!(cmd, Cmd::Migrate | Cmd::Healthcheck | Cmd::Partition { .. }) {
+    // reads or writes them starts without it. migrate, healthcheck, partition and queue-health never
+    // open a blob.
+    if !matches!(
+        cmd,
+        Cmd::Migrate | Cmd::Healthcheck | Cmd::Partition { .. } | Cmd::QueueHealth { .. }
+    ) {
         // a restore needs the key the backup was made with: a new one never opens it
         if settings.secrets_key.is_none() && matches!(cmd, Cmd::Restore { .. } | Cmd::VerifyRestore { .. }) {
             anyhow::bail!(ownhealth_core::keys::MISSING_BACKUP_KEY);
@@ -326,6 +339,25 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
                 Some(from) => report(&ownhealth_ops::partition::drop_pushed(&rt.pool, &opts, from).await?),
                 None => report(&ownhealth_ops::partition::run(&rt.pool, &opts).await?),
             }
+        }
+        Cmd::QueueHealth { json } => {
+            // the pool alone: the check has to work when the data folder does not
+            let pool = Runtime::lazy_pool(&settings)?;
+            migrate::check_schema_known(&pool).await?;
+            let mut conn = pool.acquire().await?;
+            if !migrate::pending(&mut conn, &migrate::embedded()?).await?.is_empty() {
+                anyhow::bail!("the database is not migrated: run `ownhealth migrate` first");
+            }
+            let health = queue_health::check(&mut conn).await?;
+            if json {
+                return report(&health.json());
+            }
+            print!("{}", health.text());
+            Ok(if health.ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Cmd::Worker => {
             let rt = Runtime::new(settings)?;

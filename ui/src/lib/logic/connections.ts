@@ -1,6 +1,7 @@
 // Pure helpers for the Connections screen (slice 55). No Svelte, no fetch: tests/connections.test.ts
 // runs them under node. The rows are GET /api/inboxes/health; the routes are routes/connectors.rs.
 import { sourceStatus } from './inbox.ts';
+import type { Recovery } from './connection_recovery.ts';
 
 /** The source kinds that are connections, not inboxes (core::sources::CONNECTOR_KINDS). */
 export const CONNECTOR_KINDS = ['smart', 'bluebutton', 'dexcom', 'openwearables', 'brands'] as const;
@@ -45,8 +46,14 @@ export interface ConnectionRow {
 	open_gaps?: number;
 	/** The server the connection talks to (SMART: the FHIR base URL); null for an inbox. */
 	server?: string | null;
+	/** Which period the connection is known to have read; absent for the provider directory. */
+	recovery?: Recovery;
 	/** Distinct Medicare claims received in the latest claim pull. */
 	claim_count?: number;
+	/** Whether visits that only a claim shows are listed as gaps; Blue Button only, off until turned on. */
+	claim_prompts?: boolean;
+	/** Set on this screen only: why the rows could not be read again after a saved change of this one. */
+	not_read?: unknown;
 }
 
 export type ConnectionState = 'reconsent' | 'expired' | 'grant_soon' | 'off' | 'out' | 'partial' | 'stale' | 'nodata' | 'gap' | 'ok';
@@ -174,6 +181,27 @@ export async function refreshUntilFirstPull(
 		if (!alive()) return;
 		const list = await load();
 		if (!alive() || !firstPullPending(list?.find((r) => r.id === id))) return;
+	}
+}
+
+/**
+ * The rows after a saved change of connection `id`, for a loader. When the read fails, the change is
+ * still saved: the rows that are shown stay, with the change and the reason on that row. The reason goes
+ * with those rows, so the next read that lands takes it away, and it never lands after a newer read.
+ * With no rows on the screen there is nothing to keep, and the error is the loader's.
+ */
+export async function rowsAfterSave(
+	read: () => Promise<ConnectionRow[]>,
+	shown: () => ConnectionRow[] | null,
+	id: string,
+	saved: Partial<ConnectionRow>
+): Promise<ConnectionRow[]> {
+	try {
+		return await read();
+	} catch (e) {
+		const rows = shown();
+		if (!rows) throw e;
+		return rows.map((r) => (r.id === id ? { ...r, ...saved, not_read: e } : r));
 	}
 }
 

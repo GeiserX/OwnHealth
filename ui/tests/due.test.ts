@@ -128,4 +128,5 @@ test('a document gap row keeps its dates whole and its note short', () => {
 	assert.deepEqual(dateParts('Mammography'), ['Mammography']);
 	assert.equal(gapShortKey('gap:visit:2025-11-10:ffe275da'), 'gap_short_visit');
 	assert.equal(gapShortKey('gap:hole:2016-05-10:2021-11-09'), 'gap_short_hole');
+	assert.equal(gapShortKey('gap:claim:2025-11-10'), 'gap_short_visit');
 });

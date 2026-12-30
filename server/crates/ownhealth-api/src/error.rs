@@ -4,6 +4,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ownhealth_core::Error;
+use ownhealth_core::storage::{Full, NOTHING_CHANGED};
 use serde_json::{Map, Value, json};
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -13,6 +14,8 @@ const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// The code of a change that met a lock it may not wait for; the client sends it again.
 pub const BUSY: &str = "busy";
 const BUSY_RETRY_SECONDS: u64 = 1;
+/// The code of a request that a full disk of the server refused.
+pub const STORAGE_FULL: &str = "storage_full";
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -49,6 +52,17 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(e: Error) -> ApiError {
+        // a disk of the server is full: the change rolled back whole, and the message names the disk by
+        // what it holds
+        if let Some(full) = Full::of(&e) {
+            tracing::error!(error = %full, "request failed");
+            full.log();
+            return ApiError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                STORAGE_FULL,
+                format!("{full}. {NOTHING_CHANGED}"),
+            );
+        }
         match e {
             Error::AccessDenied { code, message, allowed } => {
                 let status = if code == "profile_not_granted" {
@@ -118,6 +132,15 @@ impl From<Error> for ApiError {
                     "The server cannot use its encryption keys, so it stores no new file. Its administrator must fix this: the server log says what to change (deploy/README.md, \"The keyring\").",
                 )
             }
+            // a newer version upgraded the database while this server ran: the change rolled back whole
+            Error::SchemaNewer(_) => {
+                tracing::error!(error = %e, "a write was refused");
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "schema_newer",
+                    "A newer version of OwnHealth has updated the database, so this server saved nothing. Its administrator must start the current version.",
+                )
+            }
             Error::NotImplemented(what) => ApiError::new(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_implemented",
@@ -166,5 +189,31 @@ impl IntoResponse for ApiError {
             );
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ownhealth_core::storage::Volume;
+
+    use super::*;
+
+    /// A full disk answers with its own code, and names the disk by what it holds.
+    #[test]
+    fn a_full_disk_has_its_own_answer() {
+        let full = Volume::Documents.tag(std::io::ErrorKind::StorageFull.into());
+        let e = ApiError::from(Error::Io(full));
+        assert_eq!(e.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(e.code, "storage_full");
+        assert_eq!(
+            e.message,
+            "not enough free space for document storage. Nothing was changed. \
+             The same request works again once there is space"
+        );
+        let other = ApiError::from(Error::Io(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(
+            (other.code.as_str(), other.message.as_str()),
+            ("internal", "Internal error.")
+        );
     }
 }

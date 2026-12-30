@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { appliesToGene, speaksOf, codeChips, courseDates, decisionOf, decisionReasonOf, geneCheck, historyGroups, medicationState, pgxFor, replacedReason, supplementRows, uncalledGenes, type MedRecord } from '../src/lib/logic/meds.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const rec = (id: string, detail: Record<string, unknown>, extra: Partial<MedRecord> = {}): MedRecord => ({
 	id,

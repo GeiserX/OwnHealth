@@ -341,26 +341,25 @@ pub async fn restore(
     })
 }
 
-/// One withdrawn finding as the page lists it: what it said and why it was withdrawn. Its value and
+/// One withdrawn finding as the page lists it: what it said and why it was withdrawn. Its result and
 /// PRS status are those of [`finding_out`], so a PRS outside its validated coverage stays refused here too.
 fn listed(r: &FindingRow, id: Uuid, reason: &str, at: &DateTime<Utc>) -> Value {
-    let fact = &r.fact.0;
     let out = finding_out(r);
-    let value = out.get("value").cloned().unwrap_or(Value::Null);
+    let told = |k: &str| out.get(k).cloned().unwrap_or(Value::Null);
     json!({
         "withdrawal_id": id,
-        "prs": out.get("prs").cloned().unwrap_or(Value::Null),
+        "prs": told("prs"),
         "fact_id": r.fact_id,
         "category": r.category,
         "gene": r.gene,
         "rsid": r.rsid,
         "hgvs": r.hgvs,
-        "diplotype": r.diplotype,
-        "phenotype": r.phenotype,
+        "diplotype": told("diplotype"),
+        "phenotype": told("phenotype"),
         "zygosity": r.zygosity,
         "call_state": r.call_state,
-        "condition": fact.get("condition").cloned().unwrap_or(Value::Null),
-        "value": value,
+        "condition": told("condition"),
+        "value": told("value"),
         "evidence": r.evidence,
         "confidence": r.confidence,
         "src": r.src_id,

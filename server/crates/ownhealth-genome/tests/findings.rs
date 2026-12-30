@@ -425,6 +425,42 @@ async fn a_pharmacogene_covered_by_another_panel_without_a_call_is_never_a_negat
     Ok(())
 }
 
+/// The name of a panel reads as a gene symbol, but the row of a panel says nothing of a gene.
+#[tokio::test]
+async fn the_row_of_a_panel_does_not_answer_a_question_on_a_gene() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let mut doc = synthetic::sam_facts();
+    doc["coverage"] = json!([
+        {"scope": "panel", "id": "cpic", "panel": "cpic", "state": "assessed"},
+        {"scope": "panel", "id": "carrier", "panel": "carrier", "state": "not_assessed", "reason": "not_run"},
+        {"scope": "gene", "id": "BRCA2", "panel": "acmg_sf_v3.3", "state": "assessed"},
+        {"scope": "gene", "id": "CYP2D6-SV", "panel": "cpic", "state": "not_assessed", "reason": "no_bam"},
+        {"scope": "locus", "id": "GLA", "panel": "other", "state": "partial", "reason": "low_depth"},
+    ]);
+    doc["facts"] = json!([]);
+    let alex = e.profile("alex");
+    e.seed(&mut c, "alex", &doc, &[]).await?;
+    for word in ["cpic", "carrier", "CARRIER"] {
+        let found = find(&mut c, alex, &closed(), gene(word)).await?;
+        assert_eq!(found.coverage, Vec::<Value>::new(), "{word}");
+        assert_eq!(
+            found.not_assessed,
+            [json!({"gene": word, "panel": null, "reason": "not_in_coverage_map"})],
+            "{word}"
+        );
+    }
+    for (name, scope) in [("BRCA2", "gene"), ("CYP2D6-SV", "gene"), ("GLA", "locus")] {
+        let found = find(&mut c, alex, &closed(), gene(name)).await?;
+        assert_eq!(found.coverage.len(), 1, "{name}");
+        assert_eq!(found.coverage[0]["scope"], scope, "{name}");
+    }
+    // without a gene every row is there, the panels too
+    let all = find(&mut c, alex, &closed(), FindingsQuery::default()).await?;
+    assert_eq!(all.coverage.len(), 5);
+    Ok(())
+}
+
 /// The category asked for hides a call of the other kind, it does not make it missing.
 #[tokio::test]
 async fn a_call_of_another_category_is_not_reported_as_no_call() -> R {

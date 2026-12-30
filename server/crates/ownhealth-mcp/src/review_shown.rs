@@ -26,6 +26,9 @@ pub const PDF_JOB: &str = "import.pdf";
 /// The item a re-derivation lists what it changed in ([`ownhealth_normalize::rederive`]).
 pub const REDERIVE_DIFF: &str = "rederive_diff";
 
+/// The item that names an earlier document this one is probably the same as (`dedup::flag_near_duplicate`).
+const NEAR_DUPLICATE: &str = "near_duplicate";
+
 /// Who may read a job's filename and error: the one rule behind `GET /api/jobs` and a failed job's
 /// review item ([`visible`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +97,11 @@ pub fn visible(item: &ReviewItem, perm: &Permission) -> bool {
         return ownhealth_core::review::shows_mcp_change(item, perm);
     }
     if item.kind == SOURCE_GAP && !can_manage(perm) {
+        return false;
+    }
+    // a silent push feed (`ownhealth_core::feeds`): a person who manages it is told, a token needs its scope
+    let feed = item.kind == SOURCE_GAP && item.payload.get("feed").is_some();
+    if feed && perm.is_token() && !perm.has("read:wearables") {
         return false;
     }
     if item.kind == ownhealth_imaging::import::REVIEW_KIND && !perm.has("read:records") {
@@ -270,6 +278,16 @@ async fn opens_documents_of(
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
         // an alert about a result the minor rule keeps back would say that there is one (#561)
         (ALERT_KIND, _) => Ok(alert_shown(conn, item, &perm.profile).await?.is_some()),
+        // it says that the document reads like an earlier one, so each tells what the other holds: it shows
+        // only to who may open both files, as the full export leaves it out too (issue 560)
+        (NEAR_DUPLICATE, document) => match (document, item.ref_id) {
+            (Some(document), Some(earlier)) => {
+                let both = [document, earlier];
+                let open = ownhealth_core::documents::files_open(conn, perm, &both).await?;
+                Ok(both.iter().all(|id| open.contains(id)))
+            }
+            _ => Ok(false),
+        },
         _ => match replaced_result(item) {
             Some(old) => ownhealth_normalize::observations_readable(conn, perm, &[old]).await,
             None => Ok(true),
@@ -280,14 +298,16 @@ async fn opens_documents_of(
 /// The stored result an item would replace: the one of the earlier report (`amended_report`, which also
 /// holds its printed value), or the earlier version of a FHIR result. The item shows only to a reader of that
 /// result, as it tells of it and accepting it changes it (issue 551): the held result itself may carry no label when
-/// the stored one does, and may be of another category.
+/// the stored one does, and may be of another category. A changed value that the date order moved to another day
+/// replaces nothing any more, and still shows only to a reader of the result it was read as an edition of (#647).
 pub fn replaced_result(item: &ReviewItem) -> Option<Uuid> {
-    let field = match item.kind.as_str() {
-        "amended_report" => "old_observation_id",
-        "candidate_row" => "supersedes",
+    let fields: &[&str] = match item.kind.as_str() {
+        "amended_report" => &["old_observation_id"],
+        "candidate_row" => &["supersedes", review::MOVED_FROM],
         _ => return None,
     };
-    item.payload[field].as_str().and_then(|id| Uuid::parse_str(id).ok())
+    let mut named = fields.iter().filter_map(|field| item.payload[*field].as_str());
+    named.find_map(|id| Uuid::parse_str(id).ok())
 }
 
 /// Whether a held record that would replace the record `old` shows to `perm`: only to a reader of that record in
@@ -434,6 +454,7 @@ async fn opens_document_once(
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
         || item.kind == ALERT_KIND
+        || item.kind == NEAR_DUPLICATE
         || item.payload["projection"] == "health_log"
         || replaced_result(item).is_some()
         || ownhealth_core::family::intake::is_family_kind(&item.kind)

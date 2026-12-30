@@ -919,7 +919,63 @@
                     ],
                     "minimum": 0,
                     "maximum": 1,
-                    "description": "Series view: the share of the day's expected samples the rollup holds, 0 to 1."
+                    "description": "Series view: 1 for a daily reading or total, else the share of the day's 24 hours with a sample (a whole day of steps is below 1). A derived series gives the coverage its file states."
+                  },
+                  "partial_day": {
+                    "type": "object",
+                    "description": "Only for a metric a device reads around the clock, when the source shown has data in at least 3 hours fewer of that day than another source you may see. It never changes the value.",
+                    "required": [
+                      "source",
+                      "hours_with_data",
+                      "other_source",
+                      "other_hours_with_data",
+                      "gaps"
+                    ],
+                    "properties": {
+                      "source": {
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "hours_with_data": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 24
+                      },
+                      "other_source": {
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "other_hours_with_data": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 24
+                      },
+                      "gaps": {
+                        "type": "array",
+                        "description": "The hours, in local time, in which only other_source has data.",
+                        "items": {
+                          "type": "object",
+                          "required": [
+                            "from",
+                            "to"
+                          ],
+                          "properties": {
+                            "from": {
+                              "type": "string"
+                            },
+                            "to": {
+                              "type": "string"
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "additionalProperties": false
                   },
                   "coverage_pct": {
                     "type": "number",

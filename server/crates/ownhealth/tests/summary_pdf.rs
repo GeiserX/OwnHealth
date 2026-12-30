@@ -923,6 +923,59 @@ async fn a_recorded_decision_prints_beside_its_medicine_without_its_reason() -> 
     Ok(())
 }
 
+/// A confidence level OwnHealth has no words for prints nothing, never the name of a template.
+#[tokio::test]
+async fn a_printed_score_with_an_unknown_confidence_shows_no_template_name() -> R {
+    let s = seeded().await?;
+    let mut rows = s.findings("alex");
+    rows.push(json!({
+        "category": "prs", "title": "prs · PGS000018 · group rank: percentile 86.4", "evidence": "E2",
+        "confidence": "zz-level", "sensitive": true, "prs": {"status": "interpretable", "reason_code": null},
+        "src": rows[0]["src"],
+    }));
+    s.set_findings("alex", rows);
+    let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    let text = check_sheet(&m, "en").join(" ");
+    assert!(text.contains("86.4"), "{text}");
+    assert!(
+        !text.contains("score_confidence") && !text.contains("zz-level"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// A sensitive score somebody ticked prints its rank with the confidence beside it, in every language.
+#[tokio::test]
+async fn a_printed_score_shows_its_confidence_beside_its_rank() -> R {
+    let s = seeded().await?;
+    let mut rows = s.findings("alex");
+    rows.push(json!({
+        "category": "prs", "title": "prs · PGS000018 · group rank: percentile 86.4", "evidence": "E2",
+        "confidence": "low", "sensitive": true, "prs": {"status": "interpretable", "reason_code": null},
+        "src": rows[0]["src"],
+    }));
+    s.set_findings("alex", rows);
+    for lang in LANGS {
+        let said = tpl(&["score_confidence", "low"], lang);
+        assert!(!said.is_empty(), "{lang}: no score_confidence template");
+        let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", lang)).await?;
+        let row = m["genome"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|g| g["category"] == "prs")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{lang}: no score row"))?;
+        assert_eq!(row["confidence"], said, "{lang}");
+        // the cell wraps, so its words are read across the lines
+        let text = check_sheet(&m, lang).join(" ");
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert!(words.contains(&"86.4"), "{lang}: {text}");
+        assert!(said.split_whitespace().all(|w| words.contains(&w)), "{lang}: {text}");
+    }
+    Ok(())
+}
+
 /// A medicine or a supplement whose start nobody recorded prints the sheet's own word for an unknown
 /// start in the Since column, in every language, never an empty cell.
 #[tokio::test]
@@ -1326,6 +1379,75 @@ async fn long_record_lists_are_cut_too_and_only_printed_ids_are_reported() -> R 
             !sheet.printed.iter().any(|p| p == "src_fake_med_129"),
             "{lang}: a cut medicine's src is reported"
         );
+    }
+    Ok(())
+}
+
+/// A row of one record names it. A source that a flag cites too stands for all of its records.
+#[tokio::test]
+async fn the_printed_records_are_named_and_a_flagged_source_stands_for_all_of_its_own() -> R {
+    let s = seeded().await?;
+    let mut m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    for list in [
+        "conditions",
+        "past_conditions",
+        "medications",
+        "genome",
+        "markers",
+        "vaccines",
+        "procedures",
+    ] {
+        m[list] = json!([]);
+    }
+    m["slots"] = json!({"calculators": [], "due": [], "family": []});
+    m["allergies"] = json!([
+        {"id": "row_1", "substance": "Substance 1", "src": "src_fake_a"},
+        {"id": "row_2", "substance": "Substance 2", "src": "src_fake_a"},
+        {"id": "row_3", "substance": "Substance 3", "src": "src_fake_b"},
+        {"substance": "Substance 4", "src": "src_fake_c"},
+    ]);
+    m["flags"] = json!([{"rank": 1, "text": "A flag", "src": ["src_fake_b"]}]);
+    let sheet = render(&m);
+    assert_eq!(sheet.printed, ["src_fake_a", "src_fake_b", "src_fake_c"]);
+    assert_eq!(sheet.records, ["src_fake_a/row_1", "src_fake_a/row_2"]);
+    Ok(())
+}
+
+/// The check after a print compares the named records only. So a row names the one record it shows, and
+/// "watch", which rests on earlier results too, never stands without the flag that cites all of them.
+#[tokio::test]
+async fn a_row_shows_one_record_and_names_it_and_a_watched_result_has_its_flag() -> R {
+    let s = seeded().await?;
+    let m = model(&s, s.pid("alex"), &all_scopes(), &opts("gp", "en")).await?;
+    let rows = |k: &str| m[k].as_array().cloned().unwrap_or_default();
+    let measured: Vec<Value> = rows("markers")
+        .into_iter()
+        .filter(|r| r.get("not_measured").is_none())
+        .collect();
+    let before: Vec<Value> = measured
+        .iter()
+        .map(|r| r["previous"].clone())
+        .filter(Value::is_object)
+        .collect();
+    let watched: Vec<&Value> = measured.iter().filter(|r| r["status"] == "watch").collect();
+    assert!(!before.is_empty() && !watched.is_empty(), "{measured:#?}");
+    for row in watched {
+        assert!(row["flag_rank"].is_i64(), "{row}");
+    }
+    let mut shown = [measured, before].concat();
+    for list in [
+        "conditions",
+        "past_conditions",
+        "allergies",
+        "medications",
+        "vaccines",
+        "procedures",
+    ] {
+        shown.extend(rows(list));
+    }
+    for row in &shown {
+        let one = |k: &str| row[k].as_str().is_some_and(|v| !v.is_empty());
+        assert!(one("id") && one("src"), "{row}");
     }
     Ok(())
 }

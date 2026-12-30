@@ -3275,26 +3275,25 @@ async fn clinical_record_detail_and_history_redact_hidden_successor_reason() -> 
     .await?;
     assert_eq!(st, StatusCode::CREATED, "{v2}");
 
-    // Caregiver with read:records only (no read:sensitive): source, v1 detail, and ?history=true all omit the reason.
-    let (st, src_body) = req_as(&a, "sam", Method::GET, &format!("/sources/{v1_src}"), None).await?;
-    assert_eq!(st, StatusCode::OK, "{src_body}");
-    assert!(src_body["facts"][0]["status_reason"].is_null(), "{src_body}");
-
-    let (st, detail) = req_as(
-        &a,
-        "sam",
-        Method::GET,
-        &format!("/profiles/alex/records/condition/{v1_id}"),
-        None,
-    )
-    .await?;
-    assert_eq!(st, StatusCode::OK, "{detail}");
-    assert_eq!(detail["status"], "superseded", "{detail}");
-    assert!(
-        detail["status_reason"].is_null(),
-        "v1 detail leaked hidden successor reason: {detail}"
-    );
-
+    // Caregiver with read:records only (no read:sensitive): v2 has a sensitive label, so v1 is closed too. Its source
+    // and its detail answer like an unknown id, the history leaves it out, and the reason shows nowhere.
+    let reason = "Synthetic protected diagnosis update";
+    let unknown = Uuid::new_v4();
+    for (closed, missing) in [
+        (format!("/sources/{v1_src}"), "/sources/src_neverexisted".to_string()),
+        (
+            format!("/profiles/alex/records/condition/{v1_id}"),
+            format!("/profiles/alex/records/condition/{unknown}"),
+        ),
+    ] {
+        let answer = req_as(&a, "sam", Method::GET, &closed, None).await?;
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{closed}: {}", answer.1);
+        assert_eq!(
+            answer,
+            req_as(&a, "sam", Method::GET, &missing, None).await?,
+            "{closed}"
+        );
+    }
     let (st, hist) = req_as(
         &a,
         "sam",
@@ -3304,14 +3303,14 @@ async fn clinical_record_detail_and_history_redact_hidden_successor_reason() -> 
     )
     .await?;
     assert_eq!(st, StatusCode::OK, "{hist}");
-    let items = hist["items"].as_array().expect("items");
-    let v1_item = items.iter().find(|i| i["id"] == v1_id).expect("v1 in history");
-    assert!(
-        v1_item["status_reason"].is_null(),
-        "history leaked hidden successor reason: {v1_item}"
-    );
+    let shown = hist.to_string();
+    assert!(!shown.contains(v1_id), "v1 in the history: {hist}");
+    assert!(!shown.contains(reason), "the reason in the history: {hist}");
 
-    // Owner still sees the reason in detail and history.
+    // The owner still opens the source, and sees the reason in detail and history.
+    let (st, owner_src) = req_as(&a, "alex", Method::GET, &format!("/sources/{v1_src}"), None).await?;
+    assert_eq!(st, StatusCode::OK, "{owner_src}");
+    assert_eq!(owner_src["facts"][0]["status_reason"], reason, "{owner_src}");
     let (st, owner_detail) = req_as(
         &a,
         "alex",
@@ -4083,7 +4082,13 @@ async fn clinical_history_batches_successor_visibility() -> R {
     let items = history["items"].as_array().expect("items");
     for n in 1..=100 {
         let src = format!("src_history_{n}");
-        let row = items.iter().find(|item| item["src"] == src).expect("history row");
+        let row = items.iter().find(|item| item["src"] == src);
+        // the version after it has a sensitive label, so this one is closed too
+        if n % 3 == 1 {
+            assert!(row.is_none(), "{row:?}");
+            continue;
+        }
+        let row = row.expect("history row");
         let reason = if n % 3 == 2 {
             json!(format!("Corrected {n}"))
         } else {

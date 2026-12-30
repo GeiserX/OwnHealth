@@ -255,6 +255,166 @@ fn slip() -> Vec<u8> {
     .0
 }
 
+/// A file that arrives again after its import stopped waiting for space starts the import once more. The
+/// arrival after that is a duplicate.
+#[tokio::test]
+async fn an_arrival_starts_an_import_that_stopped_waiting_for_space_again() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.begin().await?;
+    let f = family(&mut c).await?;
+    let (sha, size) = store_bytes(&mut c, &blobs, ownhealth_core::blobs::BlobOwner::Reference, slip()).await?;
+    let a = Arrival {
+        filename: Some("informe.pdf"),
+        ..Arrival::new(f.household_id, f.profile("alex"), "share", &sha, size as i64)
+    };
+    let first = arrive(&mut c, &blobs, &a).await?;
+    c.commit().await?;
+    let Arrived::Queued {
+        document_id: Some(doc),
+        job_id: Some(job),
+        ..
+    } = first
+    else {
+        panic!("not queued: {first:?}");
+    };
+    end_the_wait_for_space(&db.pool, &ctx, job).await?;
+
+    let mut c = db.pool.begin().await?;
+    let again = arrive(&mut c, &blobs, &a).await?;
+    assert!(
+        matches!(again, Arrived::Queued { document_id: Some(d), job_id: Some(j), .. } if d == doc && j > job),
+        "{again:?}"
+    );
+    assert_eq!(
+        arrive(&mut c, &blobs, &a).await?,
+        Arrived::Duplicate { document_id: doc }
+    );
+    c.commit().await?;
+    Ok(())
+}
+
+/// Two arrivals of one file find the ended import together. The second waits for the first, and goes on only
+/// when the import that the first one started has ended too. It starts no other one.
+#[tokio::test]
+async fn of_two_arrivals_at_once_only_one_starts_the_ended_import_again() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.begin().await?;
+    let f = family(&mut c).await?;
+    let (sha, size) = store_bytes(&mut c, &blobs, ownhealth_core::blobs::BlobOwner::Reference, slip()).await?;
+    let (household, alex) = (f.household_id, f.profile("alex"));
+    let a = Arrival {
+        filename: Some("informe.pdf"),
+        ..Arrival::new(household, alex, "share", &sha, size as i64)
+    };
+    let first = arrive(&mut c, &blobs, &a).await?;
+    c.commit().await?;
+    let Arrived::Queued {
+        document_id: Some(doc),
+        job_id: Some(ended),
+        ..
+    } = first
+    else {
+        panic!("not queued: {first:?}");
+    };
+    end_the_wait_for_space(&db.pool, &ctx, ended).await?;
+
+    let mut one = db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *one)
+        .await?;
+    let started = arrive(&mut one, &blobs, &a).await?;
+    let Arrived::Queued { job_id: Some(job), .. } = started else {
+        panic!("not queued: {started:?}");
+    };
+    let mut two = db.pool.begin().await?;
+    let waiter: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *two)
+        .await?;
+    let other = {
+        let (blobs, sha) = (blobs.clone(), sha.clone());
+        tokio::spawn(async move {
+            let arrival = Arrival {
+                filename: Some("informe.pdf"),
+                ..Arrival::new(household, alex, "share", &sha, size as i64)
+            };
+            let arrived = arrive(&mut two, &blobs, &arrival).await?;
+            two.commit().await?;
+            Ok::<_, Error>(arrived)
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let waits: bool = sqlx::query_scalar("select $2 = any(pg_blocking_pids($1))")
+                .bind(waiter)
+                .bind(holder)
+                .fetch_one(&db.pool)
+                .await?;
+            if waits {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    // the first one's import has ended by the time the second goes on
+    sqlx::query("update job set state = 'done', finished_at = now() where id = $1")
+        .bind(job)
+        .execute(&mut *one)
+        .await?;
+    one.commit().await?;
+    let second = tokio::time::timeout(std::time::Duration::from_secs(15), other).await???;
+    assert_eq!(second, Arrived::Duplicate { document_id: doc }, "the second arrival");
+    let mut c = db.pool.acquire().await?;
+    let imports = count(&mut c, "select count(*) from job where kind = 'import.pdf'").await?;
+    assert_eq!(imports, 2);
+    Ok(())
+}
+
+/// As for an upload: the first import of a document that was withdrawn and came again is still queued, and
+/// the second one ended without space. The next arrival is a duplicate.
+#[tokio::test]
+async fn an_arrival_starts_no_second_import_beside_a_queued_one() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.begin().await?;
+    let f = family(&mut c).await?;
+    let (sha, size) = store_bytes(&mut c, &blobs, ownhealth_core::blobs::BlobOwner::Reference, slip()).await?;
+    let a = Arrival {
+        filename: Some("informe.pdf"),
+        ..Arrival::new(f.household_id, f.profile("alex"), "share", &sha, size as i64)
+    };
+    let job_of = |arrived: Arrived| match arrived {
+        Arrived::Queued {
+            document_id: Some(doc),
+            job_id: Some(job),
+            ..
+        } => (doc, job),
+        other => panic!("not queued: {other:?}"),
+    };
+    let (doc, first) = job_of(arrive(&mut c, &blobs, &a).await?);
+    wait_and_withdraw(&mut c, first).await?;
+    let (same, second) = job_of(arrive(&mut c, &blobs, &a).await?);
+    assert_eq!(same, doc);
+    c.commit().await?;
+    end_the_wait_for_space(&db.pool, &ctx, second).await?;
+
+    let mut c = db.pool.begin().await?;
+    assert_eq!(
+        arrive(&mut c, &blobs, &a).await?,
+        Arrived::Duplicate { document_id: doc }
+    );
+    c.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_arrival_is_deduplicated_by_source_item_and_file_hash_then_queued() -> R {
     let db = TestDb::new().await?;

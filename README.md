@@ -97,14 +97,15 @@ Full documentation: [geiserx.github.io/OwnHealth](https://geiserx.github.io/OwnH
 
 ## Useful tools & discounts
 
-If you are adding genome data to OwnHealth or keeping off-site backups of your records, these pair well with it:
+If you are adding genome data, connecting wearables or smart scales, or keeping off-site backups of your records, these pair well with OwnHealth:
 
 - **[Dante Labs](https://dantelabs.com?via=owngenome)** — 30X whole-genome sequencing kits (FASTQ, BAM and VCF) for the genome side of your records; **10% off** with code `OWNGENOME` or `SERGIO`.
-- **[pCloud](https://partner.pcloud.com/r/159820)** — off-site storage for an encrypted backup of your health files (encrypt them locally first).
+- **[pCloud](https://partner.pcloud.com/r/159820)** — off-site cloud storage for encrypted backups of your health exports and lab PDFs (encrypt them locally first).
+- **[Amazon.es](https://www.amazon.es/?tag=cashpilotclub-21)** — EU availability for compatible smart scales, wearables and accessories (Withings, Garmin, Oura, Polar and WHOOP).
 - **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
 - More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
 
-<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep this project maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep OwnHealth maintained. As an Amazon Associate I earn from qualifying purchases. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 

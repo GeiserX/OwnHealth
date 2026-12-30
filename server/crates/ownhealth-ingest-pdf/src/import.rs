@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::RwLock;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, MIN_THRESHOLD, auto_accept, failed_reasons};
 use ownhealth_core::archive::PrintedTiming;
@@ -16,15 +16,17 @@ use ownhealth_core::dedup::{
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
-    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, get_observation, only_derived_again,
+    supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
-    CandidateIn, ReviewItem, ReviewItemIn, STORED_MATCHES, create_extraction_run, create_item, dismiss,
+    CandidateIn, DATE_READ_IN, ReviewItem, ReviewItemIn, STORED_MATCHES, create_extraction_run, create_item, dismiss,
     finish_extraction_run, payload_precision, put_precision, submit_archive_candidate, submit_candidate,
 };
 use ownhealth_core::review_locks::DocumentState;
 use ownhealth_core::{Error, Result};
+use ownhealth_ingest_structured::retract::{WithdrawOp, withdraws_cycle_records};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -337,8 +339,7 @@ async fn import_locked(
         }
     }
     let date_order_flag = crate::date_order::flag(&ext.cls, unclear_on_page, doc.date_order);
-    let owner = BlobOwner::of_document(doc.profile_id, doc.id);
-    store_pages(&mut *conn, blobs, owner, document_id, &ext, ocr_in).await?;
+    store_pages(&mut *conn, blobs, &profile, document_id, &ext, ocr_in).await?;
     let near = if doc.reviewed_ingest {
         None
     } else {
@@ -478,6 +479,7 @@ async fn import_locked(
         Some(ocr_in.map_or(ENGINE_VERSION, |o| o.engine_version.as_str())),
     )
     .await?;
+    summary.run = Some(run_id);
     let (effective_at, date_check, date_flags) = effective_at(&ext, &profile);
     // what the dates check found, for the person who picks the date (#453); gone once it passes. The
     // day a person picked for the report (`chosen`, with the rows they accepted on it) stays, as the
@@ -491,6 +493,7 @@ async fn import_locked(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
+    let date_read_in = crate::date_order::read_in(&ext.cls);
     let report_key = report_key(&ext, sample_hash.as_deref(), document_id);
     let provider = ext.template.as_ref().map(|t| t.provider_name.clone());
     let (effective_precision, timing) = printed_timing(&ext.cls);
@@ -595,8 +598,8 @@ async fn import_locked(
     } else {
         Vec::new()
     };
-    let earlier = if can_match_editions && copies.is_empty() {
-        earlier_edition(
+    let editions_of = if can_match_editions && copies.is_empty() {
+        earlier_editions(
             &mut *conn,
             &doc,
             profile_id,
@@ -606,14 +609,14 @@ async fn import_locked(
         )
         .await?
     } else {
-        None
+        EarlierEditions::default()
     };
     // an edition of an earlier report is linked row by row below; only a document nothing else
     // recognised gets the "probably the same as" review
-    if earlier.is_none() && copies.is_empty() {
+    if editions_of.ordinary.is_none() && copies.is_empty() {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
-    if let Some((e, EditionMatch::Sample | EditionMatch::Overlap)) = earlier {
+    if let Some((e, EditionMatch::Sample | EditionMatch::Overlap)) = editions_of.ordinary {
         sqlx::query("update document set supersedes_document = $1 where id = $2")
             .bind(e)
             .bind(document_id)
@@ -625,11 +628,7 @@ async fn import_locked(
     } else {
         Some(copy_observations(&mut *conn, &copies, &config_hash).await?)
     };
-    let old_rows = if let Some((e, edition)) = earlier {
-        observations_of(&mut *conn, e, edition == EditionMatch::Sample).await?
-    } else {
-        HashMap::new()
-    };
+    let old_rows = edition_results(&mut *conn, &editions_of).await?;
     let provisional = cls.report_status == "preliminary";
 
     for NormalizedRow {
@@ -657,6 +656,7 @@ async fn import_locked(
             } else {
                 submit_candidate(&mut *conn, run_id, &cand, "agent", identity, threshold, provisional).await?
             };
+            keep_date_read_in(&mut *conn, result.review_item_id, date_read_in).await?;
             if !doc.reviewed_ingest {
                 // an archive row is compared here only by the normalizer
                 let others = normalizer_matches(&mut *conn, &input).await?;
@@ -701,25 +701,49 @@ async fn import_locked(
                 cand.checks.push(Check {
                     name: "edition".into(),
                     ok: false,
-                    detail: Some("the original report has no stored result for this row".into()),
+                    detail: Some(ownhealth_normalize::COPY_ROW_UNMATCHED.into()),
                     reason: Some("duplicate".into()),
                 });
             }
         }
-        if let Some((_, edition)) = earlier
-            && let Some(prior) = old_rows.get(&cand.observation.alias_group)
-        {
-            let mut equivalent = prior.iter().filter(|old| same_edition_result(old, &cand.observation));
-            let exact = equivalent.next();
-            let unique_exact = exact.filter(|_| equivalent.next().is_none());
-            if edition == EditionMatch::Sample
-                && trusted_for_edition
+        if let Some(prior) = old_rows.get(&cand.observation.alias_group) {
+            // Ordinary results decide alone what becomes of the row: its card shows to people who may
+            // not read the sensitive ones. Those only add a check that names them.
+            let (sensitive, ordinary): (Vec<&OldObs>, Vec<&OldObs>) = prior.iter().partition(|old| old.sensitive);
+            let (deciding, others) = if ordinary.is_empty() {
+                (sensitive, Vec::new())
+            } else {
+                (ordinary, sensitive)
+            };
+            let (exact, unique_exact) = equal_results(&deciding, &cand.observation);
+            // the same sample printed again: the row is the one stored result it equals, of either kind
+            let reprinted = match exact {
+                Some(_) => unique_exact,
+                None => equal_results(&others, &cand.observation).1,
+            };
+            if trusted_for_edition
                 && dates_ok
-                && let Some(old) = unique_exact
+                && let Some(old) = reprinted
+                && editions_of.of(old) == Some(EditionMatch::Sample)
             {
                 if link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await? {
                     if old.status == "provisional" && !provisional {
                         confirm_observation(&mut *conn, old.id).await?;
+                    }
+                    // A final row may also be the final form of a sensitive provisional result. Only who
+                    // may read that one is asked: the item shows to nobody else.
+                    let waiting = others.iter().filter(|other| {
+                        !provisional
+                            && other.id != old.id
+                            && other.status == "provisional"
+                            && same_edition_result(other, &cand.observation)
+                    });
+                    for other in waiting {
+                        let item = amended_item(&mut *conn, run_id, &doc, &cand, other, provisional).await?;
+                        keep_date_read_in(&mut *conn, Some(item), date_read_in).await?;
+                        keep_amendment_matches(&mut *conn, item, &cand, &input, Vec::new()).await?;
+                        summary.queued += 1;
+                        bump(&mut summary, "amended_value");
                     }
                     summary.skipped += 1;
                     bump(&mut summary, "identical_in_earlier_edition");
@@ -731,25 +755,27 @@ async fn import_locked(
             } else {
                 // Without an equivalent reading, only a single prior result can be
                 // designated as the target of an amendment.
-                let target = unique_exact.or(match prior.as_slice() {
-                    [old] => Some(old),
+                let target = unique_exact.or(match deciding.as_slice() {
+                    [old] => Some(*old),
                     _ => None,
                 });
-                if edition != EditionMatch::DifferentSample
-                    && let Some(old) = target
+                if let Some(old) = target
+                    && editions_of.of(old) != Some(EditionMatch::DifferentSample)
                     && (exact.is_none() || old.status == "provisional")
                 {
                     let item = amended_item(&mut *conn, run_id, &doc, &cand, old, provisional).await?;
-                    // compared here only by the normalizer, like an archive row
-                    let others = normalizer_matches(&mut *conn, &input).await?;
-                    let matches = stored_matches(Vec::new(), &[], &cand.observation, others, Vec::new(), &cand.checks);
-                    keep_matches(&mut *conn, Some(item), &matches).await?;
+                    keep_date_read_in(&mut *conn, Some(item), date_read_in).await?;
+                    let told = others.iter().map(|old| edition_check(old, &cand.observation)).collect();
+                    keep_amendment_matches(&mut *conn, item, &cand, &input, told).await?;
                     summary.queued += 1;
                     bump(&mut summary, "amended_value");
                     continue;
                 }
-                cand.checks
-                    .extend(exact.or(prior.first()).map(|old| edition_check(old, &cand.observation)));
+                cand.checks.extend(
+                    exact
+                        .or(deciding.first().copied())
+                        .map(|old| edition_check(old, &cand.observation)),
+                );
                 editions.extend(prior.iter().map(|old| edition_check(old, &cand.observation)));
             }
         }
@@ -799,6 +825,7 @@ async fn import_locked(
         if result.state == "auto_accepted" {
             summary.accepted += 1;
         } else {
+            keep_date_read_in(&mut *conn, result.review_item_id, date_read_in).await?;
             let facts = match_observations(&mut *conn, &cand.observation, provider.as_deref(), time_known).await?;
             let same = same_fact_checks(&mut *conn, facts, sample_hash.as_deref()).await?;
             let others = normalizer_matches(&mut *conn, &input).await?;
@@ -934,15 +961,19 @@ async fn tokio_blocking_extract(data: Vec<u8>, pdf: bool, ocr: Option<Vec<PageMo
 
 // ------------------------------------------------------------------- pages ----
 
-/// Every page; with `ocr`, only the pages it read (`word_layer = 'ocr'`, `text_layer_ok` false).
+/// Every page; with `ocr`, only the pages it read (`word_layer = 'ocr'`, `text_layer_ok` false). A page
+/// read again with other words lets its old word layer go: once no page of the profile names it, its
+/// removal is queued in this transaction, and the job keeps a file that any row still names. The document
+/// row is locked, so the layers read here are the ones replaced.
 async fn store_pages(
     conn: &mut PgConnection,
     blobs: &BlobStore,
-    owner: BlobOwner,
+    profile: &Profile,
     document_id: Uuid,
     ext: &Extraction,
     ocr: Option<&OcrPages>,
 ) -> Result<()> {
+    let owner = BlobOwner::Profile(profile.id);
     let stored = ext.trusted_cls.as_ref().unwrap_or(&ext.cls);
     let cfg = fts_config(stored.language.as_deref());
     let mut layers = Vec::new();
@@ -978,6 +1009,15 @@ async fn store_pages(
             "a removal of the same bytes holds a word layer's claim; the import runs again".into(),
         ));
     };
+    let page_nos: Vec<i32> = layers.iter().map(|(page, ..)| page.page_no).collect();
+    let before: Vec<String> = sqlx::query_scalar(
+        "select encode(words_blob, 'hex') from document_page \
+         where document_id = $1 and page_no = any($2) and words_blob is not null",
+    )
+    .bind(document_id)
+    .bind(&page_nos)
+    .fetch_all(&mut *conn)
+    .await?;
     for (page, is_ocr, layer_kind, bytes) in layers {
         let words_sha = blobs.write_bytes(&claim, owner, &bytes)?;
         sqlx::query(
@@ -1009,6 +1049,24 @@ async fn store_pages(
         .execute(&mut *conn)
         .await?;
     }
+    let replaced: Vec<String> = before.into_iter().filter(|sha| !shas.contains(sha)).collect();
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    // Scans with pages of one size share one layer without words. Only the reading that takes the last
+    // page of this profile off a layer queues its removal: a removal per scan would hold the layer's
+    // claim again and again, and each new scan would fail on it above. Two last readings that run at the
+    // same moment each still see the other's page, and then the file stays.
+    let unnamed: Vec<String> = sqlx::query_scalar(
+        "select r.sha from unnest($1::text[]) as r(sha) where not exists (select 1 from document_page p \
+         join document d on d.id = p.document_id where d.profile_id = $2 and p.words_blob = decode(r.sha, 'hex'))",
+    )
+    .bind(&replaced)
+    .bind(profile.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let removals = unnamed.into_iter().map(|sha| (profile.id, sha));
+    ownhealth_core::blobs::queue_removals(&mut *conn, profile.household_id, removals).await?;
     Ok(())
 }
 
@@ -1303,6 +1361,41 @@ async fn keep_matches(conn: &mut PgConnection, item: Option<Uuid>, matches: &[Ch
     Ok(())
 }
 
+/// Keeps the matches of an amendment: like an archive row, it is compared only by the normalizer. `told`
+/// are the checks of sensitive results the earlier edition holds beside the one it amends.
+async fn keep_amendment_matches(
+    conn: &mut PgConnection,
+    item: Uuid,
+    cand: &CandidateIn,
+    input: &RowIn<'_>,
+    told: Vec<Check>,
+) -> Result<()> {
+    let compared = normalizer_matches(&mut *conn, input).await?;
+    let matches = stored_matches(Vec::new(), &[], &cand.observation, compared, told, &cand.checks);
+    keep_matches(conn, Some(item), &matches).await
+}
+
+/// The first of `results` that equals the row, and the one that does when no other equals it too.
+fn equal_results<'a>(results: &[&'a OldObs], obs: &ObservationIn) -> (Option<&'a OldObs>, Option<&'a OldObs>) {
+    let mut equal = results.iter().copied().filter(|old| same_edition_result(old, obs));
+    let first = equal.next();
+    (first, first.filter(|_| equal.next().is_none()))
+}
+
+/// Keeps on the review item of a held row how its printed date was read ([`DATE_READ_IN`]).
+async fn keep_date_read_in(conn: &mut PgConnection, item: Option<Uuid>, read_in: Option<&str>) -> Result<()> {
+    let (Some(item), Some(read_in)) = (item, read_in) else {
+        return Ok(());
+    };
+    sqlx::query("update review_item set payload = payload || jsonb_build_object($2::text, $3::text) where id = $1")
+        .bind(item)
+        .bind(DATE_READ_IN)
+        .bind(read_in)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// What an earlier edition's result says of a row of the same analyte.
 fn edition_check(old: &OldObs, obs: &ObservationIn) -> Check {
     let (reason, detail) = if same_edition_result(old, obs) {
@@ -1394,6 +1487,10 @@ async fn link_confirmed_row(
     Ok(true)
 }
 
+/// The kind of a row that would replace a result of an earlier edition, and the reason it waits.
+pub(crate) const AMENDED_KIND: &str = "amended_report";
+pub(crate) const AMENDED_REASON: &str = "amended_value";
+
 async fn amended_item(
     conn: &mut PgConnection,
     run_id: Uuid,
@@ -1419,7 +1516,7 @@ async fn amended_item(
     }
     .validate()?;
     let mut reasons: BTreeSet<String> = failed_reasons(&cand.checks).into_iter().collect();
-    reasons.insert("amended_value".into());
+    reasons.insert(AMENDED_REASON.into());
     let mut payload = json!({
         "observation": serde_json::to_value(&obs)?,
         "src": serde_json::to_value(&src)?,
@@ -1438,7 +1535,7 @@ async fn amended_item(
     create_item(
         conn,
         &ReviewItemIn {
-            kind: "amended_report".into(),
+            kind: AMENDED_KIND.into(),
             household_id: Some(doc.household_id),
             profile_id: doc.profile_id,
             payload,
@@ -1463,7 +1560,49 @@ fn merge(base: &Value, over: Option<&Value>) -> Value {
     Value::Object(m)
 }
 
-/// Accepting an amended value supersedes the earlier edition's observation.
+/// The code of the refusal to replace a result that reads another way by now, or that a person corrected.
+pub const EARLIER_RESULT_CHANGED: &str = "earlier_result_changed";
+
+/// Its message. A person can have corrected the result, and replacing that version would drop the correction.
+pub const EARLIER_RESULT_CHANGED_MESSAGE: &str = "The saved result has changed since this card was made, so nothing \
+     was stored. Look at the saved result first. If the value on this card is right, reject the card and correct the \
+     saved result by hand.";
+
+/// The refusal of an accept on another day than the one of the result it replaces.
+pub const AMENDED_ANOTHER_DAY: &str = "This value has another day than the earlier result it would replace. To \
+     replace that result, accept the value with the day of that result. To keep both, reject the value and enter it \
+     by hand.";
+
+/// The same while the date order of the document can still be chosen, which moves the row to its own day.
+pub const AMENDED_CHOOSE_ORDER: &str = "Choose the date order of the document first. This value has another day than \
+     the earlier result it would replace.";
+
+/// An amended value replaces a result of its own day, so each of `days` has to be that day (#647): on another
+/// one the earlier result would leave the record, and it was not the same test. All are calendar days where the
+/// sample was taken, as a stored result shows its own.
+async fn refuse_another_day(conn: &mut PgConnection, item: &ReviewItem, old: Uuid, days: &[NaiveDate]) -> Result<()> {
+    let old_day = ownhealth_core::review::stored_day(&mut *conn, old).await?;
+    if old_day.is_none_or(|old_day| days.iter().all(|day| *day == old_day)) {
+        return Ok(()); // a missing result is refused by the write itself
+    }
+    let unanswered: Option<bool> = sqlx::query_scalar(
+        "select coalesce((flags #>> '{date_order,unclear}')::boolean, false) \
+           and flags #>> '{date_order,chosen}' is null from document where id = $1",
+    )
+    .bind(item.document_id)
+    .fetch_optional(conn)
+    .await?;
+    let message = if unanswered == Some(true) {
+        AMENDED_CHOOSE_ORDER
+    } else {
+        AMENDED_ANOTHER_DAY
+    };
+    Err(Error::Review(message.into()))
+}
+
+/// Accepting an amended value supersedes the earlier edition's observation. When that one was only derived again since
+/// the import, and reads the same, its newest version is replaced (#651). Any other newer version is replaced only when
+/// the route says that the reviewer knows it (`ownhealth_core::review::SEEN_VERSION`).
 pub(crate) async fn accept_amended(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -1476,7 +1615,7 @@ pub(crate) async fn accept_amended(
     let edit = ownhealth_core::observations::ObservationEdit::from_json(edits)?;
     let obs = ObservationIn::from_json(p["observation"].clone())?;
     let precision = payload_precision(p)?;
-    let obs = ownhealth_core::review::shown_for_edit(&mut *conn, p, obs, &edit).await?;
+    let (obs, edit) = ownhealth_core::review::shown_for_edit(&mut *conn, p, obs, edit).await?;
     let (obs, _, reread) = edit.apply(obs, precision)?;
     let timing = ownhealth_core::observations::EffectiveTiming::new(obs.effective_at, precision);
     let obs = ownhealth_core::observations::judged(&mut *conn, obs, timing, None, &reread).await?;
@@ -1487,10 +1626,40 @@ pub(crate) async fn accept_amended(
     let src: SrcIn = serde_json::from_value::<SrcIn>(src_v)
         .map_err(|e| Error::Invalid(e.to_string()))?
         .validate()?;
-    let old_id = p["old_observation_id"]
+    let named_id = p["old_observation_id"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| Error::Review("amended_report item without old_observation_id".into()))?;
+    let old_id = ownhealth_core::review_locks::hold_newest_version(&mut *conn, named_id).await?;
+    let old = get_observation(&mut *conn, old_id).await?;
+    if old.as_ref().is_some_and(|old| old.status == "retracted") {
+        return Err(Error::Review(
+            "The result this row would replace was withdrawn, so the row cannot be accepted.".into(),
+        ));
+    }
+    // the reviewer's card showed this version, a correction too, or it shows them the same as the one the item names
+    let shown = p[ownhealth_core::review::SEEN_VERSION].as_str() == Some(old_id.to_string().as_str());
+    if old_id != named_id && !shown {
+        let named = get_observation(&mut *conn, named_id).await?;
+        let same = named
+            .zip(old)
+            .is_some_and(|(named, old)| only_derived_again(&named, &old));
+        if !same {
+            return Err(Error::coded(
+                EARLIER_RESULT_CHANGED,
+                EARLIER_RESULT_CHANGED_MESSAGE,
+                json!({}),
+                true,
+            ));
+        }
+    }
+    // the day the value is stored on, and the one the accept names: at an equal instant they can differ
+    let named = match precision {
+        EffectivePrecision::Date => ownhealth_core::review::named_day(edits),
+        EffectivePrecision::Exact | EffectivePrecision::Unspecified => None,
+    };
+    let days: Vec<NaiveDate> = std::iter::once(timing.calendar_date()).chain(named).collect();
+    refuse_another_day(&mut *conn, item, old_id, &days).await?;
     let status = if p["provisional"].as_bool() == Some(true) {
         "provisional"
     } else {
@@ -1558,22 +1727,72 @@ pub(crate) async fn accept_identity(
     Ok(Vec::new())
 }
 
-/// Structured files run their own import again; everything else (PDF, image) the PDF one. A CGM export
-/// (`cgm`: its flags hold `cgm_csv`) runs the CGM import of the stored document, which reads the file in
-/// the zone it keeps. Garmin, Strava and Fitbit Takeout exports store readings for replay.
-fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
-    if cgm {
-        return "import.cgm_csv";
-    }
+/// The job that reads a moved document again on its new profile (`documents::stored_job`); None for a file that no
+/// import reads. Two mimes hold several kinds of file: a CSV is a CGM export only when its flags say so (`cgm`), else
+/// an ECG that an Apple Health export brought, and JSON lines are a Garmin export's readings unless the file is a
+/// clinical archive's (`archive`). A CGM export runs the CGM import of the stored document, which reads the file in
+/// the zone it keeps.
+fn reimport_kind(mime: &str, cgm: bool, archive: bool) -> Option<&'static str> {
     match mime {
-        "application/fhir+json" | "application/fhir+ndjson" => "import.fhir_bundle",
-        "application/zip" => "import.apple_health",
-        ownhealth_ingest_structured::ccda::MIME => ownhealth_ingest_structured::ccda::JOB,
-        ownhealth_core::documents::GARMIN_READINGS_MIME => "import.garmin_zip",
-        ownhealth_core::documents::STRAVA_READINGS_MIME => "import.strava_zip",
-        ownhealth_core::documents::FITBIT_READINGS_MIME => "import.fitbit_takeout",
-        _ => "import.pdf",
+        _ if cgm => Some("import.cgm_csv"),
+        "text/csv" => None,
+        ownhealth_core::archive::MIME if archive => None,
+        _ => ownhealth_core::documents::stored_job(mime),
     }
+}
+
+/// Whether a current or provisional reading or record names the document as its source. Family history is left out: the
+/// caller refuses for the relatives a file added, and the shared ones route again on the new profile. Cycle records
+/// count only with `cycle`.
+async fn has_live_records(conn: &mut PgConnection, document_id: Uuid, cycle: bool) -> Result<bool> {
+    for table in ownhealth_core::lifecycle::LIFECYCLE_TABLES {
+        if table == ownhealth_core::family::TABLE || (!cycle && matches!(table, "cycle_entry" | "cycle_interval")) {
+            continue;
+        }
+        let direct = if table == "observation" {
+            " or f.document_id = $1"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "select exists (select 1 from {table} f left join src s on s.id = f.src_id \
+             where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'))"
+        );
+        if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(document_id)
+            .fetch_one(&mut *conn)
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The refusal to move a file that something saved names, when no import brings that back. It never says what, how many
+/// or of which kind: the person who moves the file may not be allowed to read it. It comes after the question for Cycle
+/// access ([`withdraws_cycle_records`]), so nobody is told to remove a Cycle record that they cannot see.
+const SAVED_FROM_FILE: &str = "a reading or record was saved from this file and would be lost, so it cannot move to another profile; remove that reading or record first";
+
+/// Whether a current or provisional reading of the document came from an agent's proposal that a person accepted, also
+/// when somebody corrected it since. The accepted proposal says so: a source can name the file and no row of an import
+/// for other reasons (a structured import, a citation of an archive). The walk starts at what the accepted proposals of
+/// the document saved, and goes forward to each later version. It stops at a version with a row of an import:
+/// a value that an import put in the place of an agent's comes back with the import. A proposal can also hold readings
+/// that cite no document, and those do not count. Only readings are asked for: a record that an agent proposes names no
+/// document, and one that it corrects keeps the document of the record before it, which an import wrote.
+async fn has_agent_readings(conn: &mut PgConnection, document_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "with recursive line (id) as ( \
+           select unnest(i.result_ids) from review_item i where i.document_id = $1 and i.kind = 'agent_proposal' \
+           union select next.id from line join observation next on next.supersedes = line.id \
+             where next.candidate_row_id is null) \
+         select exists (select 1 from line join observation o on o.id = line.id \
+           where o.document_id = $1 and o.status in ('current', 'provisional'))",
+    )
+    .bind(document_id)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// System/test-only helper: locks the document and moves it to `profile_id` with full Cycle
@@ -1584,10 +1803,12 @@ fn reimport_kind(mime: &str, cgm: bool) -> &'static str {
 /// already committed from it are retracted, and the import runs again for the new profile (except
 /// for a family-only SMART Health Card whose shared family observations are rerouted directly).
 /// Everything the old reading brought in (observations, records, wearable samples) is withdrawn.
-/// Returns the new import job id (None when the profile did not change, or when a family-only SMART
-/// Health Card moved with no re-import). A refusal (another household, the file already on that
-/// profile, a genome-facts file, a document that added local relatives, or a SMART Health Card that
-/// added records or has non-family items waiting for review) is `Error::Review` (409).
+/// Returns the new import job id (None when the profile did not change, when a family-only SMART
+/// Health Card moved with no re-import, or when no import reads the file). A refusal (another
+/// household, the file already on that profile, a genome-facts file, a document that added local
+/// relatives, a SMART Health Card that added records or has non-family items waiting for review, or a
+/// file that no import reads and that a live reading or record names as its source, or a file with a
+/// live reading that an agent proposed) is `Error::Review` (409).
 /// The files move to the new profile's key in the same transaction, from the owner the locked row
 /// holds, and the removal of the old copies is queued with it
 /// (`ownhealth_core::documents::rekey_document`): every move path re-keys, and the re-import opens them.
@@ -1699,8 +1920,8 @@ pub async fn assign_locked_document(
             "this file holds a daily wearable series, so it cannot move to another profile".into(),
         ));
     }
-    let (cgm, is_shc, shc_only): (bool, bool, bool) = sqlx::query_as(
-        "select flags ? 'cgm_csv', \
+    let (cgm, archive, is_shc, shc_only): (bool, bool, bool, bool) = sqlx::query_as(
+        "select flags ? 'cgm_csv', flags ? 'archive_private', \
          (flags ? 'shc' or mime = $2 or exists (select 1 from document_source where document_id = $1 and channel = $3)), \
          coalesce((select bool_and(channel = $3) from document_source where document_id = $1), false) \
          from document where id = $1",
@@ -1710,11 +1931,14 @@ pub async fn assign_locked_document(
     .bind(ownhealth_ingest_structured::shc::CHANNEL)
     .fetch_one(&mut *conn)
     .await?;
-    let kind = reimport_kind(&doc.mime, cgm);
+    let kind = reimport_kind(&doc.mime, cgm, archive);
+    // whether an import of its own brings back what the file gave: not for a PDF, a photo, a card or a file that no
+    // import reads
+    let replayed = kind.is_some_and(|k| k != "import.pdf");
     // No job replays a card's bundle on the new profile (it re-runs as a PDF). Whatever the card
     // gave the family history would be retracted or dismissed with nothing to bring it back: the
     // relatives it added and a family candidate still open for review.
-    if kind == "import.pdf" {
+    if !replayed {
         // Relatives the card shared move with it (their observations route again on the new
         // profile, below); its own local relatives would be lost, as in v1.0.4.
         let relatives: bool = sqlx::query_scalar(
@@ -1737,30 +1961,8 @@ pub async fn assign_locked_document(
             // would permanently retract any non-family clinical records and dismiss any non-family
             // open review items it supplied. Allow the move only when the card's sole contribution
             // is shared family data that `reroute_document_with` transfers below.
-            let mut has_clinical = false;
-            for table in ownhealth_core::lifecycle::LIFECYCLE_TABLES {
-                if table == ownhealth_core::family::TABLE {
-                    continue;
-                }
-                let direct = if table == "observation" {
-                    " or f.document_id = $1"
-                } else {
-                    ""
-                };
-                let sql = format!(
-                    "select exists (select 1 from {table} f left join src s on s.id = f.src_id \
-                     where (s.document_id = $1{direct}) and f.status in ('current', 'provisional'))"
-                );
-                if sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(document_id)
-                    .fetch_one(&mut *conn)
-                    .await?
-                {
-                    has_clinical = true;
-                    break;
-                }
-            }
-            let has_non_family_open: bool = if has_clinical {
+            let has_records = has_live_records(&mut *conn, document_id, true).await?;
+            let has_non_family_open: bool = if has_records {
                 false
             } else {
                 // For mixed-channel documents (not SHC-only), `import.pdf` re-runs on the
@@ -1781,12 +1983,23 @@ pub async fn assign_locked_document(
                 .fetch_one(&mut *conn)
                 .await?
             };
-            if has_clinical || has_non_family_open {
+            if has_records || has_non_family_open {
                 return Err(Error::Review(
                     "this SMART Health Card added records or has items waiting for review that would be lost, so it cannot move to another profile; retract it and import it on the right profile".into(),
                 ));
             }
+        } else if kind.is_none()
+            && (withdraws_cycle_records(&mut *conn, document_id, locked, can_touch_cycle, WithdrawOp::Move).await?
+                || has_live_records(&mut *conn, document_id, false).await?)
+        {
+            // no import reads the file, so nothing would bring back what a person saved from it
+            return Err(Error::Review(SAVED_FROM_FILE.into()));
         }
+    }
+    if has_agent_readings(&mut *conn, document_id).await? {
+        // an import reads the file again, but not what an agent read in it. Access first, as above
+        withdraws_cycle_records(&mut *conn, document_id, locked, can_touch_cycle, WithdrawOp::Move).await?;
+        return Err(Error::Review(SAVED_FROM_FILE.into()));
     }
     // Capture pending family observations (and their failed import checks) before dismissing open
     // items so a card move only reroutes prior publications and pending items, never rejected-only ones.
@@ -1817,7 +2030,7 @@ pub async fn assign_locked_document(
         "document moved to another profile",
         locked,
         can_touch_cycle,
-        ownhealth_ingest_structured::retract::WithdrawOp::Move,
+        WithdrawOp::Move,
     )
     .await?;
     sqlx::query("update document set profile_id = $1, identity_match = null where id = $2")
@@ -1828,7 +2041,7 @@ pub async fn assign_locked_document(
     // a person placed the file here: that decision stands in for the identity check of its
     // relatives' shared route on the new profile (#305 review round 2, finding 7)
     ownhealth_core::family::intake::mark_placed(&mut *conn, document_id, profile_id).await?;
-    if kind == "import.pdf" && doc.status == "active" {
+    if !replayed && doc.status == "active" {
         // no job reads an active card's bundle again: its relatives route on the new profile now
         // (retracted documents stay retracted without reopening placements)
         let routed =
@@ -1849,14 +2062,18 @@ pub async fn assign_locked_document(
     // the new profile's key must open the files before the re-import reads them
     ownhealth_core::documents::rekey_document(&mut *conn, blobs, locked, document_id, doc.profile_id, Some(profile_id))
         .await?;
-    if kind == "import.pdf" && shc_only {
+    if !replayed && shc_only {
         // Family-only SMART Health Cards (every document_source channel is `shc`) were already
         // rerouted above; queuing `import.pdf` would treat the card as an unreadable PDF and open
         // a `pending_document` item that blocks any subsequent move. A file that also arrived
-        // through a non-`shc` channel (e.g. a photo uploaded normally and later scanned as a card)
-        // still queues `import.pdf` so it is read again on the destination profile.
+        // through a non-`shc` channel is a photo (uploaded normally and later scanned as a card), and
+        // still queues `import.pdf` so it is read again on the destination profile. Pasted text and a
+        // card file arrive as a card only, and no import reads them.
         return Ok(None);
     }
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
     let key = format!("{kind}:{document_id}:{profile_id}");
     // a run of an earlier move to this profile that is still marked running may have read the document
     // before this move (its work commits before it is marked done): one more run is queued after it
@@ -1983,9 +2200,13 @@ pub(crate) fn date_check(
             crate::classify::date_problem_text("date_missing").to_string()
         }
     } else {
+        // a page that mixes formats names no other problem, and its rows can have no date all the same (#648)
+        let missing = (when.is_none() && !problems.contains(&"date_missing")).then_some("date_missing");
         problems
             .iter()
-            .map(|p| crate::classify::date_problem_text(p))
+            .copied()
+            .chain(missing)
+            .map(crate::classify::date_problem_text)
             .collect::<Vec<_>>()
             .join("; ")
     };
@@ -2004,7 +2225,9 @@ pub(crate) fn date_check(
 fn report_key(ext: &Extraction, sample_hash: Option<&str>, document_id: Uuid) -> String {
     let when = ext.cls.collected_at.or(ext.cls.reported_at);
     let provider = ext.template.as_ref().map_or("generic", |t| t.id.as_str());
-    let day = when.map_or("nodate".to_string(), |w| w.date().format("%Y-%m-%d").to_string());
+    let day = when.map_or(ownhealth_core::review::NO_DATE_KEY.to_string(), |w| {
+        w.date().format("%Y-%m-%d").to_string()
+    });
     let tail = sample_hash.map_or_else(|| document_id.to_string()[..8].to_string(), String::from);
     format!("{provider}:{day}:{tail}")
 }
@@ -2021,6 +2244,7 @@ pub(crate) struct OldObs {
     interpretation: Option<String>,
     printed_flag: Option<String>,
     document_id: Option<Uuid>,
+    sensitive: bool,
 }
 
 fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
@@ -2035,6 +2259,7 @@ fn old_obs(r: &sqlx::postgres::PgRow) -> Result<OldObs> {
         interpretation: r.try_get("interpretation")?,
         printed_flag: r.try_get("printed_flag")?,
         document_id: r.try_get("document_id")?,
+        sensitive: r.try_get("sensitive")?,
     })
 }
 
@@ -2045,7 +2270,7 @@ async fn observations_of(
 ) -> Result<HashMap<String, Vec<OldObs>>> {
     let rows = sqlx::query(
         "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
-         interpretation, printed_flag, document_id from observation \
+         interpretation, printed_flag, document_id, sensitivity <> '{}' as sensitive from observation \
          where status in ('current', 'provisional') and id in ( \
              select id from observation where document_id = $1 \
              union all \
@@ -2140,15 +2365,58 @@ enum EditionMatch {
     DifferentSample,
 }
 
+/// The earlier report a document is compared with. An ordinary result counts only when ordinary results
+/// alone identify the report: a check on it shows to people who may not read the sensitive ones, so it
+/// must not depend on them. A sensitive result shows only to who may read it, and counts by them all.
+#[derive(Clone, Copy, Default)]
+struct EarlierEditions {
+    ordinary: Option<(Uuid, EditionMatch)>,
+    sensitive: Option<(Uuid, EditionMatch)>,
+}
+
+impl EarlierEditions {
+    /// How the report that holds `old` was identified.
+    fn of(&self, old: &OldObs) -> Option<EditionMatch> {
+        let found = if old.sensitive { self.sensitive } else { self.ordinary };
+        found.map(|(_, edition)| edition)
+    }
+}
+
+/// The results of the earlier report by analyte, each kind from the report identified for it.
+async fn edition_results(conn: &mut PgConnection, editions: &EarlierEditions) -> Result<HashMap<String, Vec<OldObs>>> {
+    if editions.ordinary == editions.sensitive {
+        return match editions.ordinary {
+            Some((id, edition)) => observations_of(conn, id, edition == EditionMatch::Sample).await,
+            None => Ok(HashMap::new()),
+        };
+    }
+    let mut out: HashMap<String, Vec<OldObs>> = HashMap::new();
+    for (found, sensitive) in [(editions.ordinary, false), (editions.sensitive, true)] {
+        let Some((id, edition)) = found else { continue };
+        for (group, results) in observations_of(&mut *conn, id, edition == EditionMatch::Sample).await? {
+            let mut kept = results.into_iter().filter(|old| old.sensitive == sensitive).peekable();
+            if kept.peek().is_some() {
+                out.entry(group).or_default().extend(kept);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the analytes two reports share are at least half of all they hold.
+fn overlaps(theirs: &BTreeSet<&String>, groups: &BTreeSet<&String>) -> bool {
+    !theirs.is_empty() && !groups.is_empty() && 2 * theirs.intersection(groups).count() >= theirs.union(groups).count()
+}
+
 /// A shared sample identifies an edition. Analyte overlap suggests an edition for review.
-async fn earlier_edition(
+async fn earlier_editions(
     conn: &mut PgConnection,
     doc: &Doc,
     profile_id: Uuid,
     sample_hash: Option<&str>,
     effective_at: &DateTime<FixedOffset>,
     groups: &BTreeSet<String>,
-) -> Result<Option<(Uuid, EditionMatch)>> {
+) -> Result<EarlierEditions> {
     let cands = sqlx::query(
         "select d.id, d.flags->>'sample_hash' as sh from document d \
          where d.profile_id = $1 and d.id <> $2 and d.status = 'active' and d.collected_at::date = $3 \
@@ -2160,30 +2428,38 @@ async fn earlier_edition(
     .bind(doc.created_at)
     .fetch_all(&mut *conn)
     .await?;
-    let mut overlap = None;
+    let groups: BTreeSet<&String> = groups.iter().collect();
+    let mut found = EarlierEditions::default();
     for c in cands {
         let id: Uuid = c.try_get("id")?;
         let sh: Option<String> = c.try_get("sh")?;
         if sample_hash.is_some() && sh.as_deref() == sample_hash {
-            return Ok(Some((id, EditionMatch::Sample)));
+            let same = Some((id, EditionMatch::Sample));
+            return Ok(EarlierEditions {
+                ordinary: same,
+                sensitive: same,
+            });
         }
-        let theirs: BTreeSet<String> = observations_of(&mut *conn, id, false).await?.into_keys().collect();
-        if theirs.is_empty() {
-            continue;
+        let edition = if sample_hash.is_some() && sh.is_some() {
+            EditionMatch::DifferentSample
+        } else {
+            EditionMatch::Overlap
+        };
+        let results = observations_of(&mut *conn, id, false).await?;
+        let all = results.keys().collect();
+        let ordinary = results
+            .iter()
+            .filter(|(_, held)| held.iter().any(|old| !old.sensitive))
+            .map(|(group, _)| group)
+            .collect();
+        if found.sensitive.is_none() && overlaps(&all, &groups) {
+            found.sensitive = Some((id, edition));
         }
-        if overlap.is_none()
-            && !groups.is_empty()
-            && 2 * theirs.intersection(groups).count() >= theirs.union(groups).count()
-        {
-            let edition = if sample_hash.is_some() && sh.is_some() {
-                EditionMatch::DifferentSample
-            } else {
-                EditionMatch::Overlap
-            };
-            overlap = Some((id, edition));
+        if found.ordinary.is_none() && overlaps(&ordinary, &groups) {
+            found.ordinary = Some((id, edition));
         }
     }
-    Ok(overlap)
+    Ok(found)
 }
 
 /// The producing document or a later citation can identify the observation's sample.
@@ -2212,7 +2488,7 @@ pub(crate) async fn day_results(
 ) -> Result<Vec<OldObs>> {
     let rows = sqlx::query(
         "select id, alias_group, status, value_num, value_cmp, unit_ucum, printed_value, printed_ref_range, \
-         interpretation, printed_flag, document_id from observation \
+         interpretation, printed_flag, document_id, sensitivity <> '{}' as sensitive from observation \
          where profile_id = $1 and alias_group = $2 and status in ('current', 'provisional') \
          and (effective_at at time zone 'UTC')::date = ($3 at time zone 'UTC')::date \
          and document_id is distinct from $4 order by recorded_at desc, id",
@@ -2281,6 +2557,29 @@ async fn alias_group(conn: &mut PgConnection, row: &Row, lang: &str) -> Result<O
 }
 
 #[cfg(test)]
+mod move_tests {
+    use super::reimport_kind;
+
+    #[test]
+    fn a_move_queues_the_import_that_reads_the_file() {
+        use ownhealth_core::documents::GARMIN_READINGS_MIME as LINES;
+        for (mime, cgm, archive, job) in [
+            ("application/pdf", false, false, Some("import.pdf")),
+            ("image/jpeg", false, false, Some("import.pdf")),
+            ("application/vnd.ant.fit", false, false, Some("import.fit")),
+            ("application/vnd.sqlite3", false, false, Some("import.gadgetbridge")),
+            // one mime, two kinds of file
+            ("text/csv", true, false, Some("import.cgm_csv")),
+            ("text/csv", false, false, None),
+            (LINES, false, false, Some("import.garmin_zip")),
+            (LINES, false, true, None),
+        ] {
+            assert_eq!(reimport_kind(mime, cgm, archive), job, "{mime} {cgm} {archive}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod same_value_tests {
     use super::*;
     use chrono::DateTime;
@@ -2334,6 +2633,7 @@ mod same_value_tests {
             interpretation: None,
             printed_flag: None,
             document_id: None,
+            sensitive: false,
         };
         let new_lt10 = obs_in(Some(Decimal::from(10)), Some("<"), "<10", Some("mg/dL"));
         assert!(!same_value(&old_10, &new_lt10), "<10 and 10 must never merge");
@@ -2349,6 +2649,7 @@ mod same_value_tests {
             interpretation: None,
             printed_flag: None,
             document_id: None,
+            sensitive: false,
         };
         let new_titre_colon = obs_in(None, None, "1:160", None);
         assert!(same_value(&old_titre, &new_titre_colon), "1:160 and 1/160 must match");
@@ -2372,6 +2673,7 @@ mod same_value_tests {
             interpretation: Some("A".into()),
             printed_flag: None,
             document_id: None,
+            sensitive: false,
         };
         let mut final_report = obs_in(None, None, "1:160", None);
         final_report.printed_ref_range = Some("<1:80".into());

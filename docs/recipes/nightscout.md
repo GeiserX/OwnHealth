@@ -20,8 +20,19 @@ If your continuous glucose monitor (CGM) feeds a Nightscout site, OwnHealth can 
 | GMI | from the mean, as the international consensus defines it |
 | Time in ranges: very low (under 54 mg/dL), low (54 to 69), in range (70 to 180), high (181 to 250), very high (over 250) | panel LOINC 106793-3 |
 | Sensor wear | percent of expected readings present |
+| `readings` | how many readings with a number the figures count |
+| `outside_range` | how many Low and High marks of the same days the figures leave out |
 
 A summary counts as valid only over 14 days with at least 70% sensor wear, per the international time-in-range consensus. Otherwise OwnHealth says why (`no_readings`, `short_window`, `insufficient_wear`) instead of giving numbers. These are numbers about your data, not a diagnosis.
+
+### Low and High marks
+
+A LibreView or Dexcom Clarity export writes a reading outside the sensor's range as `Low` or `High`, with no number. OwnHealth keeps the mark and its time, and gives it no number. No figure counts it: the mean, GMI and every percentage use the readings with a number only, and sensor wear counts the time of a mark as time without a reading. So a window with many `Low` marks shows less time under range than there was. `outside_range` says how many marks were left out:
+
+- `below` and `above`: the marks under and over the sensor's range. When two files hold the same mark of one sensor, it counts once.
+- `exports_not_counted`: the files that were imported before OwnHealth kept marks and may hold some for these days. While there are any, `below` and `above` are the least there are, and a count of none is given as `null` (not known), never as 0. Upload the same file again and its marks are counted.
+
+Nightscout sends no such marks, so these counts cover the CSV exports only.
 
 ## You need
 

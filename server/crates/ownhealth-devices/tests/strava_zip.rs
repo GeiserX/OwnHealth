@@ -2,7 +2,7 @@ mod common;
 
 use std::io::{Cursor, Write};
 
-use common::{Env, R};
+use common::{Env, R, stop_on_the_last_attempt};
 use flate2::{Compression, write::GzEncoder};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{StoredFile, dispatch_upload};
@@ -573,5 +573,37 @@ async fn a_queued_removal_runs_again_after_a_backup_instead_of_waiting_for_it() 
         env.blobs.exists(owner, &kept),
         "the removal took the copy a queued import names"
     );
+    Ok(())
+}
+
+/// The worker stops on the last attempt after the commit that saved the readings, or fails there: the job is
+/// done, nobody is told that the import failed, and the ZIP goes. An export without readings is as complete.
+/// Progress alone still ends dead.
+#[tokio::test]
+async fn a_last_attempt_that_saved_a_strava_export_ends_done_and_lets_go_of_the_zip() -> R {
+    let rows = b"Activity ID,Activity Name,Filename\n3,Run,activities/3.gpx\n";
+    let full = zip(&[("activities.csv", rows), ("activities/3.gpx", GPX)])?;
+    let empty = zip(&[
+        (
+            "activities.csv",
+            b"Activity ID,Activity Name,Filename\n1,Manual walk,\n",
+        ),
+        ("activities/9.gpx", b"not GPX"),
+    ])?;
+    for (what, archive, saved, expired) in [
+        ("readings", &full, true, true),
+        ("readings", &full, true, false),
+        ("no readings", &empty, true, true),
+        ("readings", &full, false, true),
+        ("readings", &full, false, false),
+    ] {
+        let case = format!("{what}, saved {saved}, expired {expired}");
+        let env = Env::new().await?;
+        let end = stop_on_the_last_attempt(&env, "strava", archive, saved, expired).await?;
+        let expected = if saved { ("done", 0) } else { ("dead", 1) };
+        assert_eq!((end.state.as_str(), end.told), expected, "{case}: {:?}", end.error);
+        assert_eq!(end.error.is_none(), saved, "{case}");
+        assert!(!end.zip_left, "{case}: the ZIP is still there");
+    }
     Ok(())
 }

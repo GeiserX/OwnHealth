@@ -297,6 +297,34 @@ async fn a_guardian_without_read_sensitive_exports_no_pregnancy_and_no_hint_of_o
     Ok(())
 }
 
+/// A decision about a claim gap holds the day of a claim, and the claims need read:sensitive.
+#[tokio::test]
+async fn a_decision_about_a_claim_gap_stays_out_of_an_export_without_read_sensitive() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&PLAIN).await?;
+    let decide = "insert into prevention_decision (profile_id, item_key, kind, reason) values ($1, $2, 'dismiss', $3)";
+    // the control: another gap's decision is in both archives
+    sqlx::query(decide)
+        .bind(e.pid)
+        .bind("gap:visit:2025-10-02:00000000")
+        .bind("Synthetic open reason")
+        .execute(&e.db.pool)
+        .await?;
+    let before = e.archive(guardian).await?;
+    assert!(text(&before).contains("Synthetic open reason"));
+    sqlx::query(decide)
+        .bind(e.pid)
+        .bind("gap:claim:2025-11-10")
+        .bind("Synthetic claim reason")
+        .execute(&e.db.pool)
+        .await?;
+    let after = e.archive(guardian).await?;
+    assert_eq!(difference(&before, &after), Vec::<String>::new(), "the claim shows");
+    let reads = e.guardian(&[&PLAIN[..], &["read:sensitive"]].concat()).await?;
+    assert_eq!(e.archive(reads).await?["ownhealth/prevention_decision.ndjson"].len(), 2);
+    Ok(())
+}
+
 /// Every record type with a privacy label: the archive with sensitive rows equals the one without.
 #[tokio::test]
 async fn an_export_without_read_sensitive_holds_no_sensitive_record_and_no_hint_of_one() -> R {
@@ -2084,5 +2112,153 @@ async fn an_entry_about_another_sensitive_record_of_a_minor_stays_out_of_an_expo
         7,
         "who reads the record reads the log about it"
     );
+    Ok(())
+}
+
+/// Issue 614: a device file that only cites a sensitive result of another file follows it. It stays out for a
+/// caller without the wearables scope, by the document of the link or of its source, and one that cites an
+/// ordinary result stays in.
+#[tokio::test]
+async fn i614_a_device_file_linked_to_a_sensitive_result_needs_its_own_scope() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let original = e.device_file(&mut c, "original.txt").await?;
+    for (name, labels, by_link, by_source) in [
+        ("cites-ordinary.txt", &[][..], true, true),
+        ("link-cites-sensitive.txt", &["sexual_health"][..], true, false),
+        ("source-cites-sensitive.txt", &["sexual_health"][..], false, true),
+    ] {
+        let copy = e.device_file(&mut c, name).await?;
+        let row = json!({
+            "id": Uuid::new_v4(), "category": "activity", "source_kind": "device", "printed_name": name,
+            "alias_group": name, "printed_value": "1", "derivation_version": "test", "document_id": original,
+            "effective_at": "2026-05-01T10:00:00Z", "accepted_by": "person", "sensitivity": labels,
+            "status": "current", "recorded_at": "2026-05-02T10:00:00Z",
+            "fhir": {"resourceType": "Observation", "code": {"text": name}},
+        });
+        let id = e.row(&mut c, "observation", row).await?;
+        let src = if by_source {
+            e.src_of(&mut c, copy).await?
+        } else {
+            e.src(&mut c, &format!("no-file/{name}")).await?
+        };
+        sqlx::query("insert into observation_link (observation_id, src_id, document_id) values ($1, $2, $3)")
+            .bind(id)
+            .bind(src)
+            .bind(by_link.then_some(copy))
+            .execute(&mut *c)
+            .await?;
+    }
+    drop(c);
+    let bytes = |name: &str| format!("Synthetic device bytes {name}.");
+    let no_wearables = e.guardian(&["read:summary", "read:records", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_wearables).await?);
+    assert!(
+        all.contains(&bytes("cites-ordinary.txt")),
+        "an ordinary result closes nothing"
+    );
+    for closed in ["original.txt", "link-cites-sensitive.txt", "source-cites-sensitive.txt"] {
+        assert!(!all.contains(&bytes(closed)), "{closed} is in the export");
+    }
+    let reads = e
+        .guardian(&["read:summary", "read:records", "read:wearables", "read:sensitive"])
+        .await?;
+    let all = text(&e.archive(reads).await?);
+    for name in [
+        "original.txt",
+        "cites-ordinary.txt",
+        "link-cites-sensitive.txt",
+        "source-cites-sensitive.txt",
+    ] {
+        assert!(all.contains(&bytes(name)), "{name} is missing for who may read it");
+    }
+    Ok(())
+}
+
+/// Issue 619: a device file whose result has a sensitive later version from another source needs the wearables scope,
+/// like one that holds the sensitive result itself. A later version without a label changes nothing.
+#[tokio::test]
+async fn i619_a_device_file_follows_the_later_version_of_its_result() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    for (name, labels) in [
+        ("later-ordinary.txt", &[][..]),
+        ("later-sensitive.txt", &["sexual_health"][..]),
+    ] {
+        let file = e.device_file(&mut c, name).await?;
+        let row = |labels: &[&str]| {
+            json!({
+                "id": Uuid::new_v4(), "category": "activity", "source_kind": "device", "printed_name": name,
+                "alias_group": name, "printed_value": "1", "derivation_version": "test",
+                "effective_at": "2026-05-01T10:00:00Z", "accepted_by": "person", "sensitivity": labels,
+                "status": "current", "recorded_at": "2026-05-02T10:00:00Z",
+                "fhir": {"resourceType": "Observation", "code": {"text": name}},
+            })
+        };
+        let mut first = row(&[]);
+        first["document_id"] = json!(file);
+        first["status"] = json!("superseded");
+        let first = e.row(&mut c, "observation", first).await?;
+        let mut later = row(labels);
+        later["supersedes"] = json!(first);
+        e.row(&mut c, "observation", later).await?;
+    }
+    drop(c);
+    let bytes = |name: &str| format!("Synthetic device bytes {name}.");
+    let no_wearables = e.guardian(&["read:summary", "read:records", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_wearables).await?);
+    assert!(
+        all.contains(&bytes("later-ordinary.txt")),
+        "an ordinary version closes nothing"
+    );
+    assert!(
+        !all.contains(&bytes("later-sensitive.txt")),
+        "the file is in the export"
+    );
+    let reads = e
+        .guardian(&["read:summary", "read:records", "read:wearables", "read:sensitive"])
+        .await?;
+    let all = text(&e.archive(reads).await?);
+    assert!(
+        all.contains(&bytes("later-sensitive.txt")),
+        "missing for who may read it"
+    );
+    Ok(())
+}
+
+/// The same for a journal note read from a device file: a later version with a label needs read:summary.
+#[tokio::test]
+async fn i619_a_device_file_follows_the_later_version_of_its_note() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    for (name, labels) in [("note-ordinary", &[][..]), ("note-sensitive", &["mental_health"][..])] {
+        let doc = e.device_file(&mut c, name).await?;
+        let src = e.src_of(&mut c, doc).await?;
+        let first = json!({"id": Uuid::new_v4(), "kind": "journal", "author_kind": "import", "src_id": src,
+            "body": "Synthetic first note", "sensitivity": [], "status": "superseded",
+            "recorded_at": "2026-05-02T10:00:00Z"});
+        let first = e.row(&mut c, "note", first).await?;
+        let later = json!({"id": Uuid::new_v4(), "kind": "journal", "author_kind": "person", "supersedes": first,
+            "body": "Synthetic later note", "sensitivity": labels, "status": "current",
+            "recorded_at": "2026-05-03T10:00:00Z"});
+        e.row(&mut c, "note", later).await?;
+    }
+    drop(c);
+    let bytes = |name: &str| format!("Synthetic device bytes {name}.");
+    let no_summary = e.guardian(&["read:records", "read:sensitive"]).await?;
+    let all = text(&e.archive(no_summary).await?);
+    assert!(
+        all.contains(&bytes("note-ordinary")),
+        "an ordinary version closes nothing"
+    );
+    assert!(!all.contains(&bytes("note-sensitive")), "the file is in the export");
+    for scopes in [
+        &["read:summary", "read:records", "read:sensitive"][..],
+        &["read:records", "read:wearables", "read:sensitive"][..],
+    ] {
+        let reach = e.guardian(scopes).await?;
+        let all = text(&e.archive(reach).await?);
+        assert!(all.contains(&bytes("note-sensitive")), "missing for {scopes:?}");
+    }
     Ok(())
 }

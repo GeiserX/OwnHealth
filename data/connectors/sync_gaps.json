@@ -31,5 +31,14 @@
     "ca": "S'ha interromput la sincronització de Dexcom. Pots tornar a connectar el teu compte de Dexcom des de Connexions.",
     "it": "La sincronizzazione di Dexcom si è interrotta. Puoi ricollegare il tuo account Dexcom da Collegamenti.",
     "pt": "A sincronização do Dexcom foi interrompida. Podes voltar a ligar a tua conta Dexcom a partir de Ligações."
+  },
+  "push_feed": {
+    "en": "No new readings have arrived from {name} since {since}. OwnHealth does not know the reason. A day without readings has no value; it is not counted as zero. You can check the automation in the app that sends them.",
+    "es": "No han llegado lecturas nuevas de {name} desde {since}. OwnHealth no sabe el motivo. Un día sin lecturas no tiene valor; no cuenta como cero. Puedes revisar la automatización en la aplicación que las envía.",
+    "de": "Seit {since} sind keine neuen Messwerte von {name} angekommen. OwnHealth kennt den Grund nicht. Ein Tag ohne Messwerte hat keinen Wert; er zählt nicht als null. Du kannst die Automatisierung in der App prüfen, die sie sendet.",
+    "fr": "Aucune nouvelle mesure n'est arrivée de {name} depuis {since}. OwnHealth n'en connaît pas la raison. Un jour sans mesure n'a pas de valeur ; il ne compte pas comme zéro. Vous pouvez vérifier l'automatisation dans l'application qui les envoie.",
+    "ca": "No han arribat lectures noves de {name} des de {since}. OwnHealth no en sap el motiu. Un dia sense lectures no té valor; no compta com a zero. Pots revisar l'automatització a l'aplicació que les envia.",
+    "it": "Non sono arrivate nuove letture da {name} dal {since}. OwnHealth non conosce il motivo. Un giorno senza letture non ha valore; non conta come zero. Puoi controllare l'automazione nell'app che le invia.",
+    "pt": "Não chegaram leituras novas de {name} desde {since}. O OwnHealth não sabe o motivo. Um dia sem leituras não tem valor; não conta como zero. Podes rever a automatização na aplicação que as envia."
   }
 }

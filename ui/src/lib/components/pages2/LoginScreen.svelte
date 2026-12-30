@@ -6,6 +6,7 @@
 	// when the passkey is lost. After setup the recovery codes are shown once.
 	import '#lib/components/pages2/pages2.css';
 	import { getAuthState, loginBegin, loginFinish, passwordLogin, recoveryLogin, setupBegin, setupFinish, setupPassword } from '#lib/api';
+	import { ApiError } from '#lib/api/core';
 	import type { AuthState } from '#lib/api/types';
 	import { Loader, errText } from '#lib/components/pages1/util.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
@@ -16,7 +17,7 @@
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import { browserCountry } from '#lib/logic/country';
 
-	let { ondone = () => location.reload() }: { ondone?: () => void } = $props();
+	let { ondone = () => location.reload() }: { ondone?: () => void | Promise<void> } = $props();
 
 	const st = new Loader<AuthState>();
 	$effect(() => {
@@ -41,6 +42,19 @@
 			busy = false;
 		}
 	}
+	// The sign-in worked and used up its code. What follows can fail on its own (the page reads who is signed in),
+	// so only that is tried again. An answer that there is no session leads back to the form.
+	let entered = $state(false);
+	async function finish() {
+		entered = true;
+		try {
+			await ondone();
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 401) entered = false;
+			throw e;
+		}
+	}
+	const focusHere = (el: HTMLElement) => el.focus();
 	const setupBody = () => ({
 		household_name: f.household_name.trim(),
 		display_name: f.display_name.trim(),
@@ -60,20 +74,20 @@
 	}
 	const withPasskey = () => run(async () => {
 		await loginFinish(await usePasskey(await loginBegin()));
-		ondone();
+		await finish();
 	});
 	function withPassword(e: SubmitEvent) {
 		e.preventDefault();
 		run(async () => {
 			await passwordLogin(login.name, login.password);
-			ondone();
+			await finish();
 		});
 	}
 	function withCode(e: SubmitEvent) {
 		e.preventDefault();
 		run(async () => {
 			await recoveryLogin(login.code.trim());
-			ondone();
+			await finish();
 		});
 	}
 	const s = $derived(st.data);
@@ -97,6 +111,16 @@
 		<div class="card"><div class="p2err" role="alert" title={st.error.message}>{errText(st.error)}</div></div>
 	{:else if !s}
 		<div class="empty">{t('loading')}</div>
+	{:else if entered}
+		<section class="card p2form" aria-labelledby="en-h">
+			<h1 id="en-h">{t('login')}</h1>
+			{#if error}
+				<div class="p2err" role="alert">{t('li_unread')} {error}</div>
+				<button class="btn pri" onclick={() => run(finish)} use:focusHere>{t('retry')}</button>
+			{:else}
+				<div class="muted" role="status">{t('loading')}</div>
+			{/if}
+		</section>
 	{:else if codes}
 		<section class="card p2form" aria-labelledby="rc-h">
 			<h1 id="rc-h">{t('i2_rc_t')}</h1>

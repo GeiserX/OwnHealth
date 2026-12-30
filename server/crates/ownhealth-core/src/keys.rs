@@ -50,6 +50,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::Settings;
+use crate::storage::Full;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -67,20 +68,20 @@ const WRAP_NONCE: usize = 12;
 /// `version | nonce | ciphertext of the 32-byte DEK | tag`: the length migration 1290 checks.
 pub const WRAPPED_LEN: usize = 1 + WRAP_NONCE + 32 + TAG;
 
-/// A key problem, said without any key material.
+/// A key problem, said without any key material, and the full disk behind it when there is one.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct KeyError(pub String);
+pub struct KeyError(pub String, #[source] pub(crate) Option<Full>);
 
 impl KeyError {
-    fn new(msg: impl Into<String>) -> KeyError {
-        KeyError(msg.into())
+    pub(crate) fn new(msg: impl Into<String>) -> KeyError {
+        KeyError(msg.into(), None)
     }
 }
 
 impl From<sqlx::Error> for KeyError {
     fn from(e: sqlx::Error) -> Self {
-        KeyError(format!("could not read the profile keys: {e}"))
+        KeyError(format!("could not read the profile keys: {e}"), Full::find(&e))
     }
 }
 
@@ -173,7 +174,7 @@ impl Kek {
     /// The KEK of the 32 bytes OWNHEALTH_SECRETS_KEY decodes to.
     pub fn from_secret(secret: &[u8]) -> Result<Kek, KeyError> {
         if secret.len() != 32 {
-            return Err(KeyError(format!(
+            return Err(KeyError::new(format!(
                 "OWNHEALTH_SECRETS_KEY must be 32 bytes, got {}",
                 secret.len()
             )));
@@ -788,7 +789,7 @@ fn side_lookup(url: &str, slot: Slot, new: Option<NewKey>, fingerprint: [u8; 8])
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|e| KeyError(format!("could not start the key lookup: {e}")))?;
+                .map_err(|e| KeyError::new(format!("could not start the key lookup: {e}")))?;
             rt.block_on(async move {
                 let mut conn = PgConnection::connect(&url).await?;
                 let creating = new.is_some();
@@ -844,7 +845,7 @@ fn side_lookup(url: &str, slot: Slot, new: Option<NewKey>, fingerprint: [u8; 8])
                 Ok(row)
             })
         })
-        .map_err(|e| KeyError(format!("could not start the key lookup: {e}")))?;
+        .map_err(|e| KeyError::new(format!("could not start the key lookup: {e}")))?;
     lookup.join().map_err(|_| KeyError::new("the key lookup stopped"))?
 }
 
@@ -1001,7 +1002,7 @@ pub async fn check_start(conn: &mut PgConnection, kek: &Kek) -> Result<(), KeyEr
     };
     let made: Vec<Vec<u8>> = sqlx::query_scalar(sql).fetch_all(&mut *conn).await?;
     let made: Vec<String> = made.iter().map(hex::encode).collect();
-    Err(KeyError(format!(
+    Err(KeyError::new(format!(
         "OWNHEALTH_SECRETS_KEY (fingerprint {have}) does not open {bad} of the {all} profile keys this \
          install holds (made under fingerprint {made}): start with the key this install was made with, \
          from secrets/secrets_key, the OWNHEALTH_SECRETS_KEY line of an older .env, or the copy kept \

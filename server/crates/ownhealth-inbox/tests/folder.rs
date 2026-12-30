@@ -6,11 +6,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ownhealth_core::blobs::BlobStore;
+use ownhealth_core::blobs::{BlobStore, Step};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
 use ownhealth_core::jobs::JobContext;
 use ownhealth_core::sources::{self, NewSource, Source};
+use ownhealth_core::storage::{Full, Volume};
 use ownhealth_core::testing::TestDb;
 use ownhealth_inbox::folder::{self, poll_root};
 use serde_json::json;
@@ -376,6 +377,43 @@ async fn a_failure_of_our_own_leaves_the_file_for_the_next_poll() -> R {
     assert!(!e.inbox.join(".failed").exists());
     let o = poll_root(&e.db.pool, &e.blobs, &e.source, &e.inbox, Duration::ZERO).await?;
     assert_eq!((o.seen, o.new), (1, 1), "{o:?}");
+    assert_eq!(files_in(&e.inbox.join(".done/_root")), ["informe.pdf"]);
+    Ok(())
+}
+
+/// A full disk is told by its type and ends the poll, so its job waits: on the disk of the documents, in
+/// the database, and when the database cannot store the first key of a profile. The file stays.
+#[tokio::test]
+async fn a_full_disk_ends_the_poll_and_the_file_comes_in_later() -> R {
+    let e = env(Some("alex")).await?;
+    std::fs::write(e.inbox.join("informe.pdf"), pdf("LN-S1"))?;
+    sqlx::raw_sql(
+        "create function no_space() returns trigger language plpgsql as $$ begin \
+         raise exception 'x' using errcode = 'disk_full'; end $$; \
+         create trigger no_space before insert on profile_key for each row execute function no_space(); \
+         create trigger no_space before insert on document for each row execute function no_space()",
+    )
+    .execute(&e.db.pool)
+    .await?;
+    let none = e.blobs.clone();
+    // the temporary files are on the disk of the documents here
+    let cases = [
+        (none.clone(), "drop trigger no_space on profile_key", Volume::Database),
+        (none.clone().failing(Step::Stage, 28), "select 1", Volume::Documents),
+        (none.clone().failing(Step::Land, 28), "select 1", Volume::Documents),
+        (none, "drop trigger no_space on document", Volume::Database),
+    ];
+    for (blobs, then, volume) in cases {
+        let Err(full) = poll_root(&e.db.pool, &blobs, &e.source, &e.inbox, Duration::ZERO).await else {
+            panic!("the poll went on without space for {volume}");
+        };
+        assert_eq!(Full::of(&full).map(|f| f.volume), Some(volume), "{full:?}");
+        assert!(e.inbox.join("informe.pdf").exists(), "{volume}");
+        assert!(!e.inbox.join(".failed").exists(), "{volume}");
+        sqlx::raw_sql(then).execute(&e.db.pool).await?;
+    }
+    let o = poll_root(&e.db.pool, &e.blobs, &e.source, &e.inbox, Duration::ZERO).await?;
+    assert_eq!((o.seen, o.new, o.problems.len()), (1, 1, 0), "{o:?}");
     assert_eq!(files_in(&e.inbox.join(".done/_root")), ["informe.pdf"]);
     Ok(())
 }

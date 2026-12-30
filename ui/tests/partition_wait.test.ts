@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { errKey } from '../src/lib/logic/errors.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
 
 const has = (k: string) => k in dict.en;

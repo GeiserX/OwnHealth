@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::blobs::{BlobError, BlobOwner, BlobStore, sha256_hex_to_bytes};
 use crate::error::{Error, Result};
 use crate::ids::token_hex;
-use crate::jobs::{EnqueueOptions, enqueue};
+use crate::jobs::{EnqueueOptions, enqueue, pdf_import_stopped_waiting};
 use crate::lock_set::{BlobMode, LockSet};
 use crate::review_locks::DocumentState;
 
@@ -28,23 +28,44 @@ use crate::review_locks::DocumentState;
 /// ccda | unknown
 pub type UploadKind = &'static str;
 
+/// The import job of each upload kind that has one. The one list for an upload ([`job_kind`]), for the exports a
+/// retraction imports again (`retract::reimport_kind`) and for a stored document a move imports again ([`stored_job`]).
+const IMPORTS: [(UploadKind, &str); 14] = [
+    ("pdf", "import.pdf"),
+    ("fit", "import.fit"),
+    ("fit_gz", "import.fit"),
+    ("apple_health_zip", "import.apple_health"),
+    ("garmin_zip", "import.garmin_zip"),
+    ("strava_zip", "import.strava_zip"),
+    ("fitbit_takeout", "import.fitbit_takeout"),
+    ("fhir_json", "import.fhir_bundle"),
+    ("fhir_ndjson", "import.fhir_bundle"),
+    ("genome_facts", "import.genome_facts"),
+    ("gadgetbridge_db", "import.gadgetbridge"),
+    ("libreview_csv", "import.cgm_csv"),
+    ("dexcom_clarity_csv", "import.cgm_csv"),
+    ("ccda", "import.ccda"),
+];
+
 /// Job kind per upload kind. Handlers: import.pdf (lane B), import.fhir_bundle and
 /// import.apple_health (lane C), import.genome_facts (lane D).
 pub fn job_kind(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "pdf" => "import.pdf",
-        "fit" | "fit_gz" => "import.fit",
-        "apple_health_zip" => "import.apple_health",
-        "garmin_zip" => "import.garmin_zip",
-        "strava_zip" => "import.strava_zip",
-        "fitbit_takeout" => "import.fitbit_takeout",
-        "fhir_json" | "fhir_ndjson" => "import.fhir_bundle",
-        "genome_facts" => "import.genome_facts",
-        "gadgetbridge_db" => "import.gadgetbridge",
-        "libreview_csv" | "dexcom_clarity_csv" => "import.cgm_csv",
-        "ccda" => "import.ccda",
-        _ => return None,
-    })
+    IMPORTS.iter().find(|(k, _)| *k == kind).map(|(_, job)| *job)
+}
+
+/// The job that reads a stored document of `mime` again: the one that stores documents of it, and `import.pdf` for a
+/// photo of a type that uploads take. None for a file that no import reads (an archive's support file, a WebP label
+/// photo, a SMART Health Card). A CSV or JSON-lines document can also be a file that no import reads: only the caller,
+/// who has its flags, can tell. A new writer that stores documents of a type outside `IMPORTS` gets None here too, and
+/// no test notices: if an import reads that type, add it to the list.
+pub fn stored_job(mime: &str) -> Option<&'static str> {
+    if matches!(mime, "image/png" | "image/jpeg" | "image/heic") {
+        return Some("import.pdf");
+    }
+    IMPORTS
+        .iter()
+        .find(|(kind, _)| stored_mime(kind) == Some(mime))
+        .map(|(_, job)| *job)
 }
 
 pub fn mime(kind: &str) -> Option<&'static str> {
@@ -804,6 +825,10 @@ pub const CHANNELS: [&str; 22] = [
     "imaging",
 ];
 
+/// The `source_ref` of a Blue Button arrival whose file holds the whole answer of the claim search. It
+/// belongs to the arrival: the same bytes can come from a pull whose claim search failed.
+pub const CLAIMS_ANSWERED: &str = "claims";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewDocument<'a> {
     pub household_id: Uuid,
@@ -1443,10 +1468,16 @@ async fn dispatch_classified_uploads(
                         return Err(Error::Lifecycle(ARCHIVE_EXISTING_PDF.into()));
                     }
                 }
+                let new = r.created || r.reactivated;
+                // The document of an import that ended unread for want of space: its message asks for the
+                // file again, so the file again is no duplicate. A PDF of a clinical archive has to come
+                // from the archive again. The caller holds the file exclusively (`lock_upload_profiles`,
+                // `lock_upload_duplicate`), so no other upload or arrival of it starts one after this look.
+                let again = !new && pdf_import_stopped_waiting(&mut *conn, r.id, archive_pdf, None).await?;
                 item.insert("document_id".into(), json!(r.id.to_string()));
-                item.insert("duplicate".into(), json!(!(r.created || r.reactivated)));
+                item.insert("duplicate".into(), json!(!(new || again)));
                 // Images too: the PDF handler files them as pending_document items.
-                if r.created || r.reactivated {
+                if new || again {
                     if reviewed {
                         mark_reviewed_ingest(&mut *conn, r.id).await?;
                     }
@@ -1475,13 +1506,20 @@ async fn dispatch_classified_uploads(
                         "household_id": household_id.to_string(),
                     });
                     let mut key = format!("import.pdf:{}", r.id);
-                    if r.reactivated {
-                        // The earlier extraction run is done; import it again.
+                    if r.reactivated || again {
+                        // An earlier extraction run may be done; import it again.
                         payload["force"] = json!(true);
+                    }
+                    if r.reactivated {
                         key = format!("{key}:reupload:{}", token_hex(4));
                     }
                     let id = enqueue(&mut *conn, "import.pdf", &payload, EnqueueOptions::dedupe(&key)).await?;
-                    item.insert("job_id".into(), job_id_json(id));
+                    if again && id.is_none() {
+                        // as in `arrive`: an import of this file is queued or running
+                        item.insert("duplicate".into(), json!(true));
+                    } else {
+                        item.insert("job_id".into(), job_id_json(id));
+                    }
                 }
             }
             _ => {
@@ -1629,11 +1667,12 @@ pub fn extraction_allowance(reviewed: bool, allowance: &str) -> &str {
 /// The rule of `document_is_sensitive` as a SQL boolean over `doc` (a bind like `$1` or a column
 /// like `d.id`), for queries that must leave sensitive documents out. The rule lives once, in the
 /// SQL function `oh_document_is_sensitive` (migration 1394, with the health log since 1799 and
-/// cycle records since 1800, plus pregnancy episodes since 1801), because the shared family views use it too: a fact table row, a
-/// cycle entry/interval, or a health log record (with the labels of the course it links), a held
-/// review row (an observation, a record or a relative, or a held change to a sensitive health log
-/// record), a medication label, the document's `unprojected`/`sensitive` flags, or a family source
-/// observation it holds.
+/// cycle records since 1800, pregnancy episodes since 1801, the results the document is only linked to
+/// since 1910, and the later versions of every record since 1914), because the shared family views use it
+/// too: a fact table row, a result stored from another copy, a cycle entry/interval, or a health log
+/// record (with the labels of the course it links), a held review row (an observation, a record or a
+/// relative, or a held change to a sensitive health log record), a medication label, the document's
+/// `unprojected`/`sensitive` flags, or a family source observation it holds.
 /// A held raw resource (`payload->'resource'`) is not read: the importer counts every labelled or
 /// restricted entry of a file into the `sensitive` flag before any entry routes.
 pub fn sensitive_document_sql(doc: &str) -> String {
@@ -1641,7 +1680,9 @@ pub fn sensitive_document_sql(doc: &str) -> String {
 }
 
 /// True when any value read from this document is sensitive (mental health, reproductive, sexual
-/// health), whatever its status: the original file and its page text still hold it. Held review
+/// health), whatever its status: the original file and its page text still hold it. A result stored from
+/// another copy of the report and linked to this one counts the same (issue 614), and so does a record
+/// of which only a later version is sensitive, wherever that version came from (issue 619). Held review
 /// rows count too: an observation, a record or a relative. So does a connector's bundle that holds
 /// resources OwnHealth does not project (`flags.unprojected`, written by the FHIR pull): nothing
 /// read them for sensitivity, so the file fails closed. A bundle the pull read a sensitive resource
@@ -1789,6 +1830,31 @@ pub async fn may_read_genome_document(conn: &mut PgConnection, perm: &crate::acc
 /// so it stays hidden from the original profile after a document move.
 pub async fn file_opens(conn: &mut PgConnection, perm: &crate::access::Permission, document_id: Uuid) -> Result<bool> {
     Ok(files_open(conn, perm, &[document_id]).await?.contains(&document_id))
+}
+
+/// [`file_opens`], also for a file that is on another profile the caller reaches. There their own grant decides:
+/// emergency access to that profile opens nothing here.
+pub async fn file_opens_anywhere(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    document_id: Uuid,
+) -> Result<bool> {
+    let owner: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    if owner == perm.profile.id {
+        return file_opens(conn, perm, document_id).await;
+    }
+    match crate::access::effective_permission(&mut *conn, &perm.principal, owner).await {
+        Ok(there) => file_opens(conn, &there.own_only(), document_id).await,
+        Err(Error::AccessDenied { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Among these documents, the ones the caller can open under the file route's permission rule.
@@ -2254,6 +2320,27 @@ pub async fn rekey_document(
 mod tests {
     use super::*;
 
+    /// A new import kind fails here until its documents have a mime of their own, or one that the same job reads.
+    #[test]
+    fn a_stored_document_is_read_again_by_the_import_that_stored_it() {
+        for (kind, job) in IMPORTS {
+            let mime = stored_mime(kind).unwrap_or_else(|| panic!("{kind}: no mime"));
+            assert_eq!(stored_job(mime), Some(job), "{kind}, stored as {mime}");
+        }
+        for photo in ["scan.png", "scan.jpg", "scan.heic"] {
+            let mime = crate::arrive::image_mime(photo);
+            assert_eq!(stored_job(mime), Some("import.pdf"), "{photo}");
+        }
+        for none in [
+            "application/octet-stream",
+            "application/smart-health-card",
+            "image/webp",
+            "text/plain",
+        ] {
+            assert_eq!(stored_job(none), None, "{none}");
+        }
+    }
+
     /// #450: a clinical archive's notes file that names a DNA vendor is kept as a supporting file; a
     /// real chip export in the same archive is still refused with its own reason.
     #[test]
@@ -2309,6 +2396,16 @@ mod tests {
             rule.contains("from cycle_source_link l join src s on s.id = l.src_id"),
             "cycle_source_link is missing from oh_document_is_sensitive"
         );
+        // a second copy of a report holds no result of its own (issue 614)
+        for link in [
+            "from observation_link l join observation o on o.id = l.observation_id\n               where l.document_id = doc",
+            "from src s join observation_link l on l.src_id = s.id join observation o on o.id = l.observation_id\n               where s.document_id = doc",
+        ] {
+            assert!(
+                rule.contains(link),
+                "a linked result is missing from oh_document_is_sensitive: {link}"
+            );
+        }
     }
 
     /// An end record alone whose central directory is one byte over the upload budget.
@@ -2812,5 +2909,42 @@ mod tests {
             short_filename(Some(&"é".repeat(300))).map(|s| s.chars().count()),
             Some(255)
         );
+    }
+
+    /// A database runs every migration it lacks, so one with a lower number can come last and replace the whole rule.
+    /// Whichever comes last, nothing may get lost: the highest number has every table, function and key of the others,
+    /// and each one from 1911 on repeats the setting of the function, because replacing a function drops it.
+    #[test]
+    fn the_highest_sql_rule_reads_all_that_the_others_read() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+        let word = regex::Regex::new(r"'[^']+'|\boh_\w+|\b(?:from|join)\s+[a-z_]+").expect("a pattern");
+        let mut rules: Vec<(String, BTreeSet<String>, bool)> = std::fs::read_dir(&dir)
+            .expect("migrations")
+            .flatten()
+            .filter_map(|file| {
+                let sql = std::fs::read_to_string(file.path()).ok()?;
+                let def = &sql[sql.find("function oh_document_is_sensitive(")?..];
+                let (head, body) = def.split_once("$$")?;
+                let words = word.find_iter(body.split("$$").next()?).map(|found| {
+                    let found = found.as_str();
+                    found.rsplit_once(' ').map_or(found, |(_, table)| table).to_string()
+                });
+                let name = file.file_name().to_string_lossy().into_owned();
+                Some((name, words.collect(), head.contains(" set jit = off ")))
+            })
+            .collect();
+        rules.sort();
+        let slow: Vec<_> = rules
+            .iter()
+            .filter(|(file, _, set)| file.as_str() >= "1911" && !set)
+            .map(|(file, ..)| file)
+            .collect();
+        assert!(slow.is_empty(), "add `set jit = off` to the function in {slow:?}");
+        let (highest, read, _) = rules.pop().expect("the rule");
+        assert!(rules.len() >= 5, "{rules:?}");
+        for (file, words, _) in rules {
+            let lost: Vec<_> = words.difference(&read).collect();
+            assert!(lost.is_empty(), "{highest} does not read what {file} reads: {lost:?}");
+        }
     }
 }

@@ -31,6 +31,7 @@
     },
     "result_ids": "null",
     "row_conf": "null",
+    "seen": "string",
     "status": "=open"
   }
 }

@@ -25,12 +25,18 @@ impl Runtime {
     /// refuses rows from any other level (migrations/1250_audit_chain.sql). A read that needs one
     /// snapshot still sets repeatable read on its own transaction.
     pub fn new(settings: Settings) -> anyhow::Result<Runtime> {
+        let pool = Runtime::lazy_pool(&settings)?;
+        Runtime::with_pool(settings, pool)
+    }
+
+    /// The pool of [`Runtime::new`] alone, for a command that reads the database and no file: a blob store
+    /// creates its folders when it opens, and does not open on a disk that refuses them.
+    pub fn lazy_pool(settings: &Settings) -> anyhow::Result<PgPool> {
         let options = settings
             .sqlx_url()
             .parse::<PgConnectOptions>()?
             .options([("default_transaction_isolation", "read committed")]);
-        let pool = PgPoolOptions::new().max_connections(20).connect_lazy_with(options);
-        Runtime::with_pool(settings, pool)
+        Ok(PgPoolOptions::new().max_connections(20).connect_lazy_with(options))
     }
 
     /// With OWNHEALTH_SECRETS_KEY set, the blob store seals every profile's files under that

@@ -1,4 +1,4 @@
--- 1905, genome: record which version of the scan read a dataset's raw files (#565, docs/design/genomics.md
+-- 1928, genome: record which version of the scan read a dataset's raw files (#565, docs/design/genomics.md
 -- section 5).
 --
 -- An app of the version before can still run while this database is migrated. A scan it finishes after migration

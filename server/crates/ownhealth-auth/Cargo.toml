@@ -44,4 +44,6 @@ webauthn-rs-core = "0.6"
 zip = { workspace = true, optional = true }
 
 [dev-dependencies]
+# signs the RSA ID tokens of the OIDC test; rustls already brings it
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 ownhealth-core = { workspace = true, features = ["testing"] }

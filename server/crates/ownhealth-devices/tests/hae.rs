@@ -1891,3 +1891,151 @@ async fn a_dead_removal_with_a_retained_key_never_blocks_a_push_that_prunes_the_
     assert!(queued >= 1, "expected queued removal after prune + revival");
     Ok(())
 }
+
+/// Whether Alex has a stored copy of `body`.
+fn body_stored(env: &Env, body: &[u8]) -> bool {
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(env.fam.profile("alex"));
+    env.blobs.exists(owner, &ownhealth_core::blobs::sha256_of(body))
+}
+
+async fn waiting_removals(env: &Env) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar("select count(*) from job where kind = $1")
+        .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+        .fetch_one(&env.db.pool)
+        .await?)
+}
+
+/// The refusal of a push, as the phone gets it. Any other end is a failure.
+fn refusal(pushed: ownhealth_core::Result<RunOutcome>) -> anyhow::Result<String> {
+    match pushed {
+        Err(ownhealth_core::Error::Invalid(why)) => Ok(why),
+        other => anyhow::bail!("not a refused body: {other:?}"),
+    }
+}
+
+/// A body that is not Health Auto Export JSON is refused and its file goes, each time the phone sends it.
+#[tokio::test]
+async fn a_push_that_does_not_parse_is_refused_and_leaves_no_file() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let mut c = env.db.pool.acquire().await?;
+    let bad: [(&[u8], &str); 3] = [
+        (b"<export/>", "not Health Auto Export JSON: the body does not parse"),
+        (b"{\"not\": \"hae\"}", "not Health Auto Export JSON: no \"data\" object"),
+        (
+            b"{\"data\": {\"metrics\": {}}}",
+            "not Health Auto Export JSON: \"data.metrics\" must be a list",
+        ),
+    ];
+    for (body, why) in bad {
+        for time in ["first", "second"] {
+            let got = refusal(hae::import_push(&mut c, &env.blobs, &source, body).await)?;
+            assert_eq!(got, why, "the {time} answer");
+            let ran = removals(&env).await?;
+            assert!(
+                !body_stored(&env, body),
+                "the {time} push that does not parse left its file"
+            );
+            assert_eq!(ran, 1, "the {time} push queued its removal");
+        }
+    }
+    let rows: i64 = sqlx::query_scalar("select count(*) from source_item where source_id = $1")
+        .bind(source.id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(rows, 0, "a refused push filed an item");
+    // the refusals before the parse still come first, and store nothing
+    let unbound = env.source("health_auto_export", None, json!({}), None).await?;
+    let got = refusal(hae::import_push(&mut c, &env.blobs, &unbound, bad[0].0).await)?;
+    assert!(got.contains("no profile"), "{got}");
+    assert_eq!(removals(&env).await?, 0);
+    Ok(())
+}
+
+/// The removal reads who holds the bytes: a file that a row names stays when a push brings the same bytes
+/// and does not parse.
+#[tokio::test]
+async fn a_push_that_does_not_parse_keeps_a_file_that_a_row_names() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document};
+    let env = Env::new().await?;
+    let alex = env.fam.profile("alex");
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    let body = b"synthetic file of a document";
+    let mut tx = env.db.pool.begin().await?;
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(alex);
+    let (sha, size) = ownhealth_core::arrive::store_bytes(&mut tx, &env.blobs, owner, body.to_vec()).await?;
+    create_document(
+        &mut tx,
+        &NewDocument::upload(
+            env.fam.household_id,
+            Some(alex),
+            &sha,
+            "application/octet-stream",
+            i64::try_from(size)?,
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    let mut c = env.db.pool.acquire().await?;
+    refusal(hae::import_push(&mut c, &env.blobs, &source, body).await)?;
+    let ran = removals(&env).await?;
+    assert!(body_stored(&env, body), "the file of a document went");
+    assert_eq!(ran, 1, "a removal looked at the file");
+    Ok(())
+}
+
+/// The phone gets the refusal of its body also when the removal cannot be queued, and the connection is
+/// good for the next request.
+#[tokio::test]
+async fn a_push_that_does_not_parse_answers_the_same_when_its_removal_cannot_be_queued() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "create function refuse_removal() returns trigger language plpgsql as $f$ begin \
+         if new.kind = '{}' then raise exception 'injected: no removal'; end if; return new; end $f$",
+        ownhealth_core::blobs::REMOVE_UPLOAD_JOB
+    )))
+    .execute(&env.db.pool)
+    .await?;
+    sqlx::query("create trigger refuse_removal before insert on job for each row execute function refuse_removal()")
+        .execute(&env.db.pool)
+        .await?;
+    let mut c = env.db.pool.acquire().await?;
+    let got = refusal(hae::import_push(&mut c, &env.blobs, &source, b"<export/>").await)?;
+    assert_eq!(got, "not Health Auto Export JSON: the body does not parse");
+    assert_eq!(waiting_removals(&env).await?, 0, "the injected failure did not run");
+    let one: i32 = sqlx::query_scalar("select 1").fetch_one(&mut *c).await?;
+    assert_eq!(one, 1);
+    Ok(())
+}
+
+/// Only a body that does not parse loses its file. After any other error the phone sends the same body
+/// again, so nothing is queued.
+#[tokio::test]
+async fn a_push_that_fails_after_its_parse_queues_no_removal() -> R {
+    let env = Env::new().await?;
+    let source = env.source("health_auto_export", Some("alex"), json!({}), None).await?;
+    sqlx::query(
+        "create function fail_samples() returns trigger language plpgsql as $f$ begin \
+         raise exception 'injected: no sample'; end $f$",
+    )
+    .execute(&env.db.pool)
+    .await?;
+    sqlx::query(
+        "create trigger fail_samples before insert on wearable_sample \
+         for each statement execute function fail_samples()",
+    )
+    .execute(&env.db.pool)
+    .await?;
+    let body = serde_json::to_vec(&push(start() + Duration::hours(3)))?;
+    let mut c = env.db.pool.acquire().await?;
+    let failed = hae::import_push(&mut c, &env.blobs, &source, &body).await;
+    let error = failed.expect_err("a push whose sample write fails imported");
+    assert!(error.to_string().contains("injected: no sample"), "{error:?}");
+    assert_eq!(waiting_removals(&env).await?, 0, "an error of ours queued a removal");
+    assert!(
+        body_stored(&env, &body),
+        "the file of a push that can be sent again went"
+    );
+    Ok(())
+}

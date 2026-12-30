@@ -3,11 +3,16 @@
 mod common;
 
 use common::*;
-use ownhealth_core::Error;
+use ownhealth_core::access::{Principal, effective_permission};
+use ownhealth_core::arrive::{Arrival, Arrived, arrive};
 use ownhealth_core::blobs::BlobStore;
-use ownhealth_core::documents::{StoredFile, dispatch_upload, document_is_sensitive};
+use ownhealth_core::documents::{
+    StoredFile, classify_archive_uploads, dispatch_archive_upload, dispatch_upload, document_is_sensitive,
+};
+use ownhealth_core::jobs::reap_expired;
 use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
 use ownhealth_core::testing::TestDb;
+use ownhealth_core::{Error, Runtime};
 use serde_json::json;
 
 fn stored(blobs: &BlobStore, name: &str, bytes: &[u8]) -> anyhow::Result<StoredFile> {
@@ -66,6 +71,242 @@ async fn uploads_become_documents_and_jobs_once() -> R {
         dispatch_upload(&mut c, &blobs, hh, p, &[txt], None).await,
         Err(Error::Upload(_))
     ));
+    Ok(())
+}
+
+/// The import of a PDF or a photo that waited 30 days for space ends and asks for the file again. The same
+/// file then starts it once more, although its document is there. A file whose import is queued, is done or
+/// failed for another reason stays a duplicate.
+#[tokio::test]
+async fn the_file_of_an_import_that_stopped_waiting_for_space_starts_it_again() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, p) = (f.household_id, f.profile("alex"));
+    for (name, bytes) in [
+        ("labnorte.pdf", b"%PDF-1.4 synthetic".as_slice()),
+        ("labnorte.jpg", b"\xff\xd8\xff synthetic".as_slice()),
+    ] {
+        let file = [stored(&blobs, name, bytes)?];
+        let first = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+        let job = first["job_id"].as_i64().expect("a job");
+        end_the_wait_for_space(&db.pool, &ctx, job).await?;
+
+        let again = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+        assert_eq!(again["document_id"], first["document_id"], "{again}");
+        assert_eq!(again["duplicate"], false, "{again}");
+        let second = again["job_id"].as_i64().expect("a new job");
+        assert!(second > job, "{again}");
+        let (kind, payload): (String, serde_json::Value) =
+            sqlx::query_as("select kind, payload from job where id = $1")
+                .bind(second)
+                .fetch_one(&mut *c)
+                .await?;
+        assert_eq!((kind.as_str(), &payload["force"]), ("import.pdf", &json!(true)));
+        assert_eq!(payload["document_id"], first["document_id"]);
+
+        // queued, done, and failed for a reason that the same file does not change
+        for (state, error) in [
+            ("queued", None),
+            ("done", None),
+            ("dead", Some("ValueError: unreadable")),
+        ] {
+            sqlx::query("update job set state = $2, last_error = $3 where id = $1")
+                .bind(second)
+                .bind(state)
+                .bind(error)
+                .execute(&mut *c)
+                .await?;
+            let third = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+            assert_eq!(third["duplicate"], true, "{state}: {third}");
+            assert!(third.get("job_id").is_none(), "{state}: {third}");
+        }
+        // it waited too long once more
+        sqlx::query("update job set state = 'queued', last_error = null where id = $1")
+            .bind(second)
+            .execute(&mut *c)
+            .await?;
+        end_the_wait_for_space(&db.pool, &ctx, second).await?;
+        let last = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+        assert!(last["job_id"].as_i64().is_some_and(|id| id > second), "{last}");
+        sqlx::query("update job set state = 'done' where state = 'queued'")
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The end of the wait whose review item cannot be stored, on a full disk too, is not lost: a later pass of the
+/// reaper files the item, and then the same file starts the import again.
+#[tokio::test]
+async fn an_import_that_stopped_waiting_without_its_review_item_starts_again_once_it_is_filed() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, p) = (f.household_id, f.profile("alex"));
+    let file = [stored(&blobs, "labnorte.pdf", b"%PDF-1.4 synthetic")?];
+    let first = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    let job = first["job_id"].as_i64().expect("a job");
+    let ended = "select j.state, (select count(*) from review_item where kind = 'job_failed' \
+                 and payload->>'job_id' = j.id::text) from job j where j.id = $1";
+
+    refuse_failure_items(&db.pool).await?;
+    assert_eq!(give_up_on_space(&db.pool, &ctx, job).await?, "failed");
+    // the item is still refused: the job keeps waiting for it
+    assert_eq!(reap_expired(&db.pool).await?, 0);
+    let now: (String, i64) = sqlx::query_as(ended).bind(job).fetch_one(&mut *c).await?;
+    assert_eq!(now, ("failed".to_string(), 0));
+
+    take_failure_items(&db.pool).await?;
+    assert_eq!(reap_expired(&db.pool).await?, 1);
+    let now: (String, i64) = sqlx::query_as(ended).bind(job).fetch_one(&mut *c).await?;
+    assert_eq!(now, ("dead".to_string(), 1));
+    let again = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    assert_eq!(again["duplicate"], false, "{again}");
+    assert!(again["job_id"].as_i64() > Some(job), "{again}");
+    Ok(())
+}
+
+/// A PDF of a clinical archive starts its import again only from the archive. For an ordinary upload and for an
+/// arrival it is a duplicate, however its import ended.
+#[tokio::test]
+async fn only_the_archive_starts_the_import_of_its_pdf_again() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, p) = (f.household_id, f.profile("alex"));
+    let perm = effective_permission(&mut c, &Principal::session(f.user("alex"), hh), p).await?;
+    let file = [stored(&blobs, "labnorte.pdf", b"%PDF-1.4 synthetic")?];
+    let kinds = classify_archive_uploads(&blobs, p, &file).await?;
+    let first = dispatch_archive_upload(&mut c, &perm, &file, &kinds).await?["items"][0].clone();
+    let job = first["job_id"].as_i64().expect("a job");
+    end_the_wait_for_space(&db.pool, &ctx, job).await?;
+
+    let upload = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    assert_eq!(upload["duplicate"], true, "an upload: {upload}");
+    assert!(upload.get("job_id").is_none(), "{upload}");
+    let mut tx = db.pool.begin().await?;
+    let arrival = arrive(
+        &mut tx,
+        &blobs,
+        &Arrival::new(hh, p, "share", &file[0].sha256, file[0].size),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(
+        matches!(arrival, Arrived::Duplicate { document_id } if first["document_id"] == json!(document_id)),
+        "an arrival: {arrival:?}"
+    );
+    let jobs: i64 = sqlx::query_scalar("select count(*) from job where kind = 'import.pdf'")
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(jobs, 1);
+
+    let again = dispatch_archive_upload(&mut c, &perm, &file, &kinds).await?["items"][0].clone();
+    assert_eq!(again["duplicate"], false, "the archive: {again}");
+    assert!(again["job_id"].as_i64() > Some(job), "{again}");
+    Ok(())
+}
+
+/// A later job of another kind that failed for the same document does not hide the ended import.
+#[tokio::test]
+async fn a_failed_job_of_another_kind_does_not_hide_an_import_that_stopped_waiting() -> R {
+    use ownhealth_core::jobs::{EnqueueOptions, JobError, enqueue, register_handler, run_one};
+    register_handler("ocr.document", |_ctx, _job| {
+        Box::pin(async { Err(JobError::permanent("synthetic")) })
+    });
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, p) = (f.household_id, f.profile("alex"));
+    let file = [stored(&blobs, "labnorte.pdf", b"%PDF-1.4 synthetic")?];
+    let first = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    end_the_wait_for_space(&db.pool, &ctx, first["job_id"].as_i64().expect("a job")).await?;
+
+    let payload = json!({"document_id": first["document_id"]});
+    let ocr = enqueue(&mut c, "ocr.document", &payload, EnqueueOptions::default()).await?;
+    let ran = run_one(&ctx, "core", Some(&["ocr.document".to_string()])).await?;
+    assert!(ocr.is_some() && ran.map(|j| j.id) == ocr);
+    let failed: Vec<String> = sqlx::query_scalar(
+        "select payload->>'kind' from review_item where kind = 'job_failed' and document_id::text = $1 \
+         order by (payload->>'job_id')::bigint",
+    )
+    .bind(first["document_id"].as_str())
+    .fetch_all(&mut *c)
+    .await?;
+    assert_eq!(failed, ["import.pdf", "ocr.document"]);
+
+    let again = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    assert_eq!(again["duplicate"], false, "{again}");
+    assert!(again["job_id"].as_i64() > ocr, "{again}");
+    Ok(())
+}
+
+/// A document that was withdrawn and uploaded again can have two imports. The second one ended without
+/// space while the first is still queued: that one brings the file in, so the same file is a duplicate.
+#[tokio::test]
+async fn an_upload_starts_no_second_import_beside_a_queued_one() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let ctx = Runtime::with_pool(db.settings(dir.path())?, db.pool.clone())?.job_context();
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, p) = (f.household_id, f.profile("alex"));
+    let file = [stored(&blobs, "labnorte.pdf", b"%PDF-1.4 synthetic")?];
+    let first = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    wait_and_withdraw(&mut c, first["job_id"].as_i64().expect("a job")).await?;
+    let second = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    assert_eq!(second["document_id"], first["document_id"]);
+    end_the_wait_for_space(&db.pool, &ctx, second["job_id"].as_i64().expect("a job")).await?;
+
+    let third = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    assert_eq!(third["duplicate"], true, "{third}");
+    assert!(third.get("job_id").is_none(), "{third}");
+    // once the first import ended too, the file starts one again
+    sqlx::query("update job set run_after = now() where state = 'queued'")
+        .execute(&mut *c)
+        .await?;
+    end_the_wait_for_space(&db.pool, &ctx, first["job_id"].as_i64().expect("a job")).await?;
+    let last = dispatch_upload(&mut c, &blobs, hh, p, &file, None).await?["items"][0].clone();
+    assert!(last["duplicate"] == false && last["job_id"].is_i64(), "{last}");
+    Ok(())
+}
+
+/// The other kinds have no document before their import ran, so the same file always starts a new import
+/// once the last one ended.
+#[tokio::test]
+async fn the_file_of_a_kind_without_a_document_starts_its_import_again() -> R {
+    let db = TestDb::new().await?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::new(dir.path())?;
+    let mut c = db.pool.acquire().await?;
+    let f = family(&mut c).await?;
+    let (hh, p) = (f.household_id, f.profile("alex"));
+    let facts = [stored(
+        &blobs,
+        "genome-facts.json",
+        br#"{"schema": "ownhealth.genome-facts/1"}"#,
+    )?];
+    let first = dispatch_upload(&mut c, &blobs, hh, p, &facts, None).await?["items"][0]["job_id"].as_i64();
+    sqlx::query("update job set state = 'dead', last_error = 'StorageWaitError: synthetic' where id = $1")
+        .bind(first)
+        .execute(&mut *c)
+        .await?;
+    let again = dispatch_upload(&mut c, &blobs, hh, p, &facts, None).await?["items"][0]["job_id"].as_i64();
+    assert!(first.is_some() && again > first, "{first:?} {again:?}");
     Ok(())
 }
 

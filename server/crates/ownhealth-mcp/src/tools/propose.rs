@@ -13,6 +13,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use ownhealth_core::access::{self, ProfileRef, live_mcp_principal, lock_own_permission};
 use ownhealth_core::documents::document_is_sensitive;
+use ownhealth_core::lifecycle::versions_from;
 use ownhealth_core::observations::{CommitOptions, ObservationIn, commit_observation};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src, resolve_src};
 use ownhealth_core::records::{
@@ -1663,15 +1664,16 @@ async fn replay(call: &mut Call<'_>, payload: &Payload, stored: Value) -> ToolRe
         return Err(Error::Invalid("Invalid stored proposal receipt".into()).into());
     };
     let mut limitations = stored["limitations"].as_array().cloned().unwrap_or_default();
-    let status: Option<String> = match item {
+    let queued: Option<(String, Option<String>)> = match item {
         Some(id) => {
-            sqlx::query_scalar("select status from review_item where id = $1")
+            sqlx::query_as("select status, payload->>'match_id' from review_item where id = $1")
                 .bind(id)
                 .fetch_optional(&mut *call.conn)
                 .await?
         }
         None => None,
     };
+    let (status, match_id) = queued.unzip();
     // None for a receipt from before it was kept: nothing says for sure what that answer tells of
     let basis: Option<Basis> = stored
         .get("basis")
@@ -1728,6 +1730,18 @@ async fn replay(call: &mut Call<'_>, payload: &Payload, stored: Value) -> ToolRe
         limitations = vec![json!(LIMITATION)];
         limitations.extend(out.limitations.iter().map(|l| json!(l)));
     }
+    // Approval changes the record the queued proposal holds. The name can match another one by now, and
+    // `matched` never tells of that one (issue 583).
+    if let Some(told) = data.get("matched").map(|matched| matched["id"].clone()) {
+        let secret = &call.rt.settings.secret_key;
+        let held = match_id
+            .flatten()
+            .and_then(|id| Uuid::parse_str(&id).ok())
+            .map(|id| crate::v2_contract::record_handle(secret, call.principal, "medication", id));
+        if told.as_str() != held.as_deref() {
+            data.shift_remove("matched");
+        }
+    }
     // a page never continues rows other than those the cursor was made for
     if call.offset > 0 {
         let seal = page_seal(str_of(&data, "proposal_id").unwrap_or_default(), data.get("rows"));
@@ -1758,20 +1772,13 @@ async fn medications_readable(call: &mut Call<'_>, ids: &[Uuid]) -> ToolResult<b
         return Ok(true);
     }
     let sensitive = call.perm()?.may_read_sensitive("read:records");
-    Ok(sqlx::query_scalar(
-        "with recursive hidden as ( \
-           select id, supersedes from medication_statement \
-           where profile_id = $1 and sensitivity <> '{}' and not $3 \
-           union select m.id, m.supersedes from medication_statement m join hidden h on m.id = h.supersedes) \
-         select not exists (select 1 from unnest($2::uuid[]) as told (id) where not exists ( \
-           select 1 from medication_statement m where m.id = told.id and m.profile_id = $1 \
-           and m.id not in (select id from hidden)))",
-    )
-    .bind(call.profile_id()?)
-    .bind(ids)
-    .bind(sensitive)
-    .fetch_one(&mut *call.conn)
-    .await?)
+    let profile = call.profile_id()?;
+    let versions = versions_from(&mut *call.conn, "medication_statement", ids).await?;
+    // gate: labels, a medication's own labels
+    Ok(ids.iter().all(|id| versions.iter().any(|v| v.named == *id))
+        && versions
+            .iter()
+            .all(|v| v.profile_id == profile && (sensitive || v.sensitivity.is_empty())))
 }
 
 /// Whether the caller may read this document and each of these pages of it.

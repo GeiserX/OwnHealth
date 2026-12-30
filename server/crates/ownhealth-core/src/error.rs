@@ -58,6 +58,10 @@ pub enum Error {
     /// The wearable partition job found unexpected schema state. HTTP 500.
     #[error("{0}")]
     PartitionState(String),
+    /// The database holds migrations this process does not know: a newer version has upgraded it, and
+    /// this process may write rows that miss what the newer schema records. HTTP 503 `schema_newer`.
+    #[error("database has migrations this code does not know: {0:?}; the schema is newer than the code")]
+    SchemaNewer(Vec<i32>),
     /// The lock order broken, or its bookkeeping unreadable (`lock_set.rs`): a bug in the caller, never
     /// the person's input. HTTP 500, as any other server fault.
     #[error("{0}")]

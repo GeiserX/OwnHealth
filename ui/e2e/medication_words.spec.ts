@@ -30,7 +30,15 @@ test('the drug check and the Genome screen name the phenotype in Spanish', async
 	await expect(gene).not.toContainText('Intermediate Metabolizer');
 	await page.goto('/genome?lang=es');
 	await expect(page.locator('main')).toContainText('Metabolizador intermedio');
-	await expect(page.locator('main')).not.toContainText('Intermediate Metabolizer');
+	// the page also quotes the genome file, in the file's own language: only our words are Spanish
+	await expect(page.locator('.gsrc').first()).toBeVisible();
+	const ours = await page.locator('main').evaluate((main) => {
+		const copy = main.cloneNode(true) as HTMLElement;
+		for (const quoted of copy.querySelectorAll('.gsrc')) quoted.remove();
+		return copy.textContent ?? '';
+	});
+	expect(ours).toContain('Metabolizador intermedio');
+	expect(ours).not.toContain('Intermediate Metabolizer');
 });
 
 test('English keeps the CPIC terms and says the course ended', async ({ page }) => {

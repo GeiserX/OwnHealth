@@ -14,9 +14,10 @@
 //!
 //! A read for a profile or an item tries its sealed copy first, then the plain one, so an install that
 //! upgrades keeps every older file. A store that seals hashes such a plain file before it serves it
-//! for a profile or an item (once per process while the file stays the same), so a file planted at the
-//! plain path never stands in for a sealed one. A sealed folder whose key is gone (a deleted profile, a
-//! settled item) is removed by [`BlobStore::sweep_unkeyed`].
+//! for a profile or an item (once per process while the file stays the same, and at each read in the
+//! two seconds after a change), so a file planted at the plain path never stands in for a sealed one. A
+//! sealed folder whose key is gone (a deleted profile, a settled item) is removed by
+//! [`BlobStore::sweep_unkeyed`].
 //!
 //! A backup copies the files after its database snapshot, so a file a row of that snapshot names must
 //! stay until the copy has it. The backup holds the copy lock ([`hold_for_copy`]) from before the
@@ -41,6 +42,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
 use crate::keys::{Dek, HEADER, Kek, KeyError, Keyring, RECORD, SealedReader, Sealer, Slot};
+use crate::storage::Volume;
 
 const CHUNK: usize = 1024 * 1024;
 
@@ -305,6 +307,22 @@ pub struct BlobStore {
     checked: Arc<Mutex<HashMap<String, Stamp>>>,
     /// Reuse a live link across readers of the same inode. The last reader still removes it.
     plain_links: Arc<Mutex<HashMap<PathBuf, Weak<CopyFile>>>>,
+    #[cfg(any(test, feature = "testing"))]
+    probe: Option<crate::storage::Probe>,
+    #[cfg(any(test, feature = "testing"))]
+    fault: Option<(Step, i32)>,
+}
+
+/// A step of the store that touches the disk, for a test that makes it fail
+/// (`BlobStore::failing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Bytes go into the tmp folder.
+    Stage,
+    /// A staged file goes to its place.
+    Land,
+    /// A stored file is opened.
+    Read,
 }
 
 /// What changes when a file is rewritten or replaced: device, inode, length, and the modification
@@ -315,12 +333,15 @@ type Stamp = (u64, u64, u64, i128, i128);
 fn stamp(meta: &fs::Metadata) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+    let changed = ns(meta.ctime(), meta.ctime_nsec());
+    #[cfg(test)]
+    let changed = FILE_CLOCK.with(std::cell::Cell::get).map_or(changed, |(at, _)| at);
     Some((
         meta.dev(),
         meta.ino(),
         meta.len(),
         ns(meta.mtime(), meta.mtime_nsec()),
-        ns(meta.ctime(), meta.ctime_nsec()),
+        changed,
     ))
 }
 
@@ -328,6 +349,32 @@ fn stamp(meta: &fs::Metadata) -> Option<Stamp> {
 #[cfg(not(unix))]
 fn stamp(_meta: &fs::Metadata) -> Option<Stamp> {
     None
+}
+
+/// How old the change time of a file must be, in nanoseconds, before its [`Stamp`] is kept. A file
+/// system moves its clock in steps, of a few milliseconds up to two seconds. Two changes in one step
+/// get the same change time, so the stamp of a file that changed just now can also be the stamp of its
+/// next change.
+const STAMP_SETTLES: i128 = 2_000_000_000;
+
+/// True when a write from now on gives the file another stamp than `st`. Ask before the file is read.
+/// This holds while the file system's clock follows the system clock. It does not hold for a server
+/// whose clock runs more than two seconds behind, after a clock that was set back later, or for writes
+/// through a memory map, which can leave the change time as it is.
+fn settled(st: &Stamp) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i128::try_from(d.as_nanos()).ok());
+    #[cfg(test)]
+    let now = FILE_CLOCK.with(std::cell::Cell::get).map_or(now, |(_, now)| Some(now));
+    now.is_some_and(|now| now - st.4 >= STAMP_SETTLES)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Files on this thread have this change time, and the clock shows this time (both in nanoseconds).
+    static FILE_CLOCK: std::cell::Cell<Option<(i128, i128)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Test support: every plain file [`BlobStore::checked_plain`] hashed in this process, with the name of
@@ -439,6 +486,20 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
+}
+
+/// A folder of the store and the folders that lead to it, where they are missing: other users never may write
+/// them, whatever the umask, because a restore refuses a store that others may write ([`check_loss_dir`]). A
+/// folder that exists keeps its mode.
+fn make_folder(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(dir)
 }
 
 /// Whether a name exists, a broken link included.
@@ -1449,6 +1510,17 @@ impl Hold {
         .await?;
         Ok(())
     }
+
+    /// Bring this hold's time forward to now, once its writer gave up: its jobs remove what nobody holds
+    /// without waiting for the time they were given. A hold that was released stays so.
+    pub async fn give_up(&self, conn: &mut sqlx::PgConnection) -> crate::Result<()> {
+        sqlx::query("update job set run_after = now() where id = any($1) and kind = $2 and state = 'queued'")
+            .bind(&self.jobs)
+            .bind(HOLD_JOB)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
 }
 
 /// Hold `profile`'s copies of `shas` until `until`, committed before this returns, in a transaction of
@@ -1506,7 +1578,9 @@ pub async fn hold_request_files(
 /// Put dead [`REMOVE_UPLOAD_JOB`]s and [`HOLD_JOB`]s back in the queue (for `profile`, or across all
 /// profiles when `None`), each at most once a day. A removal whose unlink kept failing (a disk fault)
 /// ends `dead` with a `job_failed` review item, and its job row is then the only record of a file no
-/// row names any more: without this the file would stay once the disk works again. Obsolete dedupe keys
+/// row names any more: without this the file would stay once the disk works again. One that is still `failed`,
+/// because its item cannot be filed, goes back too, and files its item when it ends again. The reaper that
+/// files the items skips a row this holds, and takes only a job that is still `failed`. Obsolete dedupe keys
 /// are cleared on revival so a revived job never collides with a newly queued replacement. The removal
 /// reads the holders again before it unlinks, so a file that a row holds by then stays. Answers how
 /// many went back.
@@ -1515,7 +1589,7 @@ pub async fn requeue_dead_upload_removals(conn: &mut sqlx::PgConnection, profile
     let revived = sqlx::query(
         "update job set state = 'queued', attempts = 0, run_after = now(), finished_at = null, \
          locked_by = null, locked_until = null, dedupe_key = null \
-         where kind in ($1, $3) and state = 'dead' \
+         where kind in ($1, $3) and state in ('dead', 'failed') \
          and ($2::text is null or payload->>'profile_id' = $2) \
          and finished_at < now() - interval '1 day'",
     )
@@ -1886,14 +1960,18 @@ impl BlobStore {
     /// tools. The app builds its store with [`BlobStore::with_keys`].
     pub fn new(root: impl Into<PathBuf>) -> io::Result<BlobStore> {
         let root = root.into();
-        fs::create_dir_all(root.join("tmp"))?;
-        fs::create_dir_all(root.join("sha256"))?;
+        make_folder(&root.join("tmp"))?;
+        make_folder(&root.join("sha256"))?;
         flush_store_names(&root)?;
         Ok(BlobStore {
             root,
             keys: None,
             checked: Arc::default(),
             plain_links: Arc::default(),
+            #[cfg(any(test, feature = "testing"))]
+            probe: None,
+            #[cfg(any(test, feature = "testing"))]
+            fault: None,
         })
     }
 
@@ -1962,7 +2040,7 @@ impl BlobStore {
                 // never fall back to a plain write for a profile or an item when its key could not be had
                 let dek = keys
                     .dek_for(slot, true)?
-                    .ok_or_else(|| KeyError("no key to store the file under".into()))?;
+                    .ok_or_else(|| KeyError::new("no key to store the file under"))?;
                 Ok(Some((slot, dek)))
             }
             _ => Ok(None),
@@ -1972,7 +2050,7 @@ impl BlobStore {
     /// `file`, the plain copy of `sha256` read for `owner`, once its bytes hash to `sha256`, for a
     /// profile or a pending item in a store that seals: there every new file of theirs is sealed, so a
     /// plain one is a legacy file or a planted one. Checked once per process while the file stays the
-    /// same.
+    /// same, except that a file which changed in the last moments is hashed at each read ([`settled`]).
     fn checked_plain(&self, owner: BlobOwner, sha256: &str, mut file: File) -> Result<File, BlobError> {
         if !(owner.slot().is_some() && self.keys.is_some()) {
             return Ok(file);
@@ -1983,6 +2061,7 @@ impl BlobStore {
         if before.is_some_and(known) {
             return Ok(file);
         }
+        let keep = before.filter(settled);
         #[cfg(any(test, feature = "testing"))]
         if let Ok(mut seen) = PLAIN_HASHED.lock() {
             seen.push((h.clone(), std::thread::current().name().unwrap_or_default().to_string()));
@@ -1994,8 +2073,8 @@ impl BlobStore {
             )));
         }
         file.seek(SeekFrom::Start(0))?;
-        if let Some(st) = before
-            && stamp(&file.metadata()?) == before
+        if let Some(st) = keep
+            && stamp(&file.metadata()?) == keep
             && let Ok(mut c) = self.checked.lock()
         {
             c.insert(h, st);
@@ -2043,6 +2122,67 @@ impl BlobStore {
         Ok(self.root.join("tmp").join(name))
     }
 
+    /// The free space where this store writes: its tmp folder, and the folder its files end in.
+    pub fn spaces(&self) -> io::Result<crate::storage::Spaces> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(probe) = &self.probe {
+            return Ok((probe.0)());
+        }
+        let sealed = self.root.join("enc");
+        let documents = if sealed.is_dir() {
+            sealed
+        } else {
+            self.root.join("sha256")
+        };
+        Ok(crate::storage::Spaces {
+            temporary: crate::storage::Space::of(&self.root.join("tmp"))?,
+            documents: crate::storage::Space::of(&documents)?,
+        })
+    }
+
+    /// Test support: this store with the free space `read` gives, whatever the disk has.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_spaces(mut self, read: impl Fn() -> crate::storage::Spaces + Send + Sync + 'static) -> BlobStore {
+        self.probe = Some(crate::storage::Probe(Arc::new(read)));
+        self
+    }
+
+    /// Test support: this store with every `step` failing as the system reports error `code`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn failing(mut self, step: Step, code: i32) -> BlobStore {
+        self.fault = Some((step, code));
+        self
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn fault(&self, step: Step) -> io::Result<()> {
+        match self.fault {
+            Some((failing, code)) if failing == step => Err(io::Error::from_raw_os_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    fn fault(&self, _step: Step) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// `error` of a write to this store, naming the disk that is full: `volume`, or the documents' disk
+    /// when it holds the temporary files too.
+    pub fn name_full(&self, volume: Volume, error: io::Error) -> io::Error {
+        if !crate::storage::Full::unnamed(&error) {
+            return error;
+        }
+        self.spaces().map_or(volume, |spaces| spaces.role(volume)).tag(error)
+    }
+
+    fn writing(&self, volume: Volume, error: BlobError) -> BlobError {
+        match error {
+            BlobError::Io(e) => BlobError::Io(self.name_full(volume, e)),
+            other => other,
+        }
+    }
+
     /// Where a reviewed approval announces the provisional file it publishes at `target`, in the
     /// store's tmp folder: backups never copy it and the spool sweep leaves it. While the marker is
     /// there, rollback cleanup may remove the file. An ordinary writer that reuses the file removes
@@ -2076,6 +2216,12 @@ impl BlobStore {
     /// before it can appear, and only a reviewed approval holding the profile's blob lock publishes
     /// one.
     fn land_at(&self, tmp: StagedTmp, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+        self.publish(tmp, target, provisional)
+            .map_err(|e| self.writing(Volume::Documents, e))
+    }
+
+    fn publish(&self, tmp: StagedTmp, target: &Path, provisional: bool) -> Result<bool, BlobError> {
+        self.fault(Step::Land)?;
         // The tmp file is this call's from here on: any failure below removes it, and its lock holds
         // until the function returns, past the publication.
         let (mut tmp, _held) = tmp.into_parts();
@@ -2302,7 +2448,9 @@ impl BlobStore {
         reader: impl Read,
         expect: Option<&str>,
     ) -> Result<(String, u64), BlobError> {
-        let staged = self.stage_expecting(owner, reader, expect, None)?;
+        let staged = self
+            .stage_expecting(owner, reader, expect, None)
+            .map_err(|e| self.writing(Volume::Temporary, e))?;
         let out = (staged.sha.clone(), staged.size);
         staged.land(claim)?;
         Ok(out)
@@ -2310,7 +2458,7 @@ impl BlobStore {
 
     /// A request-owned, sweep-protected directory under `root/tmp` ([`SpoolDir`]).
     pub fn spool_dir(&self) -> io::Result<SpoolDir> {
-        SpoolDir::create(&self.root.join("tmp"))
+        SpoolDir::create(&self.root.join("tmp")).map_err(|e| self.name_full(Volume::Temporary, e))
     }
 
     /// Write `owner`'s bytes into the tmp folder and hash them, without putting them in place:
@@ -2319,12 +2467,14 @@ impl BlobStore {
     /// rows committing.
     pub fn stage(&self, owner: BlobOwner, reader: impl Read) -> Result<Staged, BlobError> {
         self.stage_expecting(owner, reader, None, None)
+            .map_err(|e| self.writing(Volume::Temporary, e))
     }
 
     /// Like [`BlobStore::stage`], but writes into `dir` and closes the file descriptor after
     /// `sync_all()` so large batches hold O(1) open descriptors while staying sweep-protected.
     pub fn stage_in(&self, dir: &SpoolDir, owner: BlobOwner, reader: impl Read) -> Result<Staged, BlobError> {
         self.stage_expecting(owner, reader, None, Some(dir))
+            .map_err(|e| self.writing(Volume::Temporary, e))
     }
 
     fn stage_expecting(
@@ -2334,6 +2484,7 @@ impl BlobStore {
         expect: Option<&str>,
         dir: Option<&SpoolDir>,
     ) -> Result<Staged, BlobError> {
+        self.fault(Step::Stage)?;
         let mismatch = |h: &str| {
             expect.is_some_and(|e| e != h).then(|| {
                 BlobError::Io(io::Error::new(
@@ -2441,7 +2592,14 @@ impl BlobStore {
     }
 
     /// The async twin of [`BlobStore::stage`], for request bodies.
-    pub async fn stage_async(&self, owner: BlobOwner, mut reader: impl AsyncRead + Unpin) -> Result<Staged, BlobError> {
+    pub async fn stage_async(&self, owner: BlobOwner, reader: impl AsyncRead + Unpin) -> Result<Staged, BlobError> {
+        self.stage_stream(owner, reader)
+            .await
+            .map_err(|e| self.writing(Volume::Temporary, e))
+    }
+
+    async fn stage_stream(&self, owner: BlobOwner, mut reader: impl AsyncRead + Unpin) -> Result<Staged, BlobError> {
+        self.fault(Step::Stage)?;
         let sealing = {
             let (store, owner) = (self.clone(), owner);
             // a key lookup may reach the database on a thread of its own
@@ -2519,6 +2677,7 @@ impl BlobStore {
 
     /// The bytes of `owner`'s blob as a reader that can seek.
     pub fn open_seek(&self, owner: BlobOwner, sha256: &str) -> Result<BlobReader, BlobError> {
+        self.fault(Step::Read)?;
         let open = |p: &Path| {
             File::open(p).map_err(|e| match e.kind() {
                 io::ErrorKind::NotFound => BlobError::NotFound,
@@ -2601,6 +2760,11 @@ impl BlobStore {
     /// `owner`'s blob as a file on local disk, for readers that need a path. Prefer `open_seek`: a
     /// sealed blob is decrypted whole into a temporary file here.
     pub fn with_local_copy(&self, owner: BlobOwner, sha256: &str) -> Result<LocalCopy, BlobError> {
+        self.copy_locally(owner, sha256)
+            .map_err(|e| self.writing(Volume::Temporary, e))
+    }
+
+    fn copy_locally(&self, owner: BlobOwner, sha256: &str) -> Result<LocalCopy, BlobError> {
         for last in [false, true] {
             match self.find(owner, sha256)? {
                 None if !last => continue,
@@ -2649,6 +2813,8 @@ impl BlobStore {
             // `drop_plain` removes the stored path without waiting for readers, and the open file
             // keeps its bytes after that, so the copy never depends on the stored path.
             drop(links);
+            let bytes = file.metadata()?.len();
+            self.spaces()?.check(bytes, 0).map_err(io::Error::from)?;
             let mut reader = self.checked_plain(owner, sha256, file)?;
             let mut copy = CopyFile {
                 path: link,
@@ -3397,7 +3563,7 @@ pub fn write_restore_losses(settings: &crate::config::Settings, losses: &Restore
     let dir = settings.blobs_path();
     let staged = dir.join(staged_loss_record());
     let write = || -> io::Result<()> {
-        fs::create_dir_all(&dir)?;
+        make_folder(&dir)?;
         check_loss_dir(&dir)?;
         let mut f = create_private(&staged)?;
         serde_json::to_writer(&mut f, losses)?;
@@ -4597,6 +4763,8 @@ mod tests {
         let sha = store.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, data.as_bytes())?;
         let plain = store.path(&sha)?;
         set_mode(&plain, 0o640)?;
+        // the link changed the file a while ago
+        FILE_CLOCK.with(|c| c.set(Some((0, STAMP_SETTLES))));
         let first = store.with_local_copy(owner, &sha)?;
         let second = store.clone().with_local_copy(owner, &sha)?;
         let path = first.path().to_path_buf();
@@ -4606,17 +4774,67 @@ mod tests {
         assert_eq!(fs::read(&path)?, data.as_bytes());
         drop(second);
         assert!(!path.exists());
+        // a new link is a change: hashed again, and its stamp takes the place of the old one
+        FILE_CLOCK.with(|c| c.set(Some((1, 1 + STAMP_SETTLES))));
         let third = store.with_local_copy(owner, &sha)?;
-        let before = fs::metadata(&plain)?.modified()?;
-        let mut changed = fs::OpenOptions::new().write(true).open(&plain)?;
-        changed.write_all(&vec![b'!'; data.len()])?;
-        changed.set_modified(before)?;
-        assert!(matches!(
-            store.with_local_copy(owner, &sha),
-            Err(BlobError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
-        ));
+        assert_eq!(plain_hashed_on(&sha).len(), 2);
         drop(third);
         assert_eq!(store.checked.lock().expect("hash cache is available").len(), 1);
+        FILE_CLOCK.with(|c| c.set(None));
+        Ok(())
+    }
+
+    /// A rewrite of the same length that sets the modification time back shows only in the change time.
+    /// In the same step of the file system's clock that time stays as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_file_changed_again_in_the_same_clock_step_is_caught() -> Result<(), BlobError> {
+        const AT: i128 = 1_000_000_000_000;
+        // the clock at the first read, the change time after the rewrite, how many stamps are kept
+        for (read_at, rewritten_at, kept) in [
+            // read in the step of the last change, and rewritten in it
+            (AT, AT, 0),
+            // read when that step can still last
+            (AT + STAMP_SETTLES - 1, AT, 0),
+            // read after a clock that was set back
+            (AT - STAMP_SETTLES, AT, 0),
+            // read when the step is over: the rewrite gets a time of its own
+            (AT + STAMP_SETTLES, AT + STAMP_SETTLES, 1),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let store = sealing_store(dir.path())?;
+            let owner = BlobOwner::Profile(Uuid::new_v4());
+            let data = format!("Rivera legacy file rewritten between two readers: {}", Uuid::new_v4());
+            let sha = store.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, data.as_bytes())?;
+            let plain = store.path(&sha)?;
+            set_mode(&plain, 0o640)?;
+            FILE_CLOCK.with(|c| c.set(Some((AT, read_at))));
+            let copy = store.with_local_copy(owner, &sha)?;
+            assert_eq!(store.get_bytes(owner, &sha)?, data.as_bytes());
+            let hashed = plain_hashed_on(&sha).len();
+            let stamps = store.checked.lock().expect("hash cache is available").len();
+            let before = fs::metadata(&plain)?.modified()?;
+            let mut changed = fs::OpenOptions::new().write(true).open(&plain)?;
+            changed.write_all(&vec![b'!'; data.len()])?;
+            changed.set_modified(before)?;
+            FILE_CLOCK.with(|c| c.set(Some((rewritten_at, read_at))));
+            let copied = store.with_local_copy(owner, &sha);
+            let read = store.get_bytes(owner, &sha);
+            FILE_CLOCK.with(|c| c.set(None));
+            for refused in [copied.map(|_| ()), read.map(|_| ())] {
+                assert!(
+                    matches!(refused, Err(BlobError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData),
+                    "read at {read_at}: {refused:?}"
+                );
+            }
+            assert_eq!((hashed, stamps), (2 - kept, kept), "read at {read_at}");
+            drop(copy);
+        }
+        // the real stamp reads the change time, which a modification time set back does not move back
+        let dir = tempfile::tempdir()?;
+        let file = File::create(dir.path().join("rewritten"))?;
+        file.set_modified(std::time::UNIX_EPOCH)?;
+        assert!(stamp(&file.metadata()?).is_some_and(|st| st.3 == 0 && st.4 > 0));
         Ok(())
     }
 
@@ -4642,6 +4860,41 @@ mod tests {
         let path = copy.path().to_path_buf();
         drop(copy);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    /// A link takes no space, so it is made on a full disk. The copy in its place is checked before it starts.
+    #[test]
+    fn a_plain_copy_without_a_link_needs_the_space_before_it_starts() -> Result<(), BlobError> {
+        use crate::storage::{Full, HEADROOM, Space, Spaces};
+        let dir = tempfile::tempdir()?;
+        let store = sealing_store(dir.path())?;
+        let owner = BlobOwner::Profile(Uuid::new_v4());
+        let data = format!("Rivera legacy file on a full disk: {}", Uuid::new_v4());
+        let sha = store.write_bytes(&Claim::unclaimed("test"), BlobOwner::Reference, data.as_bytes())?;
+        let left = |free: u64| {
+            store.clone().with_spaces(move || Spaces {
+                temporary: Space { volume: 1, free },
+                documents: Space {
+                    volume: 2,
+                    free: 1 << 40,
+                },
+            })
+        };
+        let needed = data.len() as u64 + HEADROOM;
+        drop(left(0).with_local_copy(owner, &sha)?);
+        NO_LINKS.with(|n| n.set(true));
+        let (short, enough) = (
+            left(needed - 1).with_local_copy(owner, &sha),
+            left(needed).with_local_copy(owner, &sha),
+        );
+        NO_LINKS.with(|n| n.set(false));
+        let full = crate::Error::from(short.expect_err("one byte is missing"));
+        assert_eq!(Full::of(&full).map(|f| f.volume), Some(Volume::Temporary), "{full:?}");
+        let copy = enough?;
+        assert_eq!(fs::read(copy.path())?, data.as_bytes());
+        // the refused copy left nothing behind: only the one that was made is there
+        assert_eq!(fs::read_dir(dir.path().join("tmp"))?.count(), 1);
         Ok(())
     }
 
@@ -5156,6 +5409,93 @@ mod tests {
         // a filter that matched no test would pass too
         assert!(said.contains("1 passed"), "{said}");
         assert!(dir.path().join("data").join("blobs").join("sha256").is_dir(), "{said}");
+        Ok(())
+    }
+
+    /// Set in the child process of a test on the umask ([`again_under_open_umasks`]).
+    #[cfg(unix)]
+    const UMASK_CHILD: &str = "OWNHEALTH_TEST_UMASK_CHILD";
+
+    /// Runs the test `name` of this binary again under each umask that lets others write. The umask belongs to
+    /// the whole process, so the shell that starts the child sets it, never a test.
+    #[cfg(unix)]
+    fn again_under_open_umasks(name: &str) -> anyhow::Result<()> {
+        for umask in ["002", "000"] {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"umask "$1" && shift && exec "$@""#, "sh", umask])
+                .arg(std::env::current_exe()?)
+                .args(["--exact", &format!("blobs::tests::{name}"), "--test-threads=1"])
+                .env(UMASK_CHILD, "1")
+                .output()?;
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // indented: the summary of the child is not one of this run
+            let said = said.replace('\n', "\n    ");
+            assert!(out.status.success(), "umask {umask}: {said}");
+            // a filter that matched no test would pass too
+            assert!(said.contains("1 passed"), "umask {umask}: {said}");
+        }
+        Ok(())
+    }
+
+    /// Whether other users may write `path`.
+    #[cfg(unix)]
+    fn others_may_write(path: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(fs::metadata(path)?.permissions().mode() & 0o022 != 0)
+    }
+
+    /// The settings of an install with no data folder yet, in a child whose umask lets others write.
+    #[cfg(unix)]
+    fn fresh_install(dir: &Path) -> io::Result<crate::config::Settings> {
+        let plain = dir.join("plain");
+        fs::create_dir(&plain)?;
+        assert!(others_may_write(&plain)?, "the umask of this child changes nothing");
+        Ok(crate::config::Settings {
+            data_dir: dir.join("data"),
+            ..Default::default()
+        })
+    }
+
+    /// One accepted omission of a restore.
+    #[cfg(unix)]
+    fn one_loss() -> RestoreLosses {
+        RestoreLosses::from([(Uuid::nil(), BTreeSet::from(["a".repeat(64)]))])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_store_is_closed_to_other_writers_whatever_the_umask() -> anyhow::Result<()> {
+        if std::env::var_os(UMASK_CHILD).is_none() {
+            return again_under_open_umasks("a_new_store_is_closed_to_other_writers_whatever_the_umask");
+        }
+        let dir = tempfile::tempdir()?;
+        let settings = fresh_install(dir.path())?;
+        let root = settings.blobs_path();
+        BlobStore::new(root.clone())?;
+        for folder in [&settings.data_dir, &root, &root.join("tmp"), &root.join("sha256")] {
+            assert!(!others_may_write(folder)?, "others may write {}", folder.display());
+        }
+        record_restore_losses(&settings, &one_loss())?;
+        assert_eq!(read_restore_losses(&settings)?, one_loss());
+        Ok(())
+    }
+
+    /// A restore writes its loss record before it opens the store, so the record's folder is the new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_makes_a_blob_folder_it_accepts_whatever_the_umask() -> anyhow::Result<()> {
+        if std::env::var_os(UMASK_CHILD).is_none() {
+            return again_under_open_umasks("a_restore_makes_a_blob_folder_it_accepts_whatever_the_umask");
+        }
+        let dir = tempfile::tempdir()?;
+        let settings = fresh_install(dir.path())?;
+        record_restore_losses(&settings, &one_loss())?;
+        assert!(!others_may_write(&settings.blobs_path())?);
+        assert_eq!(read_restore_losses(&settings)?, one_loss());
         Ok(())
     }
 

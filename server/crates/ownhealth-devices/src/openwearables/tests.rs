@@ -28,6 +28,9 @@ const DISABLED: [&str; 10] = [
     "health_connect",
     "apple",
 ];
+#[path = "coverage_tests.rs"]
+mod coverage_tests;
+
 /// Rows the fake sends per page, so every read pages.
 const FAKE_PAGE: usize = 2;
 
@@ -59,6 +62,8 @@ struct Fake {
     fail_before: Option<DateTime<Utc>>,
     /// The next time-series request that starts at this instant answers 503; later ones read.
     fail_once_at: Option<DateTime<Utc>>,
+    /// The next time-series request for a page after the first answers 503; later ones read.
+    fail_next_page: bool,
     /// A route ("login" or "user") that answers 200 with an empty object.
     malformed: Option<&'static str>,
     /// The time series sends one cursor again and again.
@@ -229,6 +234,10 @@ async fn series(State(s): State<Shared>, Query(q): Query<Vec<(String, String)>>)
         s.fail_once_at = None;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if s.fail_next_page && one(&q, "cursor").is_some() {
+        s.fail_next_page = false;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if s.broken_for.as_deref().is_some_and(|p| one(&q, "provider") == Some(p)) {
         return "not a page".into_response();
     }
@@ -350,6 +359,7 @@ impl Env {
             fail_from: None,
             fail_before: None,
             fail_once_at: None,
+            fail_next_page: false,
             malformed: None,
             repeat_cursor: false,
             broken_for: None,

@@ -102,11 +102,13 @@ const GET_ROUTES: &[&str] = &[
     "/profiles/{p}/shl",
     "/profiles/{p}/shl/{id}/access",
     "/profiles/{p}/status",
+    "/profiles/{p}/summary/{print}/check",
     "/profiles/{p}/supplement-plans",
     "/profiles/{p}/supplement-plans/{plan_id}",
     "/profiles/{p}/timeline",
     "/profiles/{p}/trend",
     "/profiles/{p}/vendor-scores",
+    "/profiles/{p}/visit-questions",
     "/profiles/{p}/wearables/derived",
     "/profiles/{p}/wearables/derived/{id}",
     "/profiles/{p}/wearables/summary",
@@ -118,6 +120,7 @@ const GET_ROUTES: &[&str] = &[
     "/shl/{id}/file/{ticket}",
     "/shl/{id}/ice",
     "/sources/{src_id}",
+    "/sources/{src_id}/printed",
     "/tokens",
     "/tokens/{token_id}/usage",
     "/wearables/setup",
@@ -410,6 +413,7 @@ async fn paths(b: &mut Bg, sam: &mut Client) -> anyhow::Result<Vec<(String, &'st
                 },
             )
             .replace("{token_id}", &unavailable)
+            .replace("{print}", "0")
             .replace("{ticket}", "unavailable")
             .replace("{code}", "unavailable");
         let query = match route {
@@ -528,6 +532,7 @@ async fn changed_get_responses_record_use_for_each_added_scope() -> R {
     assert!(changed.contains(&("read:labs", "/documents/{id}/facts")));
     assert!(!changed.iter().any(|(_, route)| *route == "/documents/{id}/archive"));
     assert!(changed.contains(&("read:labs", "/jobs")));
+    assert!(changed.contains(&("read:labs", "/sources/{src_id}/printed")));
     assert!(changed.contains(&("read:labs", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}")));
     assert!(changed.contains(&("read:records", "/profiles/{p}/notes/{note_id}/history")));

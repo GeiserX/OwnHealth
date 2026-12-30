@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { exportGap } from '../src/lib/logic/people.ts';
 
 const ALL = ['read:summary', 'read:genome', 'read:genome_raw', 'read:sensitive'];

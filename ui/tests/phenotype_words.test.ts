@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { gridCall, phenotypeText, resultCell, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (table: Record<string, string>) => (k: string) => table[k] ?? k;

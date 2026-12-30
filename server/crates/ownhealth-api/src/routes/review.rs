@@ -4,16 +4,43 @@
 //! GET  /api/review                     ?status=open&profile=&kind=&document_id=&limit=100&offset=0
 //! GET  /api/review/{id}
 //! GET  /api/review/{id}/family-preview ?ancestor_id=
-//! POST /api/review/{id}/accept         {"edits": {...} | null}
+//! POST /api/review/{id}/accept         {"edits": {...} | null, "kind": "candidate_row" | null,
+//!                                       "day": "YYYY-MM-DD" | null, "seen": "v1:..."}
 //!      A lab result's edits can carry "shown_range": {"ref_low", "ref_high", "printed_ref_range"}, the
 //!      range the card showed. An edit of the range needs it when that is no longer the one first queued.
-//!      409 without it then, and when the range has changed since the card
+//!      409 without it then, and when the range has changed since the card. An edit on a card that hides
+//!      the range replaces it whole, with or without "shown_range"
+//!      409 `date_order_unanswered` while the row's date is only one reading of an unclear date order and
+//!      the edits name no "effective_at", and 409 `collection_date_missing` while no date was read for it and the
+//!      edits name none. A changed value (`amended_report`) replaces a result of its own day:
+//!      409 on another day, as the edits name it or as the row holds it. When that result was only derived again
+//!      and shows the caller the same, its newest version is replaced. 409 `earlier_result_changed` when it shows
+//!      something else or a person corrected it, unless "seen" comes with it, and 409 `conflict` when it was withdrawn
+//!      An update from the source (`candidate_row` with "supersedes") follows the same rule, but "seen" does not speak
+//!      for the result it replaces: 409 `conflict` when that one changed. It is stored on its own when that result
+//!      was withdrawn
+//!      "kind" is the item's kind as the caller saw it. 409 `review_item_changed` when the item has another one
+//!      now, and without it on a row that an answer about the date order moved (`amended_report` to
+//!      `candidate_row` or back)
+//!      "day" is the day of a `candidate_row` or `amended_report` as the caller saw it, the first ten characters of its
+//!      `payload.observation.effective_at`. 409 `review_item_changed` when the row has another one now
+//!      or, for null (the caller saw no day), when it has one. It is compared before the edits
+//!      "seen" is the `seen` of the item as the caller read it, which an open `candidate_row`, `amended_report` or
+//!      `agent_proposal` has (routes/review_seen.rs). 409 `review_item_changed` when the card shows something else
+//!      now, and for any other value, null included. Without it nothing is compared. With it a changed value
+//!      replaces the newest version of the earlier result, the one the card shows
 //! POST /api/review/{id}/reject         {"reason": "..."}
-//! POST /api/review/{id}/reopen
+//! POST /api/review/{id}/reopen         no body needed
 //! POST /api/review/{id}/dismiss        optional {"reason": "..."}
 //! POST /api/review/{id}/recheck        current FHIR Observation checks; no approval
 //! POST /api/review/bulk-accept         {"document_id": uuid, "min_row_conf": 0.0, "collected_on": "YYYY-MM-DD" | null}
 //! POST /api/review/date-order          {"document_id": uuid, "order": "day_first" | "month_first"}
+//!      accept, reject, reopen, dismiss, bulk-accept and date-order also take "as": the id of the account the page shows
+//!      (routes/review_page.rs). 409 `another_account` when somebody else is signed in now, and for any other value,
+//!      null included. Without it nothing is compared
+//!      accept also takes "alone": true for a `candidate_row` or `amended_report` that the caller takes as the only row
+//!      of its report for that test and time. 409 `row_not_alone` when their own rights show them another open one now.
+//!      Emergency access does not count
 //! ```
 //!
 //! An item on a profile the caller cannot review, whose held values the caller's scopes would not
@@ -40,7 +67,7 @@ use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown, is_minor_now};
 use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_mcp::review_shown::{
     SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document_in, opens_review_documents, record_replaced_read, shows_household_items, visible,
+    opens_document_in, opens_review_documents, record_replaced_read, replaced_result, shows_household_items, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -50,6 +77,8 @@ use uuid::Uuid;
 use crate::Caller;
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
+use crate::routes::review_page::{self, refuse_another_account};
+use crate::routes::review_seen;
 use crate::validate::{Errors, Params, body_str, json_object, param, pydantic_datetimes, uuid_path};
 
 pub const ARCHIVE_REVIEW_REQUIRED: &str = "Open the clinical archive preview to reconcile this row.";
@@ -243,9 +272,15 @@ async fn item_out(
             .profile_id
             .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
         ownhealth_normalize::show_held_judgement(conn, perm, &mut out).await?;
-        if let Some(perm) = perm {
+        // a changed value is recorded below, once its earlier result is read
+        if let Some(perm) = perm
+            && item.kind != "amended_report"
+        {
             record_replaced_read(conn, item, perm).await?;
         }
+    }
+    if let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.shift_remove(review::MOVED_FROM);
     }
     if let Some(src) = out
         .get_mut("payload")
@@ -258,6 +293,66 @@ async fn item_out(
     // terms of its own document, as the accepted row would show it to this reader
     if let Some(payload) = out.get_mut("payload") {
         shown_payload_issuer(conn, perms, item, payload).await?;
+    }
+    // a person can have given the earlier result another day or value than its report prints (issue 650). A decided
+    // item keeps the result it names: the later version can be the very value that was accepted here
+    if item.kind == "amended_report"
+        && let Some(old) = replaced_result(item)
+        && let Some(payload) = out.get_mut("payload").and_then(Value::as_object_mut)
+    {
+        let now = review::stored_now(&mut *conn, old, item.status == "open").await?;
+        let stored = match &now {
+            Some(now) => ownhealth_core::observations::get_observation(&mut *conn, now.id).await?,
+            None => None,
+        };
+        // a version stored after the check that let the item show can be one that this reader may not read
+        let perm = item
+            .profile_id
+            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+        let fields = match perm {
+            Some(perm) if ownhealth_normalize::observations_readable(&mut *conn, perm, &[old]).await? => {
+                record_replaced_read(&mut *conn, item, perm).await?;
+                // its range as this reader is shown it on the result itself
+                let mut stored: Vec<_> = stored.into_iter().collect();
+                show_results(&mut *conn, &mut stored, perm).await?;
+                stored.first().map(ownhealth_core::observations::read_fields)
+            }
+            _ => return Ok(None),
+        };
+        payload.insert("old_fields".into(), json!(fields));
+        // an open item names no day of a withdrawn result: the page offers that day for the new value (#648)
+        let day = now
+            .as_ref()
+            .filter(|now| now.on_file || item.status != "open")
+            .map(|now| now.day);
+        payload.insert("old_effective_date".into(), json!(day));
+        payload.insert(
+            "old_printed_unit".into(),
+            json!(now.as_ref().and_then(|now| now.value.printed_unit.as_ref())),
+        );
+        payload.insert(
+            "old_corrected".into(),
+            json!(now.as_ref().is_some_and(|now| now.corrected)),
+        );
+        payload.insert("old_value".into(), json!(now.map(|now| now.value)));
+    }
+    // an amendment names the file of the result it amends to who may open that file only (issue 621)
+    if item.kind == "amended_report"
+        && let Some(earlier) = out
+            .get_mut("payload")
+            .and_then(|payload| payload.get_mut("old_document_id"))
+        && let Some(file) = earlier.as_str().and_then(|id| id.parse::<Uuid>().ok())
+    {
+        let perm = item
+            .profile_id
+            .and_then(|pid| perms.iter().find(|p| p.profile.id == pid));
+        let opens = match perm {
+            Some(perm) => ownhealth_core::documents::file_opens_anywhere(conn, perm, file).await?,
+            None => false,
+        };
+        if !opens {
+            *earlier = Value::Null;
+        }
     }
     // a shared-relative item never names a target: the preview lists the ones the reader sees, and
     // what an approval wrote shows only in that approval's own answer (round 2, finding 2)
@@ -278,7 +373,131 @@ async fn item_out(
     if let Some(docs) = full.get("context_documents").filter(|v| !v.is_null()) {
         out.insert("context_documents".into(), docs.clone());
     }
+    // last, over what this reader is shown
+    review_seen::add(&mut out);
     Ok(Some(Value::Object(out)))
+}
+
+/// Refuses the accept of a card that shows its caller something else now than when they read it. `seen` is what they
+/// sent. Call it under the locks of the decision, with the newest version of the earlier result held. The card is
+/// made with the same rights as the list, emergency access included. Only an accept that then succeeds records the use
+/// of it: a refused answer records none.
+async fn refuse_another_card(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem, seen: &Value) -> R<()> {
+    let perms = accessible_profiles(&mut *conn, principal).await?;
+    let card = item_out(
+        &mut *conn,
+        &perms,
+        item,
+        &ReviewBatch::default(),
+        &CycleResultBatch::default(),
+    )
+    .await?
+    .ok_or_else(no_item)?;
+    match (seen.as_str(), card.get(review_seen::FIELD).and_then(Value::as_str)) {
+        (Some(seen), Some(now)) if seen == now => Ok(()),
+        _ => Err(review_seen::refused().into()),
+    }
+}
+
+/// Refuses the accept of a row when the caller's list has another open one of the same report for the same test and
+/// time. Both are compared as the caller is shown them. A row that they may not see is not compared, not counted, not
+/// locked and not named: a refusal for it would tell of it.
+///
+/// Emergency access only reads, so it does not count here: a row that only it shows refuses nothing, and no use of it
+/// is recorded.
+///
+/// Call it under the locks of the decision. It is one read, so it sees every row that was committed before it. An import,
+/// a page that is read later and an answer about the date order wait for those locks. A `reopen` does not: one that
+/// commits after this read is as if the accept came first and the row was reopened after it.
+async fn refuse_beside_another(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem) -> R<()> {
+    const RESULTS: [&str; 2] = ["candidate_row", "amended_report"];
+    let (Some(document_id), Some(profile_id)) = (item.document_id, item.profile_id) else {
+        return Ok(());
+    };
+    if !RESULTS.contains(&item.kind.as_str()) {
+        return Ok(());
+    }
+    let others: Vec<ReviewItem> = sqlx::query_as(
+        "select * from review_item where document_id = $1 and profile_id = $2 and status = 'open' \
+         and kind = any($3) and id <> $4 order by created_at, id",
+    )
+    .bind(document_id)
+    .bind(profile_id)
+    .bind(RESULTS.map(String::from).to_vec())
+    .bind(item.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    let perms = accessible_profiles(&mut *conn, principal).await?;
+    let perms: Vec<Permission> = perms.iter().map(Permission::own_only).collect();
+    let by_profile: HashMap<Uuid, &Permission> = perms.iter().map(|p| (p.profile.id, p)).collect();
+    let cycle = ReviewBatch::read(&mut *conn, &others).await?;
+    let row = compared(&mut *conn, &perms, item).await?;
+    for other in &others {
+        // nothing is read of a row before the list has it. `counted` is about items of no profile, and these have one
+        if listed(&mut *conn, &by_profile, &[], other, &cycle).await?
+            && review_page::same_result(&row, &compared(&mut *conn, &perms, other).await?)
+        {
+            return Err(review_page::not_alone().into());
+        }
+    }
+    Ok(())
+}
+
+/// What [`review_page::same_result`] compares of an item. Of these fields a card changes only the group, which can name
+/// an issuer.
+///
+/// With the caller's own rights only, two rows can have another group here than on a page that emergency access opens.
+/// That is accepted: to read the issuer with emergency access would record a use of it.
+async fn compared(conn: &mut PgConnection, perms: &[Permission], item: &ReviewItem) -> R<Value> {
+    let mut payload = item.payload.clone();
+    shown_payload_issuer(conn, perms, item, &mut payload).await?;
+    Ok(json!({"document_id": item.document_id, "payload": payload}))
+}
+
+/// Whether `newest`, the version held of the earlier result that `item` names as `named`, was only derived again and
+/// shows this caller the same result. The two are compared as the caller is shown them: a change of a range that they
+/// may not see must not refuse their accept, as the refusal would tell of it. Call it after the check of their rights.
+async fn shows_the_same(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    item: &ReviewItem,
+    named: Uuid,
+    newest: Uuid,
+) -> R<bool> {
+    let Some(profile_id) = item.profile_id else {
+        return Ok(false);
+    };
+    let perm = profile_permission(&mut *conn, principal, profile_id).await?;
+    let mut versions = Vec::new();
+    for id in [named, newest] {
+        versions.extend(ownhealth_core::observations::get_observation(&mut *conn, id).await?);
+    }
+    show_results(&mut *conn, &mut versions, &perm).await?;
+    Ok(match versions.as_slice() {
+        [named, newest] => ownhealth_core::observations::only_derived_again(named, newest),
+        _ => false,
+    })
+}
+
+/// Stored results as this reader is shown them: without a range that a pregnancy decides, when they may not read that.
+/// Emergency access is recorded only when it shows such a range.
+async fn show_results(
+    conn: &mut PgConnection,
+    results: &mut [ownhealth_core::observations::Observation],
+    perm: &Permission,
+) -> R<()> {
+    if perm.emergency.is_some()
+        && results.iter().any(|row| {
+            ownhealth_normalize::pregnancy_assessment_withheld(row, &perm.own_only())
+                && !ownhealth_normalize::pregnancy_assessment_withheld(row, perm)
+        })
+    {
+        perm.read_scopes();
+    }
+    Ok(ownhealth_normalize::show_judgements(conn, results, perm, None).await?)
 }
 
 /// The issuer in a held fact's payload (`src.label`, `observation.alias_group`) as the caller may see
@@ -784,6 +1003,28 @@ async fn audit(conn: &mut PgConnection, principal: &Principal, item: &ReviewItem
     Ok(())
 }
 
+/// Whether the review list has `item` for the caller: its own content, then the document it names, then what it cites of
+/// the cycle history. `by_profile` has every profile of the caller, and `counted` the ones whose items they review.
+async fn listed(
+    conn: &mut PgConnection,
+    by_profile: &HashMap<Uuid, &Permission>,
+    counted: &[&Permission],
+    item: &ReviewItem,
+    cycle: &ReviewBatch,
+) -> R<bool> {
+    let perm = item.profile_id.and_then(|pid| by_profile.get(&pid).copied());
+    let show = match (item.profile_id, perm) {
+        (None, _) => household_item_shows(item, shows_household_items(counted.iter().copied())),
+        (Some(_), Some(p)) => visible(item, p) && opens_document_in(&mut *conn, item, p, cycle).await?,
+        (Some(_), None) => false,
+    };
+    if !show {
+        return Ok(false);
+    }
+    let reads = perm.is_some_and(ownhealth_core::cycle_reach::reads);
+    Ok(cycle.review_item(conn, reads, item).await?.is_some())
+}
+
 async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>) -> R<Json<Value>> {
     let principal = &caller.0;
     let mut e = Errors::new();
@@ -818,10 +1059,9 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     };
     // A page holds only items the caller sees: the query is read in batches inside one snapshot,
     // `offset` skips visible items only, and reading stops once the page is full or the query has
-    // no more rows. Each item passes its visibility checks (`visible`, `opens_document_in`, and
-    // `cycle.review_item`) before `offset` is counted, so skipped rows never run `item_out`'s
-    // result-id filter, hidden items never consume page slots, and the audit names the exact items
-    // returned.
+    // no more rows. Each item passes its visibility checks ([`listed`]) before `offset` is counted,
+    // so skipped rows never run `item_out`'s result-id filter, hidden items never consume page
+    // slots, and the audit names the exact items returned.
     let mut shown_ids: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
     let mut page: Vec<(usize, ReviewItem)> = Vec::new();
@@ -854,21 +1094,7 @@ async fn list(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             if (page.len() as i64) >= limit {
                 break;
             }
-            let show = match i.profile_id {
-                None => household_item_shows(&i, shows_household_items(counted.iter().copied())),
-                Some(pid) => match by_profile.get(&pid) {
-                    Some(p) => visible(&i, p) && opens_document_in(&mut tx, &i, p, &cycle).await?,
-                    None => false,
-                },
-            };
-            if !show {
-                continue;
-            }
-            let reads = i
-                .profile_id
-                .and_then(|pid| by_profile.get(&pid).copied())
-                .is_some_and(ownhealth_core::cycle_reach::reads);
-            if cycle.review_item(&mut tx, reads, &i).await?.is_none() {
+            if !listed(&mut tx, &by_profile, &counted, &i, &cycle).await? {
                 continue;
             }
             if skipped < offset {
@@ -1018,11 +1244,47 @@ async fn accept(
             None
         }
     };
+    let saw = match body.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let mut e = Errors::new();
+            let kind = body_str(&mut e, &body, "kind");
+            e.done()?;
+            kind
+        }
+    };
+    let mut e = Errors::new();
+    // a card that shows no day sends null, which is not the same as a caller that sends no day
+    let saw_day = body.contains_key("day").then(|| body_day(&mut e, &body, "day"));
+    e.done()?;
+    // any value counts, null and a wrong type too: a page that lost what it saw must not pass as a caller that does
+    // not know the field. It is never answered with the usual 422, which repeats what was sent
+    let seen = body.get(review_seen::FIELD);
     use ownhealth_core::documents::import_transfer;
     let found = review::get_item(&mut *rt.pool.acquire().await?, item_id).await?;
     if let Some(item) = found.as_ref().filter(|item| {
         item.kind == review::MCP_CHANGE_KIND && item.ref_table.as_deref() == Some(import_transfer::REF_TABLE)
     }) {
+        if seen.is_some() {
+            check(
+                &mut *rt.pool.acquire().await?,
+                principal,
+                Some(item.clone()),
+                ReviewAccess::Accept,
+            )
+            .await?;
+            return Err(review_seen::refused().into());
+        }
+        if let Err(another) = refuse_another_account(principal, &body) {
+            // the same rights as the preparation asks for first, so that the answer without them is the same
+            return Err(
+                match import_transfer::may_approve(&mut *rt.pool.acquire().await?, principal, item).await {
+                    Ok(()) => another.into(),
+                    Err(Error::NotFound(_)) => no_item(),
+                    Err(error) => error.into(),
+                },
+            );
+        }
         // The preparation takes its own connections: it holds none while it waits for another
         // approval's verification of the same proposal.
         let result = match import_transfer::prepare_approval(&rt.pool, &rt.blobs, principal, item, edits.as_ref()).await
@@ -1087,6 +1349,16 @@ async fn accept(
         }
         found => found,
     };
+    // an amended value and an update from the source replace the newest version of the earlier result, held here until
+    // they do. One stored during this wait can be one that the caller may not read, so the checks below read their
+    // rights after it
+    let mut earlier = None;
+    if let Some(item) = &found
+        && (item.kind == "amended_report" || item.payload["supersedes"].is_string())
+        && let Some(old) = replaced_result(item)
+    {
+        earlier = Some((old, review_locks::hold_newest_version(&mut tx, old).await?));
+    }
     // accepting a document_identity item moves its document: lock the profile (if assigned) before
     // the document row to match delete_profile's profile-before-document order, then lock the
     // document row as the assign route does so a move running at the same time commits before this
@@ -1184,6 +1456,10 @@ async fn accept(
     };
     let item = check(&mut tx, principal, found, ReviewAccess::Accept).await?;
     if item.kind == review::MCP_CHANGE_KIND {
+        refuse_another_account(principal, &body)?;
+        if seen.is_some() {
+            return Err(review_seen::refused().into());
+        }
         let mut apply = (*tx).begin().await?;
         let result =
             ownhealth_mcp::tools::change::accept_queued(&mut apply, &rt, principal, item_id, edits.as_ref()).await;
@@ -1225,22 +1501,64 @@ async fn accept(
             }
         }
     }
+    // after every check of the caller's rights, those of the document and of its destination too
+    refuse_another_account(principal, &body)?;
     if review::archive_pdf(&item) {
         return Err(Error::Review(ARCHIVE_REVIEW_REQUIRED.into()).into());
     }
+    ownhealth_ingest_pdf::date_order::refuse_another_kind(&mut tx, &item, saw.as_deref()).await?;
+    ownhealth_ingest_pdf::date_order::refuse_another_day(&item, saw_day)?;
+    if let Some(seen) = seen {
+        refuse_another_card(&mut tx, principal, &item, seen).await?;
+    }
+    if review_page::takes_it_alone(&body) {
+        refuse_beside_another(&mut tx, principal, &item).await?;
+    }
+    // the version of the earlier result that the caller knows: the one on their card, or one that shows them no other
+    // result than the version the item names. The card of an update does not show that result, so its token does not
+    // speak for it. The accept refuses any other version (#651)
+    let mut seen_version = None;
+    if let Some((named, newest)) = earlier {
+        let on_card = seen.is_some() && item.kind == "amended_report";
+        if on_card || (newest != named && shows_the_same(&mut tx, principal, &item, named, newest).await?) {
+            seen_version = Some(newest);
+        }
+    }
     // a document_identity accept moves the document, its files with it (ingest-pdf assign_locked_document)
     let birth_date_hold = ownhealth_ingest_structured::apple_health::holds_birth_date(&item);
+    // the range the caller's card shows in place of one it hides, which their edits of the range are made on. The
+    // item and its profile are locked above, so a corrected sex or birth date waits for this accept
+    let mut card_range = None;
+    if let Some(profile_id) = item.profile_id
+        && edits.as_ref().is_some_and(|edits| {
+            ["shown_range", "printed_ref_range", "ref_low", "ref_high"]
+                .iter()
+                .any(|key| edits.get(key).is_some())
+        })
+    {
+        let perm = review_permission(&mut tx, principal, profile_id).await?;
+        card_range = ownhealth_normalize::hidden_card_range(&mut tx, &perm, &item.payload).await?;
+    }
+    let user_id = principal.user_id.unwrap_or_default();
     let mut apply = (*tx).begin().await?;
-    let accepted = review::accept_with(
-        &mut apply,
-        &rt.blobs,
-        item_id,
-        principal.user_id.unwrap_or_default(),
-        edits.as_ref(),
-        locked_move.as_ref(),
-        can_touch_cycle,
-    )
-    .await;
+    let accepted = if card_range.is_some() || seen_version.is_some() {
+        let card = review::OnCard {
+            range: card_range,
+            seen_version,
+        };
+        review::accept_on_card(&mut apply, item_id, user_id, edits.as_ref(), card).await
+    } else {
+        review::accept_with(
+            &mut apply,
+            &rt.blobs,
+            item_id,
+            user_id,
+            edits.as_ref(),
+            locked_move.as_ref(),
+            can_touch_cycle,
+        )
+        .await
+    };
     let created = match accepted {
         Ok(ids) => {
             apply.commit().await?;
@@ -1333,6 +1651,7 @@ async fn reject(
     let reason = reason.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    refuse_another_account(principal, &body)?;
     review::reject(&mut tx, item_id, principal.user_id.unwrap_or_default(), &reason).await?;
     audit(&mut tx, principal, &item, "review_reject").await?;
     let removed = settle_upload(&mut tx, principal, &item).await?;
@@ -1340,11 +1659,19 @@ async fn reject(
     Ok(Json(closed(item_id, "rejected", removed)))
 }
 
-async fn reopen(State(rt): State<Runtime>, caller: Caller, Path(item_id): Path<String>) -> R<Json<Value>> {
+async fn reopen(
+    State(rt): State<Runtime>,
+    caller: Caller,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> R<Json<Value>> {
     let principal = &caller.0;
     let item_id = uuid_path("item_id", &item_id)?;
+    let body = json_object(&headers, &bytes, false)?.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    refuse_another_account(principal, &body)?;
     review::reopen(&mut tx, item_id, principal.user_id.unwrap_or_default()).await?;
     audit(&mut tx, principal, &item, "review_reopen").await?;
     tx.commit().await?;
@@ -1360,17 +1687,20 @@ async fn dismiss(
 ) -> R<Json<Value>> {
     let principal = &caller.0;
     let item_id = uuid_path("item_id", &item_id)?;
-    let reason = match json_object(&headers, &bytes, false)? {
-        None => None,
-        Some(body) => {
-            let mut e = Errors::new();
-            let r = body_str(&mut e, &body, "reason");
-            e.done()?;
-            r
+    let body = json_object(&headers, &bytes, false)?;
+    let mut e = Errors::new();
+    let reason = match &body {
+        // a body gives the reason, unless it only names the account of the page
+        Some(body) if body.contains_key("reason") || !body.contains_key(review_page::AS) => {
+            body_str(&mut e, body, "reason")
         }
+        _ => None,
     };
+    e.done()?;
+    let body = body.unwrap_or_default();
     let mut tx = rt.pool.begin().await?;
     let item = lock_changeable_item(&mut tx, principal, item_id).await?;
+    refuse_another_account(principal, &body)?;
     review::dismiss(
         &mut tx,
         item_id,
@@ -1413,6 +1743,24 @@ fn closed(item_id: Uuid, status: &str, upload_removed: bool) -> Value {
     out
 }
 
+/// An optional `YYYY-MM-DD` of a body.
+fn body_day(e: &mut Errors, body: &Map<String, Value>, key: &str) -> Option<chrono::NaiveDate> {
+    let (kind, message, input) = match body.get(key)? {
+        Value::Null => return None,
+        Value::String(s) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            Ok(day) => return Some(day),
+            Err(_) => (
+                "date_from_datetime_parsing",
+                "Input should be a valid date in the format YYYY-MM-DD",
+                json!(s),
+            ),
+        },
+        other => ("date_type", "Input should be a valid date", other.clone()),
+    };
+    e.push(kind, vec![json!("body"), json!(key)], message, input, None);
+    None
+}
+
 /// pydantic's lax float: a JSON number, or a string that parses as one.
 fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64) -> f64 {
     let loc = vec![json!("body"), json!(key)];
@@ -1441,11 +1789,13 @@ fn body_float(e: &mut Errors, body: &Map<String, Value>, key: &str, default: f64
 }
 
 /// The row's stored instant moved to `day`, keeping its clock and offset (`2026-03-11T08:15:00+01:00`
-/// on 3 November is `2026-11-03T08:15:00+01:00`). A row with no readable instant takes midnight UTC.
+/// on 3 November is `2026-11-03T08:15:00+01:00`). A row with no readable instant takes midnight UTC, and so does one
+/// without a date: its clock is the one of the import (#648).
 fn on_day(item: &ReviewItem, day: chrono::NaiveDate) -> String {
     let at = item.payload["observation"]["effective_at"]
         .as_str()
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .filter(|_| !review::undated(&item.payload));
     match at.and_then(|at| day.and_time(at.time()).and_local_timezone(*at.offset()).single()) {
         Some(moved) => moved.to_rfc3339(),
         None => format!("{day}T00:00:00+00:00"),
@@ -1477,7 +1827,10 @@ fn body_document_id(e: &mut Errors, body: &Map<String, Value>) -> Option<Uuid> {
 /// 11 March) when its import could not tell. The choice is stored with the document and kept by every
 /// later import; the document's held rows are dated again in it, and those that waited only for their
 /// dates and pass every other check are accepted in the caller's name, as the import would have
-/// accepted them. Accepted and rejected rows stay as they are. The same order again changes nothing.
+/// accepted them. Accepted and rejected rows stay as they are. The same order again dates only the open rows
+/// on another day than it gives whose date check failed or whose date was read in the other order. A changed value
+/// that would replace an earlier result keeps that link only on the day of that result; on another day it waits as a
+/// result of its own, and a person decides on it.
 /// Needs `review` on the document's profile and the document's category on the caller's own grant,
 /// like a bulk accept; a row the caller's own grant does not show is dated again, but never accepted
 /// and never named in `held` or `released`.
@@ -1525,14 +1878,16 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
         return Err(cannot_review(&doc.perm));
     }
     doc.may_change("review", "review on this profile")?;
+    refuse_another_account(principal, &body)?;
     let own = doc.perm.own_only();
+    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     let change = ownhealth_ingest_pdf::date_order::set_date_order(
         &mut tx,
         document_id,
         order,
         principal.user_id.unwrap_or_default(),
         rt.settings.auto_accept_threshold,
-        &|item| visible(item, &own),
+        &|item| visible(item, &own) && !closed.contains(&item.id),
     )
     .await?;
     if change.changed {
@@ -1559,6 +1914,21 @@ async fn date_order(State(rt): State<Runtime>, caller: Caller, headers: HeaderMa
     })))
 }
 
+/// The open rows of the document that would replace a result `own` does not read, or did before an answer moved
+/// them. Such a row is named to nobody who may not read that result, and none of them decides on it. Call it under
+/// a lock that keeps every decision off the document, or once the rows to decide on are locked: a row that was
+/// reopened just before is then among them.
+async fn rows_of_unread_results(conn: &mut PgConnection, own: &Permission, document_id: Uuid) -> R<HashSet<Uuid>> {
+    let replaced = ownhealth_ingest_pdf::date_order::replaced_results(&mut *conn, document_id).await?;
+    let ids: Vec<Uuid> = replaced.iter().filter_map(|(_, old)| *old).collect();
+    let unreadable = ownhealth_normalize::unreadable_observations(conn, own, &ids).await?;
+    Ok(replaced
+        .into_iter()
+        .filter(|(_, old)| old.is_none_or(|old| unreadable.contains(&old)))
+        .map(|(item, _)| item)
+        .collect())
+}
+
 async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderMap, bytes: Bytes) -> R<Json<Value>> {
     let principal = &caller.0;
     let body = json_object(&headers, &bytes, true)?.unwrap_or_default();
@@ -1567,42 +1937,19 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
     let min_row_conf = body_float(&mut e, &body, "min_row_conf", 0.0);
     // the collection date the person picked for a document held for its dates (#453): every row
     // accepted here takes that day, at the clock and offset it was read with
-    let collected_on = match body.get("collected_on") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => match chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            Ok(day) if day > Utc::now().date_naive() => {
-                e.push(
-                    "date_future",
-                    vec![json!("body"), json!("collected_on")],
-                    "Date should be in the past",
-                    json!(s),
-                    None,
-                );
-                None
-            }
-            Ok(day) => Some(day),
-            Err(_) => {
-                e.push(
-                    "date_from_datetime_parsing",
-                    vec![json!("body"), json!("collected_on")],
-                    "Input should be a valid date in the format YYYY-MM-DD",
-                    json!(s),
-                    None,
-                );
-                None
-            }
-        },
-        Some(other) => {
+    let collected_on = body_day(&mut e, &body, "collected_on").filter(|day| {
+        let future = *day > Utc::now().date_naive();
+        if future {
             e.push(
-                "date_type",
+                "date_future",
                 vec![json!("body"), json!("collected_on")],
-                "Input should be a valid date",
-                other.clone(),
+                "Date should be in the past",
+                json!(body["collected_on"]),
                 None,
             );
-            None
         }
-    };
+        !future
+    });
     e.done()?;
     let document_id = document_id.unwrap_or_default();
 
@@ -1620,6 +1967,7 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         return Err(cannot_review(&doc.perm));
     }
     doc.may_change("review", "review on this profile")?;
+    refuse_another_account(principal, &body)?;
     let own = doc.perm.own_only();
     // A clinical archive PDF row is reconciled in the archive preview only, never in bulk.
     let items = review::lock_bulk_candidates(
@@ -1631,11 +1979,15 @@ async fn bulk_accept(State(rt): State<Runtime>, caller: Caller, headers: HeaderM
         |item| visible(item, &own) && !review::archive_pdf(item),
     )
     .await?;
+    let closed = rows_of_unread_results(&mut tx, &own, document_id).await?;
     let mut accepted = Vec::new();
     // the instant the first accepted row moved to: the document takes it, so its collection date
     // is the day picked where the row was taken, whatever the offset (`00:30+02:00` stays that day)
     let mut moved_to: Option<String> = None;
     for item in items {
+        if closed.contains(&item.id) {
+            continue;
+        }
         let moved = collected_on.map(|day| on_day(&item, day));
         let edits = moved.as_ref().map(|at| json!({"effective_at": at}));
         review::accept(&mut tx, item.id, principal.user_id.unwrap_or_default(), edits.as_ref()).await?;

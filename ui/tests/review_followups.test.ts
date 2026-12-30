@@ -3,10 +3,52 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dict } from '../src/lib/i18n/dict.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { pluralKey } from '../src/lib/logic/plural.ts';
-import { settleDecision } from '../src/lib/logic/review_reload.ts';
+import { newestAnswer, settleDecision, takeTold } from '../src/lib/logic/review_reload.ts';
 
 const src = (p: string) => readFileSync(new URL(`../src/${p}`, import.meta.url), 'utf8');
+
+test('an answer older than one already shown is dropped, and a failed newer one does not hold it back', () => {
+	const ask = newestAnswer();
+	const [first, second] = [ask(), ask()];
+	assert.equal(second(), true);
+	assert.equal(first(), false);
+	const [third] = [ask(), ask()];
+	assert.equal(third(), true);
+	const s = src('routes/import-review/+page.svelte');
+	// one order for the session: a page that is opened again knows the answers taken before
+	assert.match(s, /const newest = reviewTotal\(\);/);
+	assert.match(s, /app\.me === at && at\.user\.id === m\.user\.id && newest\(\)\) takeTold\(at, m\);/);
+});
+
+test('an answer about the person brings the count and the roles, and leaves the profiles alone while no role changed', () => {
+	const told = (open: number, ...profiles: [string, string][]) =>
+		({ review_open: open, profiles: profiles.map(([id, role]) => ({ id, role })) }) as unknown as Parameters<typeof takeTold>[0];
+	const at = told(3, ['p-alex', 'owner'], ['p-lucia', 'caregiver']);
+	const before = at.profiles;
+	takeTold(at, told(2, ['p-alex', 'owner'], ['p-lucia', 'caregiver']));
+	assert.equal(at.review_open, 2);
+	assert.equal(at.profiles, before, 'the same roles: nothing that reads the profiles loads again');
+	for (const now of [told(1, ['p-alex', 'owner'], ['p-lucia', 'viewer']), told(0, ['p-alex', 'owner'])]) {
+		takeTold(at, now);
+		assert.deepEqual(at, now);
+	}
+});
+
+test('a result of an archive whose time is not kept says that the report may print a time in another zone, not that it does', () => {
+	// an earlier version could give a result its date and not note whether the report printed such a time
+	const may: Record<string, RegExp> = {
+		en: /report may print a time in another time zone/,
+		es: /Es posible que el informe indique una hora en otra zona horaria/,
+		de: /Möglicherweise nennt der Bericht eine Uhrzeit in einer anderen Zeitzone/,
+		fr: /Il est possible que le rapport indique une heure dans un autre fuseau horaire/,
+		it: /È possibile che il referto riporti un'ora in un altro fuso orario/,
+		pt: /É possível que o relatório indique uma hora noutro fuso horário/,
+		ca: /És possible que l'informe indiqui una hora en una altra zona horària/
+	};
+	for (const l of LANGS) assert.match(l.table.arc_reason_clock_not_kept, may[l.code], l.code);
+});
 
 test('the relative form takes the home country each time it opens, unless a name is already typed', () => {
 	const s = src('routes/family/+page.svelte');
@@ -31,9 +73,11 @@ test('the select-all words are a label of the box, and the box says when it cove
 	assert.match(s, /<input id="i2-select-all" type="checkbox"/);
 	assert.match(s, /<label class="sa-l" for="i2-select-all"/);
 	assert.doesNotMatch(s, /<span class="sa-l"/);
-	assert.match(s, /return d \? Math\.max\(0, d\.open_review - items\.filter\(\(i\) => i\.document_id === docId\)\.length\) : 0;/);
+	assert.match(s, /const loadedHere = \$derived\(items\.filter\(\(i\) => i\.document_id === docId\)\.length\);/);
+	assert.match(s, /const notLoaded = \$derived\(openCount == null \? 0 : Math\.max\(0, openCount - loadedHere\)\);/);
 	// a document not among the listed summaries counts from its own detail, read again after each decision
-	assert.match(s, /\.find\(\(x\) => x\.id === docId\) \?\? \(doc\.data && doc\.data\.id === docId \? doc\.data : null\);/);
+	assert.match(s, /const own = doc\.data\?\.id === docId \? doc\.data : null;/);
+	assert.match(s, /\(own && own\.read > \(queue\.data\?\.read \?\? 0\) \? own : \(inList \?\? own\)\)\?\.open_review \?\? null;/);
 	assert.match(s, /settleDecision\(id, \{\n\t+readNow: !!id && \(!!shcDoc \|\| doc\.data\?\.id !== id\),\n\t+refresh: load,\n\t+listed,\n\t+open: \(\) => docId,\n\t+reloadDoc\n\t+\}\)\.then\(/);
 	assert.doesNotMatch(s, /!listed\(id\)\)\) reloadDoc\(\);/);
 	assert.match(s, /\{#if tickable\.length && notLoaded\}<div class="note" role="note"[^>]*>\{tp\('i2_sa_more', notLoaded,/);

@@ -17,7 +17,6 @@ unmaintained = "all"
 unsound = "all"
 ignore = [
   # vulnerabilities with no patched release we can take in 1.0
-  { id = "RUSTSEC-2023-0071", reason = "rsa (Marvin attack) recovers a private key from the timing of RSA decryption or signing. openidconnect (ID tokens) and webauthn-rs (passkey attestations) only verify RSA signatures with public keys; OwnHealth holds no RSA private key. rsa 0.10.0 does not resolve: crypto-glue 0.2.2 asks for a feature only the release candidate has." },
   { id = "RUSTSEC-2026-0459", reason = "bundled SQLite before 3.54 can return stale memory when a database is opened with a crafted sibling -wal file. The one SQLite reader (ownhealth-devices gadgetbridge.rs read_db) copies the uploaded file alone into a new private temp folder, so no -wal file of anyone else sits next to it. rusqlite 0.41 needs libsqlite3-sys 0.39, which the sqlx 0.9 in the lockfile does not allow yet." },
   { id = "RUSTSEC-2026-0367", reason = "zip 8.6 comes only with the ocr feature, through oar-ocr =0.10.2. Its one use is indra/lm.rs, which reads an .npz language model with ZipArchive::new and by_name and never calls extract. ownhealth-ocr runs the PP-OCRv5 models and never that code. Our own zip reading is zip 9." },
   { id = "RUSTSEC-2026-0368", reason = "zip 8.6, ocr feature only (see RUSTSEC-2026-0367): oar-ocr never calls ZipArchive::extract, so no symbolic link is made." },
@@ -74,14 +73,13 @@ wildcards = "deny"
 allow-wildcard-paths = true
 skip = [
   "async-channel@1", "base64@0.13", "base64@0.21", "base64@0.22", "bit-vec@0.8",
-  "block-buffer@0.10", "const-oid@0.9", "cpufeatures@0.2", "crypto-common@0.1", "darling@0.20",
-  "darling_core@0.20", "darling_macro@0.20", "der@0.7", "digest@0.10", "event-listener@2",
-  "fancy-regex@0.14", "getrandom@0.2", "getrandom@0.3", "hashbrown@0.16", "hmac@0.12",
-  "itertools@0.14", "miniz_oxide@0.8", "multiversion@0.8", "multiversion-macros@0.8", "nom@7",
-  "pastey@0.1", "pem-rfc7468@0.7", "pkcs1@0.7", "pkcs8@0.10", "rand@0.8", "rand@0.9",
-  "rand_chacha@0.3", "rand_chacha@0.9", "rand_core@0.6", "rand_core@0.9", "rsa@0.9", "sha2@0.10",
-  "signature@2", "spki@0.7", "syn@2", "synstructure@0.13", "thiserror@1", "thiserror-impl@1",
-  "tower-http@0.6", "typed-path@0.12", "weezl@0.1", "zip@8",
+  "block-buffer@0.10", "cpufeatures@0.2", "crypto-common@0.1", "darling@0.20",
+  "darling_core@0.20", "darling_macro@0.20", "digest@0.10", "event-listener@2",
+  "fancy-regex@0.14", "getrandom@0.2", "getrandom@0.3", "hashbrown@0.16", "itertools@0.14",
+  "miniz_oxide@0.8", "multiversion@0.8", "multiversion-macros@0.8", "nom@7", "pastey@0.1",
+  "rand@0.8", "rand@0.9", "rand_chacha@0.3", "rand_chacha@0.9", "rand_core@0.6", "rand_core@0.9",
+  "sha2@0.10", "syn@2", "synstructure@0.13", "thiserror@1", "thiserror-impl@1", "tower-http@0.6",
+  "typed-path@0.12", "weezl@0.1", "zip@8",
 ]
 
 [sources]

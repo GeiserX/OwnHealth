@@ -6,6 +6,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
+use ownhealth_core::audit::{AuditEvent, write_audit};
 use serde_json::{Value, json};
 
 async fn audited(w: &World, prefix: &str) -> anyhow::Result<Vec<(String, Option<String>)>> {
@@ -174,6 +175,60 @@ async fn access_log_owner_only_and_reads_are_audited() -> R {
         .collect();
     let want = |k: &str| ("resources/read".to_string(), Some(k.to_string()));
     assert_eq!(reads, vec![want("ok"), want("denied"), want("denied")]);
+    Ok(())
+}
+
+/// Issue 625: the log tells an agent how many rows a call gave or kept back only for its own calls. The numbers of the
+/// person and of other agents count rows that this agent may not see.
+#[tokio::test]
+async fn the_access_log_shows_row_counts_only_of_the_agents_own_calls() -> R {
+    let w = world().await?;
+    let mine = w.tok().await?;
+    let (own, other) = (w.token_id(&mine).await?, w.token_id(&w.tok().await?).await?);
+    let withheld = json!({"sensitive": 3});
+    let mut conn = w.conn().await?;
+    for (actor, via, action, token) in [
+        ("user", "export", "person_export", None),
+        ("user", "ui", "person_page", None),
+        // a person's decision about a proposal names the token that sent it
+        ("user", "ui", "person_decision", Some(own)),
+        ("token", "mcp", "other_agent", Some(other)),
+        ("token", "mcp", "own_call", Some(own)),
+    ] {
+        let event = AuditEvent {
+            token_id: token,
+            profile_id: Some(w.pid("alex")),
+            rows_out: Some(4),
+            withheld: Some(withheld.clone()),
+            ..AuditEvent::new(actor, via, action)
+        };
+        write_audit(&mut conn, &event).await?;
+    }
+    drop(conn);
+    let c = w.connect(&mine).await?;
+    let log = json_resource(&c, "ownhealth://profile/alex/access-log").await?;
+    let entries = log["entries"].as_array().cloned().unwrap_or_default();
+    for (action, own) in [
+        ("person_export", false),
+        ("person_page", false),
+        ("person_decision", false),
+        ("other_agent", false),
+        ("own_call", true),
+    ] {
+        let of_action: Vec<&Value> = entries.iter().filter(|e| e["action"] == action).collect();
+        assert_eq!(of_action.len(), 1, "{action}: the entry itself shows");
+        let entry = of_action[0];
+        let shown = if own {
+            (json!(4), withheld.clone())
+        } else {
+            (Value::Null, Value::Null)
+        };
+        assert_eq!(
+            (entry["rows_out"].clone(), entry["withheld"].clone()),
+            shown,
+            "{action}: {entry}"
+        );
+    }
     Ok(())
 }
 

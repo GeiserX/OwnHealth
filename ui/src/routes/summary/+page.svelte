@@ -4,13 +4,18 @@
 	// the right with a download. Printing needs a fresh step-up, so the PDF is made on request only.
 	// The IPS (FHIR) button downloads the same summary as an International Patient Summary file, in the
 	// sheet's language; the `ips` specialty prints its twin.
+	// The page holds one PDF, in memory only. When it gets the focus back it asks whether a value on that
+	// PDF was corrected since, and says so beside it.
+	import { onMount, tick } from 'svelte';
 	import '#lib/components/pages2/pages2.css';
-	import { ApiError, exportIps, printSummary, SUMMARY_SPECIALTIES, type SummarySpecialty } from '#lib/api';
+	import { ApiError, checkSummary, exportIps, printSummary, SUMMARY_SPECIALTIES, type SummarySpecialty } from '#lib/api';
 	import IceCard from './IceCard.svelte';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
+	import { passkeyClosed } from '#lib/components/pages2/webauthn';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { LANGS, type Lang } from '#lib/i18n/langs';
+	import { summaryCheck } from '#lib/logic/summary_check';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const prof = $derived(currentProfile());
@@ -31,9 +36,39 @@
 	const key = $derived(`${prof?.slug}|${specialty}|${lang}|${sensitive && !sensitiveWhy}`);
 	const outdated = $derived(!!pdf && pdf.key !== key);
 
+	// A value on the shown PDF was corrected or withdrawn after it was made.
+	let stale = $state(false);
+	let showBtn = $state<HTMLButtonElement | null>(null);
+	const check = summaryCheck<{ slug: string; print: string }>({
+		ask: async ({ slug, print }) => {
+			try {
+				return (await checkSummary(slug, print)).may_be_outdated;
+			} catch (e) {
+				// the person may no longer read this profile: say nothing about its records
+				if (e instanceof ApiError && (e.status === 403 || e.status === 404)) return false;
+				throw e;
+			}
+		},
+		show: (old) => (stale = old)
+	});
+	onMount(() => {
+		// the PDF leaves with the page, so a correction comes from another tab or another person
+		const back = () => {
+			if (document.visibilityState === 'visible') check.wake();
+		};
+		window.addEventListener('focus', back);
+		document.addEventListener('visibilitychange', back);
+		return () => {
+			window.removeEventListener('focus', back);
+			document.removeEventListener('visibilitychange', back);
+		};
+	});
+
 	function drop() {
 		if (pdf) URL.revokeObjectURL(pdf.url);
 		pdf = null;
+		check.drop();
+		stale = false;
 	}
 	// Another profile: its sheet is another person's, so the old one goes, and the sensitive tick
 	// was a choice for that person's print, so it is cleared too.
@@ -53,17 +88,25 @@
 		try {
 			// the options as they were when asked: a retry after the step-up sends these, not later ones
 			const body = { lang, specialty, include_sensitive: sensitive && !sensitiveWhy };
-			const { blob, filename } = await withStepUp(() => printSummary(slug, body));
+			const { blob, filename, print } = await withStepUp(() => printSummary(slug, body));
 			// the profile changed while it was made: this sheet is another person's
 			if (prof?.slug !== slug) return;
 			drop();
 			pdf = { url: URL.createObjectURL(new Blob([blob], { type: 'application/pdf' })), filename, key: made };
+			if (print) check.hold({ slug, print });
 		} catch (e) {
 			// a cancelled "confirm it is you" is not a failure: the page stays as it was
-			if (!(e instanceof ApiError && e.code === 'step_up_required')) error = e;
+			if (!((e instanceof ApiError && e.code === 'step_up_required') || passkeyClosed(e))) error = e;
 		} finally {
 			busy = false;
 		}
+	}
+
+	/** From the notice, which leaves with the old PDF: the focus goes on to the button that stays. */
+	async function remake() {
+		await show();
+		await tick();
+		if (!stale && (!document.activeElement || document.activeElement === document.body)) showBtn?.focus();
 	}
 
 	function save(url: string, filename: string) {
@@ -92,7 +135,7 @@
 			setTimeout(() => URL.revokeObjectURL(url), 1000);
 			ipsNote = 'done';
 		} catch (e) {
-			if (!(e instanceof ApiError && e.code === 'step_up_required')) ipsNote = 'failed';
+			if (!((e instanceof ApiError && e.code === 'step_up_required') || passkeyClosed(e))) ipsNote = 'failed';
 		} finally {
 			ipsBusy = false;
 		}
@@ -130,7 +173,7 @@
 		{/if}
 		{#if partial}<div class="dim hint">🔒 {t('sum_scopes')}</div>{/if}
 		<div class="acts">
-			<button class="btn pri" onclick={show} disabled={!prof || busy} aria-busy={busy}>{busy ? t('sum_making') : t('sum_show')}</button>
+			<button class="btn pri" bind:this={showBtn} onclick={show} disabled={!prof || busy} aria-busy={busy}>{busy ? t('sum_making') : t('sum_show')}</button>
 			{#if pdf}
 				<button class="btn" onclick={download} disabled={outdated}>{t('sum_download')}</button>
 				<!-- out of date: no href and out of the tab order, so neither a click nor Enter opens the old sheet -->
@@ -145,6 +188,9 @@
 	</section>
 
 	<section class="card sheet" aria-label={t('sum_frame')} aria-busy={busy}>
+		<!-- in the page before its text, so a screen reader says the notice once -->
+		<div role="status">{#if stale}<div class="banner">{t('sum_stale')}</div>{/if}</div>
+		{#if stale}<button class="btn remake" onclick={remake} disabled={busy}>{t('sum_remake')}</button>{/if}
 		{#if error}
 			<NotReady {error} onretry={show} />
 		{:else if pdf}
@@ -228,6 +274,9 @@
 	}
 	.banner {
 		margin-bottom: 8px;
+	}
+	.remake {
+		margin-bottom: 10px;
 	}
 	.ready {
 		display: none;

@@ -8,6 +8,7 @@
 //! | `GET /connectors/callback?state=&code=` | where the vendor sends the browser back: 302 to `/connections?connected=<id>` or `/connections?connector_error=<code>`; a connect or reconnect of a polled kind queues its first pull |
 //! | `POST /connectors/{id}/reconnect` | `{authorize_url}` for a new grant on the same source. Clears the reconsent flag on return. 409 `connector_client_deleted` after the client is deleted |
 //! | `POST /connectors/{id}/hide` | Hide a switched-off source whose client was deleted. Returns `{id}` and keeps the import history. 409 `connection_not_orphaned` while the source is enabled or still has a client |
+//! | `PUT /connectors/{id}/claim-prompts` | `{on}`: on a Blue Button connection, list the visits that only a claim shows among the document gaps (`rules::claims`), or stop. Off until a person turns it on. Returns `{id, claim_prompts}`. 404 for a connection of another kind |
 //! | `DELETE /connectors/{id}` | revoke at the vendor when it offers it, then delete the tokens and the cursor: `{id, revocation, revoke_page}`; `revoke_page` is the vendor's own page when the revocation failed or is not offered, and always for Blue Button |
 //! | `GET /connectors/profiles` | the add wizard's vendors (`data/connectors/connectors.yaml`) and this instance's redirect URI: `{redirect_uri, vendors}` |
 //! | `GET /connectors/clients` | the household's registered vendor clients, never a secret: `{clients}` |
@@ -32,7 +33,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Router};
 use chrono::{DateTime, Utc};
 use ownhealth_auth::household::{can_manage, require_manage};
@@ -51,7 +52,7 @@ use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
 
 use super::auth::{Body, Fail, Meta, Params, R, answer, ok, set_cookie};
-use crate::error::ApiError;
+use crate::error::{ApiError, STORAGE_FULL};
 use crate::{Caller, SessionCaller};
 
 /// The browser binder of a launch: the callback counts only where its cookie comes back. Each launch
@@ -74,6 +75,7 @@ pub fn router() -> Router<Runtime> {
         .route("/connectors/callback", get(callback))
         .route("/connectors/{id}/reconnect", post(reconnect))
         .route("/connectors/{id}/hide", post(hide_connection))
+        .route("/connectors/{id}/claim-prompts", put(set_claim_prompts))
         .route("/connectors/{id}", delete(disconnect))
         .route("/connectors/profiles", get(vendor_profiles))
         .route("/connectors/clients", get(list_clients).post(save_client))
@@ -459,18 +461,35 @@ async fn callback(State(rt): State<Runtime>, meta: Meta, Query(q): Params, o: Op
     if q.get("error").is_some_and(|e| !e.is_empty()) || code.is_empty() {
         return Ok(back(&state, "denied"));
     }
+    match save_grant(&rt, &meta, &state, &pending, &code, &o).await {
+        // The state is used up, so the same request cannot work again, as a full disk says elsewhere. The
+        // code is not `storage_full`: the page has words of its own for that one.
+        Err(Fail::Api(e)) if e.code == STORAGE_FULL => Ok(back(&state, "grant_not_saved")),
+        done => done,
+    }
+}
+
+/// The callback after its state is used up: exchange the code, and save the connection whole or not at all.
+async fn save_grant(
+    rt: &Runtime,
+    meta: &Meta,
+    state: &str,
+    pending: &oauth::Pending,
+    code: &str,
+    o: &Option<Extension<EgressOverride>>,
+) -> R {
     // the person who started it, in the session that started it, who still manages the profile
     let mut conn = rt.pool.acquire().await?;
     let session = meta.cookie(sessions::COOKIE);
     let p = principal::resolve(&mut conn, &rt.settings, None, session.as_deref()).await?;
     let Some(p) = p.filter(|p| p.user_id == pending.user_id && sessions::session_id(p) == pending.session_id) else {
-        return Ok(back(&state, "wrong_user"));
+        return Ok(back(state, "wrong_user"));
     };
     let Ok(household) = manager(&mut conn, &p).await else {
-        return Ok(back(&state, "forbidden"));
+        return Ok(back(state, "forbidden"));
     };
     if manages_profile(&mut conn, &p, pending.profile_id).await.is_err() {
-        return Ok(back(&state, "forbidden"));
+        return Ok(back(state, "forbidden"));
     }
     let sb = SecretBox::from_settings(&rt.settings)?.with_keys(rt.blobs.keyring());
     let mut tx = conn.begin().await?;
@@ -483,25 +502,25 @@ async fn callback(State(rt): State<Runtime>, meta: Meta, Query(q): Params, o: Op
             .fetch_optional(&mut *tx)
             .await?;
     if kept.is_none() {
-        return Ok(back(&state, "client_gone"));
+        return Ok(back(state, "client_gone"));
     }
     let Some(client) = oauth::load_client(&mut tx, Some(&sb), household, pending.client)
         .await
         .map_err(fail)?
     else {
-        return Ok(back(&state, "client_gone"));
+        return Ok(back(state, "client_gone"));
     };
-    let tokens = match oauth::exchange(&pending, &client, &code, &egress(&rt, &o)).await {
+    let tokens = match oauth::exchange(pending, &client, code, &egress(rt, o)).await {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, profile_id = %pending.profile_id, "a connector code exchange failed");
-            return Ok(back(&state, exchange_refusal(&e)));
+            return Ok(back(state, exchange_refusal(&e)));
         }
     };
     let now = Utc::now();
-    let id = match oauth::save_connection(&mut tx, &sb, &pending, &client, &tokens, now).await {
+    let id = match oauth::save_connection(&mut tx, &sb, pending, &client, &tokens, now).await {
         Ok(id) => id,
-        Err(OAuthError::Refused { code, .. }) => return Ok(back(&state, code)),
+        Err(OAuthError::Refused { code, .. }) => return Ok(back(state, code)),
         Err(e) => return Err(fail(e)),
     };
     let action = if pending.source_id.is_some() {
@@ -515,7 +534,7 @@ async fn callback(State(rt): State<Runtime>, meta: Meta, Query(q): Params, o: Op
         sources::enqueue_grant_poll(&mut tx, id).await?;
     }
     tx.commit().await?;
-    Ok(redirect(&state, &format!("/connections?connected={id}")))
+    Ok(redirect(state, &format!("/connections?connected={id}")))
 }
 
 /// The code a failed exchange sends back to the Connections screen: a refusal that has its own words
@@ -594,6 +613,46 @@ async fn hide_connection(State(rt): State<Runtime>, SessionCaller(p): SessionCal
     audit(&mut tx, &p, "connector.hide", c.profile_id, c.id, None, false).await?;
     tx.commit().await?;
     ok(json!({"id": c.id}))
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimPromptsIn {
+    on: bool,
+}
+
+/// Turn the prompts for visits that only a claim shows on or off, on one Blue Button connection.
+async fn set_claim_prompts(
+    State(rt): State<Runtime>,
+    SessionCaller(p): SessionCaller,
+    Path(id): Path<String>,
+    Body(b): Body<ClaimPromptsIn>,
+) -> R {
+    let mut tx = rt.pool.begin().await?;
+    let (_, c) = managed(&mut tx, &p, &id).await?;
+    let set = sqlx::query(
+        "update source set config = config || jsonb_build_object('claim_prompts', $3::boolean) \
+         where id = $1 and profile_id = $2 and kind = 'bluebutton'",
+    )
+    .bind(c.id)
+    .bind(c.profile_id)
+    .bind(b.on)
+    .execute(&mut *tx)
+    .await?;
+    if set.rows_affected() == 0 {
+        return Err(Error::NotFound("Unknown connection.".into()).into());
+    }
+    audit(
+        &mut tx,
+        &p,
+        "connector.claim_prompts",
+        c.profile_id,
+        c.id,
+        Some(format!("on={}", b.on)),
+        false,
+    )
+    .await?;
+    tx.commit().await?;
+    ok(json!({"id": c.id, "claim_prompts": b.on}))
 }
 
 /// Before a profile delete: revoke each of the profile's connections at its vendor, best effort and

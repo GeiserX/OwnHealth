@@ -388,6 +388,8 @@ pub struct Held {
     pub modalities: BTreeMap<String, String>,
     /// Every request but `/tools/lookup` and `GET /studies/{id}`: (method, path).
     pub log: Vec<(String, String)>,
+    /// The StudyInstanceUID of every file that was sent, in order.
+    pub sent: Vec<String>,
 }
 
 type AfterStore = Box<dyn FnOnce() + Send>;
@@ -888,6 +890,7 @@ impl FakeOrthanc {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         let new = !h.instances.contains_key(&id) || self.overwrite.load(Ordering::SeqCst);
+        h.sent.push(uid.clone());
         h.studies.insert(study.clone(), (uid, patient));
         h.modalities.insert(series.clone(), modality);
         h.instances.insert(id.clone(), (study.clone(), series));

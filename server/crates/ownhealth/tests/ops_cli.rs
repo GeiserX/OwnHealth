@@ -550,6 +550,73 @@ fn logged_restic(env: &mut Env, restic: &Path, tmp: &Path) -> anyhow::Result<Pat
     Ok(log)
 }
 
+/// Put a script named `name` first on the env's PATH, or give the one there another `body`. The body is
+/// a file of its own that the script reads: Linux refuses to run a file that is open for writing, and a
+/// process another test starts at that moment can hold it open.
+fn fake(env: &mut Env, tmp: &Path, name: &str, body: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp.join("fakes");
+    std::fs::create_dir_all(&dir)?;
+    let (file, source) = (dir.join(name), dir.join(format!("{name}.body")));
+    std::fs::write(&source, body)?;
+    if !file.exists() {
+        std::fs::write(&file, format!("#!/bin/sh\n. '{}'\n", source.display()))?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let first = format!("{}:", dir.display());
+    for (k, v) in env.vars.iter_mut() {
+        if k == "PATH" && !v.starts_with(&first) {
+            *v = format!("{first}{v}");
+        }
+    }
+    Ok(())
+}
+
+const MAX_AGE: &str = "OWNHEALTH_BACKUP_MAX_AGE_HOURS";
+
+/// restore-test.sh with a maximum age, or with none set whatever the environment of the tests holds.
+fn restore_test(env: &Env, max_age: Option<&str>, args: &[&str]) -> anyhow::Result<Output> {
+    let mut vars = env.vars.clone();
+    vars.push((MAX_AGE.into(), max_age.unwrap_or_default().into()));
+    script_with("restore-test.sh", &Env { vars }, args)
+}
+
+fn record_file(s: &Settings) -> PathBuf {
+    s.data_dir.join("backups").join("restore-test.json")
+}
+
+/// What restore-test.sh wrote about its last run; null when it wrote nothing.
+fn record(s: &Settings) -> anyhow::Result<Value> {
+    let file = record_file(s);
+    if !file.exists() {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&std::fs::read(file)?)?)
+}
+
+/// The record a successful run left, for the runs that must not leave it standing.
+fn plant_verified_record(s: &Settings) -> R {
+    let file = record_file(s);
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
+    std::fs::write(file, b"{\"state\":\"current\",\"verified\":true}")?;
+    Ok(())
+}
+
+fn rfc3339(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// `restic backup` of `dir` as backup.sh runs it, with more arguments.
+fn snapshot(restic: &Path, env: &Env, dir: &Path, more: &[&str]) -> R {
+    let dir = dir.display().to_string();
+    let mut args = vec!["backup", "--quiet", "--host", "ownhealth", "--tag", "ownhealth"];
+    args.extend(more);
+    args.push(&dir);
+    let made = run(restic, env, &args)?;
+    assert!(made.status.success(), "{}", text(&made));
+    Ok(())
+}
+
 /// The names in the folder at `dir`, sorted; none when it is not there.
 fn entries(dir: &Path) -> anyhow::Result<Vec<String>> {
     if !dir.exists() {
@@ -703,11 +770,267 @@ async fn restore_test_fails_when_the_latest_snapshot_does_not_match_its_manifest
     ];
     assert!(run(&restic, &env, &tag)?.status.success());
 
-    let check = script("restore-test.sh", &env)?;
+    // a snapshot this fresh does not make a failed check pass, and the record of an older run goes
+    plant_verified_record(&s)?;
+    let check = restore_test(&env, Some("26"), &[])?;
     assert_eq!(check.status.code(), Some(1), "{}", text(&check));
     let report: Value = serde_json::from_slice(&check.stdout)?;
     assert_eq!(report["ok"], false);
     assert!(String::from_utf8_lossy(&check.stderr).contains("FAILED"));
+    let rec = record(&s)?;
+    assert_eq!(rec["state"], "failed", "{rec:#}");
+    assert_eq!(rec["verified"], false, "{rec:#}");
+    assert!(
+        rec["snapshot_time"].is_string() && rec["restore_finished_at"].is_null(),
+        "{rec:#}"
+    );
+    Ok(())
+}
+
+/// The age of the snapshot is reported apart from the time the restore took. Only a verified restore
+/// of a snapshot within the maximum age says that the backup is current: an older one and one from the
+/// future exit 3. With no maximum age set the exit code stays 0 and nothing says "current".
+#[tokio::test]
+async fn restore_test_says_if_the_restored_snapshot_is_recent_enough() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let (_db, s) = seeded(tmp.path()).await?;
+    let env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    let staging = tmp.path().join("staging");
+    ownhealth_ops::backup(&s, &staging).await?;
+
+    // three days old, on a clock 5:30 ahead of UTC: restic prints the offset
+    let mut india = env_for(&s, tmp.path());
+    india.vars.push(("TZ".into(), "Asia/Kolkata".into()));
+    let taken = chrono::Utc::now() - chrono::Duration::days(3);
+    let local = (taken + chrono::Duration::minutes(330))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    snapshot(&restic, &india, &staging, &["--time", &local])?;
+    let check = restore_test(&env, Some("26"), &[])?;
+    assert_eq!(check.status.code(), Some(3), "{}", text(&check));
+    assert!(
+        text(&check).contains("restore test NOT CURRENT") && !text(&check).contains("restore test passed"),
+        "{}",
+        text(&check)
+    );
+    let rec = record(&s)?;
+    assert_eq!(rec["state"], "overdue", "{rec:#}");
+    assert_eq!(rec["verified"], true, "{rec:#}");
+    assert_eq!(rec["max_age_hours"], 26, "{rec:#}");
+    assert_eq!(
+        rec["snapshot_time"],
+        rfc3339(taken),
+        "a difference of 5:30 hours means restic did not find the zone Asia/Kolkata: install tzdata. {rec:#}"
+    );
+    let age = rec["snapshot_age_seconds"].as_i64().unwrap_or_default();
+    let took = rec["restore_seconds"].as_i64().unwrap_or(i64::MAX);
+    assert!((259_200..262_800).contains(&age), "{rec:#}");
+    assert!((0..3_600).contains(&took), "{rec:#}");
+    let finished = rec["restore_finished_at"].as_str().unwrap_or_default();
+    let finished = chrono::DateTime::parse_from_rfc3339(finished)?.timestamp();
+    assert_eq!(finished - age - took, taken.timestamp(), "{rec:#}");
+
+    let check = restore_test(&env, None, &[])?;
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
+    assert!(text(&check).contains("restore test passed"), "{}", text(&check));
+    let rec = record(&s)?;
+    assert_eq!(rec["state"], "no_schedule", "{rec:#}");
+    assert_eq!(rec["verified"], true, "{rec:#}");
+
+    // the snapshot restic makes now has nanoseconds
+    snapshot(&restic, &env, &staging, &[])?;
+    let check = restore_test(&env, Some("26"), &[])?;
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
+    assert!(text(&check).contains("restore test passed"), "{}", text(&check));
+    let rec = record(&s)?;
+    assert_eq!(rec["state"], "current", "{rec:#}");
+    assert_eq!(rec["verified"], true, "{rec:#}");
+
+    let ahead = (chrono::Local::now() + chrono::Duration::days(2))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    snapshot(&restic, &env, &staging, &["--time", &ahead])?;
+    let check = restore_test(&env, Some("26"), &[])?;
+    assert_eq!(check.status.code(), Some(3), "{}", text(&check));
+    let rec = record(&s)?;
+    assert_eq!(rec["state"], "future", "{rec:#}");
+    assert_eq!(rec["verified"], true, "{rec:#}");
+    Ok(())
+}
+
+/// A backup that lands while the check runs changes neither the snapshot that is restored nor the
+/// time that is reported. The later snapshot here does not restore, so mixing the two fails.
+#[tokio::test]
+async fn restore_test_keeps_the_snapshot_it_started_with() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let (_db, s) = seeded(tmp.path()).await?;
+    let mut env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    assert!(script("backup.sh", &env)?.status.success());
+    let list = ["snapshots", "--json"];
+    let before: Value = serde_json::from_slice(&run(&restic, &env, &list)?.stdout)?;
+    let staging = tmp.path().join("staging");
+    fake(
+        &mut env,
+        tmp.path(),
+        "restic",
+        &format!(
+            "if [ \"$1\" = restore ]; then\n  mkdir -p '{dir}' && echo '{{}}' > '{dir}/manifest.json'\n  \
+             '{real}' backup --quiet --host ownhealth --tag ownhealth '{dir}' >&2 || exit 9\nfi\n\
+             exec '{real}' \"$@\"\n",
+            dir = staging.display(),
+            real = restic.display()
+        ),
+    )?;
+    let check = restore_test(&env, Some("26"), &[])?;
+    let after: Value = serde_json::from_slice(&run(&restic, &env, &list)?.stdout)?;
+    assert_eq!(after.as_array().map(Vec::len), Some(2), "{}", text(&check));
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
+    let rec = record(&s)?;
+    assert_eq!(rec["state"], "current", "{rec:#}");
+    assert_eq!(rec["snapshot_id"], before[0]["id"], "{rec:#}");
+    Ok(())
+}
+
+/// No backup is a state of its own, with exit code 1: in an empty repository, and for the id of a
+/// snapshot that is not OwnHealth's (restic ignores the host and the tag for an explicit id).
+#[tokio::test]
+async fn restore_test_says_when_there_is_no_backup() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let db = TestDb::empty().await?;
+    let s = db.settings(&tmp.path().join("live"))?;
+    let env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    std::fs::write(other.join("manifest.json"), b"{}")?;
+    let other_arg = other.display().to_string();
+    let args = [
+        "backup",
+        "--quiet",
+        "--host",
+        "otherbox",
+        "--tag",
+        "ownhealth",
+        other_arg.as_str(),
+    ];
+    assert!(run(&restic, &env, &args)?.status.success());
+    let snaps: Value = serde_json::from_slice(&run(&restic, &env, &["snapshots", "--json"])?.stdout)?;
+    let id = snaps[0]["short_id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(id.len(), 8, "{snaps:#}");
+    let latest: &[&str] = &[];
+    for args in [latest, &[id.as_str()]] {
+        plant_verified_record(&s)?;
+        let check = restore_test(&env, Some("26"), args)?;
+        assert_eq!(check.status.code(), Some(1), "{args:?}: {}", text(&check));
+        let rec = record(&s)?;
+        assert_eq!(rec["state"], "missing", "{args:?}: {}", text(&check));
+        assert_eq!(rec["verified"], false, "{args:?}: {rec:#}");
+    }
+    Ok(())
+}
+
+/// restic prints a snapshot's time with nanoseconds and the offset of the machine that made it. The
+/// record holds it in UTC. A setting that is no number of hours, and a restic that cannot list, stop
+/// the run, and no run shows the result of an older one, not even while it is still checking. Of two
+/// runs that overlap, the later one owns the record. restic and ownhealth are fakes here: the other tests run the real ones.
+#[tokio::test]
+async fn restore_test_reads_restics_times_and_never_leaves_an_older_result() -> R {
+    let tmp = tempfile::tempdir()?;
+    let db = TestDb::empty().await?;
+    let s = db.settings(&tmp.path().join("live"))?;
+    let mut env = env_for(&s, tmp.path());
+    let listing = |time: &str| {
+        format!(
+            "[ \"$1\" = snapshots ] || exit 0\n\
+             echo '[{{\"time\":\"{time}\",\"tree\":\"aa\",\"paths\":[\"/data\"],\"hostname\":\"ownhealth\",\
+             \"tags\":[\"batch[1]\",\"ownhealth\"],\"summary\":{{\"backup_start\":\"2001-01-01T00:00:00Z\"}},\
+             \"id\":\"4be1a2c3d4\",\"short_id\":\"4be1a2c3\"}}]'\n"
+        )
+    };
+    let during = tmp.path().join("during.json");
+    let copies = format!("cp '{}' '{}'\n", record_file(&s).display(), during.display());
+    fake(&mut env, tmp.path(), "ownhealth", &copies)?;
+    for (printed, utc) in [
+        ("2024-02-29T23:30:00.123456789-03:00", "2024-03-01T02:30:00Z"),
+        ("2025-01-01T03:00:00.999999999+05:30", "2024-12-31T21:30:00Z"),
+        ("2025-08-09T08:09:08Z", "2025-08-09T08:09:08Z"),
+    ] {
+        plant_verified_record(&s)?;
+        fake(&mut env, tmp.path(), "restic", &listing(printed))?;
+        let check = restore_test(&env, Some("26"), &[])?;
+        assert_eq!(check.status.code(), Some(3), "{printed}: {}", text(&check));
+        let rec = record(&s)?;
+        assert_eq!(rec["state"], "overdue", "{printed}: {rec:#}");
+        assert_eq!(rec["snapshot_time"], utc, "{printed}: {rec:#}");
+        let running: Value = serde_json::from_slice(&std::fs::read(&during)?)?;
+        assert_eq!(running["state"], "running", "{printed}: {running:#}");
+        assert_eq!(running["verified"], false, "{printed}: {running:#}");
+    }
+    for wrong in ["0", "026", "1d", "-1", "1 2"] {
+        plant_verified_record(&s)?;
+        let check = restore_test(&env, Some(wrong), &[])?;
+        assert_eq!(check.status.code(), Some(1), "{wrong}: {}", text(&check));
+        assert!(text(&check).contains(MAX_AGE), "{wrong}: {}", text(&check));
+        let rec = record(&s)?;
+        assert_eq!(rec["state"], "failed", "{wrong}: {rec:#}");
+        assert_eq!(rec["verified"], false, "{wrong}: {rec:#}");
+    }
+    // restic's own exit code goes on, except 3, which says that the restore works
+    for (code, exits) in [(12, 12), (3, 1)] {
+        plant_verified_record(&s)?;
+        fake(&mut env, tmp.path(), "restic", &format!("exit {code}\n"))?;
+        let check = restore_test(&env, Some("26"), &[])?;
+        assert_eq!(check.status.code(), Some(exits), "{}", text(&check));
+        let rec = record(&s)?;
+        assert_eq!(rec["state"], "failed", "{code}: {rec:#}");
+        assert_eq!(rec["verified"], false, "{code}: {rec:#}");
+    }
+    // a run that starts while this one checks owns the record, even when it is stopped at once
+    let owned = |second: i64| format!("{{\"run\":\"run-{second}-1\",\"state\":\"running\",\"verified\":false}}");
+    let later = owned(chrono::Utc::now().timestamp() + 30);
+    let starts = format!("echo '{later}' > '{}'\n", record_file(&s).display());
+    fake(&mut env, tmp.path(), "ownhealth", &starts)?;
+    fake(&mut env, tmp.path(), "restic", &listing("2025-08-09T08:09:08Z"))?;
+    let check = restore_test(&env, None, &[])?;
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
+    let kept: Value = serde_json::from_str(&later)?;
+    assert_eq!(record(&s)?, kept, "{}", text(&check));
+    // and so when the later one was first with its record: this one never takes it
+    fake(&mut env, tmp.path(), "ownhealth", "exit 0\n")?;
+    let check = restore_test(&env, None, &[])?;
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
+    assert_eq!(record(&s)?, kept, "{}", text(&check));
+    // a record from a clock that was days ahead does not stay for ever
+    std::fs::write(record_file(&s), owned(chrono::Utc::now().timestamp() + 200_000))?;
+    let check = restore_test(&env, None, &[])?;
+    assert_eq!(record(&s)?["state"], "no_schedule", "{}", text(&check));
+    // a clock that is set back during the check makes the age wrong, so nothing may say "current"
+    plant_verified_record(&s)?;
+    let back = tmp.path().join("clock-set-back");
+    fake(
+        &mut env,
+        tmp.path(),
+        "ownhealth",
+        &format!(": > '{}'\n", back.display()),
+    )?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    fake(&mut env, tmp.path(), "restic", &listing(&now))?;
+    let clock = format!(
+        "if [ \"$*\" = +%s ] && [ -e '{}' ]; then echo $(($(/bin/date +%s) - 600)); else exec /bin/date \"$@\"; fi\n",
+        back.display()
+    );
+    fake(&mut env, tmp.path(), "date", &clock)?;
+    let check = restore_test(&env, Some("26"), &[])?;
+    assert_eq!(check.status.code(), Some(1), "{}", text(&check));
+    assert!(text(&check).contains("the clock was set back"), "{}", text(&check));
+    assert_eq!(record(&s)?["verified"], false, "{}", text(&check));
+    let left = entries(&s.data_dir.join("backups"))?;
+    assert_eq!(left, ["restore-test.json"]);
     Ok(())
 }
 
@@ -769,7 +1092,7 @@ async fn restore_test_removes_its_folder_when_the_restic_restore_fails() -> R {
     let shim = dir.join("restic");
     std::fs::write(
         &shim,
-        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --target ]; then mkdir -p \"$2\" && echo part > \"$2/db.dump\"; fi\n  shift\ndone\necho 'restic: no space left on device' >&2\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = snapshots ]; then\n  echo '[{\"time\":\"2026-12-25T10:11:12.123456789Z\",\"hostname\":\"ownhealth\",\"tags\":[\"ownhealth\"],\"id\":\"4be1a2c3d4\"}]'\n  exit 0\nfi\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --target ]; then mkdir -p \"$2\" && echo part > \"$2/db.dump\"; fi\n  shift\ndone\necho 'restic: no space left on device' >&2\nexit 1\n",
     )?;
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
     for (k, v) in env.vars.iter_mut() {
@@ -777,6 +1100,7 @@ async fn restore_test_removes_its_folder_when_the_restic_restore_fails() -> R {
             *v = format!("{}:{v}", dir.display());
         }
     }
+    plant_verified_record(&s)?;
     let check = script("restore-test.sh", &env)?;
     assert_eq!(check.status.code(), Some(1), "{}", text(&check));
     assert!(text(&check).contains("no space left"), "{}", text(&check));
@@ -786,6 +1110,9 @@ async fn restore_test_removes_its_folder_when_the_restic_restore_fails() -> R {
         "{}",
         text(&check)
     );
+    let rec = record(&s)?;
+    assert_eq!(rec["state"], "failed", "{rec:#}");
+    assert_eq!(rec["verified"], false, "{rec:#}");
     Ok(())
 }
 

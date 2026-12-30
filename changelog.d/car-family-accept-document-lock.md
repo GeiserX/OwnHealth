@@ -1,0 +1,3 @@
+### Fixed
+
+- **Accepting a new version of a result while its earlier file moves no longer fails with an internal error (#592).** When one person accepted an amended report or a changed result from a FHIR or C-CDA file, and another moved or withdrew the earlier file at the same moment, the database could stop one of the two. Now one waits for the other. If an amended report's earlier value is gone by then, the acceptance answers that it can no longer be replaced. If a source is linked to the earlier value in the middle of an acceptance and is being moved, the acceptance answers that it should be tried again, and changes nothing.

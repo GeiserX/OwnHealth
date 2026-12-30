@@ -3,10 +3,10 @@
 
 mod common;
 
-use common::{Env, JSON, R, family, fhir_file, store_doc};
+use common::{Env, JSON, R, backend, family, fhir_file, store_doc};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use ownhealth_core::records::{RecordIn, list_records, supersede_record};
+use ownhealth_core::records::{RecordIn, list_records, retract_record, supersede_record};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_ingest_structured::fhir::{HELD_FUTURE_VISIT, HELD_UNKNOWN_VISIT_STATUS, import_fhir};
 use serde_json::{Value, json};
@@ -561,14 +561,11 @@ async fn visit_approval_follows_a_manual_edit_that_commits_while_it_waits() -> R
         async {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    let waiting: bool = sqlx::query_scalar(
-                        "select exists (select from pg_stat_activity where pid = $1
-                         and query like 'with recursive lineage%' and $2 = any(pg_blocking_pids(pid)))",
-                    )
-                    .bind(reviewer)
-                    .bind(blocker)
-                    .fetch_one(&env.db.pool)
-                    .await?;
+                    let waiting: bool = sqlx::query_scalar("select $2 = any(pg_blocking_pids($1))")
+                        .bind(reviewer)
+                        .bind(blocker)
+                        .fetch_one(&env.db.pool)
+                        .await?;
                     if waiting {
                         return Ok::<_, sqlx::Error>(());
                     }
@@ -587,4 +584,118 @@ async fn visit_approval_follows_a_manual_edit_that_commits_while_it_waits() -> R
     assert_eq!(visits[0]["id"], json!(approved[0]));
     assert_eq!(visits[0]["supersedes"], json!(latest));
     Ok(())
+}
+
+/// An approval and a correction by hand of the same visit take their locks in one order. The correction here
+/// already holds the lock that every new version of a visit takes first. An approval that held the stored visit by
+/// then would wait for the correction while the correction waits for it, until the database stops one of them.
+#[tokio::test]
+async fn an_approval_and_a_correction_of_one_visit_never_wait_for_each_other() -> R {
+    // the held visit names its stored version, or it comes from a reviewed file and names none
+    for reviewed in [false, true] {
+        let env = Env::new().await?;
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let (profile, user) = (fam.profile("alex"), fam.user("alex"));
+        let saved = manually_edited_visit(&mut tx, &env, &fam).await?;
+        let file = bundle(ISSUER, "changed", encounter("2026-05-12T10:00:00+02:00")?)?;
+        let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &file, "visit.json", JSON).await?;
+        if reviewed {
+            ownhealth_core::documents::mark_reviewed_ingest(&mut tx, doc).await?;
+        }
+        import_fhir(&mut tx, &env.blobs, doc).await?;
+        let held = held_visits(&mut tx, doc).await?.remove(0);
+        assert_eq!(held.payload["supersedes"].is_null(), reviewed);
+        tx.commit().await?;
+
+        let mut correcting = env.tx().await?;
+        // the database stops the correction, never the approval, if the two wait for each other
+        sqlx::query("set local deadlock_timeout = '10ms'")
+            .execute(&mut *correcting)
+            .await?;
+        let holder = backend(&mut correcting).await?;
+        ownhealth_core::lock_set::lock_record_writers(&mut correcting, profile, &["encounter"]).await?;
+        let mut approving = env.tx().await?;
+        sqlx::query("set local deadlock_timeout = '60s'")
+            .execute(&mut *approving)
+            .await?;
+        let waiter = backend(&mut approving).await?;
+        let (approved, corrected) = tokio::join!(review::accept(&mut approving, held.id, user, None), async {
+            waits_for(&env.db.pool, waiter, holder).await?;
+            let id = edit_visit_end(&mut correcting, profile, user, saved, "2026-05-12T07:55:00Z").await?;
+            correcting.commit().await?;
+            anyhow::Ok(id)
+        });
+        assert!(corrected.is_ok(), "the correction failed: {corrected:?}");
+        // what the approval does with the corrected visit is not this test's: it may refuse to replace it
+        assert!(!format!("{approved:?}").contains("deadlock"), "{approved:?}");
+        if approved.is_ok() {
+            approving.commit().await?;
+        } else {
+            approving.rollback().await?;
+        }
+        let visits = list_records(&mut *env.tx().await?, "visit", profile, None, true).await?;
+        assert_eq!(visits.len(), 1, "{visits:?}");
+    }
+    Ok(())
+}
+
+/// A withdrawal takes the stored visit alone, so an approval can wait for one. Once it commits, the visit that the
+/// approval would replace is gone: the approval is refused and stores nothing.
+#[tokio::test]
+async fn visit_approval_is_refused_when_the_visit_is_withdrawn_while_it_waits() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (profile, user) = (fam.profile("alex"), fam.user("alex"));
+    let saved = manually_edited_visit(&mut tx, &env, &fam).await?;
+    let changed = encounter("2026-05-12T10:00:00+02:00")?;
+    let (doc, _) = import(&mut tx, &env, &fam, ISSUER, "changed", changed).await?;
+    let held = held_visits(&mut tx, doc).await?.remove(0);
+    assert_eq!(held.payload["supersedes"], json!(saved));
+    tx.commit().await?;
+
+    let mut withdrawing = env.tx().await?;
+    let holder = backend(&mut withdrawing).await?;
+    retract_record(&mut withdrawing, "visit", saved, "synthetic entry error").await?;
+    let mut approving = env.tx().await?;
+    let waiter = backend(&mut approving).await?;
+    let (approved, withdrawn) = tokio::join!(review::accept(&mut approving, held.id, user, None), async {
+        waits_for(&env.db.pool, waiter, holder).await?;
+        withdrawing.commit().await?;
+        anyhow::Ok(())
+    });
+    withdrawn?;
+    let refused = approved
+        .expect_err("the approval replaced a withdrawn visit")
+        .to_string();
+    assert!(
+        refused.contains("the visit correction target is no longer available"),
+        "{refused}"
+    );
+    approving.rollback().await?;
+
+    let mut tx = env.tx().await?;
+    let visits = list_records(&mut tx, "visit", profile, None, true).await?;
+    assert!(visits.is_empty(), "{visits:?}");
+    Ok(())
+}
+
+/// Answer once backend `waiter` waits for a lock that backend `holder` has. An error after 30 s.
+async fn waits_for(pool: &sqlx::PgPool, waiter: i32, holder: i32) -> R {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waits: bool = sqlx::query_scalar("select $1 = any(pg_blocking_pids($2))")
+                .bind(holder)
+                .bind(waiter)
+                .fetch_one(pool)
+                .await?;
+            if waits {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the approval never waited"))?
 }

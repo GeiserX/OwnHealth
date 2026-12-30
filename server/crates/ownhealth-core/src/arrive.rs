@@ -13,7 +13,7 @@
 //!    take the file between this read and the commit of the rows that name it;
 //!    then sniff the kind; a kind nobody imports is remembered and listed, not processed (`Unsupported`);
 //! 3. exact file hash for the profile: one more `document_source` row on the existing document, stop
-//!    (`Duplicate`);
+//!    (`Duplicate`), unless its import ended because it waited too long for space: then it starts again;
 //! 4. enqueue the importer: `import.pdf` for PDFs and images (classify, text layer first, OCR or
 //!    pending for pages without one, extraction, review queue), the structured importers otherwise.
 //!
@@ -23,7 +23,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::blobs::{BlobOwner, BlobStore, ClaimMode, claim, land_claimed, queue_removal, sha256_hex_to_bytes};
@@ -31,7 +31,7 @@ use crate::dedup::{record_item, seen_item};
 use crate::documents::{NewDocument, UploadKind, create_document, job_kind, mime, projected_export, sniff_reader};
 use crate::error::{Error, Result};
 use crate::ids::token_hex;
-use crate::jobs::{EnqueueOptions, enqueue};
+use crate::jobs::{EnqueueOptions, enqueue, pdf_import_stopped_waiting};
 
 /// The OCR job (lane C) on the `ocr` queue: `{document_id, pages: [i32], why}`.
 pub const OCR_JOB: &str = "ocr.document";
@@ -295,7 +295,10 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
             )
             .await?;
             remember(&mut *conn, a, Some(r.id)).await?;
-            if !(r.created || r.reactivated) {
+            // as for an upload (`documents::dispatch_upload`): the file of an import that ended for want of
+            // space starts it again, but no arrival comes from a clinical archive
+            let again = !(r.created || r.reactivated);
+            if again && !pdf_import_stopped_waiting(&mut *conn, r.id, false, None).await? {
                 return Ok(Arrived::Duplicate { document_id: r.id });
             }
             let mut payload = json!({
@@ -304,11 +307,25 @@ pub async fn arrive(conn: &mut PgConnection, blobs: &BlobStore, a: &Arrival<'_>)
                 "household_id": a.household_id.to_string(),
             });
             let mut key = format!("import.pdf:{}", r.id);
-            if r.reactivated {
+            if r.reactivated || again {
                 payload["force"] = json!(true);
+            }
+            if r.reactivated {
                 key = format!("{key}:reupload:{}", token_hex(4));
             }
-            let job_id = enqueue(&mut *conn, "import.pdf", &payload, EnqueueOptions::dedupe(&key)).await?;
+            let mut sp = conn.begin().await?;
+            let job_id = enqueue(&mut sp, "import.pdf", &payload, EnqueueOptions::dedupe(&key)).await?;
+            // No job: an import of this file is queued or running, because another arrival was first or it is
+            // older than the one that ended. With a job, look again: two arrivals can both find the ended
+            // import, for they share the file's claim. The key held this one until the other committed, but
+            // not when the other's import has ended by then, and that import shows only now. A lock of the
+            // document would hold it too, but a mail claims the file of its next attachment after this one,
+            // and no file lock comes after a document row (`lock_set`).
+            if again && (job_id.is_none() || !pdf_import_stopped_waiting(&mut sp, r.id, false, job_id).await?) {
+                sp.rollback().await?;
+                return Ok(Arrived::Duplicate { document_id: r.id });
+            }
+            sp.commit().await?;
             Ok(Arrived::Queued {
                 document_id: Some(r.id),
                 kind,
@@ -380,7 +397,7 @@ pub async fn set_ocr_state(conn: &mut PgConnection, document_id: Uuid, state: &s
 }
 
 /// The mime of an image by its name: PNG, HEIC/HEIF (iPhone photos), JPEG otherwise.
-fn image_mime(filename: &str) -> &'static str {
+pub(crate) fn image_mime(filename: &str) -> &'static str {
     let name = filename.to_lowercase();
     if name.ends_with(".png") {
         "image/png"

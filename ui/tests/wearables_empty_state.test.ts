@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dict } from '../src/lib/i18n/dict.ts';
 import { canImport } from '../src/lib/logic/grants.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const page = readFileSync(new URL('../src/routes/wearables/+page.svelte', import.meta.url), 'utf8');
 

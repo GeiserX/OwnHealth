@@ -9,15 +9,17 @@
 	import { page } from '$app/state';
 	import { ApiError } from '#lib/api/core';
 	import { getMe } from '#lib/api';
-	import { disconnectConnector, hideConnection, listSourceHealth, reconnectConnector, type DisconnectOut } from '#lib/api/connections';
+	import { disconnectConnector, hideConnection, listSourceHealth, reconnectConnector, setClaimPrompts, type DisconnectOut } from '#lib/api/connections';
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
+	import PushFeeds from '#lib/components/PushFeeds.svelte';
 	import { Loader, errRaw, errText, tf, tp } from '#lib/components/pages1/util.svelte';
 	import { ago, day } from '#lib/components/pages2/fmt';
 	import { dict } from '#lib/i18n/dict';
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
+	import { recoveryAt } from '#lib/logic/connection_recovery';
 	import { afterColon } from '#lib/logic/format';
 	import {
 		callbackOutcome,
@@ -28,6 +30,7 @@
 		connectorErrorKey,
 		daysLeft,
 		grantSoon,
+		rowsAfterSave,
 		runState,
 		refreshUntilFirstPull,
 		renewsItself,
@@ -43,6 +46,7 @@
 	} from '#lib/logic/connections';
 	import { manageable } from '#lib/logic/inbox';
 	import { app, setProfile } from '#lib/state/app.svelte';
+	import RecoveryState from './RecoveryState.svelte';
 
 	// One clock for every date on the screen: it moves on each minute and on each load, so a grant that
 	// ends while the page is open reads ended, and an access token past its time reads none.
@@ -53,12 +57,12 @@
 	});
 
 	const rows = new Loader<ConnectionRow[]>();
-	const load = () =>
-		rows.run(async () => {
-			const list = shownConnections(await listSourceHealth());
-			now = new Date();
-			return list;
-		});
+	const read = async () => {
+		const list = shownConnections(await listSourceHealth());
+		now = new Date();
+		return list;
+	};
+	const load = () => rows.run(read);
 	$effect(() => {
 		load();
 	});
@@ -165,6 +169,25 @@
 		// the list when the card is gone too
 		await tick();
 		(document.getElementById('con-' + r.id) ?? document.getElementById('con-orphan'))?.focus();
+	}
+
+	async function claimPrompts(r: ConnectionRow, box: HTMLInputElement) {
+		busy = r.id;
+		card = null;
+		try {
+			const { claim_prompts } = await setClaimPrompts(r.id, box.checked);
+			// the rows are read again until a first pull ends, so another row can stand here by now
+			await rows.run(() => rowsAfterSave(read, () => rows.data, r.id, { claim_prompts }));
+		} catch (e) {
+			// the box shows what the server holds
+			box.checked = !!r.claim_prompts;
+			card = { id: r.id, label: r.label, error: failure(e) };
+		} finally {
+			busy = null;
+		}
+		// the box was disabled until the rows were read again, which drops the keyboard focus
+		await tick();
+		box.focus();
 	}
 
 	async function hide(r: ConnectionRow) {
@@ -305,6 +328,7 @@
 						<dd>{#if r.access_expires_at && new Date(r.access_expires_at) > now}{tf(renewsItself(s) ? 'con_access_until' : 'con_access_until_kept', { time: time(r.access_expires_at) })}{:else}<span class="dim">{t('con_access_none')}</span>{/if}</dd>
 					{/if}
 				</dl>
+				{#if r.recovery}<RecoveryState recovery={recoveryAt(r.recovery, r.grant_expires_at, now)} {vendorName} />{/if}
 				{#if line}<div class="note state" role="status" style="color:{line.tone}">{line.text}</div>{/if}
 				{#if (run === 'out' || r.last_run_status === 'error') && r.last_error}
 					<div class="err" role="status">⚠ {tp('fu_failed_n', r.consecutive_failures)} {afterColon(lastErr, i18n.lang)}</div>
@@ -313,6 +337,12 @@
 				{/if}
 				{#if r.open_gaps}
 					<div class="note gaps" role="status">{tp('con_gaps', r.open_gaps)} <a href="/import-review" onclick={() => reviewOf(r)}>{t('con_gaps_go')} →</a></div>
+				{/if}
+				{#if r.enabled && r.claim_prompts != null}
+					<div class="prompts">
+						<label><input type="checkbox" checked={r.claim_prompts} disabled={busy != null} aria-describedby="con-cp-{r.id}" onchange={(e) => claimPrompts(r, e.currentTarget)} /> {t('con_claim_prompts')}</label>
+						<div class="dim" id="con-cp-{r.id}">{t('con_claim_prompts_d')}</div>
+					</div>
 				{/if}
 				{#if canReconnect(r) || (r.enabled && OAUTH_KINDS.includes(r.kind))}
 					<div class="acts">
@@ -331,7 +361,8 @@
 				{#if confirming === r.id}
 					<ConfirmRow text={tf('con_disconnect_d', { label: r.label })} confirmLabel={t('con_disconnect_yes')} busy={busy === r.id} onconfirm={() => disconnect(r)} oncancel={() => (confirming = null)} />
 				{/if}
-				{#if card?.id === r.id && card.error}<div class="p2err" role="alert" title={card.error.raw}>{card.error.text}</div>{/if}
+				{#if card?.id === r.id && card.error}<div class="p2err" role="alert" title={card.error.raw}>{card.error.text}</div>
+				{:else if r.not_read && busy !== r.id}<div class="p2err" role="alert" title={errRaw(r.not_read)}>{t('con_saved_not_read')}</div>{/if}
 				{#if card?.id === r.id && card.done}
 					<div class={card.done.revocation === 'revoked' || card.done.revocation === 'no_token' ? 'p2ok' : 'note'} role="status" style="font-size:12px;{card.done.revocation === 'failed' || card.done.revocation === 'not_offered' ? 'color:var(--watch)' : ''}">
 						{revocationText(r, card.done)}
@@ -342,6 +373,8 @@
 		{/each}
 	</div>
 {/if}
+
+<PushFeeds />
 
 <style>
 	.tiles {
@@ -397,6 +430,9 @@
 	}
 	.facts dd.stale {
 		color: var(--stale);
+	}
+	.prompts {
+		font-size: 12px;
 	}
 	.srv {
 		font-size: 11px;

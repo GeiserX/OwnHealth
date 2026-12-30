@@ -6,7 +6,9 @@
 //! `document_id` (0200); child documents (an export's ECGs) carry `flags.parent_document` and are
 //! retracted with it. The facts are retracted (kept, out of the current view); samples have no
 //! lifecycle, so they are deleted and the rollups they fed rebuilt. The document's import flags are
-//! cleared, so importing it again runs the import instead of returning the old summary.
+//! cleared, so importing it again runs the import instead of returning the old summary. The Low and High
+//! marks of a CGM export (`cgm_marker`) are its own rows: they go with it, and with the flag that says
+//! they are stored.
 //!
 //! Samples another still-active export also holds belong to whichever export brought them first
 //! (Apple Health, CGM and Garmin exports) or last (Gadgetbridge, whose exports are cumulative); they
@@ -18,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::future::BoxFuture;
 use ownhealth_core::Result;
 use ownhealth_core::documents::REIMPORTED_EXPORTS;
+use ownhealth_core::ingest::ImportSummary;
+use ownhealth_core::jobs::{Job, JobError};
 use ownhealth_core::lifecycle::{self, LIFECYCLE_TABLES};
 use ownhealth_core::review_locks::DocumentState;
 use serde_json::{Map, Value, json};
@@ -33,6 +37,141 @@ pub enum WithdrawOp {
     Move,
 }
 
+/// A table of Cycle records, and how a withdrawal of files finds, locks and names its rows.
+struct CycleTable {
+    table: &'static str,
+    /// The column of `cycle_source_link` that names a row of it.
+    column: &'static str,
+    /// The live rows that the files `$1` support, locked in the importer's order.
+    lock_sql: &'static str,
+    /// The date of a row, for a refusal.
+    date: &'static str,
+    kind: &'static str,
+    /// The error code of a row that replaces another one.
+    code: &'static str,
+}
+
+static CYCLE_TABLES: [CycleTable; 2] = [
+    CycleTable {
+        table: "cycle_entry",
+        column: "entry_id",
+        lock_sql: "select f.id from cycle_entry f where f.status in ('current', 'provisional') \
+             and (f.src_id in (select id from src where document_id = any($1)) \
+               or f.id in (select l.entry_id from cycle_source_link l join src s on s.id = l.src_id \
+                           where s.document_id = any($1))) order by f.id for update",
+        date: "f.entry_date::text",
+        kind: "day",
+        code: "cycle_replaced_day",
+    },
+    CycleTable {
+        table: "cycle_interval",
+        column: "interval_id",
+        lock_sql: "select f.id from cycle_interval f where f.status in ('current', 'provisional') \
+             and (f.src_id in (select id from src where document_id = any($1)) \
+               or f.id in (select l.interval_id from cycle_source_link l join src s on s.id = l.src_id \
+                           where s.document_id = any($1))) order by f.id for update",
+        date: "case f.start_precision when 'year' then to_char(f.start_on, 'YYYY') \
+          when 'month' then to_char(f.start_on, 'YYYY-MM') else f.start_on::text end",
+        kind: "period",
+        code: "cycle_replaced_period",
+    },
+];
+
+/// A Cycle row that leaves: its id, whether it replaces another one, and its date.
+type LeavingRow = (Uuid, bool, String);
+
+/// The Cycle rows that a withdrawal of `docs` together takes along: no other live file or source supports them.
+///
+/// This is the one place that asks for Cycle access: a caller without it cannot withdraw a Cycle record or learn its
+/// date/id as a side effect of retracting or moving an ordinary document that is its last live source.
+async fn leaving_cycle_rows(
+    conn: &mut PgConnection,
+    docs: &[Uuid],
+    state: &DocumentState,
+    can_touch_cycle: bool,
+    op: WithdrawOp,
+) -> Result<Vec<(&'static CycleTable, Vec<LeavingRow>)>> {
+    // A cycle import holds its profile's period lock from its plan to its commit. The withdrawal's plan
+    // took that lock before the document row when the file held cycle data (`review_locks`), so a
+    // withdrawal either lands before an import plans, which then sees the file gone, or waits until
+    // the import commits: an import never writes a plan whose source left meanwhile. It is never taken
+    // here, after the document row: an import that files the same bytes holds it and then waits for
+    // that row. A file without cycle data under the locks has no rows for an import to plan on.
+    let owners: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as("select id, profile_id from document where id = any($1)")
+        .bind(docs)
+        .fetch_all(&mut *conn)
+        .await?;
+    let held: Vec<Uuid> = owners
+        .into_iter()
+        .filter(|(_, owner)| owner.is_some_and(|profile| state.holds_cycle_periods(profile)))
+        .map(|(id, _)| id)
+        .collect();
+    let mut leaving = Vec::new();
+    if held.is_empty() {
+        return Ok(leaving);
+    }
+    for cycle in &CYCLE_TABLES {
+        // Lock in the importer's order. Read the other sources in a fresh statement after
+        // waiting, so two files withdrawn together cannot each count the other as live.
+        let locked: Vec<Uuid> = sqlx::query_scalar(cycle.lock_sql)
+            .bind(&held)
+            .fetch_all(&mut *conn)
+            .await?;
+        if locked.is_empty() {
+            continue;
+        }
+        let CycleTable {
+            table, column, date, ..
+        } = cycle;
+        let rows: Vec<LeavingRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "select f.id, f.supersedes is not null, {date} from {table} f \
+             join src s on s.id = f.src_id join document d on d.id = s.document_id \
+             where f.id = any($1) and (d.id = any($2) or d.status = 'retracted') \
+             and not exists (select 1 from cycle_source_link l join src other on other.id = l.src_id \
+                 where l.{column} = f.id and l.profile_id = f.profile_id \
+                   and (other.document_id = any($2)) is not true and {}) order by f.id",
+            ownhealth_core::cycle_history::live_link_sql("l")
+        )))
+        .bind(&locked)
+        .bind(docs)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.is_empty() {
+            continue;
+        }
+        if !can_touch_cycle {
+            let message = match op {
+                WithdrawOp::Retract => "This document cannot be retracted with your current access.",
+                WithdrawOp::Move => "This document cannot be moved with your current access.",
+            };
+            return Err(ownhealth_core::Error::AccessDenied {
+                code: "insufficient_scope".into(),
+                message: message.into(),
+                allowed: Vec::new(),
+            });
+        }
+        leaving.push((cycle, rows));
+    }
+    Ok(leaving)
+}
+
+/// Whether [`retract_locked_document_facts`] of this document, with the documents it brought in, would withdraw a Cycle
+/// record. It is refused as that call refuses it when the caller has no Cycle access. A move asks this before it says
+/// that something was saved from the file.
+pub async fn withdraws_cycle_records(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    state: &DocumentState,
+    can_touch_cycle: bool,
+    op: WithdrawOp,
+) -> Result<bool> {
+    let mut docs: BTreeSet<Uuid> = state.tree.keys().copied().collect();
+    docs.insert(document_id);
+    let docs: Vec<Uuid> = docs.into_iter().collect();
+    let leaving = leaving_cycle_rows(conn, &docs, state, can_touch_cycle, op).await?;
+    Ok(!leaving.is_empty())
+}
+
 /// A cycle version keeps its original source forever. When that file leaves, a live link can
 /// still support the version. Check linked versions too, in case this was their last live file.
 async fn retract_cycle_rows(
@@ -44,82 +183,13 @@ async fn retract_cycle_rows(
     can_touch_cycle: bool,
     op: WithdrawOp,
 ) -> Result<()> {
-    // A cycle import holds its profile's period lock from its plan to its commit. The withdrawal's plan
-    // took that lock before the document row when the file held cycle data (`review_locks`), so a
-    // withdrawal either lands before an import plans, which then sees the file gone, or waits until
-    // the import commits: an import never writes a plan whose source left meanwhile. It is never taken
-    // here, after the document row: an import that files the same bytes holds it and then waits for
-    // that row. A file without cycle data under the locks has no rows for an import to plan on.
-    let profile: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
-        .bind(doc)
-        .fetch_optional(&mut *conn)
-        .await?
-        .flatten();
-    if !profile.is_some_and(|profile| state.holds_cycle_periods(profile)) {
-        return Ok(());
-    }
-    for (table, column, lock_sql, date, kind, code) in [
-        (
-            "cycle_entry",
-            "entry_id",
-            "select f.id from cycle_entry f where f.status in ('current', 'provisional') \
-             and (f.src_id in (select id from src where document_id = $1) \
-               or f.id in (select l.entry_id from cycle_source_link l join src s on s.id = l.src_id \
-                           where s.document_id = $1)) order by f.id for update",
-            "f.entry_date::text",
-            "day",
-            "cycle_replaced_day",
-        ),
-        (
-            "cycle_interval",
-            "interval_id",
-            "select f.id from cycle_interval f where f.status in ('current', 'provisional') \
-             and (f.src_id in (select id from src where document_id = $1) \
-               or f.id in (select l.interval_id from cycle_source_link l join src s on s.id = l.src_id \
-                           where s.document_id = $1)) order by f.id for update",
-            "case f.start_precision when 'year' then to_char(f.start_on, 'YYYY') \
-          when 'month' then to_char(f.start_on, 'YYYY-MM') else f.start_on::text end",
-            "period",
-            "cycle_replaced_period",
-        ),
-    ] {
-        // Lock in the importer's order. Read the other sources in a fresh statement after
-        // waiting, so two files withdrawn together cannot each count the other as live.
-        let locked: Vec<Uuid> = sqlx::query_scalar(lock_sql).bind(doc).fetch_all(&mut *conn).await?;
-        if locked.is_empty() {
-            continue;
-        }
-        let rows: Vec<(Uuid, bool, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "select f.id, f.supersedes is not null, {date} from {table} f \
-             join src s on s.id = f.src_id join document d on d.id = s.document_id \
-             where f.id = any($1) and (d.id = $2 or d.status = 'retracted') \
-             and not exists (select 1 from cycle_source_link l join src other on other.id = l.src_id \
-                 where l.{column} = f.id and l.profile_id = f.profile_id \
-                   and other.document_id is distinct from $2 and {}) order by f.id",
-            ownhealth_core::cycle_history::live_link_sql("l")
-        )))
-        .bind(&locked)
-        .bind(doc)
-        .fetch_all(&mut *conn)
-        .await?;
-        // A caller without Cycle access cannot withdraw a Cycle record or learn its date/id as a
-        // side effect of retracting or moving an ordinary document that is its last live source.
-        if !rows.is_empty() && !can_touch_cycle {
-            let message = match op {
-                WithdrawOp::Retract => "This document cannot be retracted with your current access.",
-                WithdrawOp::Move => "This document cannot be moved with your current access.",
-            };
-            return Err(ownhealth_core::Error::AccessDenied {
-                code: "insufficient_scope".into(),
-                message: message.into(),
-                allowed: Vec::new(),
-            });
-        }
+    for (cycle, rows) in leaving_cycle_rows(&mut *conn, &[doc], state, can_touch_cycle, op).await? {
         // Superseded versions are immutable and already have a successor. Only a new
         // correction can restore the old values without forking the version chain.
+        let kind = cycle.kind;
         if let Some((_, _, date)) = rows.iter().find(|(_, replaces, _)| *replaces) {
             return Err(ownhealth_core::Error::coded(
-                code,
+                cycle.code,
                 format!(
                     "This file supports a replacement. In Cycle, correct the {kind} dated {date} before retracting the file."
                 ),
@@ -129,12 +199,10 @@ async fn retract_cycle_rows(
         }
         let mut ids = Vec::new();
         for (id, _, _) in rows {
-            lifecycle::retract(&mut *conn, table, id, reason).await?;
+            lifecycle::retract(&mut *conn, cycle.table, id, reason).await?;
             ids.push(json!(id));
         }
-        if !ids.is_empty() {
-            records.insert(table.into(), Value::Array(ids));
-        }
+        records.insert(cycle.table.into(), Value::Array(ids));
     }
     Ok(())
 }
@@ -293,9 +361,13 @@ pub fn retract_locked_document_facts<'c>(
             wearables::recompute_rollups(&mut samples, profile_id, Some(&metrics), Some(&sources)).await?;
         }
         samples.commit().await?;
+        sqlx::query("delete from cgm_marker where document_id = $1")
+            .bind(document_id)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query(
-            "update document set flags = flags - array['import', 'apple_health', 'fhir_issuer', 'fhir_bundles']
-             where id = $1",
+            "update document set flags = (flags - array['import', 'apple_health', 'fhir_issuer', 'fhir_bundles'])
+               #- '{cgm_csv,markers}' where id = $1",
         )
         .bind(document_id)
         .execute(&mut *conn)
@@ -396,4 +468,27 @@ pub async fn lock_export_of(conn: &mut PgConnection, document_id: Uuid) -> Resul
     // the plan takes the household history head first when the document fed shared relatives
     ownhealth_core::review_locks::lock_document_for_change(conn, document_id, None).await?;
     Ok(())
+}
+
+/// Locks the stored document that `job` reads again, as a move or a retraction locks it, so neither changes it while
+/// the import runs. When the document has left the profile that a move queued the job for, gives the answer of a run
+/// that reads nothing: the later move queued a run of its own.
+pub async fn lock_stored_document(
+    conn: &mut PgConnection,
+    job: &Job,
+) -> std::result::Result<Option<ImportSummary>, JobError> {
+    let document_id = job.uuid("document_id")?;
+    lock_export_of(&mut *conn, document_id).await?;
+    let owner: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(document_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let owner = owner.ok_or_else(|| JobError::permanent("the document is gone"))?;
+    let queued_for = job.str("profile_id").and_then(|p| Uuid::parse_str(p).ok());
+    if queued_for.is_none() || owner == queued_for {
+        return Ok(None);
+    }
+    let mut left = ImportSummary::new(document_id.to_string());
+    left.reasons.insert("moved".into(), 1);
+    Ok(Some(left))
 }

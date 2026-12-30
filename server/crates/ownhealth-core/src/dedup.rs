@@ -26,7 +26,7 @@ use serde_json::json;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::blobs::sha256_hex_to_bytes;
+use crate::blobs::{BLOB_COLUMNS, BlobColumns, queue_removal, sha256_hex_to_bytes};
 use crate::error::{Error, Result};
 use crate::observations::ObservationIn;
 use crate::review::{ReviewItemIn, create_item};
@@ -116,7 +116,10 @@ pub async fn pulled_before(
 }
 
 /// Remember a pulled item and the pull that brought it. An item that comes back (its earlier pull was
-/// retracted) names the newer pull from now on.
+/// retracted or moved) names the newer pull from now on. The file it named before is let go: its removal
+/// is queued in this transaction for the profile whose copy the row held (`blobs::BLOB_COLUMNS`), and the
+/// job keeps a file that any row still names. A row that held no copy (held mail, a file released
+/// before) queues nothing. One pull of a source runs at a time, so the row read here is the one replaced.
 pub async fn record_pulled(
     conn: &mut PgConnection,
     source_id: Uuid,
@@ -125,6 +128,21 @@ pub async fn record_pulled(
     document_id: Uuid,
     profile_id: Uuid,
 ) -> Result<()> {
+    let Some(BlobColumns { owner, live, .. }) = BLOB_COLUMNS.iter().find(|c| c.table == "source_item") else {
+        return Err(Error::Other(anyhow::anyhow!(
+            "blobs::BLOB_COLUMNS lists no source_item"
+        )));
+    };
+    let sql = format!(
+        "select (select s.household_id from source s where s.id = source_item.source_id), ({owner})::uuid, \
+         encode(blob_sha256, 'hex') from source_item \
+         where source_id = $1 and external_id = $2 and blob_sha256 is not null and ({live})"
+    );
+    let before: Option<(Uuid, Option<Uuid>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(source_id)
+        .bind(external_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     sqlx::query(
         "insert into source_item (source_id, external_id, blob_sha256, document_id, profile_id) \
          values ($1, $2, $3, $4, $5) on conflict (source_id, external_id) do update \
@@ -136,8 +154,13 @@ pub async fn record_pulled(
     .bind(sha256_hex_to_bytes(blob_sha256)?)
     .bind(document_id)
     .bind(profile_id)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    if let Some((household, Some(owner), sha)) = before
+        && (owner, sha.as_str()) != (profile_id, blob_sha256.to_lowercase().as_str())
+    {
+        queue_removal(conn, household, owner, &sha).await?;
+    }
     Ok(())
 }
 

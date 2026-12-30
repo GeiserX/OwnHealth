@@ -1641,8 +1641,7 @@ async fn a_printed_midnight_is_a_collection_time() -> R {
     Ok(())
 }
 
-/// A report with no collection date states no timing, even after a person accepts its row with the
-/// fallback date.
+/// A report with no collection date states no timing. Its row is accepted only with a day that a person gives (#648).
 #[tokio::test]
 async fn no_collection_date_states_no_timing() -> R {
     fake_normalizer();
@@ -1656,7 +1655,12 @@ async fn no_collection_date_states_no_timing() -> R {
     let held = items(&mut c, b, Some("candidate_row")).await?;
     assert_eq!(held.len(), 1, "{held:?}");
     assert!(held[0]["payload"]["effective_precision"].is_null(), "{held:?}");
-    accept(&mut c, uuid(&held[0]["id"]), e.fam.user("alex"), None).await?;
+    let (row, alex) = (uuid(&held[0]["id"]), e.fam.user("alex"));
+    let refused = accept(&mut c, row, alex, None).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(obs(&mut c, b).await?.is_empty());
+    let named = json!({"effective_at": "2026-09-14T00:00:00+00:00"});
+    accept(&mut c, row, alex, Some(&named)).await?;
     let stored = obs(&mut c, b).await?;
     assert_eq!(stored[0]["effective_precision"], "unspecified", "{stored:?}");
     assert!(stored[0]["effective_date"].is_null(), "{stored:?}");

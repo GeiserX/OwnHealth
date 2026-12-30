@@ -20,7 +20,10 @@
 	import { NOTICES_SHOWN } from '#lib/logic/breakglass';
 	import { saved } from '#lib/storage';
 	import { todayIso } from '#lib/logic/people';
-	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
+	import { AVATAR_COLORS, app, currentProfile, newSession, setProfile } from '#lib/state/app.svelte';
+	import { acceptResults } from '#lib/state/accept_results.svelte';
+	import { drafts } from '#lib/state/draft.svelte';
+	import type { Me } from '#lib/api/types';
 
 	let { children }: { children: Snippet } = $props();
 	let searchEl: HTMLInputElement | undefined = $state();
@@ -31,16 +34,20 @@
 	// The person's own calendar day: the UTC day showed yesterday or tomorrow near midnight.
 	const today = todayIso();
 
+	function show(me: Me) {
+		app.me = me;
+		app.unauthenticated = false;
+		app.error = null;
+		if (!me.profiles.some((p) => p.slug === app.profile)) {
+			const own = me.profiles.find((p) => p.is_self) ?? me.profiles[0];
+			if (own) setProfile(own.slug);
+		}
+	}
+
 	async function load() {
 		app.loading = true;
 		try {
-			app.me = await getMe();
-			app.unauthenticated = false;
-			app.error = null;
-			if (!app.me.profiles.some((p) => p.slug === app.profile)) {
-				const own = app.me.profiles.find((p) => p.is_self) ?? app.me.profiles[0];
-				if (own) setProfile(own.slug);
-			}
+			show(await getMe());
 		} catch (e) {
 			app.unauthenticated = e instanceof ApiError && e.status === 401;
 			app.error = e instanceof Error ? e.message : String(e);
@@ -49,6 +56,24 @@
 			app.loading = false;
 		}
 	}
+
+	// A decision whose request broke off, and what an accept of several rows did, wait in memory only, and a reload
+	// would lose them. So the person who made them goes on in this page; everybody else gets a new one, and nothing
+	// of the earlier person is drawn.
+	async function signedIn() {
+		newSession();
+		if (drafts.waiting || acceptResults.waiting) {
+			const me = await getMe();
+			// both are asked: each drops what is not of this person
+			const kept = [drafts.signedIn(me), acceptResults.signedIn(me)];
+			if (kept.includes(true)) return show(me);
+		}
+		location.reload();
+	}
+	$effect.pre(() => {
+		drafts.keep();
+		acceptResults.keep();
+	});
 
 	// No session, found by this load or by any call of a page (api/core.ts): the next login opens the
 	// unread notices again.
@@ -137,7 +162,7 @@
 	<main class="bare" id="main" tabindex="-1" bind:this={mainEl}>
 		<AuthErrorNote />
 		{#if app.unauthenticated && page.url.pathname !== '/enroll'}
-			<LoginScreen />
+			<LoginScreen ondone={signedIn} />
 		{:else if page.url.pathname === '/oauth/consent' && app.loading && !me}
 			<div class="empty">{t('loading')}</div>
 		{:else}

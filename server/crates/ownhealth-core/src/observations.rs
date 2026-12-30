@@ -4,6 +4,8 @@
 //! truth layer and never change; the derived fields (loinc, unit_ucum, value_canonical,
 //! interpretation) come from the normalizer (lane A) and carry `derivation_version`.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -14,9 +16,11 @@ use uuid::Uuid;
 
 use crate::access::Permission;
 use crate::error::{Error, Result};
+use crate::issuer::group_without_issuer;
 use crate::lifecycle;
 use crate::provenance::{SrcRef, ensure_src};
 use crate::pyjson::{self, row};
+use crate::text::is_absent_unit;
 
 pub const CATEGORIES: [&str; 5] = ["laboratory", "vital-signs", "survey", "exam", "activity"];
 pub const SOURCE_KINDS: [&str; 5] = ["clinical", "consumer", "device", "self_reported", "agent_written"];
@@ -310,6 +314,14 @@ pub struct ObservationIn {
 }
 
 impl ObservationIn {
+    /// Outside the laboratory, a row whose code is a placeholder (`-`, `--`, `.`) has no code (issue
+    /// 593). A laboratory row keeps the text for its judge, which refuses a code it cannot read.
+    pub fn drop_placeholder_code(&mut self) {
+        if self.category != "laboratory" && is_absent_unit(self.unit_ucum.as_deref()) {
+            self.unit_ucum = None;
+        }
+    }
+
     /// The Literal checks of the pydantic model.
     pub fn validate(&self) -> Result<()> {
         let bad = |field: &str, v: &str| Err(Error::Invalid(format!("{field}: unknown value {v:?}")));
@@ -731,18 +743,97 @@ pub struct ObservationEdit {
     specimen: Option<Option<String>>,
 }
 
+/// What a person reads in a stored result: every field that [`ObservationEdit`] can set, as the row holds it. Two
+/// versions of a result with equal `ReadFields` say the same. As JSON it holds every difference that `==` finds.
+///
+/// Left out are the columns the server calculates (`value_canonical`, `unit_canonical`, `interpretation`,
+/// `ref_basis`, `ref_applies`) and the labels in `sensitivity`: a label may be hidden from the reader, so a caller
+/// that needs the labels compares them beside this.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReadFields {
+    printed_value: String,
+    /// A number is its exact text with no zeros at the end, so 1.0 and 1.00 are equal, here and as JSON.
+    value_num: Option<String>,
+    value_cmp: Option<String>,
+    value_text: Option<String>,
+    value_code: Option<String>,
+    printed_unit: Option<String>,
+    /// The code as stored: another spelling of the same unit counts as a difference.
+    unit_ucum: Option<String>,
+    #[serde(serialize_with = "row::ts")]
+    effective_at: DateTime<Utc>,
+    effective_precision: String,
+    effective_offset_minutes: Option<i16>,
+    /// The stored day. A row with a day and no time has no offset, so its instant alone does not give the day.
+    effective_date: Option<NaiveDate>,
+    printed_ref_range: Option<String>,
+    ref_low: Option<String>,
+    ref_high: Option<String>,
+    printed_flag: Option<String>,
+    printed_name: String,
+    loinc: Option<String>,
+    /// Without its lab part, which a reader may not be allowed to see.
+    alias_group: String,
+    specimen: Option<String>,
+    method: Option<String>,
+}
+
+/// The [`ReadFields`] of a stored result.
+pub fn read_fields(observation: &Observation) -> ReadFields {
+    let number = |n: Option<Decimal>| n.map(|n| n.normalize().to_string());
+    ReadFields {
+        printed_value: observation.printed_value.clone(),
+        value_num: number(observation.value_num),
+        value_cmp: observation.value_cmp.clone(),
+        value_text: observation.value_text.clone(),
+        value_code: observation.value_code.clone(),
+        printed_unit: observation.printed_unit.clone(),
+        unit_ucum: observation.unit_ucum.clone(),
+        effective_at: observation.effective_at,
+        effective_precision: observation.effective_precision.clone(),
+        effective_offset_minutes: observation.effective_offset_minutes,
+        effective_date: observation.effective_date,
+        printed_ref_range: observation.printed_ref_range.clone(),
+        ref_low: number(observation.ref_low),
+        ref_high: number(observation.ref_high),
+        printed_flag: observation.printed_flag.clone(),
+        printed_name: observation.printed_name.clone(),
+        loinc: observation.loinc.clone(),
+        alias_group: group_without_issuer(&observation.alias_group),
+        specimen: observation.specimen.clone(),
+        method: observation.method.clone(),
+    }
+}
+
+/// Whether `later`, a later version of the stored result `earlier`, was only derived again and still reads the same.
+/// A re-derivation keeps the source of the row. A correction by a person, an update and an amended report each bring
+/// a source of their own.
+pub fn only_derived_again(earlier: &Observation, later: &Observation) -> bool {
+    earlier.src_id == later.src_id && read_fields(earlier) == read_fields(later)
+}
+
 /// The range a review card showed when its reviewer edited it, as the item's `observation` had it. The
 /// profile can be corrected between the card and the accept, which picks another range: an edit made
 /// against a range that is no longer the one shown is refused.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ShownRange {
+pub(crate) struct ShownRange {
     #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
     ref_low: Option<Decimal>,
     #[serde(default, deserialize_with = "crate::pyjson::opt_decimal::deserialize")]
     ref_high: Option<Decimal>,
     #[serde(default)]
     printed_ref_range: Option<String>,
+}
+
+impl ShownRange {
+    fn of(obs: &ObservationIn) -> Self {
+        Self {
+            ref_low: obs.ref_low,
+            ref_high: obs.ref_high,
+            printed_ref_range: obs.printed_ref_range.clone(),
+        }
+    }
 }
 
 /// The answer to an edit of a range that is no longer the one its reviewer was shown.
@@ -821,16 +912,38 @@ impl ObservationEdit {
     /// does not say it is refused when the range moved since the item was queued: what it typed, left out or
     /// sent back could be read against a range its reviewer never saw. A range that moved and came back is
     /// not told apart without it.
-    pub(crate) fn against_shown(&self, mut obs: ObservationIn, now: ObservationIn) -> Result<ObservationIn> {
+    ///
+    /// `hidden` is what the reviewer's card shows in place of a range it hides (issue 586). The edits are then
+    /// made on that: what it shows, sent back, is no edit, and the hidden range is replaced whole, so no limit
+    /// the reviewer never saw is stored beside a typed one or refuses it. Edits that do not say what the card
+    /// showed are made on what it shows now, whichever range was queued. Answers `obs` with the edits to apply to
+    /// it.
+    pub(crate) fn against_shown(
+        mut self,
+        mut obs: ObservationIn,
+        now: ObservationIn,
+        hidden: Option<ShownRange>,
+    ) -> Result<(ObservationIn, ObservationEdit)> {
+        let hides = hidden.is_some();
+        let card = hidden.unwrap_or_else(|| ShownRange::of(&now));
         let shown = match &self.shown_range {
-            Some(shown) => (shown.ref_low, shown.ref_high, &shown.printed_ref_range),
-            None => (obs.ref_low, obs.ref_high, &obs.printed_ref_range),
+            Some(shown) => shown.clone(),
+            None if hides => card.clone(),
+            None => ShownRange::of(&obs),
         };
-        if shown != (now.ref_low, now.ref_high, &now.printed_ref_range) {
+        if shown != card {
             return Err(Error::Review(RANGE_MOVED.into()));
         }
+        if hides
+            && self.printed_ref_range != Some(None)
+            && changed(&self.printed_ref_range, &card.printed_ref_range).is_none()
+            && changed(&self.ref_low, &card.ref_low).is_none()
+            && changed(&self.ref_high, &card.ref_high).is_none()
+        {
+            (self.printed_ref_range, self.ref_low, self.ref_high) = (None, None, None);
+        }
         if !self.touches_range() {
-            return Ok(obs);
+            return Ok((obs, self));
         }
         let received = now
             .ref_basis
@@ -838,13 +951,13 @@ impl ObservationEdit {
             .is_some_and(|basis| basis.source == BoundsSource::Received);
         let picked_again =
             (now.ref_low, now.ref_high, &now.ref_applies) != (obs.ref_low, obs.ref_high, &obs.ref_applies);
-        obs.printed_ref_range = now.printed_ref_range;
-        if received && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
+        obs.printed_ref_range = card.printed_ref_range;
+        if (received || hides) && self.printed_ref_range == Some(None) && obs.printed_ref_range.is_none() {
             // an empty text, so that clearing it differs from what is there
             obs.printed_ref_range = Some(String::new());
         }
-        obs.ref_low = now.ref_low;
-        obs.ref_high = now.ref_high;
+        obs.ref_low = card.ref_low;
+        obs.ref_high = card.ref_high;
         obs.ref_applies = now.ref_applies;
         // the limits of an item queued with no basis do not say their unit, and a basis judged now would
         // claim it is known: only limits picked again now bring theirs, when their source stated one. An
@@ -854,7 +967,7 @@ impl ObservationEdit {
         if obs.ref_basis.is_some() || unit_stated {
             obs.ref_basis = now.ref_basis;
         }
-        Ok(obs)
+        Ok((obs, self))
     }
 
     /// Whether the edits name a reference limit or the range text.
@@ -991,7 +1104,19 @@ impl ObservationEdit {
         // authoritative; otherwise `previous_display` decides.
         let previous_unit_ucum = obs.ref_basis.as_ref().and_then(|b| b.carried_ucum.clone());
         let previous_display = obs.printed_unit.clone();
-        let ucum = changed(&self.unit_ucum, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
+        // Outside the laboratory a placeholder (`-`, `--`, `.`) is no code (issue 593). A queued one is
+        // dropped before the edit is compared with it, or clearing it would clear the printed unit
+        // too; a typed one is a code the reviewer did not send. A blank code clears it, as null does.
+        obs.drop_placeholder_code();
+        let mut typed_code = self.unit_ucum.clone();
+        if obs.category != "laboratory" {
+            typed_code = match typed_code {
+                Some(Some(c)) if c.trim().is_empty() => Some(None),
+                Some(Some(c)) if is_absent_unit(Some(&c)) => None,
+                sent => sent,
+            };
+        }
+        let ucum = changed(&typed_code, &obs.unit_ucum).map(|c| c.filter(|c| !c.trim().is_empty()));
         let display = changed(&self.printed_unit, &obs.printed_unit);
         if ucum.is_some() || display.is_some() {
             edited.unit = true;
@@ -1000,7 +1125,7 @@ impl ObservationEdit {
             // the code the reviewer sent with the edit, changed or not: the judge checks the pair
             // (a code it cannot read, or one on another scale than the display, is refused); a
             // display edited with no code sent drops the old code, which named the old display
-            edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
+            edited.ucum = typed_code.flatten().filter(|c| !c.trim().is_empty());
             edited.display_unit_sent = self.printed_unit.is_some();
             let prev_printed_unit = obs.printed_unit.clone();
             obs.printed_unit = match (&self.printed_unit, &ucum) {
@@ -1275,8 +1400,10 @@ pub async fn commit_observation(
             .and_then(crate::fhir::Received::evidence)
             .filter(|r| r.is_object()),
     )
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
+    // rules a newer version brought (a range for pregnancy, say) did not judge this result (#520)
+    crate::migrate::refuse_newer_schema(conn).await?;
     Ok(Committed { id, src_id })
 }
 
@@ -1331,7 +1458,19 @@ pub async fn supersede_observation_with_precision(
     .await
 }
 
-/// Replace an observation while preserving the new reading's review status and provenance.
+/// The labels of a result and those of the version it replaces, the old ones first. Nothing that replaces a
+/// result takes a label away: an amended report or an update from its source mostly comes without one.
+pub(crate) fn keep_labels(new: &mut ObservationIn, old: Vec<String>) {
+    let added = std::mem::replace(&mut new.sensitivity, old);
+    for label in added {
+        if !new.sensitivity.contains(&label) {
+            new.sensitivity.push(label);
+        }
+    }
+}
+
+/// Replace an observation while preserving the new reading's review status and provenance. The new version keeps
+/// the sensitive labels of the old one ([`keep_labels`]).
 pub async fn supersede_observation_with_options(
     conn: &mut PgConnection,
     old_id: Uuid,
@@ -1349,10 +1488,14 @@ pub async fn supersede_observation_with_options(
             "a correction cannot move a fact to another profile".into(),
         ));
     }
+    let labels = old.get("sensitivity").cloned().unwrap_or_default();
+    let labels = serde_json::from_value::<Option<Vec<String>>>(labels).map_err(|e| Error::Invalid(e.to_string()))?;
+    let mut new = new.clone();
+    keep_labels(&mut new, labels.unwrap_or_default());
     lifecycle::mark_superseded(&mut tx, "observation", old_id, Some(reason)).await?;
     let committed = commit_observation(
         &mut tx,
-        new,
+        &new,
         src,
         CommitOptions {
             supersedes: Some(old_id),
@@ -1385,16 +1528,9 @@ pub async fn correct_observation(
     replacement.candidate_row_id = previous.candidate_row_id;
     replacement.report_key.clone_from(&previous.report_key);
     replacement.source_kind.clone_from(&previous.source_kind);
-    // the previous labels stay; a label the judgment added (a recorded pregnancy, issue 432) joins them
-    let mut labels = previous.sensitivity.clone();
-    for label in std::mem::take(&mut replacement.sensitivity) {
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
-    }
-    replacement.sensitivity = labels;
 
     let mut tx = sqlx::Connection::begin(conn).await?;
+    crate::review_locks::lock_correction_documents(&mut tx, previous.id).await?;
     let saved = supersede_observation_with_options(
         &mut tx,
         previous.id,
@@ -1454,6 +1590,31 @@ pub async fn get_observation_for_profile(
     )
 }
 
+/// Those of these results that carry a sensitive label the caller may not read, or that a later version puts one
+/// on ([`lifecycle::closed_versions`]). `reads_sensitive` takes the read scope of a category.
+pub async fn closed_observations(
+    conn: &mut PgConnection,
+    rows: &[Observation],
+    reads_sensitive: impl Fn(&str) -> bool,
+) -> Result<HashSet<Uuid>> {
+    let mut closed: HashSet<Uuid> = rows
+        .iter()
+        .filter(|r| !r.sensitivity.is_empty() && !reads_sensitive(category_scope(&r.category)))
+        .map(|r| r.id)
+        .collect();
+    // a current row has no later version
+    let replaced: Vec<Uuid> = rows
+        .iter()
+        .filter(|r| r.status != "current" && !closed.contains(&r.id))
+        .map(|r| r.id)
+        .collect();
+    let later = lifecycle::closed_versions(conn, "observation", &replaced, |category| {
+        category.is_some_and(|c| reads_sensitive(category_scope(c)))
+    });
+    closed.extend(later.await?);
+    Ok(closed)
+}
+
 /// Approved observation versions in recorded order. Callers apply any additional provider and
 /// source visibility before filtering by date or paging.
 pub async fn list_observation_versions(
@@ -1478,8 +1639,10 @@ pub async fn list_observation_versions(
     .bind(as_of)
     .bind(categories)
     .bind(sensitive)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let closed = closed_observations(conn, &rows, |scope| perm.may_read_sensitive(scope)).await?;
+    rows.retain(|row| !closed.contains(&row.id));
     for row in &mut rows {
         if lifecycle::left_after(row.superseded_at, as_of) {
             row.status = "current".into();
@@ -1525,7 +1688,8 @@ pub async fn list_observations(
         lifecycle::visible_sql("", "$2")
     );
     let loinc = (!q.loinc.is_empty()).then_some(&q.loinc);
-    Ok(sqlx::query_as(AssertSqlSafe(sql.as_str()))
+    let limit = q.limit.filter(|l| *l != 0);
+    let mut rows: Vec<Observation> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
         .bind(profile_id)
         .bind(q.as_of)
         .bind(q.alias_group.as_deref().filter(|s| !s.is_empty()))
@@ -1534,9 +1698,17 @@ pub async fn list_observations(
         .bind(q.since)
         .bind(q.until)
         .bind(q.exclude_sensitive)
-        .bind(q.limit.filter(|l| *l != 0))
-        .fetch_all(conn)
-        .await?)
+        // rows are left out below only for a past day (a current row has no later version): the limit then counts
+        // what remains
+        .bind(limit.filter(|_| !q.exclude_sensitive || q.as_of.is_none()))
+        .fetch_all(&mut *conn)
+        .await?;
+    if q.exclude_sensitive {
+        let closed = closed_observations(conn, &rows, |_| false).await?;
+        rows.retain(|row| !closed.contains(&row.id));
+        rows.truncate(limit.and_then(|l| usize::try_from(l).ok()).unwrap_or(usize::MAX));
+    }
+    Ok(rows)
 }
 
 /// The newest visible observation per alias_group.
@@ -1672,5 +1844,250 @@ mod tests {
             edit.apply(vital, EffectivePrecision::Exact),
             Err(Error::Invalid(_))
         ));
+    }
+
+    /// Issue 593: outside the laboratory a placeholder is no unit code, typed or queued.
+    #[test]
+    fn a_placeholder_code_on_a_non_lab_result_is_a_code_not_sent() {
+        // (queued code, edits, printed unit and code stored, whether the unit counts as edited)
+        let cases = [
+            (
+                "kg",
+                serde_json::json!({"unit_ucum": "-"}),
+                Some("kg"),
+                Some("kg"),
+                false,
+            ),
+            (
+                "kg",
+                serde_json::json!({"unit_ucum": "－"}),
+                Some("kg"),
+                Some("kg"),
+                false,
+            ),
+            (
+                "kg",
+                serde_json::json!({"printed_unit": "g", "unit_ucum": "--"}),
+                Some("g"),
+                None,
+                true,
+            ),
+            ("kg", serde_json::json!({"unit_ucum": null}), None, None, true),
+            ("kg", serde_json::json!({"unit_ucum": " "}), None, None, true),
+            ("kg", serde_json::json!({"unit_ucum": "g"}), Some("g"), Some("g"), true),
+            // queued before the import read a placeholder as no code
+            ("-", serde_json::json!({}), Some("kg"), None, false),
+            ("-", serde_json::json!({"unit_ucum": "-"}), Some("kg"), None, false),
+            ("-", serde_json::json!({"unit_ucum": null}), Some("kg"), None, false),
+            ("-", serde_json::json!({"unit_ucum": ""}), Some("kg"), None, false),
+            (
+                "-",
+                serde_json::json!({"printed_unit": "g", "unit_ucum": "-"}),
+                Some("g"),
+                None,
+                true,
+            ),
+            (
+                ".",
+                serde_json::json!({"unit_ucum": "kg"}),
+                Some("kg"),
+                Some("kg"),
+                true,
+            ),
+        ];
+        for (code, edits, printed, stored, unit_edited) in cases {
+            for archive in [false, true] {
+                let mut vital = queued();
+                vital.category = "vital-signs".into();
+                vital.printed_unit = Some("kg".into());
+                vital.unit_ucum = Some(code.into());
+                let (obs, _, edited) = ObservationEdit::from_json(Some(&edits))
+                    .expect("edit")
+                    .apply_with_archive(vital, EffectivePrecision::Exact, archive)
+                    .expect("applied");
+                // an archive approval keeps what the paper printed when only the code is edited
+                let code_alone = unit_edited && edits.get("printed_unit").is_none();
+                let printed = if archive && code_alone { Some("kg") } else { printed };
+                let what = format!("queued {code}, {edits}, archive {archive}");
+                assert_eq!(obs.printed_unit.as_deref(), printed, "{what}");
+                assert_eq!(obs.unit_ucum.as_deref(), stored, "{what}");
+                assert_eq!(
+                    edited.ucum.as_deref().filter(|_| edited.unit),
+                    stored.filter(|_| unit_edited),
+                    "{what}"
+                );
+                assert_eq!(edited.unit, unit_edited, "{what}");
+            }
+        }
+        // a laboratory row keeps the text: its judge refuses a code it cannot read
+        let edit = ObservationEdit::from_json(Some(&serde_json::json!({"unit_ucum": "-"}))).expect("edit");
+        let (obs, _, edited) = edit.apply(queued(), EffectivePrecision::Exact).expect("applied");
+        assert_eq!(
+            (obs.unit_ucum.as_deref(), edited.ucum.as_deref()),
+            (Some("-"), Some("-"))
+        );
+    }
+
+    fn stored() -> Observation {
+        let at = DateTime::parse_from_rfc3339("2026-05-05T12:00:00Z")
+            .expect("time")
+            .to_utc();
+        Observation {
+            id: Uuid::from_u128(1),
+            profile_id: Uuid::from_u128(2),
+            category: "laboratory".into(),
+            document_id: None,
+            candidate_row_id: None,
+            source_kind: "clinical".into(),
+            printed_name: "Ferritin".into(),
+            printed_value: "150".into(),
+            printed_unit: Some("ng/mL".into()),
+            printed_ref_range: Some("10 - 291".into()),
+            printed_flag: None,
+            value_num: Some(Decimal::new(150, 0)),
+            value_cmp: None,
+            value_text: None,
+            value_code: None,
+            method: None,
+            ref_low: Some(Decimal::new(10, 0)),
+            ref_high: Some(Decimal::new(291, 0)),
+            ref_applies: None,
+            ref_basis: None,
+            specimen: None,
+            loinc: Some("2276-4".into()),
+            alias_group: "ferritin@labnorte".into(),
+            unit_ucum: Some("ng/mL".into()),
+            value_canonical: Some(Decimal::new(150, 0)),
+            unit_canonical: Some("ng/mL".into()),
+            interpretation: Some("N".into()),
+            derivation_version: "test".into(),
+            effective_at: at,
+            effective_precision: "date".into(),
+            effective_date: Some(at.date_naive()),
+            effective_offset_minutes: None,
+            effective_dedup_key: "2026-05-05".into(),
+            recorded_at: at,
+            src_id: "src:test".into(),
+            report_key: None,
+            accepted_by: "auto".into(),
+            reviewed_by: None,
+            reviewed_at: None,
+            status: "current".into(),
+            status_reason: None,
+            supersedes: None,
+            superseded_at: None,
+            sensitivity: vec![],
+            fhir: Value::Null,
+            source_fhir: None,
+        }
+    }
+
+    /// Whether the two rows read the same, asked of the fields and of their JSON.
+    fn reads_the_same(a: &Observation, b: &Observation) -> bool {
+        let (a, b) = (read_fields(a), read_fields(b));
+        let json = |fields: &ReadFields| serde_json::to_string(fields).expect("json");
+        assert_eq!(
+            a == b,
+            json(&a) == json(&b),
+            "the JSON must tell the same: {a:?}, {b:?}"
+        );
+        a == b
+    }
+
+    /// The stored row with one column set to another value.
+    macro_rules! with {
+        ($column:ident, $value:expr) => {{
+            let mut row = stored();
+            row.$column = $value;
+            row
+        }};
+    }
+
+    /// Each field a reviewer can edit is one a person reads. The macro takes `ObservationEdit` apart with no `..`, so
+    /// a new field of it does not compile here until it has a value below.
+    #[test]
+    fn every_field_an_edit_can_set_is_a_read_field() {
+        macro_rules! each_edit {
+            ($($field:ident: $value:expr,)*) => {{
+                // `shown_range` is no column: it repeats the range that the card showed
+                let ObservationEdit { shown_range: _, $($field: _,)* } = ObservationEdit::default();
+                [$((stringify!($field), with!($field, $value)),)*]
+            }};
+        }
+        let text = || Some("other".to_string());
+        let rows = each_edit! {
+            printed_name: "Ferritin, serum".into(),
+            printed_value: "150.5".into(),
+            value_num: Some(Decimal::new(1505, 1)),
+            value_cmp: Some("<".into()),
+            value_text: text(),
+            value_code: text(),
+            printed_unit: text(),
+            unit_ucum: Some("ug/L".into()),
+            printed_ref_range: None,
+            ref_low: Some(Decimal::new(11, 0)),
+            ref_high: None,
+            printed_flag: Some("H".into()),
+            effective_at: stored().effective_at + chrono::Duration::minutes(1),
+            loinc: None,
+            alias_group: "transferrin@labnorte".into(),
+            method: text(),
+            specimen: text(),
+        };
+        assert!(reads_the_same(&stored(), &stored()));
+        for (field, row) in rows {
+            assert!(!reads_the_same(&stored(), &row), "{field}");
+        }
+    }
+
+    /// The same instant read as a day, or at another offset, is another time.
+    #[test]
+    fn the_time_is_read_with_its_precision_offset_and_day() {
+        let day = NaiveDate::from_ymd_opt(2026, 5, 6);
+        for (what, row) in [
+            ("precision", with!(effective_precision, "exact".into())),
+            ("offset", with!(effective_offset_minutes, Some(120))),
+            ("day", with!(effective_date, day)),
+        ] {
+            assert!(!reads_the_same(&stored(), &row), "{what}");
+        }
+    }
+
+    /// Zeros at the end change no number. A digit that a float cannot hold does.
+    #[test]
+    fn numbers_are_read_by_their_exact_value() {
+        let number = |text: &str| Some(text.parse::<Decimal>().expect("number"));
+        for (value, low, high) in [("150.0", "10.0", "291.0"), ("150.00", "10.00", "291.00")] {
+            assert!(reads_the_same(&stored(), &with!(value_num, number(value))), "{value}");
+            assert!(reads_the_same(&stored(), &with!(ref_low, number(low))), "{low}");
+            assert!(reads_the_same(&stored(), &with!(ref_high, number(high))), "{high}");
+        }
+        let (a, b) = (number("0.12345678901234567890"), number("0.12345678901234567891"));
+        assert!(!reads_the_same(&with!(value_num, a), &with!(value_num, b)));
+    }
+
+    /// What the server calculates, the labels, and the lab part of the group are not in it.
+    #[test]
+    fn labels_calculated_columns_and_the_lab_are_not_read_fields() {
+        let basis = serde_json::json!({"source": "typed", "lang": "en"});
+        let basis = sqlx::types::Json(serde_json::from_value::<RefBasis>(basis).expect("basis"));
+        for (what, row) in [
+            ("labels", with!(sensitivity, vec!["reproductive".into()])),
+            ("canonical value", with!(value_canonical, None)),
+            ("canonical unit", with!(unit_canonical, None)),
+            ("verdict", with!(interpretation, Some("H".into()))),
+            ("range basis", with!(ref_basis, Some(basis))),
+            (
+                "range condition",
+                with!(ref_applies, Some(serde_json::json!({"sex": "female"}))),
+            ),
+            ("lab", with!(alias_group, "ferritin@labsur".into())),
+            ("id", with!(id, Uuid::from_u128(3))),
+            ("derivation", with!(derivation_version, "later".into())),
+        ] {
+            assert!(reads_the_same(&stored(), &row), "{what}");
+        }
+        let json = serde_json::to_string(&read_fields(&stored())).expect("json");
+        assert!(!json.contains("labnorte"), "{json}");
     }
 }

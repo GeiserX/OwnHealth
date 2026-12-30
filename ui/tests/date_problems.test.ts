@@ -3,8 +3,8 @@
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { DATE_PROBLEMS, bulkAcceptBody, dayAccept, datePick, pickableDay, utcDay } from '../src/lib/logic/date_problems.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { DATE_PROBLEMS, bulkAcceptBody, dayAccept, datePick, dayRows, pickableDay, undated, utcDay } from '../src/lib/logic/date_problems.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const held = { reasons: ['date_invalid'], row_conf: 0.95 };
 const clean = { reasons: [], row_conf: 0.95 };
@@ -70,8 +70,8 @@ test('Import & review reads today again, reloads the document after a dated acce
 	const page = readFileSync(new URL('../src/routes/import-review/+page.svelte', import.meta.url), 'utf8');
 	assert.ok(!/const todayUtc\s*=/.test(page), 'todayUtc is not fixed at page load');
 	assert.match(page, /let todayUtc = \$state\(utcDay\(\)\)/);
-	assert.match(page, /todayUtc = utcDay\(\);\s*\/\/[^\n]*\n\s*if \(id && pickableDay\(day, todayUtc\)\)/);
-	assert.match(page, /await bulkAccept\(id, THRESHOLD, day\);\s*reloadDoc\(\);/);
+	assert.match(page, /todayUtc = utcDay\(\);\s*if \(id && pickableDay\(day, todayUtc\)\) acceptOnDay\(id, day\);/);
+	assert.match(page, /await bulkAccept\(id, THRESHOLD, day\);\s*reloadDoc\(\);\s*return taken;/);
 	assert.match(page, /dayAccept\(dayPick, notLoaded\)/);
 	assert.match(page, /dayOffer\.n == null \? t\('i2_dp_accept_doc'\) : tf\('i2_dp_accept', \{ n: dayOffer\.n \}\)/);
 });
@@ -83,6 +83,27 @@ test('only a real day up to today can be sent', () => {
 	assert.ok(!pickableDay('2026-02-30', '2026-12-21'));
 	assert.ok(!pickableDay('', '2026-12-21'));
 	assert.ok(!pickableDay('03/09/2026', '2026-12-21'));
+});
+
+test('an accept on the picked day takes the rows held only for their dates, and the clean ones', () => {
+	const row = (reasons: string[], row_conf: number | null) => ({ reasons, row_conf });
+	const taken = [row(['date_invalid'], 0.95), row([], 1)];
+	assert.deepEqual(dayRows([...taken, row(['date_invalid', 'loinc_unmapped'], 1), row(['date_invalid'], 0.94), row([], null)], 0.95), taken);
+});
+
+test('a row without a date is known by its own check, and says so in every language', () => {
+	const row = (dates: object) => ({ checks: [{ name: 'loinc', ok: true }, { name: 'dates', ...dates }] });
+	for (const detail of ['no collection date found', 'a date prints a two-digit year, so no collection date was read', 'the page mixes day-first and month-first dates; no collection date found'])
+		assert.ok(undated(row({ ok: false, detail })), detail);
+	for (const dates of [{ ok: true }, { ok: false }, { ok: false, detail: null }, { ok: false, detail: 'only a report date was found' }]) assert.ok(!undated(row(dates)));
+	assert.ok(!undated({}));
+	// a row that an earlier version held on such a page: the key of its report says it, in the place of the day
+	const kept = (report_key: string | null, ok = false) =>
+		undated({ observation: { report_key }, ...row({ ok, detail: 'the page mixes day-first and month-first dates' }) });
+	assert.ok(kept('generic:nodate:ab12cd34'));
+	for (const key of ['generic:2025-03-11:ab12cd34', 'nodate:2025-03-11:ab12cd34', 'nodate', null]) assert.ok(!kept(key), String(key));
+	assert.ok(!kept('generic:nodate:ab12cd34', true));
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).err_collection_date_missing?.trim(), l.code);
 });
 
 test('bulk accept sends the picked day only when there is one', () => {

@@ -1102,6 +1102,10 @@ fn only_the_cycle_reach_reads_the_audit_log_to_show_it() {
             "a test of the route's own audit row",
         ),
         (
+            "ownhealth-api/src/routes/summary_check.rs",
+            "the sources of the caller's own print; the answer is one yes or no",
+        ),
+        (
             "ownhealth-auth/src/household.rs",
             "grant_change rows of the caller's own profiles",
         ),

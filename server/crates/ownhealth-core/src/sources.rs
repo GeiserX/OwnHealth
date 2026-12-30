@@ -276,7 +276,8 @@ pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -
            config = coalesce($5, config), \
            secret_id = case when $6 then $7 else secret_id end, \
            enabled = coalesce($8, enabled), \
-           poll_seconds = case when $9 then $10 else poll_seconds end \
+           poll_seconds = case when $9 then $10 else poll_seconds end, \
+           resumed_at = case when $8 and not enabled then $11 else resumed_at end \
          where id = $1 returning {COLS}"
     );
     let mut tx = sqlx::Connection::begin(conn).await?;
@@ -301,6 +302,8 @@ pub async fn update_source(conn: &mut PgConnection, id: Uuid, p: &SourcePatch) -
         .bind(p.enabled)
         .bind(p.poll_seconds.is_some())
         .bind(p.poll_seconds.flatten())
+        // a feed's interval starts again when it is switched back on; the clock is the gap checks' own
+        .bind(Utc::now())
         .fetch_optional(&mut *tx)
         .await?;
     let row = row.ok_or_else(|| Error::NotFound("Unknown source.".into()))?;
@@ -638,6 +641,10 @@ pub struct ManagedHealth {
     /// search did not answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_count: Option<i32>,
+    /// Whether a Blue Button connection lists the visits that only a claim shows as document gaps
+    /// (`config.claim_prompts`, off until a person turns it on); absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_prompts: Option<bool>,
 }
 
 pub async fn source_health(conn: &mut PgConnection, household_id: Uuid) -> Result<Vec<SourceHealth>> {
@@ -658,7 +665,8 @@ pub async fn source_health(conn: &mut PgConnection, household_id: Uuid) -> Resul
            and g.profile_id is not distinct from s.profile_id) as open_gaps, \
          s.config -> 'endpoints' ->> 'issuer' as server, \
          case when s.kind = 'bluebutton' and r.status is distinct from 'error' \
-           then (s.cursor->>'claim_count')::int4 end as claim_count \
+           then (s.cursor->>'claim_count')::int4 end as claim_count, \
+         case when s.kind = 'bluebutton' then s.config @> '{\"claim_prompts\":true}'::jsonb end as claim_prompts \
          from source s left join lateral (select status, errors, error from source_run \
            where source_id = s.id and oauth_grant_id is not distinct from s.oauth_grant_id \
            and finished_at is not null order by started_at desc, id desc limit 1) r on true \
@@ -725,7 +733,8 @@ fn polled_kinds() -> Vec<String> {
 
 /// The `source.poll` job: run the kind's poller between `begin_run` and `finish_run`. A failed poll is
 /// recorded on the source and the job completes: the next schedule is the retry, so a source that is
-/// down does not fill the queue with dead jobs.
+/// down does not fill the queue with dead jobs. An error that waits ([`JobError::waits`]) puts the job
+/// back in the queue instead, so a poll that somebody asked for is not lost.
 async fn poll_job(ctx: JobContext, job: Job) -> jobs::HandlerResult {
     let source_id = job.uuid("source_id")?;
     // Keep the source snapshot and the run's grant together if a reconnect lands here.
@@ -751,6 +760,7 @@ async fn poll_job(ctx: JobContext, job: Job) -> jobs::HandlerResult {
             json!({"run_id": run_id, "status": if o.error.is_some() { "error" } else { "ok" }, "new": o.new, "duplicate": o.duplicate,
                         "quarantined": o.quarantined, "problems": o.problems.len()})
         }
+        Err(e) if e.waits => return Err(e),
         Err(_) => json!({"run_id": run_id, "status": "error"}),
     }))
 }
@@ -845,8 +855,19 @@ pub enum ItemFailures {
     OwnClock,
 }
 
-static GAP_CHECKS: LazyLock<RwLock<HashMap<String, (GapCheck, ItemFailures)>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+/// The localized review payload for a push feed that went silent ([`crate::feeds`]).
+pub type FeedNotice = fn(&crate::feeds::Silence) -> Option<Value>;
+
+/// How a kind's sync gap is found.
+#[derive(Clone, Copy)]
+enum Check {
+    /// A polled connector reads its cursor and whether its pulls fail.
+    Pull(GapCheck, ItemFailures),
+    /// A push feed has no pull to fail: its gap is the time without new readings.
+    Feed(FeedNotice),
+}
+
+static GAP_CHECKS: LazyLock<RwLock<HashMap<String, Check>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Register a kind's sync-gap check. A run that is an error only because every item it saw failed is
 /// not a failed pull (`ItemFailures::OwnClock`), as before `register_gap_check_with` existed.
@@ -857,7 +878,14 @@ pub fn register_gap_check(kind: &str, check: GapCheck) {
 /// Register a kind's sync-gap check, saying what a run whose every item failed means for it.
 pub fn register_gap_check_with(kind: &str, check: GapCheck, item_failures: ItemFailures) {
     if let Ok(mut m) = GAP_CHECKS.write() {
-        m.insert(kind.into(), (check, item_failures));
+        m.insert(kind.into(), Check::Pull(check, item_failures));
+    }
+}
+
+/// Register the notice of a push feed's kind (one of [`crate::feeds::FEED_KINDS`]).
+pub fn register_feed_notice(kind: &str, notice: FeedNotice) {
+    if let Ok(mut m) = GAP_CHECKS.write() {
+        m.insert(kind.into(), Check::Feed(notice));
     }
 }
 
@@ -872,6 +900,7 @@ struct GapSource {
     poll_seconds: Option<i32>,
     last_success_at: Option<DateTime<Utc>>,
     oauth_grant_id: Option<Uuid>,
+    config: Value,
 }
 
 async fn pull_failed_for_interval(
@@ -911,7 +940,7 @@ async fn pull_failed_for_interval(
 async fn reconcile_gap(
     conn: &mut PgConnection,
     id: Uuid,
-    checks: &HashMap<String, (GapCheck, ItemFailures)>,
+    checks: &HashMap<String, Check>,
     clock: &Clock<'_>,
 ) -> Result<()> {
     // The source row serializes schedulers and health writers. Read the run and review rows in
@@ -922,7 +951,7 @@ async fn reconcile_gap(
     }
     let source: Option<GapSource> = sqlx::query_as(
         "select household_id, profile_id, kind, enabled, cursor, consecutive_failures, poll_seconds, \
-         last_success_at, oauth_grant_id from source where id = $1",
+         last_success_at, oauth_grant_id, config from source where id = $1",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -972,12 +1001,17 @@ async fn reconcile_gap(
         return Ok(());
     }
     let payload = match (checks.get(&source.kind), source.enabled, source.profile_id) {
-        (Some((check, item_failures)), true, Some(_)) => {
+        (Some(Check::Pull(check, item_failures)), true, Some(_)) => {
             let failed = pull_failed_for_interval(&mut tx, id, &source, *item_failures, now).await?;
             check(source.cursor.as_ref(), failed, now)
         }
+        (Some(Check::Feed(notice)), true, Some(_)) => crate::feeds::silence_of(&mut tx, id, now)
+            .await?
+            .and_then(|silence| notice(&silence)),
         _ => None,
     };
+    // a push feed nobody asks about any more did not recover
+    let unwatched = matches!(checks.get(&source.kind), Some(Check::Feed(_))) && !crate::feeds::watched(&source.config);
     // A dismissed or rejected alert still belongs to this gap until the source recovers.
     // Keep the person's decision and end the episode so a later gap can open a new item.
     sqlx::query(
@@ -985,6 +1019,7 @@ async fn reconcile_gap(
          decided_at = coalesce(decided_at, $3), \
          decision_reason = case when status <> 'open' then decision_reason \
            when $4::uuid is distinct from profile_id or not $5 then 'source_unavailable' \
+           when $7 then 'not_watched' \
            else 'sync_recovered' end, \
          status = case when status = 'open' then 'dismissed' else status end \
          where household_id = $2 and kind = 'source_gap' and ref_table = 'source' and ref_id = $1 \
@@ -997,6 +1032,7 @@ async fn reconcile_gap(
     .bind(source.profile_id)
     .bind(source.enabled)
     .bind(payload.is_some())
+    .bind(unwatched)
     .execute(&mut *tx)
     .await?;
 

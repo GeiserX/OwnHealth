@@ -1,0 +1,1 @@
+- **The app no longer downloads all seven languages at once.** The first visit fetches English and Spanish, which share a file, and the language you use. Another language is fetched when you pick it. If it cannot be fetched, the page keeps its language and says so.

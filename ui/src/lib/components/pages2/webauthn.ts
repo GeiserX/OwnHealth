@@ -58,6 +58,9 @@ export class PasskeyCancelled extends Error {
 	}
 }
 
+/** The person closed the passkey prompt or let it time out: the browser gives both one name. */
+export const passkeyClosed = (e: unknown): boolean => e instanceof PasskeyCancelled || (e instanceof Error && e.name === 'NotAllowedError');
+
 /** Sign in with a passkey from the backend's login options. */
 export async function usePasskey(options: Json): Promise<Json> {
 	const c = (await navigator.credentials.get({ publicKey: requestOptions(options) })) as PublicKeyCredential | null;

@@ -80,7 +80,8 @@ Every tool returns `structuredContent` plus a text block with the same facts, on
 - **The minor rule is said, never counted.** `withheld.minor_rule` is 1 when the profile is a minor under the rule and the token can read the genome, and 0 otherwise. It is 1 for every query, with a hidden finding or without one. So it says that some kinds of results are never shown for this person, not that this person has one. In `not_assessed`, a minor's gene without a call has the reason `none_or_withheld`: the file holds no call, or the rule keeps it back. `review_open` leaves out a ClinVar alert about a result that the rule keeps back.
 - **Vendor terms.** Some wearable vendors' terms bar AI use of their data, so no tool reads it. `search_observations` and `get_trend` count the days they left out in `withheld.vendor_terms` and add one line to `limitations`. The key is absent when nothing was left out, and no answer names the vendor.
 - **Budgets.** About 4k tokens by default, 15k at most. A longer answer sets `budget.truncated` and returns a `next_cursor`; pass it back as `cursor`.
-- **`as_of`.** `get_health_status`, `search_observations`, `get_trend`, `get_genome_findings` and `check_drug` take `as_of` (a date or datetime) and answer with what the store knew then. `lookup_variant` and `get_source` do not. A window never reaches past the `as_of` day: a `to` after it is cut back to it. `search_observations`, `get_trend` and `get_genome_findings` apply a datetime exactly. `get_health_status` and `check_drug` read whole days, and say so in `limitations` when `as_of` names a time. Wearable days keep no earlier versions: a later import can change a day an earlier `as_of` shows, and the answer says so.
+- **`as_of`.** `get_health_status`, `search_observations`, `get_trend`, `get_genome_findings` and `check_drug` take `as_of` (a date or datetime) and answer with what the store knew then. `lookup_variant` and `get_source` do not. A window never reaches past the `as_of` day: a `to` after it is cut back to it. `search_observations`, `get_trend` and `get_genome_findings` apply a datetime exactly. `get_health_status` and `check_drug` read whole days, and say so in `limitations` when `as_of` names a time. A genome result that was withdrawn and restored on the `as_of` day is therefore in the answer, and one still withdrawn at the end of that day is in no part of it. Wearable days keep no earlier versions: a later import can change a day an earlier `as_of` shows, and the answer says so.
+- **Sensitive labels count as of now.** A version of a record needs `read:sensitive` when it, or any later version of it, has a sensitive label. This holds for every `as_of`, for the history in `list_records` and for `get_source`. `search_observations` and `get_trend` count such a version in `withheld.sensitive`.
 - **Days.** A result's `date` is its local clinical day: a reading at 00:30 in UTC+2 is that day's, not the UTC day before. `from`, `to` and `window` select by that day, both ends included, and a `P<n>M` or `P<n>Y` window goes back by calendar months (`P3Y` before 31 March 2026 starts on 31 March 2023).
 
 ## Tools
@@ -179,19 +180,55 @@ Input: `code`, `window` (`P3Y`, `P90D`, `all`), `resolution`, `cursor`, `as_of`.
 
 ### get_genome_findings
 
-Curated findings from the profile's [OwnGenome](https://github.com/GeiserX/OwnGenome) `genome-facts.json`: pharmacogenes, pathogenic variants, carrier status, HLA and risk markers. Each has its evidence level (E1 to E4), confidence and `call_state`. Sensitive findings (such as APOE) stay out unless the profile switched them on for agents and the token holds `read:sensitive`; the count shows in `withheld.sensitive`. For a minor, adult-onset findings stay out, and so does any finding that tells a carrier state, whatever its category ([the rule](design/genomics.md#7-consent-sensitive-findings-minors)). A finding that rests on two variants of one gene carries `phase_note`: it is not known whether both sit on the same copy. A PGx or HLA call carries `stale` when a newer CPIC or PharmCAT release came out after it was made (`null` means none is known, also when the file's versions are unreadable, not that the call is proven current), with the OwnGenome `rerun_steps` that make it again (each `{step, name, cite}`). A PRS carries `prs.status`: `not_interpretable` means it lost its percentile, and `reason_code` says why. A chip call of a rare-variant category carries `chip_note`: `ppv_pct` is the share of very rare array calls that proved real in UK Biobank, not this call's own chance.
+Curated findings from the profile's [OwnGenome](https://github.com/GeiserX/OwnGenome) `genome-facts.json`: pharmacogenes, pathogenic variants, carrier status, HLA and risk markers. Each has its evidence level (E1 to E4), confidence and `call_state`, what the file says about it (`summary`) and why it gives that confidence (`confidence_basis`). Read both before you repeat a category as a result: a finding can be uncertain whatever its label. Both are text from the file, so they come wrapped as `untrusted_text`, are `null` when the file has none, and are left out in `minimal` mode. The file's words on the evidence (`evidence_native` in the full form, and `clinvar.native` here and in `lookup_variant`) follow the same rule. So do the platform, the version of the tool, and any code of the file (an HGVS name, a genotype, an allele, a drug name, a LOINC or RxNorm code, a guideline's level or link, a release, the target of a `not_assessed` row) that does not have the exact form of its field ([the forms](design/mcp.md#54-get_genome_findings)). Sensitive findings (such as APOE) stay out unless the profile switched them on for agents and the token holds `read:sensitive`; the count shows in `withheld.sensitive`. For a minor, adult-onset findings stay out, and so does any finding that tells a carrier state, whatever its category ([the rule](design/genomics.md#7-consent-sensitive-findings-minors)). A finding that rests on two variants of one gene carries `phase_note`: it is not known whether both sit on the same copy. A PGx or HLA call carries `stale` when a newer CPIC or PharmCAT release came out after it was made (`null` means none is known, also when the file's versions are unreadable, not that the call is proven current): `since` when, and `by` which releases. When a finding on the page is stale, `data.rerun_steps` lists once the OwnGenome steps that make such calls again (each `{step, name, cite}`); a page without one has no `rerun_steps`. A PRS carries `prs.status`: `not_interpretable` means it lost its percentile, and `reason_code` says why. A chip call of a rare-variant category carries `chip_note`: `ppv_pct` is the share of very rare array calls that proved real in UK Biobank, not this call's own chance.
+
+An empty list carries `no_findings: true`. It means only that no finding the token can see matches the query, never a negative result. When the call names a `gene`, `coverage` says how well the newest file read it, in both the summary and the full form. `state` is one of:
+
+- `assessed`: the file read the gene, with `fraction_callable` when it gives one.
+- `partial`: the file read part of the gene. `reason` says why the rest is missing.
+- `not_assessed`: the file could not read the gene.
+- `unknown`: the file does not list the gene (`not_in_coverage_map`), or the profile has no genome (`no_genome`).
+- `withheld`: the token may not see findings of this gene, so the answer is the same for everyone and says nothing about the person. `not_assessed` is empty and `no_findings` is absent.
+
+While the profile's switch is off, the token lacks `read:sensitive`, or the profile is a child's, a call that names a gene never tells whether a hidden finding exists. A gene of the sensitive list always answers `withheld`. For a child, so does a gene of the carrier panel, except the genes that guide prescriptions. Any other gene keeps its coverage and the findings the token may see. The answer is the same with a hidden finding and without one, except for a finding that two current files hold: when the copy that answers for both is sensitive, the other copy is withheld too. In both cases `withheld.sensitive` and `withheld.minor_rule` say `not_told` in place of a number, and `limitations` says that a hidden finding could exist. A drug gene without a call the token may see has the reason `no_visible_call`. Never conclude from such an answer that the gene has nothing.
+
+For example, a gene read in part, with no finding, for a token that may see every finding:
+
+```json
+"data": {
+  "findings": [],
+  "no_findings": true,
+  "coverage": [{"target": "PMS2", "panel": "acmg_sf_v3.3", "state": "partial", "reason": "paralog",
+                "fraction_callable": 0.81}],
+  "…": "…"
+}
+```
+
+The same call without the right to sensitive findings, whatever the file holds:
+
+```json
+"data": {"findings": [], "coverage": [{"target": "PMS2", "state": "withheld"}]},
+"withheld": {"sensitive": "not_told", "by_scope": [], "minor_rule": "not_told"}
+```
+
+A call without `gene` has no `coverage`.
 
 Input: `category`, `gene`, `min_evidence`, `detail`, `cursor`, `as_of`. Scope: `read:genome`.
 
 ```json
 "data": {
-  "assay": {"type": "wgs", "platform": "Illumina 30x", "build": "GRCh38", "mean_depth": 33.8,
-            "callable_fraction": 0.94, "source_tool": "OwnGenome 1.4.2", "src": "src_gd_iswsc7j5"},
+  "assay": {"type": "wgs", "platform": {"trust": "untrusted_text", "origin": "genome_facts", "text": "Illumina 30x"},
+            "build": "GRCh38", "mean_depth": 33.8, "callable_fraction": 0.94,
+            "source_tool": {"trust": "untrusted_text", "origin": "genome_facts", "text": "OwnGenome 1.4.2"},
+            "src": "src_gd_iswsc7j5"},
   "findings": [
     {"id": "f_ea014b238101d928", "category": "pgx", "gene": "CYP2C19", "diplotype": "*1/*2",
      "phenotype": "Intermediate Metabolizer", "rsid": "rs4244285", "zygosity": "het",
-     "evidence": "E1", "confidence": "high", "call_state": "alt", "verification": "provisional",
-     "drugs": ["clopidogrel", "omeprazole"], "src": "src_g_ea014b2381_k7m2p9qx"},
+     "evidence": "E1", "confidence": "high",
+     "confidence_basis": {"trust": "untrusted_text", "origin": "genome_facts", "text": "two callers agree"},
+     "call_state": "alt", "verification": "provisional", "drugs": ["clopidogrel", "omeprazole"],
+     "summary": {"trust": "untrusted_text", "origin": "genome_facts", "text": "CYP2C19 *1/*2: Intermediate Metabolizer."},
+     "src": "src_g_ea014b2381_k7m2p9qx"},
     "…"
   ]
 },
@@ -203,7 +240,7 @@ Input: `category`, `gene`, `min_evidence`, `detail`, `cursor`, `as_of`. Scope: `
 
 ### lookup_variant
 
-What the genome says at one position: an rsID, an HGVS name or a region up to 1 Mb, read from the tabix-indexed VCF. `call_state` is always one of `ref`, `alt`, `no_call`, `not_on_array` or `not_covered`, so "not tested" never reads as "normal". 200 lookups per day per token.
+What the genome says at one position: an rsID, an HGVS name or a region up to 1 Mb, read from the tabix-indexed VCF. `call_state` is always one of `ref`, `alt`, `no_call`, `not_on_array` or `not_covered`, so "not tested" never reads as "normal". 200 lookups per day per token. An HGVS name, a genotype, an allele or a record's id without the exact form of its field comes wrapped as `untrusted_text`, as in `get_genome_findings`.
 
 An rsID is looked up among the variants in the person's imported facts file, then in a curated rsID index, which ships empty in v0.1. An rsID outside it returns the error `rsid_unknown` instead of a `call_state`. Ask by position then: `region` as `chrN:pos-pos` on GRCh38 always returns a `call_state`.
 
@@ -427,11 +464,13 @@ A profile's family history: relatives (`view: "members"`, the default), the pare
 
 ### get_wearables
 
-Daily rollups of a profile's wearable metrics between `from` and `to`: with `view: "summary"` the latest value and coverage of every metric, with `view: "series"` and a `metric` one metric's daily series. Days from vendors whose terms keep their data from AI agents are counted in `withheld.vendor_terms` and never shown. Needs `read:wearables`.
+Daily rollups of a profile's wearable metrics between `from` and `to`: with `view: "summary"` the latest value and coverage of every metric, with `view: "series"` and a `metric` one metric's daily series. Days from vendors whose terms keep their data from AI agents are counted in `withheld.vendor_terms` and never shown. When a person set an expected interval on a phone feed (Health Auto Export) and it brought no new readings for longer than that, `limitations` says since when. The reason is not known, and a day without readings is not zero. Needs `read:wearables`.
+
+One source gives each day: the person's order decides, then the default order, never the coverage. For heart rate and continuous glucose, when another source has data in at least 3 more hours of the day, the item has `partial_day` with `source`, `hours_with_data`, `other_source`, `other_hours_with_data` and `gaps`: the local hours in which only the other source has data. In `minimal` mode the two sources are `null`. The 3 hours are a provisional choice. Steps, energy and spot checks are never marked: they come only when something happens, so an hour without them says nothing. An hour without data does not show that a device was not worn.
 
 ### list_genome_comparisons
 
-ClinVar comparison coverage by genome dataset, or the visible ClinVar change events of a profile (`view`). Each entry names the releases compared and the facts release in use. Needs `read:genome`.
+ClinVar comparison coverage by genome dataset, or the visible ClinVar change events of a profile (`view`). Each entry names the releases compared and the facts release in use. A release the file gives in no form of a version or a date comes wrapped as `untrusted_text` (`redacted` in `minimal` mode). Needs `read:genome`.
 
 ### list_notes
 

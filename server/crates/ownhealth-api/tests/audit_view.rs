@@ -59,15 +59,17 @@ async fn anchor_head(env: &Env, tamper: bool) -> anyhow::Result<i64> {
         hash.iter().map(|b| format!("{b:02x}")).collect()
     };
     let dir = env.settings.anchor_path();
+    let file = dir.join("audit-head.json");
     std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt; // a backup refuses a folder others may write
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    }
     let body =
         json!({"schema": "ownhealth.audit-anchor/v1", "seq": seq, "hash": hash, "at": "2026-11-22T08:00:00+00:00"});
-    std::fs::write(dir.join("audit-head.json"), serde_json::to_vec(&body)?)?;
+    std::fs::write(&file, serde_json::to_vec(&body)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt; // a folder or a file others may write is refused
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(seq)
 }
 

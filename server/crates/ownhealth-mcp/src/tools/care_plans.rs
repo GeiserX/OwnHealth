@@ -861,6 +861,10 @@ async fn apply_appointment(
     change: &McpChange,
 ) -> ToolResult<AppliedChange> {
     if let Some((id, _)) = appointment_target(&mut *conn, &ctx.proposer, &change.draft).await? {
+        // The record-writer lock comes before the row, as a correction by hand takes them:
+        // the other way round the two wait for each other until the server aborts one.
+        let profile = ctx.proposer.permission.profile.id;
+        ownhealth_core::lock_set::lock_record_writers(&mut *conn, profile, &["appointment"]).await?;
         sqlx::query("select id from appointment where id = $1 for update")
             .bind(id)
             .execute(&mut *conn)
@@ -1220,6 +1224,10 @@ async fn apply_supplement_plan(
     change: &McpChange,
 ) -> ToolResult<AppliedChange> {
     if let Some((id, _)) = supplement_plan_target(&mut *conn, &ctx.proposer, &change.draft).await? {
+        // The record-writer lock comes before the row, as a correction by hand takes them:
+        // the other way round the two wait for each other until the server aborts one.
+        let profile = ctx.proposer.permission.profile.id;
+        ownhealth_core::lock_set::lock_record_writers(&mut *conn, profile, &["supplement_plan"]).await?;
         sqlx::query("select id from supplement_plan where id = $1 for update")
             .bind(id)
             .execute(&mut *conn)
