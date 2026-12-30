@@ -1097,6 +1097,14 @@ impl Asked {
         Ok(sqlx::query_scalar(last).bind(tool).fetch_one(&self.db.pool).await?)
     }
 
+    /// The CYP2C9 row that the drug check for phenytoin reads. Its answer does not print the source of the text.
+    async fn phenytoin_row(&self) -> anyhow::Result<Value> {
+        let mut c = self.db.pool.acquire().await?;
+        let rows = ownhealth_genome::pgx_for_drug(&mut c, self.fam.profile("alex"), "RxNorm:8183", None).await?;
+        let row = rows.into_iter().find(|r| r["gene"] == "CYP2C9");
+        row.ok_or_else(|| anyhow::anyhow!("no CYP2C9 row"))
+    }
+
     /// The answer over HTTP, after a check that the agent tool gives the same results and texts, and the sources
     /// that the audit entry of each names.
     async fn ask(&self, drug: &str) -> anyhow::Result<(Value, [Vec<String>; 2])> {
@@ -1863,12 +1871,7 @@ async fn a_phenytoin_text_labelled_for_the_score_is_quoted() -> R {
         let (out, audits) = e.ask("phenytoin").await?;
         let what = format!("in order {in_order}: {out}");
         assert_eq!(file_quotes(&out), [("Newer text", json!([a, b]))], "{what}");
-        let rows = out["pgx"].as_array().into_iter().flatten();
-        let row = rows
-            .filter(|r| r["gene"] == "CYP2C9")
-            .cloned()
-            .next()
-            .unwrap_or_default();
+        let row = e.phenytoin_row().await?;
         assert_eq!(
             (&row["guidance_src"], &row["guidance_cpic_version"]),
             (&json!(b), &json!("2026-12")),
@@ -1898,12 +1901,7 @@ async fn a_phenytoin_answer_without_an_accepted_text_names_no_file() -> R {
             let what = format!("hidden label {hidden_label:?}, in order {in_order}: {out}");
             assert!(file_quotes(&out).is_empty(), "{what}");
             assert!(out["not_assessed"].to_string().contains("DPWG"), "{what}");
-            let rows = out["pgx"].as_array().into_iter().flatten();
-            let row = rows
-                .filter(|r| r["gene"] == "CYP2C9")
-                .cloned()
-                .next()
-                .unwrap_or_default();
+            let row = e.phenytoin_row().await?;
             assert_eq!(row["guidance"], json!([]), "{what}");
             assert_eq!(
                 (&row["guidance_src"], &row["guidance_cpic_version"]),
@@ -2009,21 +2007,12 @@ async fn a_label_decides_no_status_beside_a_score() -> R {
     ))
     .await?;
     let page = e.page("/api/profiles/alex/genome").await?;
-    let boxes = page["pgx_grid"].as_array().into_iter().flatten();
-    let boxed = boxes
-        .filter(|r| r["gene"] == "CYP2C9")
-        .cloned()
-        .next()
-        .unwrap_or_default();
-    assert_eq!(boxed["actionable"], false, "{page}");
+    let mut boxes = page["pgx_grid"].as_array().into_iter().flatten();
+    let boxed = boxes.find(|r| r["gene"] == "CYP2C9");
+    assert_eq!(boxed.map(|b| &b["actionable"]), Some(&json!(false)), "{page}");
     let (out, _) = e.ask("phenytoin").await?;
-    let rows = out["pgx"].as_array().into_iter().flatten();
-    let row = rows
-        .filter(|r| r["gene"] == "CYP2C9")
-        .cloned()
-        .next()
-        .unwrap_or_default();
-    assert_eq!(row["actionable"], false, "{out}");
+    let row = e.phenytoin_row().await?;
+    assert_eq!(row["actionable"], false, "{row}");
     assert!(file_quotes(&out).is_empty(), "{out}");
     Ok(())
 }
