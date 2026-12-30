@@ -972,7 +972,7 @@ export interface DrugCheckView {
 		gene: string;
 		diplotype: string | null;
 		phenotype: string | null;
-		activity_score: number | null;
+		activity_score: string | null;
 		evidence: string;
 		confidence: string;
 		call_state: CallState | null;
