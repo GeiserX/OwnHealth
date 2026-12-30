@@ -1315,3 +1315,61 @@ async fn a_newer_file_without_an_entry_for_the_drug_hides_no_older_text() -> R {
     }
     Ok(())
 }
+
+/// Two files give the same phenotype with another score, which can mean another dose. A text stays with the result
+/// of its own file, also when the file that gives the result has only a text of another guideline.
+#[tokio::test]
+async fn a_text_for_another_score_is_not_quoted_for_this_one() -> R {
+    let scored = |score: f64| {
+        let mut fact = cyp("alt");
+        fact["value"]["phenotype"] = json!("Intermediate Metabolizer");
+        fact["value"]["activity_score"] = json!(score);
+        fact
+    };
+    for (guideline, version) in [
+        ("CPIC", "2026-12"),
+        ("CPIC", "2026-06"),
+        ("DPWG", "2026-12"),
+        ("DPWG", "2026-06"),
+    ] {
+        let mut one = text_file(&scored(1.0), "phenytoin", "high", "Text one", version);
+        one["facts"][0]["drug_guidance"][0]["source"] = json!(guideline);
+        let two = text_file(&scored(1.5), "phenytoin", "medium", "Text two", "2026-09");
+        // phenytoin also reads this marker
+        let marker = text_file(
+            &hla("HLA-B*15:02", false),
+            "another-drug",
+            "high",
+            "Other text",
+            "2026-03",
+        );
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            e.seed(&marker).await?;
+            let a = if in_order {
+                let a = e.seed(&one).await?;
+                e.seed(&two).await?;
+                a
+            } else {
+                e.seed(&two).await?;
+                e.seed(&one).await?
+            };
+            let (out, _) = e.ask("phenytoin").await?;
+            let what = format!("{guideline} {version}, in order {in_order}: {out}");
+            let scores: Vec<_> = out["pgx"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["gene"] == "CYP2C9")
+                .collect();
+            assert_eq!(scores.len(), 2, "both results show, {what}");
+            let want = if guideline == "DPWG" {
+                vec![("Text one", json!([a]))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(file_quotes(&out), want, "{what}");
+        }
+    }
+    Ok(())
+}
