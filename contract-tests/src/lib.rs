@@ -283,25 +283,23 @@ impl Client {
         Ok(r.json)
     }
 
-    /// Poll `/api/jobs?ids=` until every job is done or dead; returns the job rows.
+    /// Poll `/api/jobs?ids=` until every job is done or dead (`job_ended`); returns the job rows.
     pub async fn wait_jobs(&self, ids: &[i64]) -> anyhow::Result<Vec<Value>> {
         let q: Vec<String> = ids.iter().map(i64::to_string).collect();
+        let mut last = Vec::new();
         for _ in 0..240 {
             let r = self
                 .get(&format!("/api/jobs?ids={}", q.join(",")))
                 .await?
                 .expect(200)?;
             let jobs = r.json["jobs"].as_array().cloned().unwrap_or_default();
-            if jobs.len() == ids.len()
-                && jobs
-                    .iter()
-                    .all(|j| matches!(j["state"].as_str(), Some("done" | "dead" | "failed")))
-            {
+            if jobs.len() == ids.len() && jobs.iter().all(job_ended) {
                 return Ok(jobs);
             }
+            last = jobs;
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        bail!("jobs {ids:?} did not finish in 60 s")
+        bail!("jobs did not finish in 60 s: {}", job_states(ids, &last))
     }
 
     /// Upload and wait for the import jobs; returns (upload answer, finished jobs).
@@ -856,6 +854,24 @@ pub fn psql(sql: &str) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+/// Whether a job of `/api/jobs` has ended. `failed` is no end: the server records the failure first, and then makes
+/// the job `dead` and files its review item, or `done` when its import was saved after all.
+fn job_ended(job: &Value) -> bool {
+    matches!(job["state"].as_str(), Some("done" | "dead"))
+}
+
+/// The state of each job in `ids`, as the last answer (`jobs`) gave it.
+fn job_states(ids: &[i64], jobs: &[Value]) -> String {
+    let state = |id: &i64| {
+        jobs.iter()
+            .find(|j| j["id"] == *id)
+            .and_then(|j| j["state"].as_str())
+            .unwrap_or("not listed")
+    };
+    let states: Vec<String> = ids.iter().map(|id| format!("{id} {}", state(id))).collect();
+    states.join(", ")
+}
+
 /// Sorted strings of a JSON array.
 pub fn strings(v: &Value) -> Vec<String> {
     let mut out: Vec<String> = v
@@ -883,4 +899,41 @@ pub fn data(path: &str) -> anyhow::Result<Vec<u8>> {
         .join("data")
         .join(path);
     std::fs::read(&p).with_context(|| format!("reading {}", p.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_has_ended_when_it_is_done_or_dead() {
+        let ends = ["queued", "running", "failed", "done", "dead"]
+            .map(|s| (s, job_ended(&json!({"state": s}))));
+        assert_eq!(
+            ends,
+            [
+                ("queued", false),
+                ("running", false),
+                ("failed", false),
+                ("done", true),
+                ("dead", true)
+            ]
+        );
+        assert!(
+            !job_ended(&json!({})),
+            "a job without a state has not ended"
+        );
+    }
+
+    #[test]
+    fn the_states_name_each_job_that_was_asked_for() {
+        let jobs = [
+            json!({"id": 8, "state": "failed"}),
+            json!({"id": 7, "state": "done"}),
+        ];
+        assert_eq!(
+            job_states(&[7, 8, 9], &jobs),
+            "7 done, 8 failed, 9 not listed"
+        );
+    }
 }

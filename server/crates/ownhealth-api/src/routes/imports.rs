@@ -38,7 +38,7 @@ use ownhealth_core::documents::{
 };
 use ownhealth_core::pyjson::row_to_json;
 use ownhealth_core::storage::Volume;
-use ownhealth_core::{Error, Runtime, ids};
+use ownhealth_core::{Error, Runtime, ids, import_total};
 pub use ownhealth_devices::WEARABLE_JOBS;
 use ownhealth_genome::clinvar::is_minor_now;
 use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
@@ -737,6 +737,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
 ///   document does not exist yet shows its filename and error with read:records on its profile.
 /// - a genome import: as it is, but for a minor its result names the document only, and its error names no
 ///   single fact ([`withhold_genome_details`]).
+/// - how many entries a structured job found in an earlier file: only to who may open every file of the household.
+///   Anyone else gets the total alone ([`import_total`]).
 /// - the matches a PDF job counts with an earlier file: only to who may open that one
 ///   ([`earlier_files`]). An import from before the runs named their job, that overlapped another one of the same
 ///   document, shows no result to anyone ([`without_their_run`]).
@@ -831,6 +833,7 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
         }
     }
     let mut open_here: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+    let breakdown = import_total::opens_every_file(&mut tx, &perms).await?;
     // Audit, by profile, every job whose filename, error or result goes out.
     let mut read_jobs = BTreeMap::<_, Vec<_>>::new();
     for j in &mut jobs {
@@ -895,8 +898,11 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                         let unknown = j["id"].as_i64().is_some_and(|id| unknown.contains(&id));
                         if unknown || !perm.may_read_sensitive(scope) {
                             j["result"] = Value::Null;
-                        } else if !structured
-                            && let Some(Some(d)) = doc
+                        } else if structured {
+                            if !breakdown {
+                                j["result"] = import_total::total_alone(&j["result"]);
+                            }
+                        } else if let Some(Some(d)) = doc
                             && tells_of_matches(&j["result"])
                         {
                             let nothing = Earlier::default();

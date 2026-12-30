@@ -9,7 +9,11 @@ import { sessionGuard } from '#lib/state/app.svelte';
 export type ShcHost = { host: string; issuers: string[] };
 /** `name` and `birth_date` are what the card says, not checked against anything. */
 export type ShcCard = { iss: string; host: string; issued: string; expires: string | null; types: string[]; name: string | null; birth_date: string | null };
-export type ShcSummary = { document_id: string; accepted: number; queued: number; skipped: number; reasons: Record<string, number> };
+/** The three counts, or their `total` alone for a reader who may not open every file of the household. */
+export type ShcSummary = { document_id: string; reasons: Record<string, number> } & (
+	| { accepted: number; queued: number; skipped: number; total?: undefined }
+	| { total: number }
+);
 /** A SMART Health Link as the person sees it before approving its host (slice 23). `label` is the sender's text. */
 export type ShlLink = { host: string; label: string | null; expires: string | null; passcode: boolean; direct: boolean };
 /** A file a link held, stored before it was decrypted; sent back with the yes for its card issuers. */

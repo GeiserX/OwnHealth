@@ -1,0 +1,3 @@
+### Security
+
+- **An import no longer tells how many of its entries were already in an earlier file (#631).** The result of a FHIR, C-CDA, Apple Health or health card import said how many entries it stored, sent to review and skipped. The skipped ones were in a file that was imported before, and that file may since have moved to a profile that you may not open. The full counts now show only to a person who manages a profile and may open every file of the household. Everyone else reads how many entries the file has. This applies to older imports too, on the upload receipt, in the job list, on the document, in the answer to a health card or link and in `ownhealth/document.ndjson` of an exported archive.

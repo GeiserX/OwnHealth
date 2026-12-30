@@ -18,9 +18,9 @@
 	import { statusLabelKey } from '#lib/logic/health';
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { dateParts, dueCard, dueCardView, dueScreenOpen, gapShortKey, lockedScopes, partialScopes } from '#lib/logic/due';
-	import { firstRun, hiddenMark, isRunning, markKey, needsImports, nextMark, readMark, type FirstRunAnswers, type Mark } from '#lib/logic/first_run';
+	import { firstRun, hiddenMark, markKey, needsImports, nextMark, readMark, withFailed, type FirstRunAnswers, type Mark } from '#lib/logic/first_run';
 	import { memberCounts, showHousehold, type DashboardCounts, type MemberCounts, type StatusCounts } from '#lib/logic/household';
-	import { poller } from '#lib/logic/poll';
+	import { jobSettled, poller } from '#lib/logic/poll';
 	import { accessKey, sharedCalls } from '#lib/logic/share';
 	import { AVATAR_COLORS, app, currentProfile, setProfile } from '#lib/state/app.svelte';
 	import { saved } from '#lib/storage';
@@ -139,26 +139,37 @@
 			return { jobs, docs };
 		}, access);
 	});
-	const first = $derived(answers && firstRun({ ...answers, ...(askImports && imports.data ? imports.data : {}) }));
+	// the jobs of this list that a later question found failed, before their end is recorded
+	let failing = $state.raw<{ list: unknown; ids: number[] } | null>(null);
+	const list = $derived(imports.data && { ...imports.data, jobs: withFailed(imports.data.jobs, failing?.list === imports.data ? failing.ids : []) });
+	const first = $derived(answers && firstRun({ ...answers, ...(askImports && list ? list : {}) }));
 	const shownChoice = $derived(nextMark(choice, first));
 	// saved only from settled answers, never from a mix of an old and a new one
 	$effect(() => {
 		if (!dash.loading && !queue.loading && !imports.loading && shownChoice !== choice) choose(shownChoice);
 	});
-	// A file being read: ask about its job until it ends, then read the page again. When the asking itself
-	// keeps failing it stops, and only a click on Retry starts it again.
+	// A file being read: ask about its job until the answer is final, then read the page again. A job that says
+	// `failed` shows as failed meanwhile. When the asking itself keeps failing it stops, and only a click on Retry
+	// starts it again.
 	const POLL_MS = 5000;
-	const running = $derived(first?.step === 'processing' && shownChoice === 'on' ? first.running.join(',') : '');
+	const running = $derived(first && shownChoice === 'on' ? first.running.join(',') : '');
 	let pollFailed = $state<{ jobs: string; error: unknown } | null>(null);
 	const pollError = $derived(pollFailed?.jobs === running ? pollFailed.error : null);
 	$effect(() => {
-		void imports.data; // a new list that still names the same jobs asks again
+		const data = imports.data; // a new list that still names the same jobs asks again
 		// a profile with nothing under way: the next import, also the same one again, starts without the old error
 		if (!running) pollFailed = null;
 		if (!running || pollError) return;
 		const asked = running;
 		const ids = asked.split(',').map(Number);
-		const jobs = poller({ tick: async () => !(await listJobs(ids)).jobs.some(isRunning), ondone: reload, onfail: (error) => (pollFailed = { jobs: asked, error }), every: POLL_MS });
+		const tick = async () => {
+			const now = (await listJobs(ids)).jobs;
+			const failed = now.filter((j) => j.state === 'failed').map((j) => j.id);
+			// an answer for a list that was read again since says nothing about the new one
+			if (failed.length && imports.data === data) failing = { list: data, ids: failed };
+			return now.every(jobSettled);
+		};
+		const jobs = poller({ tick, ondone: reload, onfail: (error) => (pollFailed = { jobs: asked, error }), every: POLL_MS });
 		// the list just said that they run: the first question waits one interval too
 		const wait = setTimeout(jobs.start, POLL_MS);
 		return () => {

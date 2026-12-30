@@ -14,7 +14,7 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { offAttrs } from '#lib/logic/features';
 	import { IMPORT_POLL, imagingLines, uploadRefusal } from '#lib/logic/imaging';
-	import { poller } from '#lib/logic/poll';
+	import { jobSettled, poller } from '#lib/logic/poll';
 	import { app, currentProfile, isOn } from '#lib/state/app.svelte';
 
 	type Err = { text: string; raw: string };
@@ -78,7 +78,8 @@
 			// an answer for an upload a newer one replaced is dropped; the poller stops on its own
 			if (upload?.jobId !== id) return true;
 			upload.job = job;
-			return !job || job.state === 'done' || job.state === 'failed' || job.state === 'dead';
+			// a job that says `failed` shows as failed and is asked about again: its review item comes with the final answer
+			return !job || jobSettled(job);
 		},
 		ondone: () => {
 			load();
@@ -152,9 +153,11 @@
 	<div class="banner up" role="status">
 		<div>
 			{#if sending != null}{tp('img_uploading', sending)}
-			{:else if upError}<span class="p2err" title={upError.raw}>{upError.text}</span>
+			{:else if upError && !failed}<span class="p2err" title={upError.raw}>{upError.text}</span>
 			{:else if upload}
 				{#if failed}<span class="p2err" title={failed.last_error ?? undefined}>{t('img_job_failed')} {failed.last_error ? errText(new Error(failed.last_error)) : ''}</span>
+					<!-- the questions about it stopped getting an answer: the failure stays, and this stands under it -->
+					{#if upError}<div class="p2err" title={upError.raw}>{upError.text}</div>{/if}
 				{:else if finished}{finished.map((l) => tp(l.key, l.n)).join(' · ')}
 				{:else}{upload.duplicate ? t('img_kept_dup') : tp('img_kept', upload.files)}{/if}
 			{/if}

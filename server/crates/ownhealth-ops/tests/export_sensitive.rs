@@ -2262,3 +2262,58 @@ async fn i619_a_device_file_follows_the_later_version_of_its_note() -> R {
     }
     Ok(())
 }
+
+/// The breakdown of an import tells how much of the file was in an earlier one, which may be on another profile by now
+/// (issue 631). For a caller who may not open every file, the row of the document holds the total alone. Every other
+/// entry of the archive stays the same, so what an import reads back does too, and a device's file keeps its counts.
+#[tokio::test]
+async fn i631_an_archive_without_the_breakdown_holds_the_total_and_differs_in_nothing_else() -> R {
+    let e = Env::new().await?;
+    let mut c = e.db.pool.acquire().await?;
+    let import = json!({"accepted": 1, "queued": 2, "skipped": 40, "reasons": {"duplicate": 40, "unmapped": 2}});
+    let flags = json!({"import": import, "apple_health": {"samples": 5, "duplicates": 7, "metrics": ["steps"]}});
+    let mut files = Vec::new();
+    for (name, mime) in [
+        ("bundle.json", Some("application/fhir+json")),
+        ("watch.fit", ownhealth_core::documents::stored_mime("fit")),
+    ] {
+        let id = e.device_file(&mut c, name).await?;
+        sqlx::query("update document set mime = $2, flags = $3 where id = $1")
+            .bind(id)
+            .bind(mime)
+            .bind(&flags)
+            .execute(&mut *c)
+            .await?;
+        files.push(id.to_string());
+    }
+    drop(c);
+    let full = e.archive(ExportReach::FULL).await?;
+    let limited = ExportReach {
+        import_breakdown: false,
+        ..ExportReach::FULL
+    };
+    let limited = e.archive(limited).await?;
+    let told = |archive: &Archive| -> anyhow::Result<Vec<Value>> {
+        let rows: Vec<Value> = archive["ownhealth/document.ndjson"]
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?;
+        Ok(files
+            .iter()
+            .flat_map(|id| rows.iter().filter(move |row| row["id"] == json!(id)))
+            .map(|row| row["flags"].clone())
+            .collect())
+    };
+    assert_eq!(told(&full)?, [flags.clone(), flags.clone()], "the full archive");
+    let total = json!({
+        "import": {"total": 43, "reasons": {}},
+        "apple_health": {"total": 12, "metrics": ["steps"]},
+    });
+    assert_eq!(told(&limited)?, [total, flags], "the archive without the breakdown");
+    let changed = difference(&full, &limited);
+    assert!(
+        changed.len() == 1 && changed[0].starts_with("ownhealth/document.ndjson: "),
+        "{changed:?}"
+    );
+    Ok(())
+}

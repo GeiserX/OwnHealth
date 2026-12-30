@@ -1,0 +1,3 @@
+### Fixed
+
+- **Withdrawing or moving an Apple Health export no longer takes readings that another export also holds (#683).** Two exports of one person overlap, and OwnHealth stores each shared reading once, with the export that came first. When that export left the profile, its readings left with it, although a later export has them too. Now the other Apple Health exports of the profile are read again, as for Garmin and Strava, and the shared readings and ECGs stay. What a person withdrew, corrected or dismissed stays as they left it. Clinical records that two exports share still leave with the first one (#685). Readings and ECGs lost before this version come back when you withdraw the later export and upload it again.

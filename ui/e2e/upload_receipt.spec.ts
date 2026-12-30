@@ -107,6 +107,36 @@ test('the receipt adds up, a failed file sent again counts once, and the next re
 	await expect(panel.getByRole('link', { name: 'run.fit' })).toHaveCount(0);
 });
 
+// issue 631: who may not open every file of the household gets the total of such an import alone
+test('a file with its total alone says how many entries were read, and the totals name them as a part of their own', async ({ page }) => {
+	const panel = await open(page);
+	let csv: object = { accepted: 18, skipped: 2 };
+	let sends = 0;
+	await page.route('**/api/imports', (route) => {
+		sends++;
+		return route.fulfill({ json: { items: [
+			{ filename: 'bundle.json', kind: 'fhir_bundle', sha256: 'f' + sends, document_id: A, duplicate: false, job_id: 2 * sends - 1 },
+			{ filename: 'sensor.csv', kind: 'libreview_csv', sha256: 'c' + sends, duplicate: false, job_id: 2 * sends }
+		] } });
+	});
+	await page.route('**/api/jobs?ids=**', (route) => {
+		const ids = new URL(route.request().url()).searchParams.get('ids')!.split(',').map(Number);
+		return route.fulfill({ json: { jobs: ids.map((id) => id % 2
+			? { id, kind: 'import.fhir_bundle', state: 'done', document_id: A, result: { document_id: A, total: 43, reasons: {} } }
+			: { id, kind: 'import.cgm_csv', state: 'done', result: { queued: 0, reasons: {}, ...csv } }) } });
+	});
+	const pick = panel.locator('input[type=file]').first();
+	const said = receiptOf(panel);
+	await pick.setInputFiles([pdf('bundle.json'), pdf('sensor.csv')]);
+	await expect(said).toContainText('Entries the import counted: 63 · imported: 18 · skipped: 2 · no breakdown here: 43');
+	await expect(panel.getByText('Entries read: 43', { exact: true })).toBeVisible();
+
+	// rows that the other file left out are still told
+	csv = { accepted: 0, skipped: 0, cgm_csv: { other_rows: 5 } };
+	await pick.setInputFiles([pdf('bundle.json'), pdf('sensor.csv')]);
+	await expect(said).toContainText('Entries the import counted: 43 · no breakdown here: 43 · rows left out, not in this count: 5');
+});
+
 test('a refused upload lists every file with its reason and says nothing was stored', async ({ page }) => {
 	const panel = await open(page);
 	await page.route('**/api/imports', (route) => route.fulfill({ status: 415, json: { detail: {
@@ -250,3 +280,42 @@ test('"Go to review" opens the form of a scan that waits for typed values', asyn
 	await expect(page).toHaveURL(new RegExp(`item=${SCAN}`));
 	await expect(page.locator('.entry')).toBeVisible();
 });
+
+for (const end of ['done', 'dead', 'failed'] as const) {
+	test(`a file whose job says failed shows that at once and then its final answer: ${end}`, async ({ page }) => {
+		const panel = await open(page);
+		await page.route('**/api/imports', (route) => route.fulfill({ json: { items: [{ filename: 'run.pdf', kind: 'pdf', sha256: 'r', job_id: 1 }] } }));
+		let state: 'running' | 'failed' | 'done' | 'dead' = 'running';
+		let asked = 0;
+		await page.route('**/api/jobs?ids=**', (route) => {
+			asked++;
+			const last_error = state === 'failed' || state === 'dead' ? 'synthetic failure' : null;
+			return route.fulfill({ json: { jobs: [{ id: 1, kind: 'import.pdf', state, last_error, result: state === 'done' ? counts(A, 4, 0, 0) : null }] } });
+		});
+		// the state of the job at each time the page read the review total
+		const totals: string[] = [];
+		page.on('request', (r) => { if (new URL(r.url()).pathname === '/api/me') totals.push(state); });
+		await panel.locator('input[type=file]').first().setInputFiles([pdf('run.pdf')]);
+		const said = receiptOf(panel);
+		await expect(said).toHaveText('Importing. The totals appear here when every file has finished.');
+		state = 'failed';
+		await expect(said).toContainText('Files: 1 · failed: 1');
+		await expect.poll(() => totals).toContain('failed');
+		const before = asked;
+		state = end;
+		if (end === 'done') await expect(said).toContainText('Entries the import counted: 4 · imported: 4');
+		if (end === 'failed') {
+			await expect.poll(() => asked, { timeout: 15_000 }).toBeGreaterThan(before + 2);
+			// told once, and never as an import that still runs
+			expect(totals.filter((s) => s === 'failed')).toHaveLength(1);
+			await expect(said).toContainText('Files: 1 · failed: 1');
+			return;
+		}
+		await expect.poll(() => totals).toContain(end);
+		await expect(panel.getByRole('button', { name: 'Send again' })).toHaveCount(end === 'dead' ? 1 : 0);
+		// the answer is final: no more questions
+		const last = asked;
+		await page.waitForTimeout(5000); // two and a half poll periods
+		expect(asked).toBe(last);
+	});
+}

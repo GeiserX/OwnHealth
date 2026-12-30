@@ -4183,3 +4183,96 @@ async fn a_sidecar_row_reads_the_unit_code_it_states_as_the_structured_import_do
     assert_ne!(preview["rows"][2]["outcome"], "exact", "{preview}");
     Ok(())
 }
+
+/// The sources of the archive that an agent reads beside Alex's conditions.
+async fn cited_beside_conditions(app: &App, token: &str) -> anyhow::Result<Vec<Value>> {
+    let args = json!({"profile": "alex", "kind": "condition"});
+    let listed = call_mcp(app, token, "list_records", args).await?;
+    let records = listed["data"]["records"].as_array().context("records")?;
+    anyhow::ensure!(records.len() == 2, "{listed}");
+    Ok(records
+        .iter()
+        .filter_map(|record| record["corroborating_sources"].as_array())
+        .flatten()
+        .cloned()
+        .collect())
+}
+
+/// Issue 654: a page moves to Lucía, and nothing reads its records again there. A move withdraws the records whose own
+/// source names the file. No import of a page saves a clinical record, and the two ways that a person saves or cites
+/// one beside a page do not name it in the record's own source:
+/// - the source of an accepted proposal is the proposal, without a file;
+/// - an archive row adds a link, with a source of its own, to a record that is saved already.
+///
+/// So both conditions stay with Alex. The link stays stored, and the reads that show a citation leave it out after the
+/// move.
+#[tokio::test]
+async fn a_moved_page_leaves_an_accepted_and_a_cited_condition_on_the_old_profile() -> R {
+    let app = app().await?;
+    let token = app.pat().await?;
+    let (file, _) = original(&app).await?;
+    let doc = file["document_id"].as_str().context("document id")?;
+
+    let proposal = json!({
+        "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": "condition", "op": "add",
+        "fields": {"text": "Synthetic sprain"},
+    });
+    let queued = call_mcp(&app, &token, "propose_change", proposal).await?;
+    let proposal = queued["data"]["proposal_id"].as_str().context("proposal id")?;
+    let (status, answer) = app
+        .post("alex", &format!("/review/{proposal}/accept"), Some(json!({})))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let accepted: Uuid = serde_json::from_value(answer["result_ids"][0].clone())?;
+
+    let fields = json!({"text": "Dermatitis", "onset": "2026-09-14"});
+    let cited = saved_record(&app, "condition", fields.clone()).await?;
+    let row = json!({"kind": "condition", "source": {"sha256": file["sha256"], "page": 1}, "fields": fields});
+    let path = sidecar_path(&app, &[row]).await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    let approved = app
+        .post("alex", &path, Some(json!({"version": preview["version"]})))
+        .await?;
+    assert_eq!(approved, (StatusCode::OK, json!({"accepted": 1})));
+
+    let sources = cited_beside_conditions(&app, &token).await?;
+    let [source] = sources.as_slice() else {
+        anyhow::bail!("one citation before the move: {sources:?}");
+    };
+    let source_path = format!("/sources/{}", source.as_str().context("source id")?);
+    let (status, shown) = app.get("alex", &source_path).await?;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    call_mcp(&app, &token, "get_source", json!({"src_id": source})).await?;
+
+    let (status, moved) = app
+        .post(
+            "alex",
+            &format!("/documents/{doc}/assign"),
+            Some(json!({"profile": "lucia"})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    for (condition, how) in [(accepted, "from an accepted proposal"), (cited, "cited by the archive")] {
+        let (status, profile): (String, Uuid) =
+            sqlx::query_as("select status, profile_id from condition where id = $1")
+                .bind(condition)
+                .fetch_one(&app.rt.pool)
+                .await?;
+        let alex = app.family.profile("alex");
+        assert_eq!((status.as_str(), profile), ("current", alex), "the condition {how}");
+    }
+
+    // the link is stored; Alex's records, the source, the archive and the page itself no longer show it
+    assert_eq!(app.count("select count(*) from archive_record_source").await?, 1);
+    assert!(cited_beside_conditions(&app, &token).await?.is_empty());
+    assert_eq!(app.get("alex", &source_path).await?.0, StatusCode::NOT_FOUND);
+    let hidden = call_mcp(&app, &token, "get_source", json!({"src_id": source})).await;
+    let hidden = hidden.err().context("an agent of Alex reads the source")?.to_string();
+    assert!(hidden.contains("unknown"), "{hidden}");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "source_unavailable", "{preview}");
+    let (status, facts) = app.get("alex", &format!("/documents/{doc}/facts")).await?;
+    assert_eq!((status, facts), (StatusCode::OK, json!({"facts": []})));
+    Ok(())
+}

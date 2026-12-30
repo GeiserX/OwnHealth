@@ -5,7 +5,7 @@ use ownhealth_core::Error;
 use ownhealth_core::blobs::{BlobOwner, BlobStore, ImportHold};
 use ownhealth_core::documents::{NewDocument, create_document, create_document_without_reactivation};
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::jobs::{Job, JobContext, JobError};
+use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_core::lock_set::{RowMode, lock_document};
 use serde_json::Value;
 use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
@@ -218,20 +218,7 @@ pub(crate) async fn keep_result(conn: &mut PgConnection, job: &Job, summary: Imp
         .bind(&job.kind)
         .execute(&mut *conn)
         .await?;
-    let reported: bool = sqlx::query_scalar(
-        "select exists (select 1 from job j where j.id = $1 and j.kind = $2 and j.result->>'document_id' is null \
-           and (j.state = 'dead' or (j.state = 'failed' and exists (select 1 from review_item r \
-             where r.kind = 'job_failed' and r.payload->>'job_id' = j.id::text))))",
-    )
-    .bind(job.id)
-    .bind(&job.kind)
-    .fetch_one(&mut *conn)
-    .await?;
-    if reported {
-        return Err(JobError::retry(
-            "the job was reported as failed before its import was saved",
-        ));
-    }
+    refuse_reported(&mut *conn, job).await?;
     let written = sqlx::query(
         "update job set result = $3, \
          payload = case when $3::jsonb->>'document_id' is null then payload \
@@ -336,17 +323,61 @@ pub async fn saved_upload_result<'c>(
     saved_result(executor, job.id, &job.kind).await
 }
 
-/// Puts an upload's answer on its job and lets its file go, as [`keep_result`] does, for an import that never waits
-/// for the job's row: who holds that row can wait for the document, which this import holds. It is the last statement
-/// before the commit. When somebody holds the row, the job keeps no answer, and a later run imports the file again.
+/// An error when somebody was told that `job` failed ([`jobs::reported_as_failed`]): the import that asks here ends
+/// without its entries, and the person can send the file again. The last step before the commit. An import of a stored
+/// file holds its document by then, and no item is filed while it does, so it asks for no lock on its job.
+pub async fn refuse_reported(conn: &mut PgConnection, job: &Job) -> Result<(), JobError> {
+    if jobs::reported_as_failed(conn, job).await? {
+        return Err(JobError::retry(
+            "the job was reported as failed before its import was saved",
+        ));
+    }
+    Ok(())
+}
+
+/// The last step of an upload's import before it writes its answer: holds the job's row until the commit, so nobody
+/// can report a failure meanwhile, and refuses when somebody did ([`refuse_reported`]). An upload's job names no
+/// document that would keep the item back, so the row is all that both sides ask for.
+///
+/// The wait ends after 500 ms: the import holds its profile and its document, and who holds the row can wait for one of
+/// them. Then this is an error, nothing of the import is saved, and a later run reads the upload again.
+pub async fn hold_upload_job(conn: &mut PgConnection, job: &Job) -> Result<(), JobError> {
+    let mut limited = conn.begin().await?;
+    sqlx::query("set local lock_timeout = '500ms'")
+        .execute(&mut *limited)
+        .await?;
+    let held = sqlx::query("select id from job where id = $1 and kind = $2 for no key update")
+        .bind(job.id)
+        .bind(&job.kind)
+        .execute(&mut *limited)
+        .await;
+    match held {
+        // the lock outlives the savepoint, and the limit is for this wait alone
+        Ok(_) => limited.commit().await?,
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => {
+            limited.rollback().await?;
+            return Err(JobError::retry(
+                "the import could not be saved, because something else was using its job",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    sqlx::query("reset lock_timeout").execute(&mut *conn).await?;
+    // a statement of its own, which sees what the last holder of the row committed
+    refuse_reported(conn, job).await
+}
+
+/// The last step of an import before its commit. An upload's answer goes on its job, which lets its file go, as in
+/// [`keep_result`]. The job of a stored file gets no answer. Either is refused when somebody was told that the job
+/// failed ([`hold_upload_job`], [`refuse_reported`]).
 pub async fn keep_upload_result(conn: &mut PgConnection, job: &Job, result: &Value) -> Result<(), JobError> {
     if py::truthy(job.payload.get("document_id")) {
-        return Ok(());
+        return refuse_reported(conn, job).await;
     }
+    hold_upload_job(&mut *conn, job).await?;
     sqlx::query(
         "update job set result = $3, payload = payload || '{\"upload_released\": true}' \
-         where id = (select id from job where id = $1 and kind = $2 and result->>'document_id' is null \
-           and $3::jsonb->>'document_id' is not null for no key update skip locked)",
+         where id = $1 and kind = $2 and result->>'document_id' is null and $3::jsonb->>'document_id' is not null",
     )
     .bind(job.id)
     .bind(&job.kind)

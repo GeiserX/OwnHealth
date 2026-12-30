@@ -26,6 +26,7 @@ use ownhealth_core::blobs::{BlobError, BlobOwner, BlobStore};
 use ownhealth_core::cycle_reach::ProfileIds;
 use ownhealth_core::family::{self, FamilyCondition};
 use ownhealth_core::health_log;
+use ownhealth_core::import_total;
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
 use regex::Regex;
@@ -524,6 +525,10 @@ pub struct ExportReach {
     /// the caller asks for: nobody reads a minor's sensitive, adult-onset and carrier findings, nor the
     /// genome files, which hold them.
     pub minor: bool,
+    /// Whether a FHIR, C-CDA, Apple Health or health card file keeps the breakdown of its import: only for a caller
+    /// who may open every file of the household (`import_total::opens_every_file`). Without it the file's row holds
+    /// the total alone.
+    pub import_breakdown: bool,
 }
 
 impl ExportReach {
@@ -542,10 +547,12 @@ impl ExportReach {
         genome_granted: true,
         genome_files_granted: true,
         minor: false,
+        import_breakdown: true,
     };
 
     /// What the caller's own grant reads (`Permission::own_has`, as a change needs it), and for the
-    /// genome what the app shows.
+    /// genome what the app shows. One permission does not tell whether the caller opens the whole household, so
+    /// `import_breakdown` is off: the export route sets it.
     pub fn of(perm: &ownhealth_core::access::Permission) -> ExportReach {
         let own = perm.own_only();
         let genome_switch = own.genome_switch();
@@ -564,6 +571,7 @@ impl ExportReach {
             genome_granted: own.opens_sensitive_genome(true),
             genome_files_granted: ownhealth_core::documents::genome_document_refusal(&own, true, false).is_none(),
             minor: false,
+            import_breakdown: false,
         }
     }
 
@@ -1611,6 +1619,12 @@ pub async fn export_profile_for<W: Write + Seek>(
                     .is_some_and(|id| exported_docs.contains(&id))
             {
                 continue;
+            }
+            if table == "document" && !reach.import_breakdown {
+                let mime = row["mime"].as_str().map(str::to_string);
+                if let Some(flags) = row["flags"].as_object_mut() {
+                    import_total::total_alone_in_flags(mime.as_deref(), flags);
+                }
             }
             if table == "review_item"
                 && row.pointer("/payload/draft/record_kind").and_then(Value::as_str)

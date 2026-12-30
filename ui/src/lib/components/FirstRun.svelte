@@ -38,11 +38,12 @@
 				{#if start}{t('h1_go_d')}
 				{:else if run.step === 'held'}{tp('fr_held_d', run.waiting)}
 				{:else if run.step === 'partial'}{tp('fr_partial_d', run.waiting)}
-				{:else if !pollError}{t('fr_' + run.step + '_d')}{/if}
+				{:else if !pollError || run.step === 'failed'}{t('fr_' + run.step + '_d')}{/if}
 			</p>
 		</div>
 		<button class="btn sm" type="button" onclick={onhide}>{t('fr_hide')}</button>
 	</div>
+	{#if pollError}<NotReady error={pollError} {onretry} />{/if}
 	{#if start}
 		<div class="go">
 			<a class="btn pri" href="/import-review">{t('h1_go_upload')}</a>
@@ -52,7 +53,6 @@
 			{#if canManage}<a class="btn" href="/family">{t('h1_go_family')}</a>{/if}
 		</div>
 	{:else if run.step === 'processing'}
-		{#if pollError}<NotReady error={pollError} {onretry} />{/if}
 		<div class="go"><a class="btn pri" href={importHref}>{t('fr_processing_go')}</a></div>
 	{:else if run.step === 'held' || run.step === 'partial'}
 		<div class="go"><a class="btn pri" href="/import-review">{t('fr_held_go')}</a></div>

@@ -2,6 +2,7 @@
 // source. Every step is read from answers the server already gives this reader; what the reader may not
 // see leaves no trace here. The server decides what is accepted: these helpers only pick what to say.
 import type { Dashboard, DocumentSummary, JobInfo, ReviewItem } from '../api/types';
+import { jobSettled } from './poll.ts';
 
 /**
  * empty: nothing came in. processing: a file is being read. held: everything that came in waits for a
@@ -18,7 +19,7 @@ export interface FirstRun {
 	waiting: number;
 	/** The review item that holds a failed import's reason, when this reader has one. */
 	failedItem: string | null;
-	/** The import jobs still at work, to ask about again. */
+	/** The import jobs with no final answer yet, to ask about again: at work, or failed a moment ago. */
 	running: number[];
 	/** The page shows something recorded, with or without a source. */
 	recorded: boolean;
@@ -41,6 +42,11 @@ export interface FirstRunAnswers {
 const NOT_WAITING = new Set(['job_failed', 'restore_check_failed', 'source_gap', 'genome_reinterpretation']);
 
 export const isRunning = (j: Pick<JobInfo, 'state'>): boolean => j.state === 'queued' || j.state === 'running';
+
+/** The jobs of the list, with those that a later answer calls failed. The list itself is read again only once the
+ * answer is final: the review item with the reason comes with that. */
+export const withFailed = (jobs: JobInfo[] | null, failed: number[]): JobInfo[] | null =>
+	jobs && jobs.map((j) => (isRunning(j) && failed.includes(j.id) ? { ...j, state: 'failed' as const } : j));
 
 /** A stored result's source: a value on a card first, else a medicine. Cards the access hides are left out. */
 function firstSource(d: FirstRunAnswers['dash']): string | null {
@@ -74,21 +80,24 @@ export function firstRun(a: FirstRunAnswers): FirstRun | null {
 	const source = firstSource(a.dash);
 	const waiting = waitingCount(a);
 	const recorded = isRecorded(a.dash);
-	const at = (step: Step, more: Partial<FirstRun> = {}): FirstRun => ({ step, source, waiting, failedItem: null, running: [], recorded, ...more });
+	let running: number[] = [];
+	const at = (step: Step, failedItem: string | null = null): FirstRun => ({ step, source, waiting, failedItem, running, recorded });
 	if (source) return at(waiting ? 'partial' : 'done');
 	if (waiting) return at('held');
 	if (recorded) return null;
 	if (!a.jobs || a.docs === undefined) return null;
 	// The server blanks the file name of a job whose file this reader may not see: such a job is not told.
 	const jobs = a.jobs.filter((j) => j.profile_id === a.profileId && j.kind.startsWith('import.') && !!j.filename);
-	const running = jobs.filter(isRunning).map((j) => j.id);
-	if (running.length) return at('processing', { running });
+	running = jobs.filter((j) => !jobSettled(j)).map((j) => j.id);
+	if (jobs.some(isRunning)) return at('processing');
+	// The server has not filed the reason of this failure yet, so an item in the queue is about another one.
+	if (a.canAdd && running.length) return at('failed');
 	// A reviewer's failed import is the open item with its reason: once a person closes it, it is settled.
 	// The server takes the reason out when this reader may not open the file: then nothing is told here.
 	const failed = a.canAdd
 		? a.queue.items.find((i) => i.kind === 'job_failed' && i.profile_id === a.profileId && String(i.payload.kind ?? '').startsWith('import.') && 'error' in i.payload)
 		: undefined;
-	if (failed) return at('failed', { failedItem: failed.id });
+	if (failed) return at('failed', failed.id);
 	if (!a.docs) return null;
 	const active = a.docs.some((d) => d.status === 'active');
 	// A viewer has no review queue: the newest job tells it, while its file is still in the record.

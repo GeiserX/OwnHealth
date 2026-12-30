@@ -191,6 +191,38 @@ async fn export_zip() -> R {
     Ok(())
 }
 
+/// The document rows of an archive hold the breakdown of an import only when the caller may open every file of the
+/// household (issue 631). Alex manages this profile in both cases.
+#[tokio::test]
+async fn i631_the_export_holds_the_breakdown_of_an_import_only_for_who_opens_every_file() -> R {
+    let env = Env::new(true).await?;
+    seed(&env, "alex", None).await?;
+    let import = json!({"accepted": 1, "queued": 2, "skipped": 40, "reasons": {"duplicate": 40}});
+    let changed = sqlx::query("update document set mime = 'application/fhir+json', flags = $2 where profile_id = $1")
+        .bind(env.profile("alex"))
+        .bind(json!({"import": import}))
+        .execute(env.pool())
+        .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    let every = ownhealth_core::access::all_scopes();
+    for (full, told) in [(false, json!({"total": 43, "reasons": {}})), (true, import)] {
+        let mut c = env.pool().acquire().await?;
+        for (slug, role) in [("sam", "viewer"), ("carmen", "caregiver")] {
+            let (alex, categories) = (env.user("alex"), full.then_some(&every));
+            ownhealth_core::access::set_grant(&mut c, alex, env.profile(slug), role, categories, None, None).await?;
+        }
+        drop(c);
+        let mut alex = env.as_user(env.user("alex")).await?;
+        let r = alex.post("/api/profiles/alex/export", &json!({"fmt": "zip"})).await?;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+        let z = unzip(&r.bytes)?;
+        let rows = z.get("ownhealth/document.ndjson").map_or(&[][..], Vec::as_slice);
+        let row: Value = serde_json::from_slice(rows)?;
+        assert_eq!(row["flags"]["import"], told, "opens every file: {full}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_export_audit_leaves_no_zip_behind() -> R {
     let env = Env::new(true).await?;

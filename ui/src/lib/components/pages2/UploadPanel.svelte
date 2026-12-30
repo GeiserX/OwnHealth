@@ -2,7 +2,7 @@
 	// Upload into the current profile: lab PDF or photo, Apple Health export.zip, FHIR / IPS bundle,
 	// a LibreView or Dexcom Clarity CSV export, or OwnGenome output (genome-facts.json plus its VCF and
 	// index, as files or the whole folder). Each file becomes an import job; this panel polls the jobs
-	// until they finish, and shows what a CGM export brought under its row. The receipt (logic/receipt.ts)
+	// until every answer is final, and shows what a CGM export brought under its row. The receipt (logic/receipt.ts)
 	// says per file what happened, how many entries it counted and what to do next.
 	import { tick } from 'svelte';
 	import { ApiError, listJobs, uploadFiles } from '#lib/api';
@@ -15,7 +15,7 @@
 	import { rawGenomeFile } from '#lib/logic/genome';
 	import { cgmLines, type CgmLine } from '#lib/logic/cgm_import';
 	import { fitDocId, fitHidden, fitLines } from '#lib/logic/fit_import';
-	import { againWith, folderFiles, jobEnded, nextWaiting, onScreen, OUTCOMES, pending, receipt, refusedFiles, replaceRows, resultDoc, withJobs, withKnownJobs, withUpload, type LeftOut as NotSent, type Receipt, type ReceiptRow, type Upload } from '#lib/logic/receipt';
+	import { againWith, folderFiles, jobEnded, newsOf, nextWaiting, onScreen, OUTCOMES, pending, receipt, refusedFiles, replaceRows, resultDoc, toAsk, withJobs, withKnownJobs, withUpload, type LeftOut as NotSent, type Receipt, type ReceiptRow, type Upload } from '#lib/logic/receipt';
 	import FitResult from './FitResult.svelte';
 	import GarminResult from './GarminResult.svelte';
 	import { garminReadings, exportSummary, isActivityExportJob, mixedGadgetbridge } from '#lib/logic/garmin_import';
@@ -93,7 +93,7 @@
 			const res = await uploadFiles(profile, files, archive);
 			// the panel closed or moved to another profile while the files travelled: their rows stay out
 			if (gone) return;
-			const added = { id: ++sends, items: follow(res.items), sent: files, archive, left: out, opens: true, told: false };
+			const added = { id: ++sends, items: follow(res.items), sent: files, archive, left: out, opens: true, told: 'nothing' as const };
 			uploads = withUpload(added, views.map((v) => v.u));
 			earlier = false;
 			poll();
@@ -119,7 +119,7 @@
 		try {
 			const res = await uploadFiles(profile, files, u.archive);
 			if (gone) return;
-			const now = { ...u, items: replaceRows(u.items, at, follow(res.items)), opens: false, told: false };
+			const now = { ...u, items: replaceRows(u.items, at, follow(res.items)), opens: false, told: 'nothing' as const };
 			uploads = uploads.map((o) => (o.id === u.id ? now : o));
 			poll();
 			// the button goes with the failed row
@@ -132,29 +132,32 @@
 		}
 	}
 
-	// One polling loop at a time, for every upload; it ends when the jobs finish, the panel unmounts, or listJobs
-	// keeps failing.
+	// One polling loop at a time, for every upload; it ends when every answer is final (a job that says `failed` is
+	// asked about again), the panel unmounts, or listJobs keeps failing.
 	const jobPoll = poller({
 		tick: async () => {
 			tell();
 			const asked = uploads;
-			const ids = asked.flatMap((u) => u.items.flatMap((i) => (i.job_id != null && !jobEnded(jobs[i.job_id]) ? [i.job_id] : [])));
+			const ids = toAsk(asked, jobs);
 			if (!ids.length) return true;
-			const res = await listJobs([...new Set(ids)]);
+			const res = await listJobs(ids);
 			if (asked !== uploads || gone) return false;
 			jobs = withJobs(jobs, res.jobs);
 			tell();
-			return !uploads.some((u) => pending(u, jobs));
+			return !toAsk(uploads, jobs).length;
 		},
 		ondone: () => {},
 		onfail: (e) => (pollError = { text: errText(e), raw: errRaw(e) })
 	});
-	// The page reads its lists again when the last import of an upload ends. Only the newest upload opens a document.
+	// The page reads its lists again when the last import of an upload ends, and once more when a failure among them is
+	// final. Only the newest upload opens a document, and only the first time: later the person may be at work elsewhere.
 	function tell() {
 		for (const u of uploads) {
-			if (u.told || pending(u, jobs)) continue;
-			u.told = true;
-			ondone(u.opens && u === uploads[0] ? docIds(u.items) : []);
+			const news = newsOf(u, jobs);
+			if (!news) continue;
+			const first = u.told === 'nothing';
+			u.told = news;
+			ondone(first && u.opens && u === uploads[0] ? docIds(u.items) : []);
 		}
 	}
 	function poll() {
@@ -218,11 +221,13 @@
 			...(left ? [tf('rc_f_left', { n: left })] : [])
 		]);
 	const entriesText = (e: NonNullable<ReceiptRow['entries']>) =>
-		listed([
+		// when nothing more is known of any entry or row, the line says only how many entries were read
+		e.read && e.read === e.total && !e.out ? tf('rc_read', { n: e.read }) : listed([
 			tf('rc_entries', { n: e.total }),
 			...(e.imported ? [tf('rc_e_imported', { n: e.imported })] : []),
 			...(e.review ? [tf('rc_e_review', { n: e.review })] : []),
 			...(e.skipped ? [tf('rc_e_skipped', { n: e.skipped })] : []),
+			...(e.read ? [tf('rc_e_read', { n: e.read })] : []),
 			...(e.out ? [tf('rc_e_out', { n: e.out })] : [])
 		]);
 	const totalText = (got: Receipt) =>

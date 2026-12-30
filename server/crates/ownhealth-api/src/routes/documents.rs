@@ -22,7 +22,8 @@
 //! import; a SMART Health Card's rows show only to a reader the file would open for (anyone else gets
 //! `flags.shc_withheld`); the list and the detail go out with `Cache-Control: private, no-store`; and
 //! `open_review` counts only the open items the review list shows the reader (none when they cannot
-//! review there).
+//! review there). `reading` is there only for a device export whose readings a later import has to bring
+//! back: `queued` while that import waits or runs, `failed` when none does (`documents::owed_readings`).
 
 use std::collections::BTreeSet;
 
@@ -34,16 +35,18 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ownhealth_auth::sessions::require_step_up;
 use ownhealth_core::access::{
-    CYCLE_DATA, Permission, Principal, ProfileRef, effective_permission, lock_own_permission, require,
+    CYCLE_DATA, Permission, Principal, ProfileRef, accessible_profiles, effective_permission, lock_own_permission,
+    require,
 };
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::documents::{
-    document_is_sensitive, hides_existence, may_read_genome_document, scope_for, scope_sql, sensitive_document_sql,
+    document_is_sensitive, hides_existence, may_read_genome_document, owed_readings, scope_for, scope_sql,
+    sensitive_document_sql,
 };
 use ownhealth_core::lock_set::RowMode;
 use ownhealth_core::pyjson::{parse_datetime, pydantic_datetime, row_to_json};
-use ownhealth_core::{Error, Runtime};
+use ownhealth_core::{Error, Runtime, import_total};
 use serde_json::{Map, Value, json};
 use sqlx::Connection as _;
 use sqlx::postgres::PgRow;
@@ -139,13 +142,15 @@ fn unknown(message: &str) -> ApiError {
 /// held but OwnHealth did not import (sexual activity, menstrual flow: `apple_health.not_imported`)
 /// reach only a reader with read:sensitive. `hide_card_rows` ([`card_rows_hidden`]) leaves out the
 /// SMART Health Card rows and sets [`SHC_WITHHELD`]. `open_review` counts the items the review list shows the reader
-/// (`review::shown_per_document`).
+/// (`review::shown_per_document`). Without `breakdown` ([`import_total::opens_every_file`]) an import tells only how
+/// many entries it read.
 fn summary(
     row: &Map<String, Value>,
     snippet: Option<&str>,
     perm: &Permission,
     open_review: i64,
     hide_card_rows: bool,
+    breakdown: bool,
 ) -> Map<String, Value> {
     let cgm = row.get("flags").and_then(|f| f.get("cgm_csv")).is_some();
     let scope = scope_for(row.get("doc_type").and_then(Value::as_str), cgm);
@@ -171,6 +176,9 @@ fn summary(
                 .collect()
         })
         .unwrap_or_default();
+    if !breakdown {
+        import_total::total_alone_in_flags(row.get("mime").and_then(Value::as_str), &mut flags);
+    }
     if hide_card_rows {
         // the document is still a card: the page says its rows are withheld, and never renders (or
         // requests) a card photo as a plain scan
@@ -476,6 +484,9 @@ pub async fn list_for(
     }
     let docs: Vec<Uuid> = rows.iter().map(|row| row.try_get("id")).collect::<Result<_, _>>()?;
     let open = super::review::shown_per_document(&mut *conn, &perm, &docs).await?;
+    let owed = owed_readings(&mut *conn, &docs).await?;
+    let perms = accessible_profiles(&mut *conn, principal).await?;
+    let breakdown = import_total::opens_every_file(&mut *conn, &perms).await?;
     let mut items = Vec::new();
     let mut ids = Vec::new();
     for (row, doc) in rows.iter().zip(&docs) {
@@ -488,13 +499,17 @@ pub async fn list_for(
         };
         perm.record_read(&[row.try_get("access_scope")?]);
         let hide = card_rows_hidden(&mut *conn, &j, &perm).await?;
-        let mut item = summary(&j, snip, &perm, open.get(doc).copied().unwrap_or(0), hide);
+        let open_review = open.get(doc).copied().unwrap_or(0);
+        let mut item = summary(&j, snip, &perm, open_review, hide, breakdown);
         // the day this document counts as `done` evidence from: its collection day, else its report
         // day, the rule prevention::evidence applies
         item.insert(
             "evidence_day".into(),
             j.get("evidence_day").cloned().unwrap_or(Value::Null),
         );
+        if let Some(state) = owed.get(doc) {
+            item.insert("reading".into(), json!(state));
+        }
         items.push(Value::Object(item));
     }
     let action = if q.is_some() { "search" } else { "read" };
@@ -552,7 +567,10 @@ async fn get_document(
     let mut tx = rt.pool.begin().await?;
     let doc = visible_document(&mut tx, &principal, document_id, None, false).await?;
     let open = super::review::shown_per_document(&mut tx, &doc.perm, &[document_id]).await?;
+    let owed = owed_readings(&mut tx, &[document_id]).await?;
     let hide_card_rows = card_rows_hidden(&mut tx, &doc.row, &doc.perm).await?;
+    let perms = accessible_profiles(&mut tx, &principal).await?;
+    let breakdown = import_total::opens_every_file(&mut tx, &perms).await?;
     let opens = ownhealth_core::documents::file_opens(&mut tx, &doc.perm, document_id).await?;
     let pages: Vec<PgRow> = sqlx::query(
         "select page_no, width_pt, height_pt, text_layer_ok, flags from document_page where document_id = $1 \
@@ -586,7 +604,11 @@ async fn get_document(
         &doc.perm,
         open.get(&document_id).copied().unwrap_or(0),
         hide_card_rows,
+        breakdown,
     );
+    if let Some(state) = owed.get(&document_id) {
+        out.insert("reading".into(), json!(state));
+    }
     out.insert("mime".into(), doc.row.get("mime").cloned().unwrap_or(Value::Null));
     out.insert(
         "size_bytes".into(),

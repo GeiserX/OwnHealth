@@ -1,5 +1,6 @@
 //! An upload whose import was saved, and whose worker stopped before the job was marked done: whatever runs the job
-//! after that answers from what was saved. Synthetic files only.
+//! after that answers from what was saved. And the other way round: once somebody was told that an import failed, its
+//! late worker saves nothing. Synthetic files only.
 
 mod common;
 mod fit_writer;
@@ -7,10 +8,12 @@ mod fit_writer;
 use std::time::Duration;
 
 use common::{Env, R};
-use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, sha256_of};
+use ownhealth_core::blobs::{BlobOwner, HOLD_JOB, REMOVE_UPLOAD_JOB, sha256_of};
 use ownhealth_core::documents::DROP_MOVED_JOB;
-use ownhealth_core::jobs::{self, EnqueueOptions, Job};
+use ownhealth_core::jobs::{self, EnqueueOptions, HandlerResult, Job};
+use ownhealth_core::review::{ReviewItemIn, create_item};
 use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 /// One file of each kind, with a name for the messages.
@@ -32,6 +35,18 @@ fn uploads() -> anyhow::Result<Vec<(&'static str, &'static str, Vec<u8>)>> {
             fit_writer::run_with_gps(),
         ),
     ])
+}
+
+/// The files of [`uploads`] and an export ZIP of each service.
+fn every_upload() -> anyhow::Result<Vec<(&'static str, &'static str, Vec<u8>)>> {
+    let mut every = uploads()?;
+    let garmin = include_bytes!("../../../../fixtures/garmin/lucia-history.zip");
+    let strava = include_bytes!("../../../../fixtures/strava/lucia-history.zip");
+    let fitbit = include_bytes!("../../../../fixtures/fitbit/legacy.zip");
+    every.push(("a Garmin export", "import.garmin_zip", garmin.to_vec()));
+    every.push(("a Strava export", "import.strava_zip", strava.to_vec()));
+    every.push(("a Fitbit export", "import.fitbit_takeout", fitbit.to_vec()));
+    Ok(every)
 }
 
 /// A Gadgetbridge database of one band with one resting heart rate, on 2026-10-26.
@@ -79,6 +94,12 @@ async fn upload(env: &Env, kind: &str, bytes: &[u8]) -> anyhow::Result<Job> {
 async fn run(env: &Env, job: &Job) -> anyhow::Result<Value> {
     let import = jobs::handler_for(&job.kind).expect("import handler");
     Ok(import(env.ctx.clone(), job.clone()).await?.expect("import summary"))
+}
+
+/// One run of `job`, and the error when it has one.
+async fn attempt(env: &Env, job: &Job) -> HandlerResult {
+    let import = jobs::handler_for(&job.kind).expect("import handler");
+    import(env.ctx.clone(), job.clone()).await
 }
 
 /// The state and the answer of the job, and how many review items there are.
@@ -238,36 +259,298 @@ async fn a_run_that_waited_for_the_import_answers_from_it() -> R {
     Ok(())
 }
 
-/// Who ends a job holds its row and can wait for the document, which the import holds. The import does not wait for
-/// the row: it commits its readings and saves no answer. A FIT file with a route lets its upload go after that commit,
-/// when it holds nothing, and that step waits a moment only.
+/// How many documents and readings there are.
+async fn saved_rows(env: &Env) -> anyhow::Result<(i64, i64)> {
+    Ok(
+        sqlx::query_as("select (select count(*) from document), (select count(*) from wearable_sample)")
+            .fetch_one(&env.db.pool)
+            .await?,
+    )
+}
+
+/// Makes the attempt that `job` is on its last one.
+async fn last_attempt(env: &Env, job: &mut Job) -> R {
+    sqlx::query("update job set max_attempts = attempts where id = $1")
+        .bind(job.id)
+        .execute(&env.db.pool)
+        .await?;
+    job.max_attempts = job.attempts;
+    Ok(())
+}
+
+/// The two ways to hold the row of a job: who ends it, and the sign of life of its worker.
+const HOLDS_THE_JOB: [&str; 2] = [
+    "select id from job where id = $1 for update",
+    "update job set locked_until = locked_until where id = $1",
+];
+
+async fn hold_the_job(env: &Env, job: &Job, held: &'static str) -> anyhow::Result<Transaction<'static, Postgres>> {
+    let mut holder = env.db.pool.begin().await?;
+    let rows = sqlx::query(held).bind(job.id).execute(&mut *holder).await?;
+    assert_eq!(rows.rows_affected(), 1, "{held}");
+    Ok(holder)
+}
+
+/// One run of `job` while `holder` holds its row. The holder commits as soon as the import is seen to wait for it.
+async fn run_until_it_waits(
+    env: &Env,
+    job: &Job,
+    mut holder: Transaction<'static, Postgres>,
+) -> anyhow::Result<HandlerResult> {
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await?;
+    let import = jobs::handler_for(&job.kind).expect("import handler");
+    let running = tokio::spawn(import(env.ctx.clone(), job.clone()));
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        let waits: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&env.db.pool)
+        .await?;
+        if waits || running.is_finished() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{}: the import neither asked for its job nor ended",
+            job.kind
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    holder.commit().await?;
+    Ok(running.await?)
+}
+
+/// What a step that must not wait for a held row gets, however slow the machine is.
+const LIMIT: Duration = Duration::from_secs(20);
+/// An import waits for its job for half a second. A slow machine can let that pass before the test lets go of the row,
+/// so one of this many runs has to end by itself.
+const TRIES: usize = 5;
+const REPORTED: &str = "reported as failed";
+const HELD: &str = "something else was using its job";
+
+/// The lease of an upload's last attempt ends, and somebody is told that the import failed. When its worker goes on
+/// after that, it saves nothing: there is no document and no reading, and the job and its one item stay as they are.
+/// The same when the job still owes the removal of its file and is only `failed`.
 #[tokio::test]
-async fn an_upload_never_waits_for_who_holds_its_job() -> R {
-    for (what, kind, bytes) in uploads()? {
-        for held in [
-            "select id from job where id = $1 for update",
-            "update job set locked_until = locked_until where id = $1",
-        ] {
+async fn an_upload_that_was_reported_as_failed_saves_nothing_afterwards() -> R {
+    for (what, kind, bytes) in every_upload()? {
+        for owes_a_removal in [false, true] {
+            let case = format!("{what}, owes a removal {owes_a_removal}");
             let env = Env::new().await?;
-            let job = upload(&env, kind, &bytes).await?;
-            let mut holder = env.db.pool.begin().await?;
-            let rows = sqlx::query(held).bind(job.id).execute(&mut *holder).await?;
-            assert_eq!(rows.rows_affected(), 1, "{what}: {held}");
-            let import = jobs::handler_for(kind).expect("import handler");
-            let running = tokio::spawn(import(env.ctx.clone(), job.clone()));
-            for _ in 0..400 {
-                if running.is_finished() || !documents(&env).await?.is_empty() {
+            let mut job = upload(&env, kind, &bytes).await?;
+            last_attempt(&env, &mut job).await?;
+            if owes_a_removal {
+                sqlx::raw_sql(
+                    "create function no_removal() returns trigger language plpgsql as $$ begin \
+                       if new.kind = 'blobs.remove_upload' then raise exception 'no removal now'; end if; \
+                       return new; end $$; \
+                     create trigger no_removal before insert on job for each row execute function no_removal()",
+                )
+                .execute(&env.db.pool)
+                .await?;
+            }
+            let (before, (_, _, items)) = (saved_rows(&env).await?, ended(&env, &job).await?);
+            let_the_lease_end(&env, &job).await?;
+            let state = if owes_a_removal { "failed" } else { "dead" };
+            let told = (state.to_string(), None, items + 1);
+            assert_eq!(ended(&env, &job).await?, told, "{case}: before the import");
+
+            let answer = attempt(&env, &job).await;
+            assert_eq!(
+                saved_rows(&env).await?,
+                before,
+                "{case}: saved after somebody was told that it failed"
+            );
+            let refused = answer.expect_err("the import answers with an error");
+            assert!(refused.message.contains(REPORTED), "{case}: {}", refused.message);
+            // its worker reports that error on a job that is no longer its own
+            jobs::fail(&env.db.pool, &job, &refused, &env.ctx.worker_id).await?;
+            assert_eq!(ended(&env, &job).await?, told, "{case}: after the import");
+        }
+    }
+    Ok(())
+}
+
+/// The same for a job that reads a stored file again: the document gets no reading and no import mark.
+#[tokio::test]
+async fn a_stored_file_that_was_reported_as_failed_is_not_imported_afterwards() -> R {
+    for (what, kind, bytes) in every_upload()? {
+        for state in ["dead", "failed"] {
+            let case = format!("{what}, {state}");
+            let env = Env::new().await?;
+            let (doc, last) = read_again(&env, kind, &bytes).await?;
+            let (_, _, items) = ended(&env, &last).await?;
+            let_the_lease_end(&env, &last).await?;
+            sqlx::query("update job set state = $2 where id = $1")
+                .bind(last.id)
+                .bind(state)
+                .execute(&env.db.pool)
+                .await?;
+            let told = (state.to_string(), None, items + 1);
+            assert_eq!(ended(&env, &last).await?, told, "{case}: before the import");
+
+            let answer = attempt(&env, &last).await;
+            let marked: bool = sqlx::query_scalar("select flags ? 'import' from document where id = $1")
+                .bind(doc)
+                .fetch_one(&env.db.pool)
+                .await?;
+            assert_eq!(
+                (readings(&env, doc).await?, marked),
+                (0, false),
+                "{case}: saved after somebody was told that it failed"
+            );
+            let refused = answer.expect_err("the import answers with an error");
+            assert!(refused.message.contains(REPORTED), "{case}: {}", refused.message);
+            assert_eq!(ended(&env, &last).await?, told, "{case}: after the import");
+        }
+    }
+    Ok(())
+}
+
+/// The failure of an upload's last attempt is recorded and nobody was told yet when the import is saved after all. The
+/// pass that would tell somebody ends the job as done.
+#[tokio::test]
+async fn an_upload_saved_before_its_item_was_filed_ends_done() -> R {
+    for (what, kind, bytes) in every_upload()? {
+        let env = Env::new().await?;
+        let mut job = upload(&env, kind, &bytes).await?;
+        last_attempt(&env, &mut job).await?;
+        sqlx::query(
+            "update job set state = 'failed', last_error = 'JobError: lease expired', finished_at = now(), \
+             locked_by = null, locked_until = null where id = $1",
+        )
+        .bind(job.id)
+        .execute(&env.db.pool)
+        .await?;
+        let saved = attempt(&env, &job).await;
+        let saved = saved.unwrap_or_else(|e| panic!("{what}: {}", e.message));
+        let (_, _, items) = ended(&env, &job).await?;
+        assert_eq!(jobs::reap_expired(&env.db.pool).await?, 1, "{what}");
+        assert_eq!(ended(&env, &job).await?, ("done".to_string(), saved, items), "{what}");
+    }
+    Ok(())
+}
+
+/// Somebody is telling that the import failed while the import comes to its end: that transaction holds the job, and
+/// its item is not committed yet. The import waits for it and then saves nothing.
+#[tokio::test]
+async fn an_upload_waits_for_who_is_reporting_its_failure() -> R {
+    for (what, kind, bytes) in every_upload()? {
+        for state in ["dead", "failed"] {
+            let case = format!("{what}, {state}");
+            let mut errors = Vec::new();
+            loop {
+                assert!(errors.len() < TRIES, "{case}: no run saw the report: {errors:?}");
+                let env = Env::new().await?;
+                let job = upload(&env, kind, &bytes).await?;
+                let before = saved_rows(&env).await?;
+                let mut reporter = hold_the_job(&env, &job, HOLDS_THE_JOB[0]).await?;
+                let item = ReviewItemIn {
+                    kind: "job_failed".into(),
+                    household_id: Some(env.fam.household_id),
+                    profile_id: Some(env.fam.profile("lucia")),
+                    payload: json!({"job_id": job.id, "kind": kind}),
+                    ..ReviewItemIn::default()
+                };
+                create_item(&mut reporter, &item).await?;
+                sqlx::query(
+                    "update job set state = $2, finished_at = now(), locked_by = null, locked_until = null \
+                     where id = $1",
+                )
+                .bind(job.id)
+                .bind(state)
+                .execute(&mut *reporter)
+                .await?;
+                let answer = run_until_it_waits(&env, &job, reporter).await?;
+                assert_eq!(saved_rows(&env).await?, before, "{case}: saved beside the report");
+                let refused = answer.expect_err("the import answers with an error").message;
+                if refused.contains(REPORTED) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(refused.contains(HELD), "{case}: {refused}");
+                errors.push(refused);
             }
-            let stored = documents(&env).await?.len();
-            assert_eq!(stored, 1, "{what}: the import waited for its job's row: {held}");
+        }
+    }
+    Ok(())
+}
+
+/// Somebody holds the job of an upload for long. The import gives up after a moment, while the row is still held, and
+/// leaves nothing: no document, no reading and no answer. The upload stays, and the next run saves the import, once.
+#[tokio::test]
+async fn an_upload_whose_job_is_held_saves_nothing_and_runs_again() -> R {
+    for (what, kind, bytes) in every_upload()? {
+        for held in HOLDS_THE_JOB {
+            let case = format!("{what}: {held}");
+            let env = Env::new().await?;
+            let job = upload(&env, kind, &bytes).await?;
+            let before = saved_rows(&env).await?;
+            let holder = hold_the_job(&env, &job, held).await?;
+            let ended_beside = tokio::time::timeout(LIMIT, attempt(&env, &job)).await;
             holder.rollback().await?;
-            running.await??;
-            assert_eq!(documents(&env).await?.len(), 1, "{what}: {held}");
+            let Ok(answer) = ended_beside else {
+                panic!("{case}: the import waited as long as its job was held");
+            };
+            assert_eq!(saved_rows(&env).await?, before, "{case}: saved without its job");
+            let refused = answer.expect_err("the import answers with an error");
+            assert!(refused.message.contains(HELD), "{case}: {}", refused.message);
+            assert!(!refused.permanent, "{case}: it never runs again");
             let (state, result, _) = ended(&env, &job).await?;
-            assert_eq!((state.as_str(), result), ("running", None), "{what}: {held}");
+            assert_eq!((state.as_str(), result), ("running", None), "{case}");
+
+            let removals = [HOLD_JOB.to_string(), REMOVE_UPLOAD_JOB.to_string()];
+            jobs::drain(&env.ctx, "core", 10, Some(&removals)).await?;
+            let lucia = BlobOwner::Profile(env.fam.profile("lucia"));
+            assert!(
+                env.blobs.exists(lucia, &sha256_of(&bytes)),
+                "{case}: the refusal let the upload go"
+            );
+            let saved = run(&env, &job).await?;
+            let (documents, readings) = saved_rows(&env).await?;
+            assert_eq!(documents, before.0 + 1, "{case}");
+            assert!(readings > before.1, "{case}: no reading was saved");
+            assert_eq!(run(&env, &job).await?, saved, "{case}: a later run");
+            assert_eq!(saved_rows(&env).await?, (documents, readings), "{case}: saved twice");
+            let (state, result, _) = ended(&env, &job).await?;
+            assert_eq!((state.as_str(), result), ("running", Some(saved)), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Somebody holds the job of an upload for a moment, as the sign of life of its worker does. The import waits for it
+/// and is saved.
+#[tokio::test]
+async fn an_upload_outlasts_a_short_hold_of_its_job() -> R {
+    for (what, kind, bytes) in every_upload()? {
+        for held in HOLDS_THE_JOB {
+            let case = format!("{what}: {held}");
+            let mut errors = Vec::new();
+            loop {
+                assert!(errors.len() < TRIES, "{case}: no run was saved: {errors:?}");
+                let env = Env::new().await?;
+                let job = upload(&env, kind, &bytes).await?;
+                let (documents, readings) = saved_rows(&env).await?;
+                let holder = hold_the_job(&env, &job, held).await?;
+                match run_until_it_waits(&env, &job, holder).await? {
+                    Ok(answer) => {
+                        let now = saved_rows(&env).await?;
+                        assert!(now.0 == documents + 1 && now.1 > readings, "{case}: {now:?}");
+                        let (state, result, _) = ended(&env, &job).await?;
+                        assert_eq!((state.as_str(), result), ("running", answer), "{case}");
+                        break;
+                    }
+                    Err(refused) => {
+                        assert!(refused.message.contains(HELD), "{case}: {}", refused.message);
+                        errors.push(refused.message);
+                    }
+                }
+            }
         }
     }
     Ok(())

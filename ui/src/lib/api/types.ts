@@ -592,6 +592,8 @@ export interface DocumentSummary {
 	status: 'active' | 'retracted';
 	flags: Record<string, unknown>;
 	open_review: number;
+	/** Only on a device export whose readings a later import still has to bring back. */
+	reading?: 'queued' | 'failed';
 	snippet: UntrustedText | null; // full-text search hit, UI only
 	evidence_day?: IsoDate | null; // the list only: the collection day, else the report day
 }

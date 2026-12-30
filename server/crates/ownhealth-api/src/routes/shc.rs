@@ -11,7 +11,8 @@
 //!   and the same form is sent again with `approve`.
 //! - 200 `{"status": "imported", "document_id", "created", "identity", "cards": [{"iss", "host",
 //!   "issued", "expires", "types", "name", "birth_date"}], "summary"}`. `identity` is matched,
-//!   hinted, missing or mismatch; `name` and `birth_date` are what the card says, unverified.
+//!   hinted, missing or mismatch; `name` and `birth_date` are what the card says, unverified. `summary` holds
+//!   the counts of the import, or their total alone (`ownhealth_core::import_total`), here and for a link.
 //! - 422 `{"detail": {"code": "shc_refused", "reason", "message", "iss", "detail"}}`: nothing was
 //!   stored. `reason` is [`shc::Refusal::code`], `detail` its date, host, count or detail code.
 //!
@@ -43,12 +44,15 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
+use ownhealth_core::access::accessible_profiles;
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::net::Egress;
-use ownhealth_core::{Error, Runtime};
+use ownhealth_core::{Error, Runtime, import_total};
 use ownhealth_ingest_structured::shc::{self, Ask, Checked, Imported, Received, Refusal};
 use ownhealth_ingest_structured::shl_receive::{self, CardsChecked, Held, Link, Stop};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 
 use crate::Caller;
 use crate::error::ApiError;
@@ -220,8 +224,9 @@ async fn receive(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<J
     audit.resource_type = Some("document".into());
     audit.resource_ids = Some(vec![got.document_id.to_string()]);
     write_audit(&mut tx, &audit).await?;
+    let summary = summary_for(&mut tx, &caller, &got.summary).await?;
     tx.commit().await?;
-    Ok(Json(imported_json(&got)))
+    Ok(Json(imported_json(&got, &summary)))
 }
 
 /// A link's passcode as the form sent it. Its Debug never shows it.
@@ -333,8 +338,20 @@ async fn receive_link(rt: &Runtime, caller: &Caller, profile: &str, form: LinkFo
     audit.resource_type = Some("document".into());
     audit.resource_ids = Some(got.documents.iter().map(|d| d.document_id.to_string()).collect());
     write_audit(&mut tx, &audit).await?;
+    let summary = summary_for(&mut tx, caller, &got.summary).await?;
     tx.commit().await?;
-    Ok(Json(link_imported_json(&link, &got)))
+    Ok(Json(link_imported_json(&link, &got, &summary)))
+}
+
+/// The counts of an import as the caller may read them ([`import_total`]).
+async fn summary_for(conn: &mut PgConnection, caller: &Caller, summary: &ImportSummary) -> R<Value> {
+    let perms = accessible_profiles(&mut *conn, &caller.0).await?;
+    let stored = summary.to_value();
+    Ok(if import_total::opens_every_file(conn, &perms).await? {
+        stored
+    } else {
+        import_total::total_alone(&stored)
+    })
 }
 
 fn shl_refused(r: &shl_receive::Refusal) -> Fail {
@@ -358,7 +375,7 @@ fn link_json(link: &Link) -> Value {
         "direct": link.direct()})
 }
 
-fn link_imported_json(link: &Link, got: &shl_receive::Imported) -> Value {
+fn link_imported_json(link: &Link, got: &shl_receive::Imported, summary: &Value) -> Value {
     json!({
         "status": "imported",
         "link": link_json(link),
@@ -366,7 +383,7 @@ fn link_imported_json(link: &Link, got: &shl_receive::Imported) -> Value {
         "created": got.documents.iter().any(|d| d.created),
         "identity": got.identity,
         "cards": got.cards.iter().map(card_json).collect::<Vec<_>>(),
-        "summary": got.summary.to_value(),
+        "summary": summary,
         "documents": got.documents.iter().map(|d| json!({"document_id": d.document_id, "created": d.created,
             "content_type": d.content_type})).collect::<Vec<_>>(),
         "not_imported": got.not_imported.iter().map(|(t, r)| json!({"content_type": t, "reason": r}))
@@ -390,14 +407,14 @@ fn asks_json(asks: &[Ask]) -> Value {
     })
 }
 
-fn imported_json(got: &Imported) -> Value {
+fn imported_json(got: &Imported, summary: &Value) -> Value {
     json!({
         "status": "imported",
         "document_id": got.document_id,
         "created": got.created,
         "identity": got.identity,
         "cards": got.cards.iter().map(card_json).collect::<Vec<_>>(),
-        "summary": got.summary.to_value(),
+        "summary": summary,
     })
 }
 
@@ -466,7 +483,7 @@ mod tests {
             summary: ownhealth_core::ingest::ImportSummary::new("d"),
             identity: "mismatch".into(),
         };
-        let v = imported_json(&got);
+        let v = imported_json(&got, &got.summary.to_value());
         assert_eq!(v["identity"], "mismatch");
         assert_eq!(
             v["cards"][0],

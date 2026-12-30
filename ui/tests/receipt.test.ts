@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import type { ImportItem, JobInfo } from '../src/lib/api/types.ts';
-import { againWith, entriesOf, folderFiles, nextWaiting, onScreen, OUTCOMES, receipt, refusedFiles, replaceRows, resultDoc, withJobs, withKnownJobs, withUpload, type ReceiptInput, type Upload } from '../src/lib/logic/receipt.ts';
+import { againWith, entriesOf, folderFiles, newsOf, nextWaiting, onScreen, OUTCOMES, receipt, refusedFiles, replaceRows, resultDoc, toAsk, withJobs, withKnownJobs, withUpload, type ReceiptInput, type Upload } from '../src/lib/logic/receipt.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
 
 type Result = Record<string, unknown> | null;
@@ -20,7 +20,7 @@ const row = (name: string, j: JobInfo, more: Partial<ReceiptInput> = {}): Receip
 function adds(input: ReceiptInput[]) {
 	const got = receipt(input);
 	assert.equal(OUTCOMES.reduce((n, o) => n + got.files[o], 0), input.length, 'every file has one outcome');
-	assert.equal(got.entries.imported + got.entries.review + got.entries.skipped, got.entries.total);
+	assert.equal(got.entries.imported + got.entries.review + got.entries.skipped + got.entries.read, got.entries.total);
 	return got;
 }
 
@@ -46,7 +46,7 @@ test('the entries of every import kind add up to the counters of its job', () =>
 	});
 	const got = adds(input);
 	assert.equal(got.entries.total, total);
-	assert.deepEqual(got.entries, { total: 1144, imported: 1026, review: 6, skipped: 112, out: 2 });
+	assert.deepEqual(got.entries, { total: 1144, imported: 1026, review: 6, skipped: 112, read: 0, out: 2 });
 	assert.equal(got.unknown, 0);
 });
 
@@ -119,10 +119,55 @@ for (const kind of ['fhir_bundle', 'ccda', 'apple_health'])
 		assert.deepEqual([retry.rows[0].outcome, retry.entries.imported, retry.entries.total], ['imported', 6, 12]);
 	});
 
+// issue 631: who may not open every file of the household gets the total alone
+const total = (n: number, reasons: Record<string, number> = {}) => ({ document_id: 'd1', total: n, reasons });
+
+for (const kind of ['fhir_bundle', 'ccda', 'apple_health'])
+	test(`a file of the kind ${kind} with its total alone says how many entries were read, and nothing about them`, () => {
+		const at = (r: Result, open?: number) => adds([row('a', job(1, kind, r), { doc: 'd1', open })]);
+		const read = at(total(43), 0);
+		assert.deepEqual(read.entries, { total: 43, imported: 0, review: 0, skipped: 0, read: 43, out: 0 });
+		// imported, repeated or skipped: the total does not tell them apart, so none is said
+		assert.deepEqual([read.rows[0].outcome, read.rows[0].note, read.unknown], ['unseen', null, 0]);
+		assert.deepEqual(read.rows[0].next, { key: 'rc_open', href: '?doc=d1' });
+		assert.equal(at(total(43)).rows[0].outcome, 'unseen', 'before the page has read the document');
+		// what waits for this reader comes from the review list, not from the result
+		assert.equal(at(total(43), 2).rows[0].outcome, 'review');
+		// a file without entries brought nothing
+		assert.equal(at(total(0), 0).rows[0].outcome, 'skipped');
+		// the reasons about the file itself keep their own answer, with no number
+		const cases: [string, string, string | null][] = [
+			['already_imported', 'repeated', null],
+			['birth_date_one_day', 'review', 'rc_unknown'],
+			['encrypted_original', 'skipped', 'rc_locked'],
+			['moved', 'skipped', 'rc_moved'],
+			['not_assigned_or_retracted', 'skipped', 'rc_moved'],
+			['retracted', 'skipped', 'rc_moved']
+		];
+		for (const [reason, outcome, note] of cases) {
+			const got = at(total(1, { [reason]: 1 }));
+			assert.deepEqual([got.rows[0].outcome, got.rows[0].note, got.rows[0].entries], [outcome, note, null], reason);
+			const full = at(summary(0, 1, 0, { [reason]: 1 }));
+			assert.deepEqual(got.rows, full.rows, `${reason}: the same as with every count`);
+		}
+	});
+
+test('files with a total alone and files with every count add up in one receipt', () => {
+	const got = adds([
+		row('a.json', job(1, 'fhir_bundle', total(43)), { doc: 'd1', open: 0 }),
+		row('run.fit', job(2, 'fit', summary(32, 0, 2, { duplicate: 2 })), { doc: 'd2', open: 0 })
+	]);
+	assert.deepEqual(got.entries, { total: 77, imported: 32, review: 0, skipped: 2, read: 43, out: 0 });
+	assert.deepEqual([got.files.unseen, got.files.imported, got.unknown], [1, 1, 0]);
+	// two jobs of one document count once
+	const twice = adds([1, 2].map((id) => row('e' + id, job(id, 'apple_health', total(10)), { doc: 'd1', open: 0 })));
+	assert.deepEqual([twice.entries.total, twice.rows[1].note], [10, 'rc_counted']);
+});
+
 test('the text pages of a PDF keep their count while its scanned pages are read by another job', () => {
 	const pdf = (accepted: number, queued: number, skipped: number) => job(1, 'pdf', summary(accepted, queued, skipped, { ocr_queued: 1 }));
 	const mixed = adds([row('mixed.pdf', pdf(9, 1, 0), { doc: 'd1' })]);
-	assert.deepEqual(mixed.entries, { total: 10, imported: 9, review: 1, skipped: 0, out: 0 });
+	assert.deepEqual(mixed.entries, { total: 10, imported: 9, review: 1, skipped: 0, read: 0, out: 0 });
 	assert.deepEqual([mixed.rows[0].outcome, mixed.rows[0].note, mixed.partial, mixed.unknown], ['review', 'rc_reading', 1, 0]);
 	// reviewed since: the file is in, and the note still says that its scanned pages are not counted
 	const reviewed = adds([row('mixed.pdf', pdf(9, 1, 0), { doc: 'd1', open: 0 })]);
@@ -193,7 +238,7 @@ test('an item about the whole file is no entry', () => {
 		assert.deepEqual([at(0).rows[0].entries, at(0).unknown], [null, 1], why);
 		// beside rows of a table it is left out of their count
 		const mixed = adds([row('a.pdf', job(1, 'pdf', summary(4, 3, 0, { [why]: 1 })), { doc: 'd1' })]);
-		assert.deepEqual(mixed.entries, { total: 6, imported: 4, review: 2, skipped: 0, out: 0 }, why);
+		assert.deepEqual(mixed.entries, { total: 6, imported: 4, review: 2, skipped: 0, read: 0, out: 0 }, why);
 	}
 	// a result that names more such items than it queued is not known
 	assert.equal(entriesOf(job(1, 'pdf', summary(4, 0, 0, { near_duplicate: 1 }))), null);
@@ -308,7 +353,7 @@ test('genome facts are sent again with the VCF and index that came with them, an
 });
 
 test('an earlier upload stays while an import is open or a file failed, and shows no file of a newer one', () => {
-	const upload = (id: number, items: ImportItem[]): Upload<string> => ({ id, items, sent: items.map((i) => i.filename), archive: false, left: [], opens: true, told: false });
+	const upload = (id: number, items: ImportItem[]): Upload<string> => ({ id, items, sent: items.map((i) => i.filename), archive: false, left: [], opens: true, told: 'nothing' });
 	const fit = file('run.fit', { kind: 'fit', job_id: 1 });
 	const shown = (list: Upload<string>[], jobs: Record<number, JobInfo>) =>
 		onScreen(list.map((u) => ({ u, got: receipt(u.items.map((item) => ({ item, job: jobs[item.job_id!] }))) })), jobs).map((v) => v.u.id);
@@ -333,7 +378,7 @@ test('an earlier upload stays while an import is open or a file failed, and show
 });
 
 test('a VCF leaves the earlier upload only together with its genome facts', () => {
-	const upload = (id: number, items: ImportItem[]): Upload<string> => ({ id, items, sent: items.map((i) => i.filename), archive: false, left: [], opens: true, told: false });
+	const upload = (id: number, items: ImportItem[]): Upload<string> => ({ id, items, sent: items.map((i) => i.filename), archive: false, left: [], opens: true, told: 'nothing' });
 	const vcf = file('calls.vcf.gz', { kind: 'vcf', attached_to: 'genome_facts' });
 	const facts = file('genome-facts.json', { kind: 'genome_facts', job_id: 1 });
 	const fit = file('run.fit', { kind: 'fit', job_id: 2 });
@@ -386,7 +431,7 @@ test('a refused upload lists every file, the refused one with its reason', () =>
 
 test('every key the receipt picks at run time exists in every language', () => {
 	const logic = readFileSync(new URL('../src/lib/logic/receipt.ts', import.meta.url), 'utf8');
-	const keys = new Set([...[...logic.matchAll(/'(rc_[a-z_]+)'/g)].map((m) => m[1]), ...OUTCOMES.map((o) => 'rc_f_' + o)]);
+	const keys = new Set([...[...logic.matchAll(/'(rc_[a-z_]+)'/g)].map((m) => m[1]), ...OUTCOMES.map((o) => 'rc_f_' + o), 'rc_read', 'rc_e_read']);
 	assert.ok(keys.size > 15);
 	for (const l of LANGS) for (const k of keys) assert.ok((l.table as Record<string, string>)[k]?.trim(), `${l.code} ${k}`);
 });
@@ -396,4 +441,80 @@ test('the panel speaks once per upload: its live region stays out of the polled 
 	assert.equal((panel.match(/role="status"/g) ?? []).length, 1);
 	assert.doesNotMatch(panel, /aria-live/);
 	assert.match(panel, /\{:else if v\?\.wait\}\{t\('rc_working'\)\}/);
+});
+
+/** One file whose job answers `states`, one after the other: after each answer, the outcome and the next step on screen,
+ * whether the panel asks again, and what the page learns. */
+function followed(states: JobInfo['state'][], result: Result = null) {
+	const u: Upload = { id: 1, items: [file('a.pdf', { job_id: 1 })], sent: [], archive: false, left: [], opens: true, told: 'nothing' };
+	return states.map((state) => {
+		const jobs = { 1: job(1, 'pdf', state === 'done' ? result : null, state) };
+		const news = newsOf(u, jobs);
+		if (news) u.told = news;
+		const { outcome, next } = receipt([{ item: u.items[0], job: jobs[1] }]).rows[0];
+		return [outcome, next.key, toAsk([u], jobs).length > 0, news];
+	});
+}
+
+test('a failure shows at once and is asked about until it is final: the import was saved after all', () => {
+	assert.deepEqual(followed(['running', 'failed', 'done'], summary(4, 0, 0)), [
+		['running', 'rc_wait', true, null],
+		['failed', 'rc_again', true, 'ended'],
+		['imported', 'rc_none', false, 'settled']
+	]);
+});
+
+test('a failure shows at once and is asked about until it is final: its review item is there only then', () => {
+	assert.deepEqual(followed(['running', 'failed', 'dead', 'dead']), [
+		['running', 'rc_wait', true, null],
+		['failed', 'rc_again', true, 'ended'],
+		['failed', 'rc_again', false, 'settled'],
+		['failed', 'rc_again', false, null]
+	]);
+});
+
+test('a failure that stays without its end is a failure all the time, told once and still asked about', () => {
+	const got = followed(['running', ...Array<JobInfo['state']>(40).fill('failed')]).slice(1);
+	assert.deepEqual(got[0], ['failed', 'rc_again', true, 'ended']);
+	for (const at of got.slice(1)) assert.deepEqual(at, ['failed', 'rc_again', true, null]);
+});
+
+test('an import with a final answer is told once, and a job of two uploads is asked about once', () => {
+	assert.deepEqual(followed(['queued', 'done', 'done'], summary(1, 0, 0)).map((r) => r[3]), [null, 'settled', null]);
+	const u = (id: number): Upload => ({ id, items: [file('a.pdf', { job_id: 1 }), file('b.pdf', { job_id: 2 })], sent: [], archive: false, left: [], opens: true, told: 'nothing' });
+	assert.deepEqual(toAsk([u(1), u(2)], { 2: job(2, 'pdf', null, 'dead') }), [1]);
+});
+
+test('a file sent again before its failure is final keeps following that import when the server starts no other', () => {
+	const known = [file('a.pdf', { job_id: 1 })];
+	const answer = [file('a.pdf', { job_id: null, duplicate: true, document_id: 'd1' })];
+	const at = (state: JobInfo['state']) => withKnownJobs(answer, known, { 1: job(1, 'pdf', null, state) })[0].job_id;
+	assert.deepEqual([at('running'), at('failed'), at('dead'), at('done')], [1, 1, null, null]);
+});
+
+// issue 631 and the follow-up of a failure, together: the reader gets the total alone, and the import was saved after all
+test('a file with its total alone follows its job from a failure to the total, and nothing of the failure stays', () => {
+	const u: Upload = { id: 1, items: [file('bundle.json', { kind: 'fhir_bundle', job_id: 1 })], sent: [], archive: false, left: [], opens: true, told: 'nothing' };
+	let jobs: Record<number, JobInfo> = {};
+	const at = (state: JobInfo['state'], result: Result = null) => {
+		jobs = withJobs(jobs, [job(1, 'fhir_bundle', result, state)]);
+		const news = newsOf(u, jobs);
+		if (news) u.told = news;
+		const got = adds([{ item: u.items[0], job: jobs[1], doc: resultDoc(jobs[1]) }]);
+		return { got, news, asks: toAsk([u], jobs) };
+	};
+	const none = { total: 0, imported: 0, review: 0, skipped: 0, read: 0, out: 0 };
+
+	const running = at('running');
+	assert.deepEqual([running.got.rows[0].outcome, running.got.entries, running.news, running.asks], ['running', none, null, [1]]);
+	const failed = at('failed');
+	assert.deepEqual([failed.got.rows[0].outcome, failed.got.entries, failed.news, failed.asks], ['failed', none, 'ended', [1]]);
+	assert.deepEqual([failed.got.files.failed, failed.got.rows[0].next], [1, { key: 'rc_again', again: true }]);
+
+	const done = at('done', total(43));
+	assert.deepEqual([done.got.entries, done.got.rows[0].entries], [{ ...none, total: 43, read: 43 }, { ...none, total: 43, read: 43 }]);
+	// the total does not say what became of the entries, and "send again" is gone
+	assert.deepEqual([done.got.rows[0].outcome, done.got.rows[0].note, done.got.rows[0].next], ['unseen', null, { key: 'rc_open', href: '?doc=d1' }]);
+	assert.deepEqual([done.got.files.failed, done.got.files.unseen, done.got.unknown], [0, 1, 0]);
+	assert.deepEqual([done.news, done.asks], ['settled', []]);
 });

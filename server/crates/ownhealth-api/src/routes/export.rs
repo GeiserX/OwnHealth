@@ -24,8 +24,9 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use ownhealth_auth::household::require_manage;
 use ownhealth_core::Runtime;
-use ownhealth_core::access::today_utc;
+use ownhealth_core::access::{accessible_profiles, today_utc};
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
+use ownhealth_core::import_total;
 use ownhealth_ops::export::{ExportReach, blocking, export_profile_for};
 use ownhealth_rules::summary::LANGS;
 use serde::Deserialize;
@@ -95,8 +96,12 @@ async fn export(
     })
     .map_err(internal)?;
     // The cycle history, derived wearables and sensitive records go into the archive only for a caller
-    // whose grant reads them.
-    let reach = ExportReach::of(&perm);
+    // whose grant reads them. The breakdown of an import needs more than this profile's grant.
+    let perms = accessible_profiles(&mut tx, &p).await?;
+    let reach = ExportReach {
+        import_breakdown: import_total::opens_every_file(&mut tx, &perms).await?,
+        ..ExportReach::of(&perm)
+    };
     // Totals that count cycle content follow the cycle gate in the audit log.
     let cycle_content =
         reach.cycle && ownhealth_core::cycle_reach::profile_has_cycle_content(&mut tx, perm.profile.id).await?;

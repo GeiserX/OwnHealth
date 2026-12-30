@@ -14,7 +14,7 @@
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import { day, plain } from '#lib/components/pages2/fmt';
-	import { documentYears, scannerLayerNote } from '#lib/logic/documents';
+	import { documentState, documentYears, scannerLayerNote } from '#lib/logic/documents';
 	import { docsFilter } from '#lib/logic/search';
 	import { cgmDoc } from '#lib/logic/cgm_import';
 	import { t } from '#lib/i18n/index.svelte';
@@ -166,6 +166,7 @@
 					{#each list as d (d.id)}
 						{@const cgm = cgmDoc(d.flags)}
 						{@const provider = cgm ? vendorName(cgm.vendor) : d.provider_name}
+						{@const docState = documentState(d, jobs[d.id]?.state)}
 						<tr class:gone={d.status === 'retracted'}>
 							<td class="num" style="white-space:nowrap">{day(d.evidence_day)}</td>
 							<td><span class="chip">{cgm ? t('i2_dt_cgm') : t('i2_dt_' + (d.doc_type ?? 'other'))}</span></td>
@@ -173,17 +174,16 @@
 								<DocumentFileLink id={d.id} label={plain(d.filename) || d.id.slice(0, 8)} docType={d.doc_type} profile={prof} />
 								<div class="dim tab">{provider ?? '—'} · {t('i2_pages')}: {d.pages ?? '—'}</div>
 								{#if scannerLayerNote(d.flags)}<div class="dim snip" title={t('i2_scanner_layer_unused')}>{t('i2_scanner_layer_unused')}</div>{/if}
+								{#if d.reading === 'failed' && canWrite}<div class="dim">{t('i2_reading_failed')}</div>{/if}
 								{#if d.snippet}<div class="dim snip">{plain(d.snippet).replace(/<\/?b>/g, '')}</div>{/if}
 							</td>
 							<td class="wide" data-label={t('i2_provider')}>{provider ?? '—'}</td>
 							<td class="num wide" style="text-align:right" data-label={t('i2_pages')}>{d.pages ?? '—'}</td>
 							<td class="st">
-								{#if d.status === 'retracted'}<span class="pill p-stale"><i aria-hidden="true"></i>{t('i2_retracted')}</span>
-								{:else if d.open_review}<a class="pill p-watch" href="/import-review?doc={d.id}"><i aria-hidden="true"></i>{tf('i2_to_review', { n: d.open_review })}</a>
-								{:else if jobs[d.id] && jobs[d.id].state !== 'done'}
-									{@const j = jobs[d.id]}
-									<span class="pill {j.state === 'dead' || j.state === 'failed' ? 'p-out' : 'p-info'}" title={j.last_error ?? ''}><i aria-hidden="true"></i>{t('i2_job_' + (j.state === 'failed' ? 'dead' : j.state))}</span>
-								{:else}<span class="pill p-ok"><i aria-hidden="true"></i>{t('i2_imported')}</span>{/if}
+								{#if docState === 'retracted'}<span class="pill p-stale"><i aria-hidden="true"></i>{t('i2_retracted')}</span>
+								{:else if docState === 'review'}<a class="pill p-watch" href="/import-review?doc={d.id}"><i aria-hidden="true"></i>{tf('i2_to_review', { n: d.open_review })}</a>
+								{:else if docState === 'imported'}<span class="pill p-ok"><i aria-hidden="true"></i>{t('i2_imported')}</span>
+								{:else}<span class="pill {docState === 'dead' ? 'p-out' : 'p-info'}" title={d.reading ? '' : (jobs[d.id]?.last_error ?? '')}><i aria-hidden="true"></i>{t('i2_job_' + docState)}</span>{/if}
 								{#each flagWords(d.flags) as fw (fw)} <span class="pill p-out" title="trust: untrusted_text"><i aria-hidden="true"></i>{t('i2_flag_' + fw)}</span>{/each}
 							</td>
 							<td class="acts-cell" style="text-align:right">

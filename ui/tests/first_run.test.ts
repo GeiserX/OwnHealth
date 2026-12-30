@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { firstRun, hiddenMark, markKey, needsImports, nextMark, readMark, type FirstRunAnswers, type Mark } from '../src/lib/logic/first_run.ts';
+import { firstRun, hiddenMark, markKey, needsImports, nextMark, readMark, withFailed, type FirstRunAnswers, type Mark } from '../src/lib/logic/first_run.ts';
 
 const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
@@ -165,4 +165,32 @@ test('every step has its words in English and Spanish', () => {
 	const keys = ['empty', 'processing', 'held', 'failed', 'stored', 'partial', 'done'].flatMap((s) => [`fr_${s}_t`, `fr_${s}_d`]);
 	for (const k of [...keys, 'h1_go_upload', 'h1_go_manual', 'h1_go_inbox', 'h1_go_genome', 'h1_go_family', 'h1_go_d'])
 		for (const table of [dict.en, dict.es] as Record<string, string>[]) assert.ok(table[k], k);
+});
+
+test('a failure shows before its end is recorded, and the page goes on asking about it', () => {
+	const docs = [{ status: 'active' }];
+	const look = (o: Over) => {
+		const r = firstRun(answers(o));
+		return [r?.step, r?.failedItem, r?.running];
+	};
+	// with a stored file or without one, and beside the item of an older failure, which is not its reason
+	assert.deepEqual(look({ jobs: [job('failed')], docs }), ['failed', null, [7]]);
+	assert.deepEqual(look({ jobs: [job('failed')] }), ['failed', null, [7]]);
+	assert.deepEqual(look({ jobs: [job('failed')], docs, queue: queue(failedItem) }), ['failed', null, [7]]);
+	// its end: the item with the reason, or an import that was saved after all
+	assert.deepEqual(look({ jobs: [job('dead')], docs, queue: queue(failedItem) }), ['failed', 'i-job_failed', []]);
+	assert.deepEqual(look({ jobs: [job('done')], docs }), ['stored', null, []]);
+	// a file still being read comes first, and both are asked about
+	assert.deepEqual(look({ jobs: [job('running', { id: 8 }), job('failed')], docs }), ['processing', null, [8, 7]]);
+	// a viewer learns it from the job, as before, and the page asks on
+	assert.deepEqual(look({ canAdd: false, jobs: [job('failed')], docs }), ['failed', null, [7]]);
+	// a job whose file this reader may not see is still not told
+	assert.deepEqual(look({ jobs: [job('failed', { filename: null })], docs }), ['stored', null, []]);
+});
+
+test('a later answer turns a running job of the list into a failed one, and nothing else', () => {
+	const jobs = [job('running'), job('done', { id: 8 }), job('queued', { id: 9 })] as unknown as NonNullable<FirstRunAnswers['jobs']>;
+	assert.deepEqual(withFailed(jobs, [7, 8])?.map((j) => j.state), ['failed', 'done', 'queued']);
+	assert.deepEqual(withFailed(jobs, []), jobs);
+	assert.equal(withFailed(null, [7]), null);
 });

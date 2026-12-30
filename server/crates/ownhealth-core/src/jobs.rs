@@ -722,6 +722,25 @@ async fn end_saved(conn: &mut PgConnection, job: &Job, dead: bool, guard: &Guard
     Ok(true)
 }
 
+/// Whether somebody was told that `job` failed: it is `dead`, or `failed` with its `job_failed` item on file, and
+/// has no saved import. A `failed` job without an item is not reported: when its import is still saved, the pass that
+/// would file the item ends the job as done. An import asks this as its last step before the commit, so what a person
+/// read stays true.
+///
+/// The answer holds until the commit only when the caller holds what [`end_failed`] asks for before it files the item:
+/// the document of a stored file, or the row of the job.
+pub async fn reported_as_failed(conn: &mut PgConnection, job: &Job) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from job j where j.id = $1 and j.kind = $2 and j.result->>'document_id' is null \
+           and (j.state = 'dead' or (j.state = 'failed' and exists (select 1 from review_item r \
+             where r.kind = 'job_failed' and r.payload->>'job_id' = j.id::text))))",
+    )
+    .bind(job.id)
+    .bind(&job.kind)
+    .fetch_one(conn)
+    .await
+}
+
 async fn record_failure(
     conn: &mut PgConnection,
     job: &Job,

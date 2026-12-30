@@ -49,6 +49,13 @@ export function poller(opts: {
 	};
 }
 
+/**
+ * Whether a job's answer is final, so nothing more has to be asked. `failed` is not: the server first says that the
+ * run failed, then files the review item with the reason and makes the job `dead`, or `done` when the import was saved
+ * after all (server ownhealth-core jobs.rs, `end_failed`). A page shows `failed` as a failure at once and goes on asking.
+ */
+export const jobSettled = (job: { state: string } | null | undefined): boolean => job?.state === 'done' || job?.state === 'dead';
+
 /** GET /jobs defaults to 50 results even for explicit IDs, and accepts at most 200. */
 export function jobQueries(ids: number[]) {
 	const queries = [];
