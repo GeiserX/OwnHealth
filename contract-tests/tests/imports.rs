@@ -349,12 +349,12 @@ async fn a_fhir_ips_bundle_projects_records_and_queues_the_rest() -> anyhow::Res
             json!("ips.json")
         )
     );
-    assert_eq!(job["result"]["accepted"], 9);
-    assert_eq!(job["result"]["queued"], 2);
-    assert_eq!(job["result"]["skipped"], 1);
+    // Alex only views Sam's profile and may not open every file of the household, so an import tells
+    // the total alone, here of 9 stored, 2 for review and 1 left out. The whole result is compared:
+    // a count that comes back fails.
     assert_eq!(
-        job["result"]["reasons"],
-        json!({"unmapped": 1, "loinc_unknown": 1, "skip:status_entered-in-error": 1})
+        job["result"],
+        json!({"document_id": job["result"]["document_id"], "total": 12, "reasons": {}})
     );
 
     let cond = c
@@ -525,7 +525,10 @@ async fn an_apple_health_export_from_a_spanish_iphone_imports() -> anyhow::Resul
         "{}",
         jobs[0]
     );
-    assert_eq!(jobs[0]["result"]["accepted"], 3, "{}", jobs[0]);
+    assert_eq!(
+        jobs[0]["result"],
+        json!({"document_id": jobs[0]["result"]["document_id"], "total": 3, "reasons": {}})
+    );
     Ok(())
 }
 
@@ -542,7 +545,10 @@ async fn an_apple_health_export_becomes_daily_wearable_values() -> anyhow::Resul
         (jobs[0]["kind"].clone(), jobs[0]["state"].clone()),
         (json!("import.apple_health"), json!("done"))
     );
-    assert_eq!(jobs[0]["result"]["accepted"], 3, "{}", jobs[0]);
+    assert_eq!(
+        jobs[0]["result"],
+        json!({"document_id": jobs[0]["result"]["document_id"], "total": 3, "reasons": {}})
+    );
     let s = c
         .get(&format!(
             "/api/profiles/{p}/wearables/summary?as_of=2026-11-07"
