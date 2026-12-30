@@ -533,9 +533,10 @@ async fn the_grid_answers_every_cpic_gene_with_its_call_or_why_not() -> R {
         .collect();
     facts["coverage"] = json!(cov);
     fact_mut(&mut facts, "TPMT")["value"]["diplotype"] = json!("*1/*1");
-    // DPYD with no phenotype of its own and a reference call: its guidance's phenotype decides
+    // DPYD with no phenotype and no score of its own and a reference call: its guidance's phenotype decides
     let dpyd = fact_mut(&mut facts, "DPYD");
     dpyd["value"]["phenotype"] = Value::Null;
+    dpyd["value"]["activity_score"] = Value::Null;
     for g in dpyd["drug_guidance"].as_array_mut().into_iter().flatten() {
         g["phenotype"] = json!("Intermediate Metabolizer");
     }
