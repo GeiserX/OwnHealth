@@ -1734,7 +1734,7 @@ async fn a_phenytoin_text_fits_the_score() -> R {
 }
 
 /// Two files can give the same phenotype with another score, and so another dose. The text of one is never quoted for
-/// the result of the other, also when the other has no text that fits.
+/// the result of the other, also when the other has no text that fits. The findings list keeps to it too.
 #[tokio::test]
 async fn a_text_stays_with_the_result_of_its_own_file() -> R {
     for (drug, fact, scores) in [("codeine", cyp2d6(), [1.0, 0.5]), ("phenytoin", cyp("alt"), [1.0, 1.5])] {
@@ -1773,6 +1773,16 @@ async fn a_text_stays_with_the_result_of_its_own_file() -> R {
                     let own = if text == "Text one" { &a } else { &b };
                     assert_eq!(based_on, json!([own]), "{text}: {what}");
                 }
+                let gene = &fact["gene"];
+                for g in out["guidance"].as_array().into_iter().flatten() {
+                    if g["source"] == "DPWG" {
+                        assert_eq!(
+                            g["results"],
+                            json!({ gene.as_str().unwrap_or_default(): g["based_on"][0] }),
+                            "{what}"
+                        );
+                    }
+                }
                 // the text for the usual dose of phenytoin waits while the files disagree
                 let mut want = Vec::new();
                 if label == "Intermediate Metabolizer" {
@@ -1784,6 +1794,29 @@ async fn a_text_stays_with_the_result_of_its_own_file() -> R {
                 let mut texts: Vec<_> = file_quotes(&out).into_iter().map(|(text, _)| text).collect();
                 texts.sort_unstable();
                 assert_eq!(texts, want, "{what}");
+
+                let page = e.page("/api/profiles/alex/genome").await?;
+                let args = json!({"profile": "alex", "detail": "full"});
+                let env = e.agent("get_genome_findings", args).await?;
+                for list in [&page["findings"], &env["data"]["findings"]] {
+                    let rows: Vec<_> = list
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| f["gene"] == *gene)
+                        .collect();
+                    assert_eq!(rows.len(), 1, "{what} {list}");
+                    assert_eq!(rows[0]["activity_score"], scores[0], "{what} {list}");
+                    assert_eq!(
+                        (&rows[0]["src"], &rows[0]["guidance_src"]),
+                        (&json!(a), &json!(a)),
+                        "{what} {list}"
+                    );
+                    assert_eq!(
+                        rows[0]["drug_guidance"][0]["recommendation"]["text"], "Text one",
+                        "{what} {list}"
+                    );
+                }
             }
         }
     }
