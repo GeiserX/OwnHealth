@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use futures::TryStreamExt;
-use ownhealth_core::cycle_reach::ProfileIds;
+use ownhealth_core::cycle_reach::{ProfileIds, tokens};
 use ownhealth_core::health_log::kinds::KINDS;
 use ownhealth_core::notes::LEGACY_NOTE_KINDS;
 use ownhealth_core::observations::{CATEGORIES, category_scope};
@@ -470,6 +470,13 @@ impl Withheld {
             if let Some(ids) = entry.get_mut(key).and_then(Value::as_array_mut) {
                 ids.retain(|id| !id.as_str().is_some_and(|id| self.genome.contains(id)));
             }
+        }
+        // the arguments of a call can name one too
+        if let Some(args) = entry.get_mut("args_summary")
+            && let Some(stored) = args.as_str()
+        {
+            let others = tokens(stored).filter(|id| !self.genome.contains(*id));
+            *args = json!(others.collect::<Vec<_>>().join(" "));
         }
         hidden.names(&entry)
     }
