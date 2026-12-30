@@ -477,3 +477,42 @@ fn patient_form_text_does_not_reassign_a_guardians_details() {
         assert_eq!((c.patient_name, c.birth_date), (None, None), "{text}");
     }
 }
+
+#[test]
+fn sex_and_gender_are_not_results_in_a_patient_block() {
+    use ownhealth_ingest_pdf::tables::{GENERIC, extract_page};
+    let header: Line<'_> = &[(30., "Test"), (240., "Results")];
+    let dob: Line<'_> = &[(30., "DOB:"), (250., "14/05/1979")];
+    for label in ["Sex:", "Gender:", "SEX", "Gender"] {
+        let detail: Line<'_> = &[(30., label), (250., "Female")];
+        let title = run(&[header, dob, detail], false);
+        assert_eq!(extract_page(&title.pdf.pages[0], &GENERIC).headers, 0, "{label}");
+        assert!(title.results().is_empty());
+        let test: Line<'_> = &[
+            (30., "Sex"),
+            (50., "hormone"),
+            (88., "binding"),
+            (125., "globulin"),
+            (250., "42"),
+        ];
+        let ext = run(&[header, dob, detail, test], false);
+        assert_eq!(ext.results().len(), 1, "{label}");
+        assert_eq!(ext.results()[0].1.text("name"), "Sex hormone binding globulin");
+    }
+}
+
+#[test]
+fn centred_rows_do_not_use_a_second_number_as_a_unit() {
+    let ext = run(
+        &[
+            HEADER,
+            &[(43., "Glucose"), (249., "85"), (337., "1")],
+            &[(43., "Glucose"), (249., "85"), (337., "56"), (416., "(70-105)")],
+            &[(43., "Ferritin"), (249., "42"), (337., "ng/mL")],
+        ],
+        true,
+    );
+    assert_eq!(ext.results().len(), 1);
+    assert_eq!(ext.results()[0].1.text("name"), "Ferritin");
+    assert_eq!(ext.no_table_pages, [1]);
+}

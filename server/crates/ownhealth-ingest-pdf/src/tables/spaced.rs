@@ -114,7 +114,8 @@ fn headed(page: i32, line: &[PWord], heading: &[PWord]) -> Option<Row> {
             .is_some_and(|w| matches!(w.text.as_str(), "H" | "L" | "HH" | "LL" | "↑" | "↓"));
         let rest = &line[end + usize::from(flag)..];
         let (units, range) = match rest.split_first() {
-            Some((u, after)) if unit(&u.text) => (&rest[..1], after),
+            // UCUM accepts numeric factors, but a second number could be another result.
+            Some((u, after)) if !NUMBER.is_match(&u.text) && unit(&u.text) => (&rest[..1], after),
             _ => (&[][..], rest),
         };
         if (units.is_empty() && range.is_empty()) || (!range.is_empty() && !INTERVAL.is_match(&line_text(range))) {

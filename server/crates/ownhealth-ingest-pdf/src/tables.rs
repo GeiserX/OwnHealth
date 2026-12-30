@@ -491,8 +491,14 @@ fn has_birth_label(body: &[Vec<PWord>]) -> bool {
 }
 
 fn demographic(line: &[PWord]) -> bool {
-    line.first()
-        .is_some_and(|word| matches!(fold(&word.text).trim_end_matches(':'), "age" | "id"))
+    let Some(first) = line.first() else { return false };
+    let label = fold(&first.text);
+    match label.trim_end_matches(':') {
+        "age" | "id" => true,
+        // Keep multi-word test names such as "Sex hormone binding globulin".
+        "sex" | "gender" => label.ends_with(':') || line.len() == 2 || line.get(1).is_some_and(|w| w.text == ":"),
+        _ => false,
+    }
 }
 
 pub fn find_headers(lines: &[Vec<PWord>], spec: &TableSpec) -> Vec<(usize, Header)> {
