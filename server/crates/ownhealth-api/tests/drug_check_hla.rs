@@ -1975,9 +1975,9 @@ async fn a_result_without_a_score_takes_no_text_written_for_one() -> R {
     Ok(())
 }
 
-/// The findings list and the drug check show a text of another file only when both files give the same score, or
-/// neither gives one. The summary and the audit entries name no other file. Without such a text the finding has
-/// none, and names no source for one.
+/// The findings list and the drug check show a text of another file only when both files give the same score and
+/// genotype, or neither gives one. The summary and the audit entries name no other file. Without such a text the
+/// finding has none, and names no source for one.
 #[tokio::test]
 async fn a_text_of_another_file_needs_the_same_score() -> R {
     let label = Some("Intermediate Metabolizer");
@@ -2036,9 +2036,15 @@ async fn a_text_of_another_file_needs_the_same_score() -> R {
             Some("Own text"),
         ),
         (
-            "the same score, one genotype",
+            "the same score, only one gives a genotype",
             with(own(high), "*1/*4"),
             other(high),
+            Some("Own text"),
+        ),
+        (
+            "the same score and genotype",
+            with(own(high), "*1/*4"),
+            with(other(high), "*1/*4"),
             Some("Other text"),
         ),
         ("the same score", own(high), other(high), Some("Other text")),
@@ -2175,9 +2181,9 @@ async fn a_text_for_another_score_is_not_quoted_for_this_one() -> R {
     Ok(())
 }
 
-/// A file that has a DPWG text lends it to no result that can be another one: another genotype with the gene's name
-/// before each allele, or an opposite call without a phenotype, a score or a genotype. While the files disagree on
-/// CYP2C9, a result without a score does not quote its own text beside the one that changes the dose of phenytoin.
+/// A file that has a DPWG text lends it to no result that can be another one: another genotype in any notation, or an
+/// opposite call. While the files disagree on CYP2C9, a result without a score does not quote its own text beside the
+/// one that changes the dose of phenytoin.
 #[tokio::test]
 async fn a_text_that_may_be_for_another_result_is_not_quoted_for_this_one() -> R {
     let pgx = |gene: &str, value: Value| {
@@ -2189,6 +2195,8 @@ async fn a_text_that_may_be_for_another_result_is_not_quoted_for_this_one() -> R
     };
     let poor = |diplotype: &str| json!({"diplotype": diplotype, "phenotype": "Poor Metabolizer", "call_state": "alt"});
     let less = json!({"diplotype": "*1/*2", "phenotype": "Intermediate Metabolizer", "call_state": "alt"});
+    let tandem =
+        |diplotype: &str| json!({"diplotype": diplotype, "phenotype": "Intermediate Metabolizer", "call_state": "alt"});
     let least = json!({"diplotype": "*2/*2", "phenotype": "Intermediate Metabolizer", "activity_score": 1.0,
         "call_state": "alt"});
     // (drug, gene, the result of the first file, that of the second, how many show, whether the second quotes its text)
@@ -2210,8 +2218,33 @@ async fn a_text_that_may_be_for_another_result_is_not_quoted_for_this_one() -> R
             2,
             true,
         ),
+        (
+            "clopidogrel",
+            "CYP2C19",
+            poor("*2/*2"),
+            poor("CYP2C19:*3/CYP2C19:*3"),
+            2,
+            true,
+        ),
+        ("clopidogrel", "CYP2C19", poor("*2/*2"), poor("Reference/*3"), 1, false),
+        (
+            "clopidogrel",
+            "CYP2C19",
+            json!({"diplotype": "*38/*38", "phenotype": "Normal Metabolizer", "call_state": "ref"}),
+            json!({"phenotype": "Normal Metabolizer", "call_state": "alt"}),
+            1,
+            false,
+        ),
+        (
+            "codeine",
+            "CYP2D6",
+            tandem("CYP2D6*1/CYP2D6*36"),
+            tandem("CYP2D6*1/CYP2D6*36+*10"),
+            2,
+            true,
+        ),
     ];
-    for (drug, gene, first, second, shown, quotes) in cases {
+    for (n, (drug, gene, first, second, shown, quotes)) in cases.into_iter().enumerate() {
         let mut one = text_file(&pgx(gene, first), drug, "high", "Text one", "2026-12");
         one["facts"][0]["drug_guidance"][0]["source"] = json!("CPIC");
         let two = text_file(&pgx(gene, second), drug, "medium", "Text two", "2026-09");
@@ -2230,7 +2263,7 @@ async fn a_text_that_may_be_for_another_result_is_not_quoted_for_this_one() -> R
                 b
             };
             let (out, _) = e.ask(drug).await?;
-            let what = format!("{drug}, in order {in_order}: {out}");
+            let what = format!("case {n}, {drug}, in order {in_order}: {out}");
             let rows = out["pgx"].as_array().into_iter().flatten();
             assert_eq!(rows.filter(|r| r["gene"] == gene).count(), shown, "{what}");
             let want = if quotes {

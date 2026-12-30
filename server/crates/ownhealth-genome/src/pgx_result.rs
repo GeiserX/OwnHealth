@@ -17,13 +17,19 @@ pub struct PgxResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Genotype {
-    /// `*4` for `*4`, `*4A` and `*4.001`, with a copy number (`*2x2`), in one order.
+    /// `*4` for `*4`, `*4A` and `*4.001`, with a copy number (`*2x2`) and each allele of a tandem (`*36+*10`), in one
+    /// order.
     Star(Vec<String>),
     /// Any other notation, such as `Reference/c.1905+1G>A`.
     Other(Vec<String>),
 }
 
 fn star(allele: &str) -> Option<String> {
+    let parts: Option<Vec<String>> = allele.split('+').map(|a| star_part(a.trim())).collect();
+    Some(parts?.join("+"))
+}
+
+fn star_part(allele: &str) -> Option<String> {
     let rest = allele.strip_prefix('*')?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     let copies: String = rest
@@ -42,7 +48,11 @@ fn star(allele: &str) -> Option<String> {
 /// `v` in lower case, without the gene's name in front.
 fn bare(gene: &str, v: Option<&str>) -> Option<String> {
     let v = v?.trim().to_lowercase();
-    let v = v.strip_prefix(&gene.to_lowercase()).unwrap_or(&v).trim();
+    let v = v
+        .strip_prefix(&gene.to_lowercase())
+        .unwrap_or(&v)
+        .trim_start_matches([':', ' '])
+        .trim();
     (!v.is_empty()).then(|| v.to_string())
 }
 
@@ -51,6 +61,15 @@ fn bare(gene: &str, v: Option<&str>) -> Option<String> {
 pub fn label_fits(gene: &str, phenotype: Option<&str>, label: &str) -> bool {
     let label = bare(gene, Some(label));
     label.is_some() && label == bare(gene, phenotype)
+}
+
+/// The alleles of a diplotype without the gene's name, in one order, each as the file writes it.
+fn alleles(gene: &str, diplotype: Option<&str>) -> Vec<String> {
+    let d = bare(gene, diplotype).unwrap_or_default();
+    // a file can write the gene's name before each allele
+    let mut alleles: Vec<String> = d.split(['/', '|']).filter_map(|a| bare(gene, Some(a))).collect();
+    alleles.sort();
+    alleles
 }
 
 /// The phenotype that CPIC gives an activity score, for the genes it looks up by score.
@@ -74,36 +93,21 @@ fn differ<T: PartialEq>(a: Option<&T>, b: Option<&T>) -> bool {
 
 impl PgxResult {
     pub fn new(gene: &str, phenotype: Option<&str>, score: Option<f64>, diplotype: Option<&str>) -> PgxResult {
-        let genotype = bare(gene, diplotype).map(|d| {
-            // a file can write the gene's name before each allele
-            let alleles: Vec<String> = d.split(['/', '|']).filter_map(|a| bare(gene, Some(a))).collect();
-            let (stars, mut alleles) = match alleles.iter().map(|a| star(a)).collect::<Option<Vec<_>>>() {
-                Some(stars) => (true, stars),
-                None => (false, alleles),
-            };
-            alleles.sort();
-            if stars {
-                Genotype::Star(alleles)
-            } else {
-                Genotype::Other(alleles)
-            }
-        });
+        let alleles = alleles(gene, diplotype);
+        let genotype =
+            (!alleles.is_empty()).then(|| match alleles.iter().map(|a| star(a)).collect::<Option<Vec<_>>>() {
+                Some(mut stars) => {
+                    stars.sort();
+                    Genotype::Star(stars)
+                }
+                None => Genotype::Other(alleles),
+            });
         PgxResult {
             phenotype: bare(gene, phenotype),
             score: score.map(|s| s.to_string()),
             scored_as: score.and_then(|s| scored_as(gene, s)),
             genotype,
         }
-    }
-
-    /// Whether the file gives anything to compare: a phenotype, a score or a genotype.
-    pub fn says_something(&self) -> bool {
-        self.phenotype.is_some() || self.score.is_some() || self.genotype.is_some()
-    }
-
-    /// Whether both files give the same score, or neither gives one.
-    pub fn same_score(&self, other: &PgxResult) -> bool {
-        self.score == other.score
     }
 
     /// Whether the two are different results. A field that only one file gives is no difference in itself. It is
@@ -138,6 +142,26 @@ impl PgxResult {
     }
 }
 
+/// A drug gene's call as one file gives it.
+pub struct Call<'a> {
+    pub phenotype: Option<&'a str>,
+    pub score: Option<f64>,
+    pub diplotype: Option<&'a str>,
+    pub call_state: Option<&'a str>,
+}
+
+/// Whether two files say the same of a drug gene, so that a text written for one is right for the other. What only
+/// one file gives counts as a difference here, and so does another notation of the genotype: another score or allele
+/// can mean another dose. [`PgxResult::differs`] asks the opposite question, whether two files contradict each other.
+pub fn same_call(gene: &str, a: &Call, b: &Call) -> bool {
+    let of = |c: &Call| PgxResult::new(gene, c.phenotype, c.score, c.diplotype);
+    let (one, two) = (of(a), of(b));
+    (one.phenotype.is_some() || one.score.is_some() || one.genotype.is_some())
+        && one == two
+        && a.call_state == b.call_state
+        && alleles(gene, a.diplotype) == alleles(gene, b.diplotype)
+}
+
 /// Whether any two of the results differ. A result that gives less than the others does not join two that differ.
 pub fn any_differ(results: &[PgxResult]) -> bool {
     results
@@ -148,7 +172,7 @@ pub fn any_differ(results: &[PgxResult]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PgxResult, any_differ, label_fits};
+    use super::{Call, PgxResult, any_differ, label_fits, same_call};
 
     fn r(phenotype: &str, score: Option<f64>, diplotype: &str) -> PgxResult {
         let some = |v| Some(v).filter(|v: &&str| !v.is_empty());
@@ -177,6 +201,7 @@ mod tests {
             r("CYP2D6 normal metabolizer", Some(2.0), "*2|*1"),
             r("Normal Metabolizer", Some(2.0), "CYP2D6 *2A/*1.001"),
             r("Normal Metabolizer", Some(2.0), "CYP2D6*1/CYP2D6*2"),
+            r("Normal Metabolizer", Some(2.0), "CYP2D6:*1/CYP2D6:*2"),
             r("Normal Metabolizer", Some(2.0), "Reference/Reference"),
             r("Normal Metabolizer", None, "*1/*2"),
             r("Normal Metabolizer", None, ""),
@@ -195,6 +220,8 @@ mod tests {
             r("Normal Metabolizer", Some(2.0), "*1/*1"),
             r("Normal Metabolizer", None, "*1x2/*2"),
             r("Normal Metabolizer", None, "CYP2D6*1/CYP2D6*9"),
+            r("Normal Metabolizer", None, "CYP2D6:*1/CYP2D6:*9"),
+            r("Normal Metabolizer", None, "*1/*2+*10"),
         ] {
             assert!(a.differs(&b) && b.differs(&a), "{b:?}");
         }
@@ -221,5 +248,53 @@ mod tests {
         let blank = r("", None, "A/G");
         assert!(!blank.differs(&r("", None, "G/A")));
         assert!(blank.differs(&r("", None, "A/A")));
+    }
+
+    #[test]
+    fn a_text_goes_only_to_the_same_call() {
+        let call = |phenotype, score, diplotype, call_state| Call {
+            phenotype,
+            score,
+            diplotype,
+            call_state,
+        };
+        let normal = Some("Normal Metabolizer");
+        let (stars, alt) = (Some("*1/*2"), Some("alt"));
+        let a = call(normal, Some(2.0), stars, alt);
+        let same = |b: &Call| same_call("CYP2D6", &a, b) && same_call("CYP2D6", b, &a);
+        assert!(same(&call(
+            Some("CYP2D6 normal metabolizer"),
+            Some(2.0),
+            Some("CYP2D6*2/CYP2D6*1"),
+            alt
+        )));
+        for b in [
+            call(Some("Poor Metabolizer"), Some(2.0), stars, alt),
+            call(None, Some(2.0), stars, alt),
+            call(normal, Some(1.5), stars, alt),
+            call(normal, None, stars, alt),
+            call(normal, Some(2.0), Some("*1/*9"), alt),
+            call(normal, Some(2.0), Some("*1/*2+*10"), alt),
+            call(normal, Some(2.0), Some("*1/*2A"), alt),
+            call(normal, Some(2.0), Some("Reference/*2"), alt),
+            call(normal, Some(2.0), None, alt),
+            call(normal, Some(2.0), stars, Some("ref")),
+        ] {
+            assert!(
+                !same(&b),
+                "{:?} {:?} {:?} {:?}",
+                b.phenotype,
+                b.score,
+                b.diplotype,
+                b.call_state
+            );
+        }
+        let nothing = || call(None, None, None, alt);
+        assert!(
+            !same_call("VKORC1", &nothing(), &nothing()),
+            "two files that say nothing"
+        );
+        let genotype = || call(None, None, Some("A/G"), alt);
+        assert!(same_call("VKORC1", &genotype(), &genotype()));
     }
 }

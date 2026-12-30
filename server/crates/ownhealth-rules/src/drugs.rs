@@ -640,6 +640,8 @@ pub async fn check_drug(
     // the CPIC texts quoted for each result
     let mut held: BTreeSet<usize> = BTreeSet::new();
     let mut held_dpwg: BTreeSet<usize> = BTreeSet::new();
+    // the results of which nothing says whether the usual dose or another one applies
+    let mut unclear: BTreeSet<usize> = BTreeSet::new();
     let mut quoted: BTreeMap<usize, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut inconsistent = false;
     let markers = drug_id.as_deref().map(|id| hla_markers(snap, id)).unwrap_or_default();
@@ -949,10 +951,7 @@ pub async fn check_drug(
                     if !not_assessed.contains(&line) {
                         not_assessed.push(line);
                     }
-                    // while the files disagree, the file's own text for this result waits too: it can be the usual dose
-                    if pgx_disagree.iter().any(|g| g == "CYP2C9") {
-                        held.extend(at_of(reading, "CYP2C9"));
-                    }
+                    unclear.extend(at_of(reading, "CYP2C9"));
                     rows.clear();
                 } else {
                     rows.retain(|r| {
@@ -1127,14 +1126,16 @@ pub async fn check_drug(
         // In guarded cases a free-text quote needs an explicit phenotype
         // supported by the lookup. Never infer its meaning from its wording.
         let guarded = key == "phenytoin" && (unknown_hla || inconsistent);
-        // The file's own text for a normal result, or for one whose CPIC text is held back, waits too when the
-        // files disagree: nothing says which dose it means.
+        // The file's own text for a normal result, or for one whose CPIC text is held back or unclear, waits too
+        // when the files disagree: nothing says which dose it means.
         let normal = |at: usize| is_standard_dosing(&pack, &findings[at].0, &Person::of(&findings[at].1));
         let waits: BTreeSet<usize> = (0..findings.len())
             .filter(|at| pgx_disagree.contains(&findings[*at].0))
             .filter(|&at| {
                 let mut others = (0..findings.len()).filter(|&o| findings[o].0 == findings[at].0);
-                (held.contains(&at) && !quoted.contains_key(&at)) || (normal(at) && others.any(|o| !normal(o)))
+                unclear.contains(&at)
+                    || (held.contains(&at) && !quoted.contains_key(&at))
+                    || (normal(at) && others.any(|o| !normal(o)))
             })
             .collect();
         for (at, entry, text_src) in &file_guidance {
