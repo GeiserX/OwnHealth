@@ -1073,3 +1073,76 @@ async fn a_source_opened_by_its_id_follows_the_household_s_age_of_majority() -> 
     assert_eq!(rule().await?, 0, "{found}");
     Ok(())
 }
+
+/// The arguments of a stored entry name no genome source in the log of a child, on the page and in the archive: an
+/// older entry can hold the id of a hidden result. An adult's log shows them as they are.
+#[tokio::test]
+async fn the_log_of_a_child_shows_no_genome_source_in_the_arguments() -> R {
+    let e = env().await?;
+    let stored = [
+        // of a hidden result, of one that shows, and of neither
+        ("get_source", "src_id=src_g_ab12cd34ef_k7m2p9qr"),
+        ("get_source", "src_id=src_g_cd34ef56ab_p9qrk7m2"),
+        ("get_source", "src_id=src_k7m2p9qr"),
+        ("get_genome_findings", "gene=CFTR profile=lucia"),
+        (
+            "propose_note",
+            "based_on=src_g_ab12cd34ef_k7m2p9qr,src_k7m2p9qr kind=journal",
+        ),
+        ("propose_note", "h:0123456789ab based_on=src_k7m2p9qr,src_gd_k7"),
+    ];
+    let of_a_child = json!([
+        null,
+        null,
+        null,
+        null,
+        "based_on=src_k7m2p9qr kind=journal",
+        "h:0123456789ab based_on=src_k7m2p9qr"
+    ]);
+    for (who, want) in [("lucia", of_a_child), ("alex", json!(stored.map(|(_, args)| args)))] {
+        let mut c = e.db.pool.acquire().await?;
+        for (tool, args) in stored {
+            let entry = AuditEvent {
+                actor_id: Some(e.fam.user("alex")),
+                token_id: Some(e.token_id),
+                tool: Some(tool.into()),
+                profile_id: Some(e.fam.profile(who)),
+                args_summary: Some(args.into()),
+                ..AuditEvent::new("token", "mcp", "stored_before")
+            };
+            write_audit(&mut c, &entry).await?;
+        }
+        drop(c);
+        let (_, page) = e
+            .app("alex", None, &format!("/api/audit?limit=500&profile={who}"))
+            .await?;
+        let archive = e.archive(who).await?;
+        let log = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
+        let log = log.map(|(_, rows)| rows.clone()).unwrap_or_default();
+        for (place, rows) in [
+            ("page", page["items"].as_array().cloned().unwrap_or_default()),
+            ("archive", log),
+        ] {
+            let mut rows: Vec<&Value> = rows.iter().filter(|row| row["action"] == "stored_before").collect();
+            rows.sort_by_key(|row| row["id"].as_i64());
+            let shown: Vec<&Value> = rows.iter().map(|row| &row["args_summary"]).collect();
+            assert_eq!(json!(shown), want, "{who}, the {place}");
+        }
+    }
+    Ok(())
+}
+
+/// The source of a profile's own data says too that the minor rule applies to a child.
+#[tokio::test]
+async fn the_source_of_a_child_s_profile_says_that_the_rule_applies() -> R {
+    let e = env().await?;
+    let list = e.tool("list_profiles", json!({})).await?;
+    let mut told = Vec::new();
+    for profile in list["data"]["profiles"].as_array().into_iter().flatten() {
+        let source = e.tool("get_source", json!({"src_id": profile["src"]})).await?;
+        told.push(json!([profile["relationship"], source["withheld"]["minor_rule"]]));
+    }
+    told.sort_by_key(Value::to_string);
+    assert_eq!(json!(told), json!([["child", 1], ["self", 0]]), "{list}");
+    Ok(())
+}
