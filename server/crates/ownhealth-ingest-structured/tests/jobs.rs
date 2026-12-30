@@ -1350,3 +1350,237 @@ async fn the_history_head_after_a_profile_lock_fails_in_a_debug_build() -> R {
     right.rollback().await?;
     Ok(())
 }
+
+/// How long the tests below wait for something that must happen.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The backend that waits for a lock which backend `holder` holds, once there is one.
+async fn waiter_of(pool: &sqlx::PgPool, holder: i32) -> anyhow::Result<i32> {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "select pid from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)) limit 1",
+            )
+            .bind(holder)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(pid) = waiter {
+                return Ok(pid);
+            }
+        }
+    })
+    .await?
+}
+
+async fn job_row_is_free(pool: &sqlx::PgPool, id: i64) -> anyhow::Result<bool> {
+    let free: Option<i64> = sqlx::query_scalar("select id from job where id = $1 for update skip locked")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(free.is_some())
+}
+
+/// The last attempt of an import of a document that is on file already, claimed and not yet run.
+struct LastAttempt {
+    env: Env,
+    ctx: JobContext,
+    job: Job,
+    doc: uuid::Uuid,
+}
+
+impl LastAttempt {
+    async fn new(kind: &str, bytes: &[u8]) -> anyhow::Result<LastAttempt> {
+        let env = Env::new().await?;
+        let pool = &env.db.pool;
+        let mut tx = pool.begin().await?;
+        let fam = common::family(&mut tx).await?;
+        tx.commit().await?;
+        let settings = Arc::new(env.db.settings(env.dir.path())?);
+        let ctx = JobContext::new(pool.clone(), settings, env.blobs.clone());
+        let (mime, channel) = if kind == ownhealth_ingest_structured::ccda::JOB {
+            (ownhealth_ingest_structured::ccda::MIME, "ccda")
+        } else {
+            ("application/fhir+json", "fhir")
+        };
+        let queued = record_job(&env, &fam, kind, bytes).await?;
+        let mut tx = pool.begin().await?;
+        let doc = ownhealth_ingest_structured::jobs::document_for(&mut tx, &env.blobs, &queued.payload, mime, channel)
+            .await?;
+        sqlx::query(
+            "update job set max_attempts = 1, payload = payload || jsonb_build_object('document_id', $2::text) \
+             where id = $1",
+        )
+        .bind(queued.id)
+        .bind(doc.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let job = claim(pool, "core", &ctx.worker_id, Some(&[kind.into()]))
+            .await?
+            .expect("claimed import");
+        assert_eq!((job.id, job.attempts), (queued.id, job.max_attempts), "{kind}");
+        Ok(LastAttempt { env, ctx, job, doc })
+    }
+
+    /// The lease of the import runs out while it holds its document, and the reaper ends the job. The import stops at
+    /// its first note on the document, and goes on once the reaper is seen to wait for it. Says whether the job's row
+    /// was free then, for the import saves its answer there.
+    async fn outlive_the_lease(&self) -> anyhow::Result<bool> {
+        let pool = &self.env.db.pool;
+        sqlx::raw_sql(
+            "create function hold_import() returns trigger language plpgsql as $$ begin \
+               perform pg_advisory_xact_lock(7001); return new; end $$; \
+             create trigger hold_import before update on document for each row execute function hold_import()",
+        )
+        .execute(pool)
+        .await?;
+        let mut gate = pool.begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(7001)")
+            .execute(&mut *gate)
+            .await?;
+        let holder = common::backend(&mut gate).await?;
+        let (ctx, job) = (self.ctx.clone(), self.job.clone());
+        let importing = tokio::spawn(async move { run_record_job(&ctx, &job).await });
+        let import = waiter_of(pool, holder).await?;
+        sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+            .bind(self.job.id)
+            .execute(pool)
+            .await?;
+        let reaper = pool.clone();
+        let reaping = tokio::spawn(async move { reap_expired(&reaper).await });
+        waiter_of(pool, import).await?;
+        let free = job_row_is_free(pool, self.job.id).await?;
+        gate.commit().await?;
+        let answer = tokio::time::timeout(LIMIT, importing).await??;
+        let reaped = tokio::time::timeout(LIMIT, reaping).await??;
+        // while the reaper kept the row, the two waited for each other and the database ended one of them
+        if free {
+            assert_eq!(job_result(pool, &self.job).await?, answer?);
+            assert_eq!(reaped?, 1);
+        }
+        Ok(free)
+    }
+
+    /// The state of the job, and how many times somebody was told that an import failed.
+    async fn end(&self) -> anyhow::Result<(String, i64)> {
+        Ok(sqlx::query_as(
+            "select state, (select count(*) from review_item where kind = 'job_failed') from job where id = $1",
+        )
+        .bind(self.job.id)
+        .fetch_one(&self.env.db.pool)
+        .await?)
+    }
+}
+
+/// The reaper waits for the document of an import whose lease is over, and that import saves its answer on its job
+/// before it lets the document go. So the reaper must not hold the job's row while it waits.
+#[tokio::test]
+async fn the_reaper_holds_no_job_that_a_late_import_still_writes_to() -> R {
+    for (kind, bytes) in record_files() {
+        let late = LastAttempt::new(kind, bytes).await?;
+        assert!(late.outlive_the_lease().await?, "{kind}: the reaper held the job's row");
+    }
+    Ok(())
+}
+
+/// That import is saved, so its job is done and nobody is told that it failed.
+#[tokio::test]
+async fn a_late_import_that_was_saved_is_not_reported_as_failed() -> R {
+    for (kind, bytes) in record_files() {
+        let late = LastAttempt::new(kind, bytes).await?;
+        late.outlive_the_lease().await?;
+        let answer = job_result(&late.env.db.pool, &late.job).await?;
+        assert_eq!(answer["document_id"], late.doc.to_string(), "{kind}: not saved");
+        assert_eq!(late.end().await?, ("done".into(), 0), "{kind}");
+    }
+    Ok(())
+}
+
+/// A worker that reports its failure waits for the document in the same way, as long as somebody else holds it, and
+/// then files the item. A worker that stops during that wait leaves the job to the next pass.
+#[tokio::test]
+async fn a_failing_worker_holds_no_job_while_it_waits_for_the_document() -> R {
+    for (kind, bytes) in record_files() {
+        let last = LastAttempt::new(kind, bytes).await?;
+        let pool = &last.env.db.pool;
+        let mut other = pool.begin().await?;
+        ownhealth_ingest_structured::jobs::lock_profile_then_document(&mut other, last.doc, None).await?;
+        let holder = common::backend(&mut other).await?;
+        let (workers, job, worker) = (pool.clone(), last.job.clone(), last.ctx.worker_id.clone());
+        let ending = tokio::spawn(async move {
+            let why = JobError::permanent("the stored file is damaged");
+            fail(&workers, &job, &why, &worker).await
+        });
+        waiter_of(pool, holder).await?;
+        assert!(
+            job_row_is_free(pool, last.job.id).await?,
+            "{kind}: the worker held the job's row"
+        );
+        assert_eq!(
+            last.end().await?,
+            ("failed".into(), 0),
+            "{kind}: recorded before the wait"
+        );
+        other.rollback().await?;
+        assert_eq!(tokio::time::timeout(LIMIT, ending).await???, "dead", "{kind}");
+        assert_eq!(last.end().await?, ("dead".into(), 1), "{kind}");
+    }
+    Ok(())
+}
+
+/// The lease of an import ends before it reaches its document, and somebody is told that the import failed. When its
+/// worker goes on after that, it saves nothing: the document stays without its import, and the job and its one item
+/// stay as they are. The same when the job still owes the removal of its file and is only `failed`.
+#[tokio::test]
+async fn an_import_that_was_reported_as_failed_saves_nothing_afterwards() -> R {
+    for (kind, bytes) in record_files() {
+        for owes_a_removal in [false, true] {
+            let case = format!("{kind}, owes a removal {owes_a_removal}");
+            let late = LastAttempt::new(kind, bytes).await?;
+            let pool = &late.env.db.pool;
+            if owes_a_removal {
+                sqlx::raw_sql(
+                    "create function no_removal() returns trigger language plpgsql as $$ begin \
+                       if new.kind = 'blobs.remove_upload' then raise exception 'no removal now'; end if; \
+                       return new; end $$; \
+                     create trigger no_removal before insert on job for each row execute function no_removal()",
+                )
+                .execute(pool)
+                .await?;
+            }
+            sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+                .bind(late.job.id)
+                .execute(pool)
+                .await?;
+            reap_expired(pool).await?;
+            let told = (if owes_a_removal { "failed" } else { "dead" }.to_string(), 1);
+            assert_eq!(late.end().await?, told, "{case}: before the import");
+
+            let answer = run_record_job(&late.ctx, &late.job).await;
+            let saved: bool = sqlx::query_scalar("select flags ? 'import' from document where id = $1")
+                .bind(late.doc)
+                .fetch_one(pool)
+                .await?;
+            assert!(!saved, "{case}: saved after somebody was told that it failed");
+            let error = answer.expect_err("the import answers with an error").to_string();
+            assert!(error.contains("reported as failed"), "{case}: {error}");
+            let unanswered: bool = sqlx::query_scalar("select result is null from job where id = $1")
+                .bind(late.job.id)
+                .fetch_one(pool)
+                .await?;
+            assert!(unanswered, "{case}: an answer on a job that was reported as failed");
+
+            // its worker reports that error on a job that is no longer its own
+            let why = JobError::retry(error);
+            fail(pool, &late.job, &why, &late.ctx.worker_id).await?;
+            assert_eq!(late.end().await?, told, "{case}: after the import");
+            if owes_a_removal {
+                sqlx::raw_sql("drop trigger no_removal on job").execute(pool).await?;
+                reap_expired(pool).await?;
+                assert_eq!(late.end().await?, ("dead".into(), 1), "{case}: the removal is queued");
+            }
+        }
+    }
+    Ok(())
+}
