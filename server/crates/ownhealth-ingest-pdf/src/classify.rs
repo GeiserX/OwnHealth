@@ -570,7 +570,26 @@ static OUR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
 /// A line that starts with the patient label (`Paciente: ...`) opens the patient's block too, when that label
 /// is the patient's (`Paciente (tutor):` is not), folded.
 static PATIENT_LINE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"^(?:paciente\b|patient(?:in|\(in\)|\(e\))(?:\s|:|$)|patient(?:(?:['’]s)?\s+name)?\s*:)"));
+    LazyLock::new(|| rx(r"^(?:paciente\b|patient(?:in|\(in\)|\(e\))(?:\s*:|$)|patient(?:(?:['’]s)?\s+name)?\s*:)"));
+
+fn inline_patient_name(head: &str) -> bool {
+    const NON_NAMES: &[&str] = &[
+        "guardian",
+        "mother",
+        "father",
+        "parent",
+        "caregiver",
+        "copy",
+        "signature",
+        "consent",
+    ];
+    let Some(name) = head.strip_prefix("patient ") else {
+        return false;
+    };
+    let tokens = name_tokens(name);
+    !head.contains(':') && tokens.len() >= 2 && !NON_NAMES.iter().any(|word| tokens.contains(*word))
+}
+
 /// A role word names someone else: in a birth label's note (`F. Nac. (tutor):`), at the start of a birth value
 /// (`(tutor) 14/05/1979`) or before the colon of a label inside the line. `(edad)` is a note on the date.
 static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")));
@@ -1350,17 +1369,21 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
     let mut surnames: [Option<String>; 2] = [None, None];
     // under a heading for someone else (`DATOS DEL TUTOR`) the names and birth date are theirs, up to the
     // patient's own heading or `Paciente` line
-    let mut theirs = false;
+    let mut other_heading: Option<&str> = None;
     for (n, line) in lines.iter().enumerate() {
         let head = folded[n].trim();
-        let bare_patient = head == "patient" || (head.starts_with("patient ") && !head.contains(':'));
+        // A guardian's form can say "Patient copy" above the guardian's own details.
+        // Only restore the inline, colonless layout after a clinician heading.
+        let clinician = other_heading.is_some_and(|h| h.starts_with("doctor") || h.starts_with("physician"));
+        let bare_patient = head == "patient" || (clinician && inline_patient_name(head));
         let ours = OUR_HEADING.is_match(head)
             || ((PATIENT_LINE.is_match(head) || bare_patient) && scan(line).first().is_some_and(|(k, _)| *k == "name"));
         if ours {
-            theirs = false;
+            other_heading = None;
         } else if THEIR_HEADING.is_match(head) {
-            theirs = true;
+            other_heading = Some(head);
         }
+        let theirs = other_heading.is_some();
         let mut found = label_values(line);
         found.retain(|(k, _)| !(theirs && WHOSE_KINDS.contains(k)));
         // `Nombre:` alone at the end of its line, the value on the next one

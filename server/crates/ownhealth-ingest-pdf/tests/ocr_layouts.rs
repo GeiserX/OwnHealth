@@ -445,3 +445,35 @@ fn page_numbers_do_not_end_ocr_recovery() {
     assert_eq!(ext.results()[0].1.text("name"), "Ferritin");
     assert_eq!(ext.no_table_pages, [1]);
 }
+
+#[test]
+fn patient_form_text_does_not_reassign_a_guardians_details() {
+    for heading in ["Datos del tutor", "Guardian:", "Mother's details:"] {
+        for text in [
+            "Patient copy",
+            "Patient signature",
+            "Patient consent",
+            "Patient guardian Sam Rivera",
+            "Patient Sam Rivera",
+            "Patient(e) copy",
+        ] {
+            let mut lines = vec![
+                heading.to_owned(),
+                text.into(),
+                "Nombre: Sam Rivera".into(),
+                "Fecha de nacimiento: 14/05/1979".into(),
+            ];
+            let c = classify(&lines);
+            assert_eq!((c.patient_name, c.birth_date), (None, None), "{heading} {text}");
+            lines.extend(["Patient".into(), "Alex Rivera".into(), "DOB: 23/02/2015".into()]);
+            let patient = classify(&lines);
+            assert_eq!(patient.patient_name.as_deref(), Some("Alex Rivera"));
+            assert_eq!(patient.birth_date.expect("patient date").to_string(), "2015-02-23");
+        }
+    }
+    for text in ["Patient guardian Sam Rivera", "Patient consent form", "Patient copy"] {
+        let lines = ["Physician:", text, "DOB: 14/05/1979"].map(String::from);
+        let c = classify(&lines);
+        assert_eq!((c.patient_name, c.birth_date), (None, None), "{text}");
+    }
+}
