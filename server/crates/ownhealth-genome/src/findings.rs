@@ -677,6 +677,7 @@ pub fn finding_out(row: &FindingRow) -> Value {
         r.phenotype = None;
         r.activity_score = None;
         r.guidance_cpic_version = None;
+        r.guidance_src = None;
         if let Some(fact) = r.fact.0.as_object_mut() {
             fact.shift_remove("summary");
             fact.shift_remove("limitations");

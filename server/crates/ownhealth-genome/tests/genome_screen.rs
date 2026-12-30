@@ -291,6 +291,7 @@ async fn a_refused_prs_tells_its_position_nowhere() -> R {
             "diplotype",
             "activity_score",
             "guidance_cpic_version",
+            "guidance_src",
         ] {
             assert_eq!(f[k], Value::Null, "{code} {k}");
         }

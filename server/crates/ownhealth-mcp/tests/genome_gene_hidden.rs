@@ -295,6 +295,26 @@ async fn the_number_of_sources_does_not_count_a_hidden_copy() -> R {
     assert_told(&worlds, "CYP2D6").await
 }
 
+/// Only the hidden copy has drug guidance. The reader gets the answer of a person without that copy: no guidance and
+/// no source of one.
+#[tokio::test]
+async fn a_hidden_copy_lends_no_guidance_and_no_source_of_it() -> R {
+    let shown = call("CYP2D6", "normal", "high");
+    let mut hidden = call("CYP2D6", "sensitive", "low");
+    hidden["drug_guidance"] = json!([{
+        "drug": "codeine", "source": "CPIC", "level": "A", "recommendation": "SYNTHETIC-TEXT about the drug.",
+    }]);
+    let worlds = two_worlds(&[shown], &hidden, true).await?;
+    assert_same(&worlds, &ALL, "CYP2D6").await?;
+    let q = json!({"profile": "alex", "gene": "CYP2D6"});
+    let c = Reader::EveryRight.connect(&worlds[1]).await?;
+    let env = c.call_tool("get_genome_findings", q).await?.ok();
+    let f = &env["data"]["findings"][0];
+    assert_eq!(f["drugs"], json!(["codeine"]), "{env}");
+    assert!(f["guidance_src"].is_string() && f["guidance_src"] != f["src"], "{env}");
+    Ok(())
+}
+
 /// Two files hold the same finding, and the copy that answers for both is labelled sensitive. The finding itself
 /// is withheld then: the weaker copy without the label does not stand in for it, and the answer says what it
 /// says of any gene. For a child the hidden copy takes no part, so the weaker one answers as if it were alone.

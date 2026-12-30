@@ -1454,6 +1454,39 @@ async fn the_list_names_no_guidance_source_without_guidance() -> R {
     Ok(())
 }
 
+/// A score that does not apply to the person goes out without its guidance, so nothing names the file that the
+/// guidance would come from. The same score is the control: when it applies, its guidance and that file show.
+#[tokio::test]
+async fn a_refused_score_names_no_guidance_source() -> R {
+    for (matched, refused) in [(97.2, false), (70.5, true)] {
+        let score = json!({
+            "id": fact_id("prs", "", "PGS000018"), "category": "prs",
+            "value": {"pgs_id": "PGS000018", "phenotype": "High", "matched_pct": matched, "most_similar_pop": "EUR",
+                      "evaluated_in": ["EUR"]},
+            "summary": "Synthetic.", "evidence": {"level": "E2", "native": "synthetic"},
+            "confidence": {"level": "medium", "basis": "synthetic"}, "sensitivity": {"level": "normal"}
+        });
+        let e = Asked::new().await?;
+        let a = e
+            .seed(&text_file(&score, "codeine", "high", "Text of the result", "2026-09"))
+            .await?;
+        let b = e
+            .seed(&text_file(&score, "codeine", "medium", "Text of the other", "2026-12"))
+            .await?;
+        let (found, told) = e.listed().await?;
+        assert_eq!(found["prs"]["status"] == "not_interpretable", refused, "{found}");
+        assert_eq!(found["src"], json!(a), "{found}");
+        let from = if refused { Value::Null } else { json!(b) };
+        assert_eq!(found.get("guidance_src"), Some(&from), "refused {refused}: {found}");
+        for (answer, srcs) in &told {
+            assert_eq!(answer.contains(&b), !refused, "{answer}");
+            assert!(srcs.contains(&a), "{srcs:?}");
+            assert_eq!(srcs.contains(&b), !refused, "{srcs:?}");
+        }
+    }
+    Ok(())
+}
+
 /// The gene boxes read findings that the table leaves out at the level asked for. The audit entry names the source of
 /// their guidance too, and never a hidden one.
 #[tokio::test]
