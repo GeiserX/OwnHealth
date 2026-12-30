@@ -1839,3 +1839,75 @@ async fn the_run_lock_is_free_as_soon_as_a_run_returns() -> R {
     }
     Ok(())
 }
+
+/// A day whose samples are partly held aside cites every import they came from, or none is given: with one
+/// missing, a day that rests on a hidden import would look like one that does not (issue 611).
+#[tokio::test]
+async fn the_imports_of_a_day_are_refused_when_the_app_role_cannot_read_staged_samples() -> R {
+    let d = demo().await?;
+    let pool = &d.db.pool;
+    let role = TestLogin::new(&d.db, None).await?;
+    role.grant_app_rights(&d.db).await?;
+    let doc = staged_export(&d).await?;
+    sqlx::query(
+        "insert into src (id, profile_id, kind, document_id, import_ref, label, actor_kind) \
+         values ('src_staged_export', $1, 'apple_health', $2, 'export.xml', 'Apple Health export', 'system')",
+    )
+    .bind(d.alex)
+    .bind(doc)
+    .execute(pool)
+    .await?;
+    let (metric, source): (String, i16) =
+        sqlx::query_as("select metric, source_id from wearable_sample_ahead where document_id = $1")
+            .bind(doc)
+            .fetch_one(pool)
+            .await?;
+    let days: Vec<DateTime<Utc>> = sqlx::query_scalar(
+        "select t from wearable_rollup where profile_id = $1 and source_id = $2 and bucket = 'day' order by t",
+    )
+    .bind(d.alex)
+    .bind(source)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(days.len(), 2, "one live day and one held aside");
+    let points: Vec<wearables::Point> = days
+        .iter()
+        .map(|t| wearables::Point {
+            t: *t,
+            value: None,
+            min: None,
+            max: None,
+            mean: None,
+            median: None,
+            p10: None,
+            p90: None,
+            n: 1,
+            coverage: 0.0,
+            source_id: source,
+            device: None,
+        })
+        .collect();
+    let sources = std::collections::HashSet::from([source]);
+
+    let app = role.connect(&d.db).await?;
+    let mut conn = app.acquire().await?;
+    let found = wearables::day_sources(&mut conn, d.alex, &metric, &points, &sources).await?;
+    for t in &days {
+        let cited = found.get(&(source, *t));
+        assert_eq!(cited, Some(&vec!["src_staged_export".to_string()]), "{t}");
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "revoke select on wearable_sample_ahead from {}",
+        role.name
+    )))
+    .execute(pool)
+    .await?;
+    let refused = wearables::day_sources(&mut conn, d.alex, &metric, &points, &sources).await;
+    drop(conn);
+    app.close().await;
+    assert!(
+        matches!(refused, Err(ownhealth_core::Error::PartitionState(_))),
+        "a day with an unread import must not be answered: {refused:?}"
+    );
+    Ok(())
+}

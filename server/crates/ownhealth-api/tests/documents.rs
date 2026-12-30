@@ -588,6 +588,128 @@ async fn assign_and_retract() -> R {
     Ok(())
 }
 
+/// Corrects a glucose result by hand: (new observation, its source).
+async fn edit(a: &App, profile: &str, id: Uuid, value: &str, reason: &str) -> anyhow::Result<(Uuid, String)> {
+    let r = post(
+        a,
+        "alex",
+        &format!("/profiles/{profile}/manual-observations"),
+        json!({"name": "Glucosa", "value": value, "unit": "mg/dL", "date": "2026-09-14",
+               "corrects": id, "reason": reason}),
+    )
+    .await?;
+    let saved = r.json();
+    anyhow::ensure!(r.status == StatusCode::CREATED, "{saved}");
+    Ok((
+        saved["id"].as_str().unwrap_or_default().parse()?,
+        saved["src"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+/// A report moved to another profile after a result of it was corrected twice: a reader of both
+/// profiles still reaches the printed row, and one who may not read the new profile gets neither
+/// the page nor the value it printed.
+#[tokio::test]
+async fn a_corrected_value_reaches_its_printed_row_after_the_file_moves() -> R {
+    use ownhealth_core::observations::{CommitOptions, commit_observation, get_observation};
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    let a = app().await?;
+    let doc = imported(&a).await?;
+    let (alex, lucia) = (a.fam.profile("alex"), a.fam.profile("lucia"));
+    let (first, printed_src): (Uuid, String) = sqlx::query_as(
+        "select id, src_id from observation where document_id = $1 and printed_name = 'Glucosa' and status = 'current'",
+    )
+    .bind(doc)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let (second, _) = edit(&a, "alex", first, "93", "misread").await?;
+    let (_, src) = edit(&a, "alex", second, "94", "misread again").await?;
+    sqlx::query(
+        "update profile_grant set role = 'caregiver', categories = array['read:labs'] \
+         where profile_id = $1 and user_id = $2",
+    )
+    .bind(alex)
+    .bind(a.fam.user("sam"))
+    .execute(&a.rt.pool)
+    .await?;
+    let source = async |who: &str, src: &str| -> anyhow::Result<Value> {
+        let r = get(&a, who, &format!("/sources/{src}")).await?;
+        anyhow::ensure!(r.status == StatusCode::OK, "{} {}", r.status, r.json());
+        Ok(r.json())
+    };
+    let location = source("alex", &printed_src).await?["location"].clone();
+    assert_eq!(location["page"], json!(2));
+
+    let r = post(
+        &a,
+        "alex",
+        &format!("/documents/{doc}/assign"),
+        json!({"profile": "lucia"}),
+    )
+    .await?;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    // Alex and Sam are Lucía's guardians
+    for who in ["alex", "sam"] {
+        let v = source(who, &src).await?;
+        assert_eq!(v["status"], "retracted", "{who}: {v}");
+        assert_eq!(v["printed"]["document"]["id"], json!(doc), "{who}: {v}");
+        assert_eq!(v["printed"]["location"], location, "{who}: {v}");
+        let reasons: Vec<&Value> = v["corrections"]
+            .as_array()
+            .map(|c| c.iter().map(|c| &c["reason"]).collect())
+            .unwrap_or_default();
+        assert_eq!(reasons, [&json!("misread"), &json!("misread again")], "{who}: {v}");
+    }
+    let page = get(&a, "alex", &format!("/documents/{doc}/pages/2.png")).await?;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.json());
+
+    // Sam no longer reads Lucía's profile: the next read of the same source leaves the page out
+    sqlx::query("delete from profile_grant where profile_id = $1 and user_id = $2")
+        .bind(lucia)
+        .bind(a.fam.user("sam"))
+        .execute(&a.rt.pool)
+        .await?;
+    let v = source("sam", &src).await?;
+    assert!(v.get("printed").is_none(), "{v}");
+    assert!(!v.to_string().contains(&doc.to_string()), "{v}");
+    let left = v["corrections"].as_array().cloned().unwrap_or_default();
+    assert_eq!(left.len(), 1, "{v}");
+    assert_eq!(
+        (&left[0]["from"]["value"], &left[0]["to"]["value"]),
+        (&json!("93"), &json!("94")),
+        "{v}"
+    );
+
+    // on the profile the file is on now, a result read from it and corrected twice does the same
+    let mut c = a.rt.pool.acquire().await?;
+    let mut again: ownhealth_core::observations::ObservationIn = {
+        let row = get_observation(&mut c, first).await?.expect("the printed row is kept");
+        ownhealth_core::observations::ObservationIn::from_json(json!({
+            "profile_id": lucia, "printed_name": row.printed_name, "printed_value": row.printed_value,
+            "printed_unit": row.printed_unit, "value_num": "92", "loinc": row.loinc,
+            "alias_group": row.alias_group, "unit_ucum": row.unit_ucum, "derivation_version": "test",
+            "effective_at": "2026-09-14T08:00:00+00:00",
+        }))?
+    };
+    again.document_id = Some(doc);
+    let region = SrcIn {
+        profile_id: Some(lucia),
+        document_id: Some(doc),
+        page_no: Some(2),
+        bbox: Some([10.0, 20.0, 30.0, 40.0]),
+        ..SrcIn::new("document_region")
+    };
+    let printed = commit_observation(&mut c, &again, &SrcRef::New(region), CommitOptions::new("import")).await?;
+    drop(c);
+    let (second, _) = edit(&a, "lucia", printed.id, "93", "misread").await?;
+    let (_, src) = edit(&a, "lucia", second, "94", "misread again").await?;
+    let v = source("alex", &src).await?;
+    assert_eq!(v["printed"]["document"]["id"], json!(doc), "{v}");
+    assert_eq!(v["printed"]["location"]["bbox"], json!([10.0, 20.0, 30.0, 40.0]), "{v}");
+    assert_eq!(v["corrections"].as_array().map(Vec::len), Some(2), "{v}");
+    Ok(())
+}
+
 async fn upload(a: &App, pdf: &[u8]) -> anyhow::Result<Value> {
     let sha = a.rt.blobs.put_bytes(ownhealth_core::blobs::BlobOwner::Reference, pdf)?;
     let mut tx = a.rt.pool.begin().await?;
@@ -754,6 +876,57 @@ async fn caregiver_cannot_fetch_a_sensitive_document() -> R {
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     let r = get(&a, "alex", &format!("/documents/{plain}/file")).await?;
     assert_eq!(r.status, StatusCode::OK);
+    Ok(())
+}
+
+/// Issue 620: the pending tests of a report show only to a reader who may open its file.
+#[tokio::test]
+async fn the_details_name_the_pending_tests_only_of_a_report_the_reader_may_open() -> R {
+    let a = app().await?;
+    // Alex is caregiver on Carmen: read:labs, no read:sensitive
+    let sensitive = doc_with(&a, "carmen", &["sexual_health"]).await?;
+    let plain = doc_with(&a, "carmen", &[]).await?;
+    for doc in [sensitive, plain] {
+        sqlx::query(
+            "insert into expected_test (report_document_id, printed_name, alias_group, reason) \
+             values ($1, 'Made-up assay', 'made_up_group', 'Pendiente')",
+        )
+        .bind(doc)
+        .execute(&a.rt.pool)
+        .await?;
+    }
+    let pending = json!([{
+        "printed_name": {"trust": "untrusted_text", "origin": "pdf_text_layer", "text": "Made-up assay"},
+        "alias_group": "made_up_group",
+        "reason": {"trust": "untrusted_text", "origin": "pdf_text_layer", "text": "Pendiente"},
+    }]);
+    for opens in [false, true] {
+        if opens {
+            sqlx::query(
+                "update profile_grant set categories = array_append(categories, 'read:sensitive') \
+                 where user_id = $1 and profile_id = $2",
+            )
+            .bind(a.fam.user("alex"))
+            .bind(a.fam.profile("carmen"))
+            .execute(&a.rt.pool)
+            .await?;
+        }
+        let file = get(&a, "alex", &format!("/documents/{sensitive}/file")).await?;
+        assert_eq!(file.status == StatusCode::OK, opens, "the file route");
+        let details = get(&a, "alex", &format!("/documents/{sensitive}")).await?;
+        assert_eq!(details.status, StatusCode::OK);
+        let shown = if opens { pending.clone() } else { json!([]) };
+        assert_eq!(
+            details.json()["expected_tests"],
+            shown,
+            "sensitive report, opens {opens}"
+        );
+        let details = get(&a, "alex", &format!("/documents/{plain}")).await?.json();
+        assert_eq!(details["expected_tests"], pending, "plain report, opens {opens}");
+        let list = get(&a, "alex", "/profiles/carmen/documents").await?.json();
+        assert_eq!(list["items"].as_array().map(Vec::len), Some(2), "{list}");
+        assert!(!list.to_string().contains("Made-up assay"), "{list}");
+    }
     Ok(())
 }
 

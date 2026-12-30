@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { LANGS } from '../src/lib/i18n/langs.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { errKey } from '../src/lib/logic/errors.ts';
 import { pluralKey } from '../src/lib/logic/plural.ts';
 
@@ -60,11 +60,21 @@ test('a pedigree parent-link conflict is said in the reader language, not in Eng
 	for (const l of LANGS) assert.ok((l.table as Record<string, string>).err_parent_link_changed?.trim(), l.code);
 });
 
+test('a claims file that did not read is said on both lists, and the card then claims no complete record', () => {
+	const card = src('lib/components/GapsCard.svelte');
+	assert.match(card, /\{#if d\.claims_unread\}[^\n]*t\('gap_claims_unread'\)/);
+	assert.match(card, /d\.withheld \|\| d\.claims_unread \? '' : t\('gap_none'\)/);
+	assert.match(src('routes/due/+page.svelte'), /\{#if d\.claims_unread\}[^\n]*t\('gap_claims_unread'\)/);
+	for (const l of LANGS) assert.ok((l.table as Record<string, string>).gap_claims_unread?.trim(), l.code);
+});
+
 const COUNTS: [string, string][] = [
 	['due_withheld', 'routes/due/+page.svelte'],
 	['gap_withheld', 'lib/components/GapsCard.svelte'],
 	['gd_more', 'lib/components/GedcomImport.svelte'],
-	['i2_up_skipped', 'lib/components/pages2/UploadPanel.svelte']
+	['i2_up_skipped', 'lib/components/pages2/UploadPanel.svelte'],
+	['fr_held_d', 'lib/components/FirstRun.svelte'],
+	['fr_partial_d', 'lib/components/FirstRun.svelte']
 ];
 
 test('a count of one reads as one: each count message has its singular and is said through tp()', () => {
@@ -88,4 +98,26 @@ test('the German singular of a withheld count names what is withheld (#490)', ()
 	const de = LANGS.find((l) => l.code === 'de')!.table as Record<string, string>;
 	assert.match(de.gap_withheld_one, /^\{n\} weiterer Eintrag braucht \{scopes\}/);
 	assert.match(de.gap_withheld, /^\{n\} weitere brauchen \{scopes\}/);
+});
+
+/** Whether a text of any registry language names a purge of one item. OwnHealth has none. */
+const namesPurge = (s: string) => /purg/i.test(s);
+/** The same for the "clean-up" some languages used for it, checked only in the retract text. */
+const namesCleanUp = (s: string) => /clean-?up|limpieza|neteja|bereinigung|nettoyage|pulizia|limpeza/i.test(s);
+
+test('the retract text says the file stays until the profile is deleted, and no text promises a purge', () => {
+	assert.ok(LANGS.length >= 7, `${LANGS.length} languages`);
+	for (const l of LANGS) {
+		const table = l.table as Record<string, string>;
+		assert.deepEqual(Object.keys(table).filter((k) => namesPurge(table[k])), [], l.code);
+		const text = table.i2_retract_d;
+		assert.ok(text?.trim(), `${l.code}: i2_retract_d`);
+		assert.ok(!namesCleanUp(text), `${l.code}: ${text}`);
+		assert.match(text, /profil|perfil/i, `${l.code}: ${text}`);
+	}
+});
+
+test('control: the texts that promised a purge or a clean-up are caught', () => {
+	assert.ok(namesPurge('the file stays until a purge.') && namesPurge('se guarda hasta una purga.'));
+	assert.ok(namesCleanUp('bis zu einer Bereinigung.') && namesCleanUp('fino a una pulizia.') && namesCleanUp('até uma limpeza.'));
 });

@@ -365,6 +365,648 @@ async fn a_run_again_after_its_commit_returns_the_same_answer() -> R {
     Ok(())
 }
 
+/// The worker stops on the last attempt, after the commit that saved the readings and before it let go of the
+/// ZIP, or it fails there. The job is done, nobody is told that the import failed, and the ZIP goes. An export
+/// without readings names no document and is as complete. A result that is only progress still ends dead.
+#[tokio::test]
+async fn a_last_attempt_that_saved_its_readings_ends_done_and_lets_go_of_the_zip() -> R {
+    let (day, empty) = (uds(&[("2024-01-04", 6200)]), uds(&[]));
+    for (rows, saved, expired) in [
+        (&day, true, true),
+        (&day, true, false),
+        (&empty, true, true),
+        (&day, false, true),
+        (&day, false, false),
+    ] {
+        let case = format!("{} bytes, saved {saved}, expired {expired}", rows.len());
+        let env = Env::new().await?;
+        let pool = &env.db.pool;
+        let (id, sha) = upload(&env, &zip(&[(UDS, rows)])?).await?;
+        sqlx::query("update job set max_attempts = 1 where id = $1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+        let last = jobs::claim(pool, "core", &env.ctx.worker_id, Some(&["import.garmin_zip".into()]))
+            .await?
+            .expect("Garmin job");
+        assert_eq!((last.id, last.attempts), (id, last.max_attempts), "{case}");
+        let answer = if saved {
+            let handler = jobs::handler_for(&last.kind).expect("Garmin handler");
+            let answer = handler(env.ctx.clone(), last.clone()).await?.expect("Garmin result");
+            assert_eq!(answer.get("document_id").is_some(), rows == &day, "{case}: {answer}");
+            // as it was at the commit: the ZIP is not let go yet
+            sqlx::query("delete from job where kind = $1")
+                .bind(REMOVE_UPLOAD_JOB)
+                .execute(pool)
+                .await?;
+            sqlx::query("update job set payload = payload - 'upload_released' where id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            answer
+        } else {
+            let read = json!({"accepted": 1, "garmin": {"members": 1}});
+            sqlx::query("update job set result = $2 where id = $1")
+                .bind(id)
+                .bind(&read)
+                .execute(pool)
+                .await?;
+            read
+        };
+        let owner = BlobOwner::Profile(env.fam.profile("lucia"));
+        assert!(env.blobs.exists(owner, &sha), "{case}");
+
+        if expired {
+            sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+            assert_eq!(jobs::reap_expired(pool).await?, 1, "{case}");
+        } else {
+            let lost = jobs::JobError::permanent("the connection was lost after the commit");
+            jobs::fail(pool, &last, &lost, &env.ctx.worker_id).await?;
+        }
+        let (state, result, error): (String, Value, Option<String>) =
+            sqlx::query_as("select state, result, last_error from job where id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        let told: i64 = sqlx::query_scalar("select count(*) from review_item where kind = 'job_failed'")
+            .fetch_one(pool)
+            .await?;
+        let (ended, items) = if saved { ("done", 0) } else { ("dead", 1) };
+        assert_eq!((state.as_str(), told), (ended, items), "{case}: {error:?}");
+        assert_eq!((result, error.is_none()), (answer, saved), "{case}");
+        jobs::drain(&env.ctx, "core", 5, Some(&[REMOVE_UPLOAD_JOB.to_string()])).await?;
+        assert!(!env.blobs.exists(owner, &sha), "{case}: the ZIP is still there");
+    }
+    Ok(())
+}
+
+/// An export whose readings another export's retraction brings back: imported once, its import mark cleared.
+struct Stored {
+    kind: String,
+    doc: Uuid,
+    /// Its stored readings file.
+    sha: String,
+    /// How many readings its first import stored.
+    readings: i64,
+}
+
+impl Stored {
+    async fn new(env: &Env, archive: &[u8]) -> anyhow::Result<Stored> {
+        let pool = &env.db.pool;
+        let profile = env.fam.profile("lucia");
+        let file = StoredFile {
+            filename: "export.zip".into(),
+            sha256: env.blobs.put_bytes(BlobOwner::Profile(profile), archive)?,
+            size: archive.len() as i64,
+        };
+        let mut conn = pool.acquire().await?;
+        let answer = dispatch_upload(&mut conn, &env.blobs, env.fam.household_id, profile, &[file], None).await?;
+        drop(conn);
+        let id = answer["items"][0]["job_id"].as_i64().expect("import job");
+        let out = result(env, id).await?;
+        let doc: Uuid = out["document_id"].as_str().expect("document").parse()?;
+        let kind: String = sqlx::query_scalar("select kind from job where id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        let sha: String = sqlx::query_scalar(
+            "update document set flags = flags - 'import' where id = $1 returning encode(blob_sha256, 'hex')",
+        )
+        .bind(doc)
+        .fetch_one(pool)
+        .await?;
+        let readings = sqlx::query("delete from wearable_sample where document_id = $1")
+            .bind(doc)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        assert!(readings > 0, "{kind}: the first import stored nothing");
+        Ok(Stored {
+            kind,
+            doc,
+            sha,
+            readings: i64::try_from(readings)?,
+        })
+    }
+
+    /// Queue its import again as a retraction does. None when one is queued already.
+    async fn queue(&self, env: &Env) -> anyhow::Result<Option<i64>> {
+        let key = format!("{}:reimport:{}", self.kind, self.doc);
+        let payload = json!({"document_id": self.doc.to_string()});
+        let mut conn = env.db.pool.acquire().await?;
+        Ok(ownhealth_ingest_structured::retract::queue_after(&mut conn, &self.kind, &key, &payload).await?)
+    }
+
+    /// Queue its import with `attempts` attempts, and claim it.
+    async fn claim(&self, env: &Env, attempts: i32) -> anyhow::Result<jobs::Job> {
+        let id = self.queue(env).await?.expect("queued import");
+        sqlx::query("update job set max_attempts = $2 where id = $1")
+            .bind(id)
+            .bind(attempts)
+            .execute(&env.db.pool)
+            .await?;
+        self.take(env).await
+    }
+
+    async fn take(&self, env: &Env) -> anyhow::Result<jobs::Job> {
+        let kinds = [self.kind.clone()];
+        let job = jobs::claim(&env.db.pool, "core", &env.ctx.worker_id, Some(&kinds)).await?;
+        Ok(job.expect("claimed import"))
+    }
+
+    /// Whether the document is marked imported, and how many readings it has.
+    async fn state(&self, env: &Env) -> anyhow::Result<(bool, i64)> {
+        Ok(sqlx::query_as(
+            "select d.flags ? 'import', (select count(*) from wearable_sample w where w.document_id = d.id) \
+             from document d where d.id = $1",
+        )
+        .bind(self.doc)
+        .fetch_one(&env.db.pool)
+        .await?)
+    }
+}
+
+/// The worker of job `id` is gone: its lease ends and the reaper takes it.
+async fn reap(env: &Env, id: i64) -> R {
+    sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+        .bind(id)
+        .execute(&env.db.pool)
+        .await?;
+    assert_eq!(jobs::reap_expired(&env.db.pool).await?, 1);
+    Ok(())
+}
+
+/// Runs pass after pass of the reaper until job `id` has ended. A pass waits only a moment for a profile or a document
+/// that somebody holds and leaves the job to the next one. So while one is held, nearly always a pass waits for it.
+async fn reap_until_ended(pool: &sqlx::PgPool, id: i64) -> R {
+    loop {
+        jobs::reap_expired(pool).await?;
+        let ended: bool = sqlx::query_scalar("select state in ('done', 'dead') from job where id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        if ended {
+            return Ok(());
+        }
+    }
+}
+
+/// The state and result of job `id`, and how many items tell somebody that an import failed.
+async fn ended(env: &Env, id: i64) -> anyhow::Result<(String, Option<Value>, i64)> {
+    Ok(sqlx::query_as(
+        "select state, result, (select count(*) from review_item where kind = 'job_failed') from job where id = $1",
+    )
+    .bind(id)
+    .fetch_one(&env.db.pool)
+    .await?)
+}
+
+/// A stored export is imported again, and the worker stops on the last attempt after the commit that saved the
+/// readings, or fails there: the job is done and nobody is told that it failed. Without the commit it ends dead,
+/// and the document stays without its import mark. Its readings file stays in every case.
+#[tokio::test]
+async fn a_last_attempt_that_saved_a_stored_export_again_ends_done() -> R {
+    let exports: [(&str, &[u8]); 3] = [
+        (
+            "import.garmin_zip",
+            include_bytes!("../../../../fixtures/garmin/lucia-history.zip"),
+        ),
+        (
+            "import.strava_zip",
+            include_bytes!("../../../../fixtures/strava/lucia-history.zip"),
+        ),
+        (
+            "import.fitbit_takeout",
+            include_bytes!("../../../../fixtures/fitbit/legacy.zip"),
+        ),
+    ];
+    for (kind, archive) in exports {
+        for (saved, expired) in [(true, true), (true, false), (false, true)] {
+            let case = format!("{kind}, saved {saved}, expired {expired}");
+            let env = Env::new().await?;
+            let stored = Stored::new(&env, archive).await?;
+            assert_eq!(stored.kind, kind);
+            let last = stored.claim(&env, 1).await?;
+            if saved {
+                let handler = jobs::handler_for(kind).expect("import handler");
+                let answer = handler(env.ctx.clone(), last.clone()).await?;
+                assert!(answer.is_some(), "{case}");
+            }
+            if expired {
+                reap(&env, last.id).await?;
+            } else {
+                let lost = jobs::JobError::permanent("the connection was lost after the commit");
+                jobs::fail(&env.db.pool, &last, &lost, &env.ctx.worker_id).await?;
+            }
+            let (state, result, told) = ended(&env, last.id).await?;
+            let (end, items, readings) = if saved {
+                ("done", 0, stored.readings)
+            } else {
+                ("dead", 1, 0)
+            };
+            assert_eq!((state.as_str(), told), (end, items), "{case}");
+            assert_eq!(result, None, "{case}: the stopped worker told no counts");
+            assert_eq!(stored.state(&env).await?, (saved, readings), "{case}");
+            jobs::drain(&env.ctx, "core", 5, Some(&[REMOVE_UPLOAD_JOB.to_string()])).await?;
+            let owner = BlobOwner::Profile(env.fam.profile("lucia"));
+            assert!(
+                env.blobs.exists(owner, &stored.sha),
+                "{case}: the readings file is gone"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The first attempt saved the readings and its worker stopped. Before the next one, a retraction of another
+/// export clears the mark again and counts on this queued job. When its last attempt is lost before it imports,
+/// the job ends dead: what the first attempt saved does not hide that the import is still owed.
+#[tokio::test]
+async fn a_result_of_an_earlier_attempt_does_not_hide_an_import_that_is_owed() -> R {
+    let env = Env::new().await?;
+    let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    let first = stored.claim(&env, 2).await?;
+    let handler = jobs::handler_for(&stored.kind).expect("Garmin handler");
+    handler(env.ctx.clone(), first.clone()).await?;
+    assert_eq!(stored.state(&env).await?, (true, stored.readings));
+    reap(&env, first.id).await?;
+    assert_eq!(ended(&env, first.id).await?, ("queued".to_string(), None, 0));
+
+    sqlx::query("update document set flags = flags - 'import' where id = $1")
+        .bind(stored.doc)
+        .execute(&env.db.pool)
+        .await?;
+    assert_eq!(stored.queue(&env).await?, None, "the queued job is enough");
+    sqlx::query("update job set run_after = now() where id = $1")
+        .bind(first.id)
+        .execute(&env.db.pool)
+        .await?;
+    let last = stored.take(&env).await?;
+    assert_eq!((last.id, last.attempts), (first.id, last.max_attempts));
+    reap(&env, last.id).await?;
+    assert_eq!(ended(&env, last.id).await?, ("dead".to_string(), None, 1));
+    Ok(())
+}
+
+/// The export was retracted while its import waited, so the run brings nothing back. That is all it had to do,
+/// so a worker that stops after it leaves no failed import.
+#[tokio::test]
+async fn a_run_for_an_export_retracted_meanwhile_ends_done() -> R {
+    let env = Env::new().await?;
+    let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(stored.doc)
+        .execute(&env.db.pool)
+        .await?;
+    let last = stored.claim(&env, 1).await?;
+    let handler = jobs::handler_for(&stored.kind).expect("Garmin handler");
+    let answer = handler(env.ctx.clone(), last.clone()).await?;
+    assert_eq!(answer.as_ref().expect("result")["reasons"]["retracted"], 1);
+    reap(&env, last.id).await?;
+    assert_eq!(ended(&env, last.id).await?, ("done".to_string(), None, 0));
+    assert_eq!(stored.state(&env).await?, (false, 0));
+    Ok(())
+}
+
+/// The export moved on to another profile while its import waited. The later move queued a run of its own, so this
+/// one has nothing to do, and a worker that stops there leaves no failed import.
+#[tokio::test]
+async fn a_run_for_an_export_that_moved_on_ends_done() -> R {
+    let env = Env::new().await?;
+    let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    let id = stored.queue(&env).await?.expect("queued import");
+    sqlx::query(
+        "update job set max_attempts = 1, payload = payload || jsonb_build_object('profile_id', $2::text) \
+         where id = $1",
+    )
+    .bind(id)
+    .bind(env.fam.profile("lucia").to_string())
+    .execute(&env.db.pool)
+    .await?;
+    let last = stored.take(&env).await?;
+    sqlx::query("update document set profile_id = $2 where id = $1")
+        .bind(stored.doc)
+        .bind(env.fam.profile("alex"))
+        .execute(&env.db.pool)
+        .await?;
+    let handler = jobs::handler_for(&stored.kind).expect("Garmin handler");
+    let answer = handler(env.ctx.clone(), last.clone()).await?;
+    assert_eq!(answer.expect("result")["reasons"]["moved"], 1);
+    reap(&env, last.id).await?;
+    assert_eq!(ended(&env, last.id).await?, ("done".to_string(), None, 0));
+    assert_eq!(stored.state(&env).await?, (false, 0));
+    Ok(())
+}
+
+/// A job names a document that another kind of import stored. Its own import refuses that document, so the job ends
+/// dead: also when the other import marked it, when it was retracted, and when it is on another profile than the job
+/// names. The worker's own report keeps its reason.
+#[tokio::test]
+async fn a_document_of_another_import_never_ends_a_job_as_done() -> R {
+    let garmin: &[u8] = include_bytes!("../../../../fixtures/garmin/lucia-history.zip");
+    let strava: &[u8] = include_bytes!("../../../../fixtures/strava/lucia-history.zip");
+    let fitbit: &[u8] = include_bytes!("../../../../fixtures/fitbit/legacy.zip");
+    for (archive, kind, label) in [
+        (fitbit, "import.garmin_zip", "Garmin Connect"),
+        (garmin, "import.strava_zip", "Strava"),
+        (strava, "import.fitbit_takeout", "Fitbit"),
+    ] {
+        let env = Env::new().await?;
+        let pool = &env.db.pool;
+        let mut stored = Stored::new(&env, archive).await?;
+        assert_ne!(stored.kind, kind);
+        stored.kind = kind.into();
+        for (status, marked, slug) in [
+            ("active", true, "lucia"),
+            ("active", false, "alex"),
+            ("retracted", false, "lucia"),
+        ] {
+            sqlx::query(
+                "update document set status = $2, profile_id = $3, \
+                 flags = case when $4 then flags || '{\"import\": {}}' else flags - 'import' end where id = $1",
+            )
+            .bind(stored.doc)
+            .bind(status)
+            .bind(env.fam.profile(slug))
+            .bind(marked)
+            .execute(pool)
+            .await?;
+            for expired in [false, true] {
+                let case = format!("{kind}, {status}, marked {marked}, on {slug}, expired {expired}");
+                let id = stored.queue(&env).await?.expect("queued import");
+                sqlx::query(
+                    "update job set max_attempts = 1, payload = payload || jsonb_build_object('profile_id', $2::text) \
+                     where id = $1",
+                )
+                .bind(id)
+                .bind(env.fam.profile("lucia").to_string())
+                .execute(pool)
+                .await?;
+                let job = stored.take(&env).await?;
+                let reason = if expired {
+                    reap(&env, job.id).await?;
+                    "lease expired: the worker died mid-job".to_string()
+                } else {
+                    let handler = jobs::handler_for(kind).expect("import handler");
+                    let why = handler(env.ctx.clone(), job.clone())
+                        .await
+                        .expect_err("another import's document");
+                    jobs::fail(pool, &job, &why, &env.ctx.worker_id).await?;
+                    format!("the {label} document is gone")
+                };
+                let (state, error): (String, Option<String>) =
+                    sqlx::query_as("select state, last_error from job where id = $1")
+                        .bind(job.id)
+                        .fetch_one(pool)
+                        .await?;
+                assert_eq!(state, "dead", "{case}: {error:?}");
+                assert!(error.is_some_and(|e| e.ends_with(&reason)), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The lease of the last attempt is over while its import still holds the document. The job stays running and the
+/// queue report tells of it. A later pass ends it by what the import left: done when it was saved, dead when not.
+#[tokio::test]
+async fn an_import_that_is_still_open_keeps_its_job_running() -> R {
+    use ownhealth_core::queue_health::{State, check};
+    for saved in [true, false] {
+        let env = Env::new().await?;
+        let pool = &env.db.pool;
+        let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+        let job = stored.claim(&env, 1).await?;
+        let mut import = pool.begin().await?;
+        sqlx::query("update document set flags = flags || '{\"import\": {}}' where id = $1")
+            .bind(stored.doc)
+            .execute(&mut *import)
+            .await?;
+        sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+            .bind(job.id)
+            .execute(pool)
+            .await?;
+        assert_eq!(jobs::reap_expired(pool).await?, 0, "saved {saved}: it ended too early");
+        let waits = ended(&env, job.id).await?;
+        assert_eq!(waits, ("running".to_string(), None, 0), "saved {saved}");
+        let report = check(&mut *pool.acquire().await?).await?;
+        let kind = report.kinds.iter().find(|k| k.kind == stored.kind).expect("its kind");
+        assert_eq!((kind.state, kind.expired), (State::Stalled, 1), "saved {saved}");
+
+        let (end, items) = if saved {
+            import.commit().await?;
+            ("done", 0)
+        } else {
+            import.rollback().await?;
+            ("dead", 1)
+        };
+        reap(&env, job.id).await?;
+        assert_eq!(
+            ended(&env, job.id).await?,
+            (end.to_string(), None, items),
+            "saved {saved}"
+        );
+    }
+    Ok(())
+}
+
+/// The failure of a last attempt is recorded and its item is still owed when the import is saved after all. The pass that
+/// would file the item asks the document, as the end of a running job does. An import that was not saved gets its item.
+#[tokio::test]
+async fn an_import_saved_before_its_item_was_filed_ends_done() -> R {
+    for (saved, end) in [(true, ("done", None, 0)), (false, ("dead", None, 1))] {
+        let env = Env::new().await?;
+        let pool = &env.db.pool;
+        let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+        let job = stored.claim(&env, 1).await?;
+        sqlx::query(
+            "update job set state = 'failed', last_error = 'JobError: lease expired', finished_at = now(), \
+             locked_by = null, locked_until = null where id = $1",
+        )
+        .bind(job.id)
+        .execute(pool)
+        .await?;
+        if saved {
+            let handler = jobs::handler_for(&stored.kind).expect("Garmin handler");
+            handler(env.ctx.clone(), job.clone()).await?.expect("Garmin result");
+        }
+        assert_eq!(stored.state(&env).await?.0, saved);
+        assert_eq!(jobs::reap_expired(pool).await?, 1, "saved {saved}");
+        let (state, result, items) = ended(&env, job.id).await?;
+        assert_eq!((state.as_str(), result, items), end, "saved {saved}");
+    }
+    Ok(())
+}
+
+/// A worker reports its failure while the transaction it gave up still holds the document for a moment. The job ends
+/// with the error the worker reports, and does not wait for its lease to run out. That transaction ends only when the
+/// report is seen to wait for it. The wait is short, so a slow machine can miss its end: one of five reports has to end
+/// its job by itself.
+#[tokio::test]
+async fn a_worker_waits_a_moment_to_tell_why_its_import_failed() -> R {
+    let mut ends = Vec::new();
+    while !ends.contains(&"dead") {
+        assert!(ends.len() < 5, "no report waited for the document: {ends:?}");
+        ends.push(report_beside_a_given_up_import().await?);
+    }
+    Ok(())
+}
+
+/// The state in which the report of the worker leaves its job: `failed` when it gave up its wait.
+async fn report_beside_a_given_up_import() -> anyhow::Result<&'static str> {
+    let env = Env::new().await?;
+    let pool = &env.db.pool;
+    let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    let job = stored.claim(&env, 1).await?;
+    let mut given_up = pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(stored.doc)
+        .execute(&mut *given_up)
+        .await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *given_up)
+        .await?;
+    let (workers, failed, worker) = (pool.clone(), job.clone(), env.ctx.worker_id.clone());
+    let report = tokio::spawn(async move {
+        let why = jobs::JobError::permanent("the stored readings are damaged");
+        jobs::fail(&workers, &failed, &why, &worker).await
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let seen = loop {
+        let waits: bool = sqlx::query_scalar(
+            "select exists (select 1 from pg_stat_activity where datname = current_database() \
+             and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(pool)
+        .await?;
+        if waits || report.is_finished() {
+            break waits;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the report neither waited for the document nor ended in 20 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    given_up.rollback().await?;
+    let end = report.await??;
+    assert!(
+        seen || end == "failed",
+        "the report did not ask for the document: {end}"
+    );
+    let error: Option<String> = sqlx::query_scalar("select last_error from job where id = $1")
+        .bind(job.id)
+        .fetch_one(pool)
+        .await?;
+    let error = error.expect("an error");
+    assert!(error.ends_with("the stored readings are damaged"), "{error}");
+    Ok(end)
+}
+
+/// Somebody holds the document for longer than any time limit of the queue while a worker reports why its import
+/// failed. The reason is on the job at once, and the worker goes on to its next job. The pass after the document is
+/// free ends this one: dead with that reason, or done when the other transaction saved the import. An attempt that is
+/// not the last one is queued again without any wait.
+#[tokio::test]
+async fn a_worker_keeps_its_reason_however_long_the_document_is_held() -> R {
+    let reason = "the stored readings are damaged";
+    let early = jobs::JobError::permanent(reason);
+    let last = jobs::JobError::retry(reason);
+    for (what, attempts, why) in [("an early attempt", 3, early), ("the last attempt", 1, last.clone())] {
+        for saved in [false, true] {
+            let case = format!("{what}, saved {saved}");
+            let env = Env::new().await?;
+            let pool = &env.db.pool;
+            let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+            let job = stored.claim(&env, attempts).await?;
+            let mut holder = pool.begin().await?;
+            sqlx::query("update document set flags = flags || '{\"import\": {}}' where id = $1")
+                .bind(stored.doc)
+                .execute(&mut *holder)
+                .await?;
+            let id = job.id;
+            let report = jobs::fail(pool, &job, &why, &env.ctx.worker_id);
+            let report = tokio::time::timeout(LIMIT, report).await;
+            assert!(
+                matches!(report, Ok(Ok("failed"))),
+                "{case}: the worker waited for the document: {report:?}"
+            );
+            assert_eq!(jobs::reap_expired(pool).await?, 0, "{case}: the document is still held");
+            let told = "select state, last_error from job where id = $1";
+            let (state, error): (String, Option<String>) = sqlx::query_as(told).bind(id).fetch_one(pool).await?;
+            assert_eq!(state, "failed", "{case}: {error:?}");
+            assert!(error.is_some_and(|e| e.ends_with(reason)), "{case}");
+
+            let end = if saved {
+                holder.commit().await?;
+                "done"
+            } else {
+                holder.rollback().await?;
+                "dead"
+            };
+            assert_eq!(jobs::reap_expired(pool).await?, 1, "{case}");
+            let (state, error): (String, Option<String>) = sqlx::query_as(told).bind(id).fetch_one(pool).await?;
+            assert_eq!(state, end, "{case}");
+            let items: Vec<String> =
+                sqlx::query_scalar("select payload->>'error' from review_item where kind = 'job_failed'")
+                    .fetch_all(pool)
+                    .await?;
+            if saved {
+                assert_eq!((error, items.len()), (None, 0), "{case}");
+            } else {
+                assert!(error.is_some_and(|e| e.ends_with(reason)), "{case}");
+                assert!(matches!(&items[..], [e] if e.ends_with(reason)), "{case}: {items:?}");
+            }
+        }
+    }
+
+    let env = Env::new().await?;
+    let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    let job = stored.claim(&env, 3).await?;
+    let mut holder = env.db.pool.begin().await?;
+    sqlx::query("select id from document where id = $1 for update")
+        .bind(stored.doc)
+        .execute(&mut *holder)
+        .await?;
+    let report = jobs::fail(&env.db.pool, &job, &last, &env.ctx.worker_id);
+    assert_eq!(tokio::time::timeout(LIMIT, report).await??, "queued");
+    holder.rollback().await?;
+    Ok(())
+}
+
+/// The import does not wait for its job's row, also not for one that is only being updated: who holds that row can
+/// wait for the document, which the import holds. It stores its readings, and when the worker stops there the
+/// document tells that the job is done.
+#[tokio::test]
+async fn a_stored_export_never_waits_for_who_holds_its_job() -> R {
+    for held in [
+        "select id from job where id = $1 for update",
+        "update job set locked_until = locked_until where id = $1",
+    ] {
+        let env = Env::new().await?;
+        let stored = Stored::new(&env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+        let job = stored.claim(&env, 1).await?;
+        let mut holder = env.db.pool.begin().await?;
+        let rows = sqlx::query(held).bind(job.id).execute(&mut *holder).await?;
+        assert_eq!(rows.rows_affected(), 1, "{held}");
+        let handler = jobs::handler_for(&stored.kind).expect("Garmin handler");
+        let run = handler(env.ctx.clone(), job.clone());
+        let ran = tokio::time::timeout(std::time::Duration::from_secs(20), run).await;
+        assert!(ran.is_ok(), "the import waited for its job's row: {held}");
+        assert!(ran??.is_some(), "{held}");
+        holder.rollback().await?;
+        assert_eq!(stored.state(&env).await?, (true, stored.readings), "{held}");
+        assert_eq!(ended(&env, job.id).await?, ("running".to_string(), None, 0), "{held}");
+        reap(&env, job.id).await?;
+        assert_eq!(ended(&env, job.id).await?, ("done".to_string(), None, 0), "{held}");
+    }
+    Ok(())
+}
+
 async fn steps(env: &Env) -> anyhow::Result<Vec<(String, f32, Uuid)>> {
     Ok(sqlx::query_as(
         "select to_char(t at time zone 'UTC', 'YYYY-MM-DD'), v, document_id from wearable_sample \
@@ -1166,4 +1808,174 @@ async fn a_closed_day_total_across_a_dst_change_settles_in_any_session_time_zone
     // the stored total of that day is found and retired, never left beside a second total of the day
     assert_eq!((settled.samples.len(), settled.same_day, left), (1, 0, 0));
     Ok(())
+}
+
+/// How long the tests below wait for something that must happen.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The last attempt of an import that a move of its document queued, so its payload names the profile. From here on
+/// the sequence `item_tried` tells whether any review item was inserted, also when that insert waits or is undone.
+async fn a_moved_export(env: &Env) -> anyhow::Result<(Uuid, jobs::Job)> {
+    let pool = &env.db.pool;
+    let stored = Stored::new(env, &zip(&[(UDS, &uds(&[("2024-01-04", 6200)]))])?).await?;
+    let id = stored.queue(env).await?.expect("queued import");
+    sqlx::query(
+        "update job set max_attempts = 1, \
+         payload = payload || jsonb_build_object('profile_id', $2::text, 'household_id', $3::text) where id = $1",
+    )
+    .bind(id)
+    .bind(env.fam.profile("lucia").to_string())
+    .bind(env.fam.household_id.to_string())
+    .execute(pool)
+    .await?;
+    let job = stored.take(env).await?;
+    sqlx::raw_sql(
+        "create sequence item_tried; \
+         create function item_tried() returns trigger language plpgsql as $$ begin \
+           perform nextval('item_tried'); return new; end $$; \
+         create trigger item_tried before insert on review_item for each row execute function item_tried()",
+    )
+    .execute(pool)
+    .await?;
+    Ok((stored.doc, job))
+}
+
+async fn item_tried(env: &Env) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("select is_called from item_tried")
+        .fetch_one(&env.db.pool)
+        .await?)
+}
+
+/// The first locks of a profile deletion, as `household::delete_profile` takes them.
+async fn begin_deletion(conn: &mut sqlx::PgConnection, profile: Uuid) -> R {
+    use ownhealth_core::lock_set::{RowMode, lock_profiles};
+    ownhealth_core::family::shared::lock_history_of_profile(&mut *conn, profile).await?;
+    let own = std::collections::BTreeMap::from([(profile, RowMode::Update)]);
+    lock_profiles(conn, &own, None).await?;
+    Ok(())
+}
+
+async fn finish_deletion(mut deleting: sqlx::Transaction<'_, sqlx::Postgres>, profile: Uuid) -> R {
+    let deleted =
+        tokio::time::timeout(LIMIT, ownhealth_auth::household::delete_profile(&mut deleting, profile)).await?;
+    deleted.map_err(|e| anyhow::anyhow!("the deletion failed: {e:?}"))?;
+    deleting.commit().await?;
+    Ok(())
+}
+
+/// Job `id` is dead, and its one item stays with the household and names neither the profile nor the document. It was
+/// filed at the first try: an item that names a profile which is gone is refused, and a later pass would hide that.
+async fn filed_after_the_deletion(env: &Env, id: i64) -> R {
+    let state: String = sqlx::query_scalar("select state from job where id = $1")
+        .bind(id)
+        .fetch_one(&env.db.pool)
+        .await?;
+    let items: Vec<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("select household_id, profile_id, document_id from review_item where kind = 'job_failed'")
+            .fetch_all(&env.db.pool)
+            .await?;
+    assert_eq!(
+        (state.as_str(), items),
+        ("dead", vec![(Some(env.fam.household_id), None, None)])
+    );
+    let tries: i64 = sqlx::query_scalar("select last_value from item_tried")
+        .fetch_one(&env.db.pool)
+        .await?;
+    assert_eq!(tries, 1, "an item was refused before this one");
+    Ok(())
+}
+
+/// A profile deletion locks the profile and then deletes its documents, and the item of a failed job refers to both. So
+/// the job must ask for the profile while it holds nothing of the document, before it inserts the item: PostgreSQL may
+/// check the item's document first. The deletion stops here until the job is seen to wait for it, and then ends.
+async fn ends_beside_a_deletion(expired: bool) -> R {
+    let env = Env::new().await?;
+    let pool = &env.db.pool;
+    let profile = env.fam.profile("lucia");
+    let (doc, job) = a_moved_export(&env).await?;
+    let id = job.id;
+    if expired {
+        sqlx::query("update job set locked_until = now() - interval '1 second' where id = $1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+    }
+    let mut deleting = pool.begin().await?;
+    begin_deletion(&mut deleting, profile).await?;
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *deleting)
+        .await?;
+    let (workers, worker) = (pool.clone(), env.ctx.worker_id.clone());
+    let ending = tokio::spawn(async move {
+        if expired {
+            reap_until_ended(&workers, id).await
+        } else {
+            let why = jobs::JobError::permanent("the stored readings are damaged");
+            jobs::fail(&workers, &job, &why, &worker).await?;
+            // the worker gives up its wait after a moment too, and leaves the job to the passes
+            reap_until_ended(&workers, id).await
+        }
+    });
+    let seen = tokio::time::timeout(LIMIT, async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                 and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waits || ending.is_finished() {
+                return Ok::<_, sqlx::Error>(waits);
+            }
+        }
+    })
+    .await;
+    assert!(
+        matches!(seen, Ok(Ok(true))),
+        "the job did not wait for the profile: {seen:?}"
+    );
+    assert!(!item_tried(&env).await?, "the item came before the profile");
+    let free = sqlx::query("select id from document where id = $1 for update nowait")
+        .bind(doc)
+        .execute(&mut *deleting)
+        .await;
+    assert!(free.is_ok(), "the job still holds its document: {free:?}");
+    finish_deletion(deleting, profile).await?;
+    tokio::time::timeout(LIMIT, ending).await???;
+    filed_after_the_deletion(&env, id).await
+}
+
+#[tokio::test]
+async fn a_worker_that_fails_beside_a_profile_deletion_files_its_item() -> R {
+    ends_beside_a_deletion(false).await
+}
+
+#[tokio::test]
+async fn an_expired_import_beside_a_profile_deletion_files_its_item() -> R {
+    ends_beside_a_deletion(true).await
+}
+
+/// The pass that files a missing item gives up its wait for the profile, so nobody has to see that wait: the sequence
+/// tells afterwards that it asked for the profile first. The job stays `failed`, and the next pass files the item.
+#[tokio::test]
+async fn an_item_that_is_still_owed_beside_a_profile_deletion_is_filed_later() -> R {
+    let env = Env::new().await?;
+    let pool = &env.db.pool;
+    let profile = env.fam.profile("lucia");
+    let (_, job) = a_moved_export(&env).await?;
+    sqlx::query(
+        "update job set state = 'failed', last_error = 'PermanentJobError: damaged', finished_at = now(), \
+         locked_by = null, locked_until = null where id = $1",
+    )
+    .bind(job.id)
+    .execute(pool)
+    .await?;
+    let mut deleting = pool.begin().await?;
+    begin_deletion(&mut deleting, profile).await?;
+    assert_eq!(tokio::time::timeout(LIMIT, jobs::reap_expired(pool)).await??, 0);
+    assert!(!item_tried(&env).await?, "the item came before the profile");
+    finish_deletion(deleting, profile).await?;
+    assert_eq!(jobs::reap_expired(pool).await?, 1);
+    filed_after_the_deletion(&env, job.id).await
 }

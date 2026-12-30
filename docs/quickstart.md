@@ -122,6 +122,10 @@ Several profiles go on one line, such as `COMPOSE_PROFILES=ocr,imaging`: a secon
 | Back up | [deploy/README.md](https://github.com/GeiserX/OwnHealth/blob/main/deploy/README.md#backups) |
 | Delete everything | `docker compose down -v` (removes the volumes: all records and documents) |
 
+For an off-site copy of your encrypted restic backups, longitudinal health exports and lab PDFs, **[pCloud](https://partner.pcloud.com/r/159820)** offers encrypted cloud storage with lifetime and annual plans (encrypt files locally first, or use restic's built-in encryption).
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep OwnHealth maintained.</sub>
+
 ## Good to know
 
 - OwnHealth keeps records and shows values with the formulas and sources they come from. It is information, not diagnosis.

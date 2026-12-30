@@ -1,6 +1,7 @@
 // Family history and the pedigree (v0.3 Insight): server/crates/ownhealth-api/src/routes/family_history.rs.
-import { ApiError, del, get, p, post, put } from './core';
-import { app } from '#lib/state/app.svelte';
+import { ApiError, apiFetch, del, get, p, post, put } from './core';
+import { bodyJson } from '#lib/logic/leaving';
+import { sessionGuard } from '#lib/state/app.svelte';
 import type { Uuid } from './types';
 import type { Localized, Suffixed } from '../i18n/langs';
 
@@ -225,13 +226,14 @@ async function gedcomSend<T>(path: string, file: File, me?: number): Promise<T |
 	if (me !== undefined) form.set('self', String(me));
 	// the file goes without its name: the server never reads it, and nothing names it on the way
 	form.set('file', file, 'tree.ged');
-	const res = await fetch(`/api${path}`, { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }, body: form });
-	const body = await res.json().catch(() => null);
+	const sessionEnded = sessionGuard();
+	const res = await apiFetch(`/api${path}`, { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }, body: form });
+	const body = await bodyJson(res).catch(() => null);
 	const d = body?.detail;
 	if (res.status === 422 && d?.code === 'bad_gedcom') return { refused: true, reason: String(d.reason), line: typeof d.line === 'number' ? d.line : null };
 	if (res.status === 413) return { refused: true, reason: 'too_large', line: null };
 	if (!res.ok) {
-		if (res.status === 401) app.unauthenticated = true;
+		if (res.status === 401) sessionEnded();
 		throw new ApiError(res.status, d?.code ?? 'http_' + res.status, d?.message ?? res.statusText, d?.allowed ?? []);
 	}
 	return body as T;

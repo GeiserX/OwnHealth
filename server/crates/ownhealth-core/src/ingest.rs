@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 /// Stored in `job.result` and shown in the import screen. Serializes as Python's `as_dict()`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -16,6 +17,10 @@ pub struct ImportSummary {
     pub skipped: i64,
     /// Reason code -> count.
     pub reasons: BTreeMap<String, i64>,
+    /// The extraction run it made, for the job to put its id on ([`crate::review::record_run_job`]). Neither stored
+    /// nor shown.
+    #[serde(skip)]
+    pub run: Option<Uuid>,
 }
 
 impl ImportSummary {

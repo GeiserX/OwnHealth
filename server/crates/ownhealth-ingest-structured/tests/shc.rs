@@ -13,7 +13,10 @@ use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use common::{Env, R, family};
+use common::{
+    Env, Judged, R, backend, commit_once_waited_for, correct_identity, family, glucose_bundle, judged, ranges_by_age,
+    ranges_by_sex, stored_result,
+};
 use ownhealth_core::access::get_profile;
 use ownhealth_core::net::Egress;
 use ownhealth_ingest_structured::shc::{self, Ask, Checked, Form, Input, Keys, Outcome, Received, Refusal};
@@ -1192,6 +1195,82 @@ async fn two_forms_of_one_card_stored_at_once_share_a_document() -> R {
     let mut c = env.db.pool.acquire().await?;
     let n = documents(&mut c, profile.id).await?;
     assert_eq!(n, 1, "two forms of one card stored at once made {n} documents");
+    Ok(())
+}
+
+/// Import a card with one glucose and `ranges` for Alex, born `born` on the card. The profile says
+/// `on_file` (sex at birth, birth date) when the import reads it. `corrected` is committed while the
+/// import waits for the profile's lock.
+async fn import_glucose(
+    ranges: &Value,
+    born: &str,
+    on_file: (&str, &str),
+    corrected: Option<(&str, &str)>,
+) -> anyhow::Result<Judged> {
+    let env = Env::new().await?;
+    let mut setup = env.tx().await?;
+    let alex = family(&mut setup).await?.profile("alex");
+    correct_identity(&mut setup, alex, on_file.0, on_file.1).await?;
+    setup.commit().await?;
+    let k = test_key(7);
+    let (port, _) = site(json!({"keys": [k.jwk]}), None).await?;
+    let jws = card(&k, &payload_of(ISS, day(-30), None, glucose_bundle(born, ranges)));
+    let text = format!("shc:/{}", digits(&jws));
+    let input = shc::read(text.as_bytes())?;
+    let approved = [HOST.to_string()];
+    let Checked::Verified(cards) = shc::check(&input, &approved, &local(port), now()).await else {
+        panic!("not verified");
+    };
+    let received = Received {
+        bytes: text.as_bytes(),
+        filename: None,
+        input: &input,
+        approved: &approved,
+    };
+    let mut importing = env.tx().await?;
+    let waiter = backend(&mut importing).await?;
+    let profile = get_profile(&mut importing, alex).await?.expect("alex");
+    let store = shc::store(&mut importing, &env.blobs, &profile, &received, cards);
+    let got = match corrected {
+        None => store.await?,
+        Some((sex, born)) => {
+            let mut correcting = env.tx().await?;
+            correct_identity(&mut correcting, alex, sex, born).await?;
+            let (got, waited) = tokio::join!(store, commit_once_waited_for(&env.db.pool, correcting, waiter));
+            waited?;
+            got?
+        }
+    };
+    importing.commit().await?;
+    let stored = stored_result(&env.db.pool, got.document_id).await?;
+    Ok((got.identity, stored))
+}
+
+/// Issue 570: the sex at birth is corrected while a card import waits for the profile's lock. The
+/// result is judged on the corrected sex, though the import read the profile before.
+#[tokio::test]
+async fn a_card_is_judged_on_the_sex_corrected_while_it_waited() -> R {
+    let (ranges, born) = (ranges_by_sex(), "1979-05-14");
+    let as_read = import_glucose(&ranges, born, ("male", born), None).await?;
+    assert_eq!(as_read, judged("matched", "N", 80.0), "control: no correction");
+    let corrected = import_glucose(&ranges, born, ("male", born), Some(("female", born))).await?;
+    assert_eq!(corrected, judged("matched", "H", 40.0), "judged on the sex read before");
+    Ok(())
+}
+
+/// Issue 570, for the birth date, which picks the range by age and decides the identity match too.
+/// The profile has a wrong date, by which Alex is a child. It is corrected to the one on the card.
+#[tokio::test]
+async fn a_card_is_judged_on_the_birth_date_corrected_while_it_waited() -> R {
+    let (ranges, wrong, right) = (ranges_by_age(), "2015-05-14", "1979-05-14");
+    let as_read = import_glucose(&ranges, wrong, ("male", wrong), None).await?;
+    assert_eq!(as_read, judged("matched", "H", 40.0), "control: a child's range");
+    let corrected = import_glucose(&ranges, right, ("male", wrong), Some(("male", right))).await?;
+    assert_eq!(
+        corrected,
+        judged("matched", "N", 80.0),
+        "judged on the birth date read before"
+    );
     Ok(())
 }
 

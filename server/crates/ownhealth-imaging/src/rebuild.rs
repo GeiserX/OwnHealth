@@ -50,14 +50,15 @@ fn this_run() -> &'static str {
 /// Queues a rebuild of `profile_id`'s studies, unless one is queued or running, or one that this run
 /// of the app queued finished in the last day and could not bring every study back (the sweep runs
 /// every hour: without this it would read the same zips again each time). A retryable ZIP read
-/// failure uses the job's own retries before the cooldown applies. A rebuild of an earlier app run
-/// does not count. Orthanc may have changed after a restart or restore.
+/// failure uses the job's own retries before the cooldown applies. One that gave up counts as `failed`
+/// too, while its review item cannot be filed. A rebuild of an earlier app run does not count. Orthanc
+/// may have changed after a restart or restore.
 pub async fn enqueue(conn: &mut PgConnection, profile_id: Uuid) -> sqlx::Result<Option<i64>> {
     let key = format!("{JOB}:{profile_id}");
     let stuck: bool = sqlx::query_scalar(
         "select exists (select 1 from job where dedupe_key = $1 and payload->>'run' = $2 \
          and finished_at > now() - interval '1 day' \
-         and (state = 'dead' or (state = 'done' and coalesce((result->>'missing')::int, 0) > 0)))",
+         and (state in ('dead', 'failed') or (state = 'done' and coalesce((result->>'missing')::int, 0) > 0)))",
     )
     .bind(&key)
     .bind(this_run())
@@ -109,7 +110,8 @@ pub(crate) fn covers(held: &BTreeMap<String, usize>, fhir: &Value) -> bool {
     })
 }
 
-/// Legacy uploads with a terminal initial import and no import running or queued for them.
+/// Legacy uploads with a terminal initial import and no import running or queued for them. With
+/// `include_dead` an import that gave up counts, `failed` as well as `dead`.
 #[derive(sqlx::FromRow)]
 struct LegacyUpload {
     id: Uuid,
@@ -126,7 +128,7 @@ async fn legacy_uploads(
     Ok(sqlx::query_as(
         "select i.id, i.profile_id, i.zip_blob, initial.imported from imaging_import i \
          join lateral (select j.state = 'done' as imported from job j where j.kind = $2 \
-         and (j.state = 'done' or ($3 and j.state = 'dead')) \
+         and (j.state = 'done' or ($3 and j.state in ('dead', 'failed'))) \
          and j.payload->>'import_id' = i.id::text and not (j.payload ? 'accept') \
          order by imported desc limit 1) initial on true \
          where not i.links_complete and ($1::uuid is null or i.profile_id = $1) \
@@ -263,7 +265,7 @@ pub async fn run(ctx: JobContext, job: Job) -> HandlerResult {
 
 /// For the sweep: gives each upload from before `imaging_import_study` (`links_complete` false) whose
 /// initial import succeeded the links its import would have made, then marks its links complete.
-/// A dead initial import can complete without links if its ZIP holds no study on the profile's
+/// A dead or failed initial import can complete without links if its ZIP holds no study on the profile's
 /// record. Each recorded study is linked only if the upload's part of it has no pending or
 /// declined review decision. The sweep takes the UID lock of each study in the ZIP, so it counts
 /// studies being recorded concurrently. A ZIP that cannot be opened, or an entry I/O failure,

@@ -520,14 +520,7 @@ pub fn fold_unit(printed: &str) -> String {
     WHITESPACE.replace_all(&s, "").into_owned()
 }
 
-/// True when a unit cell prints no unit: blank, or a placeholder such as `-`, `--` or `.`. A row
-/// with such a cell has no unit, which is not the same as a unit we cannot read.
-pub fn is_absent_unit(printed: Option<&str>) -> bool {
-    printed.is_none_or(|p| {
-        let s = fold_unit(p);
-        s.is_empty() || matches!(s.as_str(), "-" | "--" | ".")
-    })
-}
+pub use ownhealth_core::text::is_absent_unit;
 
 /// Parse a unit string via [`read_code`] (strict UCUM first, preserving exact UCUM spellings like
 /// `m/uL` and normalizing lowercase `l` to `L`, falling back to display synonyms only when the
@@ -920,6 +913,24 @@ pub fn convert_fraction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Core cannot call [`fold_unit`]: its own test for a cell that prints no unit answers as the fold
+    /// does, for every character alone and beside a hyphen.
+    #[test]
+    fn an_absent_unit_is_the_one_the_fold_leaves_empty() {
+        let folded = |cell: &str| matches!(fold_unit(cell).as_str(), "" | "-" | "--" | ".");
+        let cells = [
+            "", " ", "-", "--", ".", "−", "–", "－", "⁻", " - ", "kg", "mg/dL", "10³/µL", "{INR}", "---",
+        ];
+        for cell in cells {
+            assert_eq!(is_absent_unit(Some(cell)), folded(cell), "{cell:?}");
+        }
+        for c in '\0'..='\u{ffff}' {
+            for cell in [c.to_string(), format!("-{c}")] {
+                assert_eq!(is_absent_unit(Some(&cell)), folded(&cell), "{cell:?}");
+            }
+        }
+    }
 
     #[test]
     fn split_keeps_separators() {

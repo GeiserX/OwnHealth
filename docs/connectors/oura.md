@@ -44,3 +44,9 @@ whether that fits your use.
 
 Section 4(d) bans using the Oura API to prompt or give input to any AI model or AI platform. That is
 what an agent reading the data through OwnHealth's MCP would do, so Oura stays withheld.
+
+## Compatible hardware
+
+- **Oura** rings, sizing kits, chargers and accessories are available in Spain and the EU via **[Amazon.es](https://www.amazon.es/?tag=cashpilotclub-21)**.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you. As an Amazon Associate I earn from qualifying purchases.</sub>

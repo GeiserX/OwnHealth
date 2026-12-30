@@ -31,16 +31,18 @@ use axum::{Json, Router};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::features::Feature;
+use ownhealth_core::storage::Volume;
 use ownhealth_core::{Error, Runtime};
 use ownhealth_imaging::import::MAX_ENTRIES;
 use ownhealth_imaging::remove::{self, Removal};
 use ownhealth_imaging::upload::{self, MAX_FOLDER_FILES, ZipRefused, zip_files, zip_folder};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 use crate::Caller;
 use crate::error::ApiError;
 use crate::routes::auth::{Fail, R};
+use crate::routes::imports::spool;
 use crate::validate::Errors;
 
 /// The audit action of an upload.
@@ -168,15 +170,6 @@ async fn read_field(field: &mut axum::extract::multipart::Field<'_>) -> R<Vec<u8
     Ok(buf)
 }
 
-async fn spool(field: &mut axum::extract::multipart::Field<'_>, mut out: tokio::fs::File) -> R<()> {
-    // plaintext until the store takes it: readable by this user only (SpoolDir)
-    while let Some(chunk) = field.chunk().await.map_err(|_| bad_body())? {
-        out.write_all(&chunk).await.map_err(Error::from)?;
-    }
-    out.flush().await.map_err(Error::from)?;
-    Ok(())
-}
-
 async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Json<Value>> {
     if !Feature::Imaging.on(&rt.settings) {
         return Err(Fail::Api(ApiError::new(
@@ -220,10 +213,12 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
                         Some(d) => d,
                         None => spool_dir.insert(rt.blobs.spool_dir().map_err(Error::from)?),
                     };
-                    let (path, out) = dir.create_async_file(&upload::spool_name(false)).map_err(Error::from)?;
+                    let (path, out) = dir
+                        .create_async_file(&upload::spool_name(false))
+                        .map_err(|e| Error::from(rt.blobs.name_full(Volume::Temporary, e)))?;
                     // the SpoolDir keeps every part sweep-protected and removes them on drop
                     files.push(Spool { name, path, zip_intent });
-                    spool(&mut field, out).await?;
+                    spool(&rt.blobs, &mut field, out).await?;
                 }
                 _ if is_file => return Err(bad_body()),
                 name => {
@@ -293,7 +288,7 @@ async fn import(State(rt): State<Runtime>, caller: Caller, req: Request) -> R<Js
         // stages the ZIP into `spool_dir` before any filing locks are acquired.
         let (count, zip) = if let Some(path) = folder_path {
             let parts: Vec<_> = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
-            zip_folder(&parts, &path).map_err(Error::from)?;
+            zip_folder(&parts, &path).map_err(|e| Error::from(blobs.name_full(Volume::Temporary, e)))?;
             (parts.len(), Spool { name: String::new(), path, zip_intent: false })
         } else {
             let zip = files.into_iter().next().ok_or_else(bad_body)?;

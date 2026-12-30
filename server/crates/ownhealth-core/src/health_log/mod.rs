@@ -680,6 +680,11 @@ pub async fn correct(
     // Also protect callers using a bare connection. A rejected link or failed insert must
     // leave the predecessor current. Inside an existing transaction this is a savepoint.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+    // and the other way round the two wait for each other until the server aborts one.
+    if !crate::access::lock_profile_for_key_share(&mut tx, profile_id).await? {
+        return Err(Error::NotFound(format!("No such {}.", spec.kind.replace('_', " "))));
+    }
     let previous = lifecycle::lock_current(&mut tx, spec.table, previous_id).await?;
     if link_id(&previous, "profile_id") != Some(profile_id) {
         return Err(Error::Lifecycle(format!("{} belongs to another profile", spec.kind)));

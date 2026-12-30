@@ -12,7 +12,9 @@
 //! Every item is a record, so a caller without read:records gets an empty list, and an item a lab
 //! value shows also needs read:labs. What the scopes leave out is counted in `withheld`. The
 //! `prevention_hash` covers the whole document and is the same for every caller and language; a
-//! caller without read:records gets none (the audit row keeps it).
+//! caller without read:records gets none (the audit row keeps it). The claim gaps (`gap:claim:<day>`,
+//! routes::claim_gaps) are not in that document: they are added for a caller who may open the claims,
+//! and anybody else gets the answer they would get without them.
 //!
 //! A decision is `snooze` (until a date, shown again the day after), `dismiss` (a reason is required)
 //! or `done` (evidence: a current record or an active document of the same profile, dated today or
@@ -34,13 +36,16 @@ use chrono::NaiveDate;
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Permission, Principal, PrincipalKind, today_utc};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::cycle_reach::CLAIM_DECISION_ARG;
 use ownhealth_core::provenance::{SrcIn, create_src};
+use ownhealth_rules::claims::DUE_PREFIX as CLAIM_PREFIX;
 use ownhealth_rules::prevention::{self, EVIDENCE_TABLES};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::auth::{Check, R, ok};
+use super::claim_gaps;
 use super::status::{event, parse_date};
 use crate::error::ApiError;
 use crate::extract::Caller;
@@ -57,12 +62,14 @@ pub async fn due(
     as_of: Option<chrono::NaiveDate>,
     lang: Option<&str>,
 ) -> R<Value> {
+    let claims = claim_gaps::read(rt, principal, p, "read:summary", None).await?;
     let mut tx = rt.pool.begin().await?;
     let perm = Caller(principal.clone())
         .require(&mut tx, p, Some("read:summary"), None)
         .await?;
-    let doc =
-        ownhealth_rules::prevention::build_document(&mut tx, perm.profile.id, as_of.unwrap_or_else(today_utc)).await?;
+    let as_of = as_of.unwrap_or_else(today_utc);
+    let doc = ownhealth_rules::prevention::build_document(&mut tx, perm.profile.id, as_of).await?;
+    let doc = with_claims(&claims, &mut tx, &perm, doc, as_of).await?;
     let mut e = event(principal, perm.profile.id, "GET /api/profiles/{p}/due");
     e.resource_type = Some("prevention".into());
     e.resource_ids = Some(vec![doc["prevention_hash"].as_str().unwrap_or_default().to_string()]);
@@ -95,6 +102,26 @@ pub async fn due(
         }
     }
     Ok(out)
+}
+
+/// The document with the claim gaps this caller may see, and `claims_unread: true` when a claims file
+/// they may open could not be read.
+async fn with_claims(
+    claims: &claim_gaps::Read,
+    conn: &mut PgConnection,
+    perm: &Permission,
+    doc: Value,
+    as_of: NaiveDate,
+) -> ownhealth_core::Result<Value> {
+    if !perm.has("read:records") {
+        return Ok(doc);
+    }
+    let own = claims.items(conn, perm, as_of).await?;
+    let mut doc = prevention::add_claims(conn, doc, perm.profile.id, own.items, as_of).await?;
+    if own.unread {
+        doc["claims_unread"] = json!(true);
+    }
+    Ok(doc)
 }
 
 async fn get_due(
@@ -208,8 +235,18 @@ fn evidence_of(body: &Map<String, Value>) -> Result<(String, Uuid), ApiError> {
 /// Whether the profile's document today lists the item (shown or hidden) and the caller may see it:
 /// a lab gap the caller's scopes withhold is unknown to them, so they can neither learn of it nor
 /// hide it.
-async fn known_item(conn: &mut PgConnection, perm: &Permission, key: &str) -> Result<bool, ApiError> {
-    let doc = prevention::build_document(conn, perm.profile.id, today_utc()).await?;
+async fn known_item(
+    claims: &claim_gaps::Read,
+    conn: &mut PgConnection,
+    perm: &Permission,
+    key: &str,
+) -> Result<bool, ApiError> {
+    let today = today_utc();
+    let doc = if key.starts_with(CLAIM_PREFIX) {
+        with_claims(claims, conn, perm, json!({}), today).await?
+    } else {
+        prevention::build_document(conn, perm.profile.id, today).await?
+    };
     Ok(["items", "hidden"].iter().any(|l| {
         doc[*l].as_array().is_some_and(|a| {
             a.iter()
@@ -218,11 +255,29 @@ async fn known_item(conn: &mut PgConnection, perm: &Permission, key: &str) -> Re
     }))
 }
 
+/// The claims to look the key of a claim gap up in, read before the transaction that decides about it.
+async fn claims_for(rt: &Runtime, caller: &Caller, p: &str, key: &str) -> Result<claim_gaps::Read, ApiError> {
+    if !key.starts_with(CLAIM_PREFIX) {
+        return Ok(claim_gaps::Read::default());
+    }
+    claim_gaps::read(rt, &caller.0, p, "read:records", Some("write")).await
+}
+
 /// Whether the key names a lab gap (`never:<rule>:<group>`, `stale:<rule>:<group>`, or the bare rule
 /// id a never-measured analyte had before), which a caller without read:labs may not see.
 fn lab_key(key: &str) -> Result<bool, ApiError> {
     let pack = ownhealth_rules::load_pack().map_err(ownhealth_core::Error::from)?;
     Ok(key.starts_with("stale:") || key.starts_with(prevention::NEVER_PREFIX) || pack.rule(key).is_some())
+}
+
+/// The key as the audit row names it. A claim gap's goes without its day, in the words by which
+/// `cycle_reach::audit_rows_sql` knows the row.
+fn audit_key(key: &str) -> &str {
+    if key.starts_with(CLAIM_PREFIX) {
+        CLAIM_DECISION_ARG
+    } else {
+        key
+    }
 }
 
 fn unknown_item() -> ApiError {
@@ -267,10 +322,11 @@ async fn decide(
     } else {
         None
     };
+    let claims = claims_for(&rt, &caller, &p, &key).await?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), Some("write")).await?;
     let pid = perm.profile.id;
-    if !known_item(&mut tx, &perm.own_only(), &key).await? {
+    if !known_item(&claims, &mut tx, &perm.own_only(), &key).await? {
         return Err(unknown_item());
     }
     if let Some((table, id)) = &evidence {
@@ -297,6 +353,7 @@ async fn decide(
         .bind(old)
         .execute(&mut *tx)
         .await?;
+        ownhealth_core::migrate::refuse_newer_schema(&mut tx).await?;
     }
     let (record, document) = match &evidence {
         Some((t, id)) if t == "document" => (None, Some(*id)),
@@ -325,7 +382,7 @@ async fn decide(
         &perm,
         "prevention_decision",
         &[id],
-        format!("{kind} {key}"),
+        format!("{kind} {}", audit_key(&key)),
     )
     .await?;
     tx.commit().await?;
@@ -336,10 +393,13 @@ async fn decide(
 }
 
 async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(String, String)>) -> Answer {
+    let claims = claims_for(&rt, &caller, &p, &key).await?;
     let mut tx = rt.pool.begin().await?;
     let perm = caller.require(&mut tx, &p, Some("read:records"), Some("write")).await?;
     // a lab gap the caller's scopes withhold has no decision they can see
-    let hidden = lab_key(&key)? && !perm.own_scopes.contains("read:labs");
+    let hidden = (lab_key(&key)? && !perm.own_scopes.contains("read:labs"))
+        // nor has a claim gap for a caller who may not see it
+        || (key.starts_with(CLAIM_PREFIX) && !known_item(&claims, &mut tx, &perm.own_only(), &key).await?);
     let id = if hidden {
         None
     } else {
@@ -349,7 +409,7 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
             // never-measured item the profile really has reaches it, so a made-up `never:` key
             // cannot retract the decision of another row.
             None => match prevention::never_rule(&key) {
-                Some(rule) if known_item(&mut tx, &perm.own_only(), &key).await? => {
+                Some(rule) if known_item(&claims, &mut tx, &perm.own_only(), &key).await? => {
                     current_decision(&mut tx, perm.profile.id, rule).await?
                 }
                 _ => None,
@@ -371,7 +431,7 @@ async fn undo(State(rt): State<Runtime>, caller: Caller, Path((p, key)): Path<(S
         &perm,
         "prevention_decision",
         &[id],
-        format!("undo {key}"),
+        format!("undo {}", audit_key(&key)),
     )
     .await?;
     tx.commit().await?;
@@ -499,6 +559,7 @@ async fn put_answers(
             .bind(value.is_none().then_some("cleared"))
             .execute(&mut *tx)
             .await?;
+            ownhealth_core::migrate::refuse_newer_schema(&mut tx).await?;
             ids.push(*old_id);
         }
         if let Some(v) = value {

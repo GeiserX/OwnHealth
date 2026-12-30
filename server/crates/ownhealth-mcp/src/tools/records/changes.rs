@@ -1052,6 +1052,13 @@ async fn apply(conn: &mut PgConnection, ctx: &ReviewContext<'_>, proposal: &McpC
             Target::Observation(_) => "observation",
             Target::Clinical { .. } => records::table_of(&draft.record_kind)?,
         };
+        // The record-writer lock comes before the row, as a correction by hand takes them:
+        // the other way round the two wait for each other until the server aborts one. A correction of a result
+        // takes no such lock.
+        if matches!(old, Target::Clinical { .. }) {
+            let profile = proposer.permission.profile.id;
+            ownhealth_core::lock_set::lock_record_writers(&mut *conn, profile, &[table]).await?;
+        }
         let sql = format!("select id from {table} where id = $1 for update");
         sqlx::query(AssertSqlSafe(sql))
             .bind(old.id())

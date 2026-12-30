@@ -24,6 +24,7 @@ edit_uri = "edit/main/docs/"
 strict = true
 
 extra_css = ["stylesheets/theme.css"]
+extra_javascript = ["javascripts/outbound-telemetry.js"]
 
 # Files under docs/ that are not pages. Zensical publishes every file in docs/
 # whether or not it is in the nav, so anything that is not a page must be
@@ -114,6 +115,7 @@ nav = [
   { "How it works" = [
     { "Architecture and data model" = "design/architecture.md" },
     { "Ingestion and normalization" = "design/ingestion.md" },
+    { "Test plan: deciding rows as a group" = "design/review-grouping-test.md" },
     { "Connectors: where the data comes from" = "design/connectors.md" },
     { "MCP server design" = "design/mcp.md" },
     { "MCP v2 design" = "design/mcp-v2.md" },

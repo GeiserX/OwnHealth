@@ -425,6 +425,11 @@ pub async fn supersede_appointment(
     // One transaction (a savepoint inside the caller's) that takes the record-writer lock before the
     // row lock, as an archive batch takes them: the other way round the two wait for each other.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+    // and the other way round the two wait for each other until the server aborts one.
+    if !crate::access::lock_profile_for_key_share(&mut tx, input.profile_id).await? {
+        return Err(Error::NotFound("No such appointment.".into()));
+    }
     crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &[APPOINTMENT_TABLE]).await?;
     let prev = lifecycle::lock_current(&mut tx, APPOINTMENT_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {
@@ -585,6 +590,11 @@ pub async fn supersede_supplement_plan(
     // One transaction (a savepoint inside the caller's) that takes the record-writer lock before the
     // row lock, as an archive batch takes them: the other way round the two wait for each other.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    // The profile comes before the record, as a deletion takes them: the new version refers to the profile,
+    // and the other way round the two wait for each other until the server aborts one.
+    if !crate::access::lock_profile_for_key_share(&mut tx, input.profile_id).await? {
+        return Err(Error::NotFound("No such supplement plan.".into()));
+    }
     crate::lock_set::lock_record_writers(&mut tx, input.profile_id, &[SUPPLEMENT_PLAN_TABLE]).await?;
     let prev = lifecycle::lock_current(&mut tx, SUPPLEMENT_PLAN_TABLE, previous_id).await?;
     if prev.get("profile_id").and_then(Value::as_str) != Some(input.profile_id.to_string().as_str()) {

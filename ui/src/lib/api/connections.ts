@@ -1,6 +1,6 @@
 // v1.0 the Connections screen (slice 55): the health list it reads (routes/inboxes.rs) and the
 // connector routes it calls (routes/connectors.rs), and the add wizard's calls (slice 19).
-import { del, get, post } from './core';
+import { del, get, post, put } from './core';
 import type { ConnectionRow } from '#lib/logic/connections';
 import type { BrandsFound, BrandsOpened, ConnectorProfiles, SavedClient, Uuid } from './types';
 
@@ -18,6 +18,8 @@ export const listSourceHealth = () => get<ConnectionRow[]>('/inboxes/health');
 export const reconnectConnector = (id: Uuid) => post<{ authorize_url: string }>(`/connectors/${id}/reconnect`);
 /** Revoke at the vendor when it offers that, then delete the tokens and the cursor. */
 export const disconnectConnector = (id: Uuid) => del<DisconnectOut>(`/connectors/${id}`);
+/** List the visits that only a claim of this Blue Button connection shows as gaps, or stop. */
+export const setClaimPrompts = (id: Uuid, on: boolean) => put<{ id: Uuid; claim_prompts: boolean }>(`/connectors/${id}/claim-prompts`, { on });
 /** Hide a switched-off connection whose client was deleted. */
 export const hideConnection = (id: Uuid) => post<{ id: Uuid }>(`/connectors/${id}/hide`);
 

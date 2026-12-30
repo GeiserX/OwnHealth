@@ -1428,3 +1428,31 @@ async fn an_upload_stays_while_a_backup_copies_the_files_and_goes_after() -> R {
     assert!(!exists(&env, &upload_sha), "the upload stayed after the copy");
     Ok(())
 }
+
+/// A file over the limit is not a full disk: its import ends at once, with one attempt, a failure to
+/// review and its file let go.
+#[tokio::test]
+async fn a_file_over_the_limit_does_not_wait_for_space() -> R {
+    let env = Env::new().await?;
+    let mut big = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    big.resize(fit::MAX_BYTES as usize + 1024, 0);
+    let id = upload(&env, &big, "huge.fit.gz").await?;
+    let kinds = [fit::JOB.to_string()];
+    jobs::run_one(&env.ctx, "core", Some(&kinds)).await?;
+    let (state, attempts, error): (String, i32, String) =
+        sqlx::query_as("select state, attempts, last_error from job where id = $1")
+            .bind(id)
+            .fetch_one(&env.db.pool)
+            .await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1), "{error}");
+    assert!(!error.starts_with(jobs::STORAGE_FULL), "{error}");
+    let (removals, failures): (i64, i64) = sqlx::query_as(
+        "select (select count(*) from job where kind = $1), \
+         (select count(*) from review_item where kind = 'job_failed')",
+    )
+    .bind(ownhealth_core::blobs::REMOVE_UPLOAD_JOB)
+    .fetch_one(&env.db.pool)
+    .await?;
+    assert_eq!((removals, failures), (1, 1));
+    Ok(())
+}

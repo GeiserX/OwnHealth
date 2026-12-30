@@ -20,6 +20,11 @@ async fn error_bodies_of_the_reads() -> anyhow::Result<()> {
             json!({"detail": {"code": "unknown", "message": "Unknown source."}}),
         ),
         (
+            "/api/sources/src_nope/printed",
+            404,
+            json!({"detail": {"code": "unknown", "message": "Unknown source."}}),
+        ),
+        (
             "/api/profiles/alex/drug-check?drug=notadrug",
             404,
             json!({"detail": {"code": "drug_unknown", "message": "This drug name is not in the drug table.",

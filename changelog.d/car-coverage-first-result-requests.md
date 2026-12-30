@@ -1,0 +1,1 @@
+- **The home page asks once for each dashboard.** With two or more profiles, the home page requested the dashboard of the profile on screen twice: for the page and for its household row. Both now share one request while it runs. No answer is kept, so an accepted or imported value shows on the next visit. A change of person or of access clears the page's data at once.

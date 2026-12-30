@@ -25,6 +25,7 @@
 	import { calcUnit, forGroup, rowsForCard } from '#lib/logic/calc';
 	import { refRange, sourceLabel } from '#lib/logic/format';
 	import { displayComparator } from '#lib/logic/manual_entry';
+	import { markerOf, pointName, pointTone, pointValue, trendText, type Words } from '#lib/logic/trend_text';
 	import { currentProfile } from '#lib/state/app.svelte';
 
 	const profile = $derived(currentProfile());
@@ -142,21 +143,24 @@
 	const labs = $derived(labInfo.keys);
 	// The dashboard card holding this marker gives its status and the related markers.
 	const card = $derived(dash.data?.systems.find((s) => s.markers.some((m) => m.alias_group === tr?.alias_group)) ?? null);
-	const marker = $derived(card?.markers.find((m) => m.alias_group === tr?.alias_group) ?? null);
+	const marker = $derived(markerOf(card?.markers.find((m) => m.alias_group === tr?.alias_group), last));
 	const related = $derived((card?.markers ?? []).filter((m) => m.alias_group !== tr?.alias_group) as MarkerRow[]);
 	// The calculators that read this marker, and the computed rows of its dashboard card.
 	const calcShown = $derived(forGroup(calcs.data?.items ?? [], tr?.alias_group ?? code ?? ''));
 	const calcRows = $derived(card ? rowsForCard(calcs.data?.items ?? [], card.key) : []);
 
 	// A point's colour: its status from lane E when present, else the lab's own flag (abnormal or not).
-	const ABN = new Set(['L', 'H', 'LL', 'HH', 'A']);
-	function ptColor(p: TrendPointStatus): string {
-		if (p.status && p.status !== 'nodata') return C[p.status];
-		if (p.flag && ABN.has(p.flag)) return C.out;
-		return p.flag === 'N' ? C.ok : C.accent;
+	const ptColor = (p: TrendPointStatus) => C[pointTone(p) ?? 'accent'];
+	// The same colour on the value in the table, where a value in range keeps the text colour.
+	function valColor(p: TrendPointStatus): string {
+		const tone = pointTone(p);
+		return tone && tone !== 'ok' ? C[tone] : 'inherit';
 	}
+	// The chart in words: its name, its points' names and the sentences under it (logic/trend_text.ts).
+	const words: Words = { tf, tp, fmt: (v) => fmtNum(v) };
+	const inWords = $derived(trendText(tr?.name ?? '', pts, marker?.status ?? null, words));
 	const fmtObsVal = (o: ObservationOut) => (o.value != null ? `${displayComparator(o.comparator)}${fmtNum(o.value)}` : o.printed.value);
-	const fmtPtVal = (p: TrendPointStatus) => (p.value != null ? `${displayComparator(p.comparator)}${fmt(p.value)}` : p.printed);
+	const fmtPtVal = (p: TrendPointStatus) => pointValue(p, words);
 	const SHAPES = ['circle', 'square', 'diamond', 'triangle'] as const;
 	const GLYPH = { circle: '●', square: '■', diamond: '◆', triangle: '▲' };
 	const shapeOf = (lab: string | null | undefined) => SHAPES[Math.max(0, labs.indexOf(lab ?? null)) % SHAPES.length];
@@ -349,7 +353,7 @@
 {:else}
 	<div class="ph">
 		<div>
-			<h1>
+			<h1 style="overflow-wrap:anywhere">
 				{tr?.name ?? code}
 				{#each tr?.codes ?? [] as c (c)}
 					<span class="chip mono" style="vertical-align:3px">{c.startsWith('LOINC:') ? 'LOINC ' + c.slice(6) : c}</span>{' '}
@@ -379,7 +383,7 @@
 			<div>
 				<div class="card" style="padding:12px 14px 6px">
 					<div style="display:flex;align-items:center;gap:6px 16px;margin-bottom:4px;flex-wrap:wrap">
-						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{/if}</div>
+						<div class="kv"><span class="big num">{fmtPtVal(last)}</span>{#if last.unit}<span class="muted">{unitLabel(last.unit)}</span>{:else if last.value != null}<span class="muted">({t('tt_no_unit')})</span>{/if}</div>
 						{#if marker}<StatusChip status={marker.status} hasData={true} />{:else if last.status && last.status !== 'nodata'}<StatusChip status={last.status} />{:else if last.flag}<LabFlagChip code={last.flag} />{:else}<StatusChip status="nodata" hasData={true} />{/if}
 						<span class="muted" style="font-size:12px"><span class="num" style="white-space:nowrap">{last.date}</span> · <SourceChip label={last.src_label ?? last.src} src={last.src} onopen={openSource} /></span>
 						{#if (trends.data?.length ?? 0) > 1}
@@ -403,7 +407,7 @@
 					</div>
 					<!-- role=group, not img: its points are buttons a keyboard and a screen reader reach one by one. -->
 					<div bind:clientWidth={chartW}>
-					<svg width="100%" viewBox="0 0 {W} {H + extra}" role="group" aria-label={tp('h1_chart_label', numPts.length, { name: tr.name, v: fmtPtVal(numPts[numPts.length - 1]), u: unitLabel(numPts[numPts.length - 1].unit) })}>
+					<svg width="100%" viewBox="0 0 {W} {H + extra}" role="group" aria-label={inWords.label}>
 						{#each geo.ticks as v (v)}
 							<line x1={pl} x2={W - pr} y1={geo.sy(v)} y2={geo.sy(v)} stroke={C.grid} />
 							<text x={pl - 7} y={geo.sy(v) + 4} fill={C.axis} font-size="11" text-anchor="end">{fmt(v)}</text>
@@ -438,12 +442,12 @@
 								style="cursor:pointer"
 								role="button"
 								tabindex="0"
-								aria-label={[p.date, p.printed, p.lab, p.method_change && t('calc_pt_change')].filter(Boolean).join(' · ')}
+								aria-label={pointName(p, words)}
 								onmousemove={(e) => (tip = { i, x: e.clientX, y: e.clientY })}
 								onmouseleave={() => (tip = null)}
 								onfocus={(e) => {
 									const r = (e.currentTarget as SVGGElement).getBoundingClientRect();
-									tip = { i, x: r.right, y: r.top };
+									tip = { i, x: r.right, y: r.bottom };
 								}}
 								onblur={() => (tip = null)}
 								onclick={() => openSource(p.src)}
@@ -485,25 +489,33 @@
 					</svg>
 					</div>
 					{#if unlabelled.length}
-						<div class="dim" style="font-size:11px;margin:0 0 6px {(pl / W) * 100}%">{t('h1_meds_row')}: {unlabelled.join(' · ')}</div>
+						<div class="dim" style="font-size:11px;margin:0 0 6px {(pl / W) * 100}%;overflow-wrap:anywhere">{t('h1_meds_row')}: {unlabelled.join(' · ')}</div>
 					{/if}
 					{#if unlabelledEvents.length}
 						<div class="dim" style="font-size:11px;margin:0 0 6px {(pl / W) * 100}%;overflow-wrap:anywhere">{t('h1_ev_row')}: {unlabelledEvents.join('; ')}</div>
 					{/if}
 					{/if}
+					<section class="inwords" aria-labelledby="tt-title">
+						<h3 id="tt-title">{t('tt_title')}</h3>
+						<ul>{#each inWords.lines as l, i (i)}<li>{l}</li>{/each}</ul>
+					</section>
 				</div>
 
 				{@render fixedNote()}
-				<div class="card" style="margin-top:12px;padding:6px 6px 2px;overflow-x:auto">
-					<table class="t nw">
+				<div class="card" style="margin-top:12px;padding:6px 6px 2px">
+					<h3 id="tt-table" style="padding:6px 8px 0;margin:0;overflow-wrap:anywhere">{tf('tt_table', { name: tr.name })}</h3>
+					<!-- The wide table scrolls inside its card, so the arrow keys must reach it. -->
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div class="tscroll" role="region" aria-labelledby="tt-table" tabindex="0">
+					<table class="t nw vals" aria-labelledby="tt-table">
 						<thead>
-							<tr><th>{t('h1_th_date')}</th><th>{t('h1_th_value')}</th><th>{t('h1_th_printed')}</th><th>{t('h1_th_range')}</th><th>{t('h1_th_loinc')}</th><th>{t('h1_th_lab')}</th><th>{t('h1_th_status')}</th><th>{t('h1_th_source')}</th>{#if canWrite}<th>{t('bio_th_change')}</th>{/if}</tr>
+							<tr><th scope="col">{t('h1_th_date')}</th><th scope="col">{t('h1_th_value')}</th><th scope="col">{t('h1_th_printed')}</th><th scope="col">{t('h1_th_range')}</th><th scope="col">{t('h1_th_loinc')}</th><th scope="col">{t('h1_th_lab')}</th><th scope="col">{t('h1_th_status')}</th><th scope="col">{t('h1_th_source')}</th>{#if canWrite}<th scope="col">{t('bio_th_change')}</th>{/if}</tr>
 						</thead>
 						<tbody>
 							{#each pts.slice().reverse() as p (p.id)}
 								<tr>
-									<td class="num">{p.date}</td>
-									<td class="num" style="font-weight:600;color:{p.status && p.status !== 'ok' && p.status !== 'nodata' ? C[p.status] : p.flag && ABN.has(p.flag) ? C.out : 'inherit'}">{fmtPtVal(p)}{#if p.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{/if}</td>
+									<th scope="row" class="num">{p.date || t('tt_no_date')}</th>
+									<td class="num" style="font-weight:600;color:{valColor(p)}">{fmtPtVal(p)}{#if p.unit}&nbsp;<span class="muted" style="font-weight:400">{unitLabel(p.unit)}</span>{:else if p.value != null}&nbsp;<span class="muted" style="font-weight:400">({t('tt_no_unit')})</span>{/if}</td>
 									<td class="mono muted">{p.printed}</td>
 									<td class="num">{rangeOf(p)}</td>
 									<td class="mono">{p.loinc ?? '—'}</td>
@@ -511,7 +523,7 @@
 									<td>
 										{#if p.status && p.status !== 'nodata'}<StatusChip status={p.status} /><AssumedNote compact list={p.assumptions} />
 										{:else if p.flag}<LabFlagChip code={p.flag} /><AssumedNote compact list={p.assumptions} />
-										{:else}<span class="dim">—</span>{/if}
+										{:else}<StatusChip status="nodata" hasData={true} />{/if}
 									</td>
 									<td><SourceChip label={p.src_label ?? p.src} src={p.src} onopen={openSource} /></td>
 									{#if canWrite}
@@ -533,6 +545,7 @@
 							{/each}
 						</tbody>
 					</table>
+					</div>
 				</div>
 			</div>
 
@@ -540,7 +553,7 @@
 				<div class="card">
 					<h3>{t('h1_rcv_t')}</h3>
 					{#if change !== null}
-						<div style="display:flex;gap:16px;align-items:baseline">
+						<div style="display:flex;flex-wrap:wrap;gap:6px 16px;align-items:baseline">
 							<div>
 								<div class="dim" style="font-size:11px">{t('h1_change')}</div>
 								<div style="font-size:18px;font-weight:650;white-space:nowrap">{change > 0 ? '+' : change < 0 ? '−' : ''}{fmt(Math.abs(+change.toFixed(4)))} {unitLabel(last.unit)}</div>
@@ -568,7 +581,7 @@
 						<div style="margin-top:10px">
 							<div class="dim" style="font-size:11px">{t('calc_bl_t')}</div>
 							{#if bl}
-								<div style="font-size:15px;font-weight:650;white-space:nowrap">{fmt(bl.low)}–{fmt(bl.high)} {unitLabel(last.unit)}</div>
+								<div style="font-size:15px;font-weight:650">{fmt(bl.low)}–{fmt(bl.high)} {unitLabel(last.unit)}</div>
 								<div class="muted" style="font-size:11.5px">{tf('calc_bl_range', { n: bl.n })}</div>
 								<div class="note" style="margin-top:4px">{bl.outside ? t('calc_bl_out') : t('calc_bl_in')}</div>
 							{:else}
@@ -641,14 +654,14 @@
 					<div class="card">
 						<h3>{t('h1_related')}</h3>
 						{#each related as m (m.alias_group)}
-							<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-top:1px solid #1c2632">
+							<div style="display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;padding:4px 0;border-top:1px solid #1c2632">
 								<a style="flex:1;color:inherit" href="/biomarkers?code={encodeURIComponent(m.alias_group)}">{m.name}</a>
 								<span class="num" style="color:{m.status === 'ok' ? 'inherit' : C[m.status]};font-weight:600">{numText(m.value)} {unitLabel(m.unit)}<span class="sr-only"> · {t(statusLabelKey(m.status, true))}</span></span>
 								{#if m.spark.length}<Sparkline values={m.spark} status={m.status} w={60} h={20} />{/if}
 							</div>
 						{/each}
 						{#each calcRows as c (c.id)}
-							<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-top:1px solid #1c2632">
+							<div style="display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;padding:4px 0;border-top:1px solid #1c2632">
 								<span style="flex:1" title={c.latestOk.name}>{c.latestOk.short}</span>
 								<span class="num" style="font-weight:600;white-space:nowrap">{numText(c.latestOk.value ?? '')} {calcUnit(c.latestOk.unit)}</span>
 								<span class="dim" style="font-size:11px;white-space:nowrap">calc · {c.latestOk.date}</span>
@@ -670,7 +683,7 @@
 {#if tip && numPts[tip.i]}
 	{@const p = numPts[tip.i]}
 	<Tip x={tip.x} y={tip.y}>
-		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<LabFlagChip code={p.flag} />{/if}<br />
+		<b>{fmtPtVal(p)}{#if p.unit}&nbsp;{unitLabel(p.unit)}{:else}&nbsp;({t('tt_no_unit')}){/if}</b>{#if p.status && p.status !== 'nodata'}&nbsp;·&nbsp;<StatusChip status={p.status} />{:else if p.flag}&nbsp;·&nbsp;<LabFlagChip code={p.flag} />{:else}&nbsp;·&nbsp;<StatusChip status="nodata" hasData={true} />{/if}<br />
 		<span class="mono">{p.printed}</span><br />
 		<span class="num" style="white-space:nowrap">{p.date}</span> · {p.lab ?? '—'}{p.method ? ' · ' + methodLabel(p.method) : ''}<br />
 		<span class="dim">{t('h1_printed_range')} {rangeOf(p)}{p.loinc ? ' · LOINC ' + p.loinc : ''}</span><br />
@@ -681,6 +694,32 @@
 <SourcePanel />
 
 <style>
+	.inwords {
+		border-top: 1px solid var(--line);
+		margin-top: 6px;
+		padding: 8px 0 4px;
+		overflow-wrap: anywhere;
+	}
+	.inwords h3 {
+		margin: 0 0 4px;
+	}
+	.inwords ul {
+		margin: 0;
+		padding-left: 18px;
+		color: var(--muted);
+	}
+	/* the date names its row for a screen reader and still looks like a value */
+	.vals tbody th {
+		color: inherit;
+		font-size: inherit;
+		font-weight: 400;
+		text-transform: none;
+		letter-spacing: normal;
+		border-bottom-color: #1c2632;
+	}
+	.vals tbody tr:hover th {
+		background: #172029;
+	}
 	/* The printed name repeats the name on a phone: the list keeps what fits. */
 	/* On a phone the status must show: the name wraps onto two lines instead of taking the width. */
 	.calc-in {

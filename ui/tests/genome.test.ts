@@ -1,9 +1,11 @@
 // The Genome screen's PGx gene grid and its chip note, in both languages.
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
-import { groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
+import { findingTexts, groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
+import { LANGS } from '../src/lib/i18n/tables.ts';
 import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (lang: 'en' | 'es') => (k: string) => (dict[lang] as Record<string, string>)[k] ?? k;
@@ -83,6 +85,43 @@ test('a refused PRS reads not interpretable even when its fact carries a phenoty
 	assert.ok(resultCell(ok, en, tf).includes('91'));
 	const pgx = { category: 'pgx', diplotype: '*1/*2', phenotype: 'Intermediate Metabolizer', value: {} };
 	assert.equal(resultCell(pgx, en, tf), '*1/*2 · Intermediate Metabolizer');
+});
+
+test('the rank of a score names its group and takes a decimal in every language', () => {
+	const score = (pop: string, prs: { status: string; reason_code: string | null }) => ({ category: 'prs', diplotype: null, phenotype: null, value: { percentile: 86.4, most_similar_pop: pop }, prs });
+	const words: Record<string, string> = {
+		en: 'Group rank: percentile 86.4 · EUR reference group',
+		es: 'Rango en el grupo: percentil 86,4 · grupo de referencia EUR',
+		ca: 'Rang dins del grup: percentil 86,4 · grup de referència EUR',
+		de: 'Rang in der Gruppe: Perzentil 86,4 · Referenzgruppe EUR',
+		fr: 'Rang dans le groupe : percentile 86,4 · groupe de référence EUR',
+		it: 'Posizione nel gruppo: percentile 86,4 · gruppo di riferimento EUR',
+		pt: 'Posição no grupo: percentil 86,4 · grupo de referência EUR'
+	};
+	assert.deepEqual(LANGS.map((l) => l.code).sort(), Object.keys(words).sort());
+	for (const l of LANGS) {
+		const t = (k: string) => (l.table as unknown as Record<string, string>)[k] ?? k;
+		const tf = (k: string, vars: Record<string, string>) => Object.entries(vars).reduce((s, [a, b]) => s.replace(`{${a}}`, b), t(k));
+		const num = (n: number) => new Intl.NumberFormat(l.code, { maximumFractionDigits: 2 }).format(n);
+		assert.equal(resultCell(score('EUR', { status: 'interpretable', reason_code: null }), t, tf, num), words[l.code], l.code);
+		// a group the file does not know is refused by the server, and its word is never a population here
+		assert.equal(resultCell(score('reference', { status: 'not_interpretable', reason_code: 'ancestry_outside_evaluation' }), t, tf, num), t('gen_prs_ni'), l.code);
+	}
+});
+
+test('the doctor report names the confidence of a score in the words of this page', () => {
+	const sheet = readFileSync(new URL('../../data/summary/templates.yaml', import.meta.url), 'utf8').split('\n');
+	const from = sheet.indexOf('  score_confidence:');
+	assert.ok(from > 0, 'the report has the words');
+	for (const [i, level] of ['high', 'medium', 'low', 'unconfirmed'].entries()) {
+		const line = sheet[from + 1 + i];
+		assert.ok(line.startsWith(`    ${level}: `), line);
+		for (const l of LANGS) {
+			const words = l.table as unknown as Record<string, string>;
+			const colon = l.code === 'fr' ? ' : ' : ': ';
+			assert.ok(line.includes(`${l.code}: "${words.i2_confidence}${colon}${words['i2_conf_' + level]}"`), `${l.code} ${level}: ${line}`);
+		}
+	}
 });
 
 test('a dataset whose only call sits below the table level still shows the grid, not the import card', () => {
@@ -328,4 +367,37 @@ test('a minor reads the same words in a gene box whether or not a call is kept b
 	assert.equal(gridCall(box, en), 'assessed · no call in the file');
 	// the note names no number, gene or category
 	for (const lang of ['en', 'es'] as const) assert.doesNotMatch((dict[lang] as Record<string, string>).i2_minor_rule, /\{/);
+});
+
+test('a finding shows the words of its file, and nothing where the file has none', () => {
+	const words = (text: string) => ({ text });
+	assert.deepEqual(findingTexts({ summary: words(' One copy. Uncertain. '), confidence_basis: 'one caller' }), [{ label: '', summary: 'One copy. Uncertain.', basis: 'one caller' }]);
+	assert.deepEqual(findingTexts({ summary: words('One copy.'), confidence_basis: null }), [{ label: '', summary: 'One copy.', basis: '' }]);
+	assert.deepEqual(findingTexts({ summary: null, confidence_basis: 'one caller' }), [{ label: '', summary: '', basis: 'one caller' }]);
+	for (const none of [{}, { summary: null, confidence_basis: null }, { summary: words(' '), confidence_basis: '' }]) assert.deepEqual(findingTexts(none), []);
+});
+
+test('a grouped HLA row keeps the words of every tested allele, and says shared words once', () => {
+	const hla = (id: string, marker: string, summary: string | null, basis: string | null) => ({
+		id,
+		category: 'hla',
+		gene: 'HLA-B',
+		confidence: 'medium',
+		call_state: 'ref',
+		value: { alleles: ['HLA-B*07:02'], marker, present: false },
+		summary: summary === null ? null : { text: summary },
+		confidence_basis: basis
+	});
+	const [row] = groupHla([
+		hla('f_1', 'HLA-B*58:01', 'not found', 'typed from reads'),
+		hla('f_2', 'HLA-B*57:01', 'not certain', 'typed from reads'),
+		hla('f_3', 'HLA-B*15:02', 'not found', 'typed from reads'),
+		hla('f_4', 'HLA-B*15:02', 'not found', 'typed from reads'),
+		hla('f_5', 'HLA-B*13:01', null, null)
+	]);
+	assert.deepEqual(findingTexts(row), [
+		{ label: 'B*58:01, B*15:02', summary: 'not found', basis: 'typed from reads' },
+		{ label: 'B*57:01', summary: 'not certain', basis: 'typed from reads' }
+	]);
+	assert.deepEqual(findingTexts(groupHla([hla('f_1', 'HLA-B*58:01', 'not found', null)])[0]), [{ label: '', summary: 'not found', basis: '' }]);
 });

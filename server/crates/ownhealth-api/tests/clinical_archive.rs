@@ -1,5 +1,7 @@
 mod lane_i;
 
+use std::collections::BTreeSet;
+
 use anyhow::Context;
 use axum::body::Body;
 use http::{Request, StatusCode, header};
@@ -106,6 +108,90 @@ async fn pdf_dry_run_and_approval_corroborate_a_date_only_manual_fact() -> R {
     assert_eq!(json!(audited), json!([detail["facts"][0]["src_id"]]));
     let (_, preview) = app.get("alex", &path).await?;
     assert_eq!(preview["rows"], json!([]));
+    Ok(())
+}
+
+/// The cookie can be of another account than the one the page shows, after a sign-in in another tab. No approval of that
+/// page is stored in the other name, whatever its preview says, and a page that lost its account is refused the same way.
+#[tokio::test]
+async fn an_approval_from_the_page_of_another_account_stores_nothing() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let (original, _) = original(&app).await?;
+    let doc = original["document_id"].as_str().unwrap_or_default();
+    let path = format!("/documents/{doc}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["outcome"], "exact", "{preview}");
+    let (batch, stale) = (json!({"version": preview["version"]}), json!({"version": "stale"}));
+    let one = json!({"version": preview["version"], "key": row["key"], "target": row["matches"][0]["id"]});
+    let named = |body: &Value, shown: &Value| {
+        let mut body = body.clone();
+        body["as"] = shown.clone();
+        Some(body)
+    };
+    let stored = "select count(*) from audit_event where action = 'archive_approve'";
+    let other = json!(app.family.user("carmen"));
+    for body in [&batch, &one, &stale] {
+        for shown in [&other, &Value::Null, &json!(""), &json!("alex"), &json!(7), &json!([])] {
+            let (status, answer) = app.post("alex", &path, named(body, shown)).await?;
+            assert_eq!(
+                (status, &answer["detail"]["code"]),
+                (StatusCode::CONFLICT, &json!("another_account")),
+                "{body} {shown}: {answer}"
+            );
+        }
+    }
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    assert_eq!(app.count(stored).await?, 0);
+    // who may not review the document gets one answer, with an account and without
+    let grant = "insert into profile_grant (profile_id, user_id, role, categories) values ($1, $2, 'viewer', array['read:records', 'read:labs'])
+         on conflict (profile_id, user_id) do update set role = excluded.role, categories = excluded.categories";
+    sqlx::query(grant)
+        .bind(app.family.profile("alex"))
+        .bind(app.family.user("sam"))
+        .execute(&app.rt.pool)
+        .await?;
+    let none = app.post("sam", &path, Some(batch.clone())).await?;
+    assert_eq!(none.0, StatusCode::NOT_FOUND, "{}", none.1);
+    assert_eq!(app.post("sam", &path, named(&batch, &other)).await?, none);
+    // the page of the caller stores it
+    let mine = json!(app.family.user("alex"));
+    assert_eq!(
+        app.post("alex", &path, named(&batch, &mine)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count(stored).await?, 1);
+    Ok(())
+}
+
+/// An archive row that cites a result typed by hand did not give it its value: the result is not called corrected
+/// because the report prints the number another way.
+#[tokio::test]
+async fn an_archive_row_that_cites_a_result_is_not_what_was_read() -> R {
+    let app = app().await?;
+    let target = saved_lab(&app, "92.0").await?;
+    let (original, _) = original(&app).await?;
+    let doc = original["document_id"].as_str().unwrap_or_default();
+    let path = format!("/documents/{doc}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    let approval = Some(json!({"version":preview["version"]}));
+    assert_eq!(
+        app.post("alex", &path, approval).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    let cited: Vec<Uuid> = sqlx::query_scalar(
+        "select unnest(result_ids) from review_item where status = 'accepted' and kind = 'candidate_row' \
+         and payload->'observation'->>'printed_value' = '92'",
+    )
+    .fetch_all(&app.rt.pool)
+    .await?;
+    assert_eq!(cited, [target]);
+    let mut c = app.conn().await?;
+    let now = ownhealth_core::review::stored_now(&mut c, target, true).await?;
+    let now = now.context("the result")?;
+    assert_eq!((now.value.printed_value.as_str(), now.corrected), ("92.0", false));
     Ok(())
 }
 
@@ -902,6 +988,755 @@ async fn archive_conflict_can_be_edited_and_saved_as_a_separate_pdf_reading() ->
             .fetch_one(&app.rt.pool)
             .await?;
     assert_eq!(sources, Some(vec![src]));
+    Ok(())
+}
+
+/// Correct the one row of the archive file `id`, and return the answer.
+async fn correct_row(
+    app: &App,
+    id: Uuid,
+    edits: Value,
+    separate_for: Option<&str>,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["can_edit"], true, "{preview}");
+    let mut decision = json!({"version":preview["version"], "key":row["key"], "edits":edits});
+    if let Some(question) = separate_for {
+        decision["separate_for"] = json!(question);
+    }
+    app.post("alex", &path, Some(decision)).await
+}
+
+/// The correction is answered with the question, nothing is stored and the row stays open. Returns the saved
+/// results it is about and its value for `separate_for`.
+async fn asked(
+    app: &App,
+    id: Uuid,
+    edits: Value,
+    separate_for: Option<&str>,
+) -> anyhow::Result<(BTreeSet<Uuid>, String)> {
+    let before = app.count("select count(*) from observation").await?;
+    let (status, answer) = correct_row(app, id, edits.clone(), separate_for).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{edits}: {answer}");
+    assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{edits}: {answer}");
+    assert_eq!(app.count("select count(*) from observation").await?, before, "{edits}");
+    let open = format!(
+        "select count(*) from review_item where document_id = '{id}' and kind = 'candidate_row' and status = 'open'"
+    );
+    assert_eq!(app.count(&open).await?, 1, "{edits}");
+    let question = answer["detail"]["question"].as_str().context("the question")?;
+    assert!(question.starts_with("v1:"), "{answer}");
+    let saved = serde_json::from_value(answer["detail"]["result_ids"].clone())?;
+    Ok((saved, question.to_owned()))
+}
+
+async fn assert_asked(app: &App, id: Uuid, edits: Value) -> R {
+    asked(app, id, edits, None).await?;
+    Ok(())
+}
+
+/// The same correction is stored when the person says that it is a result of its own.
+async fn assert_94_asked_then_stored(app: &App, id: Uuid) -> R {
+    let edits = json!({"value_num":"94"});
+    let (_, question) = asked(app, id, edits.clone(), None).await?;
+    let before = app.count("select count(*) from observation").await?;
+    let (status, answer) = correct_row(app, id, edits, Some(&question)).await?;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"accepted":1})));
+    assert_eq!(app.count("select count(*) from observation").await?, before + 1);
+    let stored = format!("select count(*) from observation where document_id = '{id}' and value_num = 94");
+    assert_eq!(app.count(&stored).await?, 1);
+    Ok(())
+}
+
+/// #652: the row prints 92 mg/dL. A correction of its value, its unit or its test can make it a saved result.
+#[tokio::test]
+async fn a_corrected_archive_row_that_may_be_saved_already_is_stored_only_after_the_question() -> R {
+    let app = app().await?;
+    saved_lab(&app, "94").await?;
+    let mut other_unit = lab_observation(&app, "5.1")?;
+    other_unit.printed_unit = Some("mmol/L".into());
+    other_unit.unit_ucum = Some("mmol/L".into());
+    store_lab(&app, &other_unit, EffectivePrecision::Date).await?;
+    let mut other_test = lab_observation(&app, "92")?;
+    other_test.printed_name = "Colesterol LDL".into();
+    other_test.alias_group = "ldl_c".into();
+    store_lab(&app, &other_test, EffectivePrecision::Date).await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    assert_asked(&app, id, json!({"value_num":"5.1", "unit_ucum":"mmol/L"})).await?;
+    assert_asked(&app, id, json!({"alias_group":"ldl_c"})).await?;
+    assert_94_asked_then_stored(&app, id).await
+}
+
+/// A saved LDL result of 92 mg/dL, written as `printed`. The preview of a glucose row does not show it.
+async fn saved_ldl(app: &App, printed: &str) -> anyhow::Result<Uuid> {
+    let mut obs = lab_observation(app, "92")?;
+    obs.printed_name = "Colesterol LDL".into();
+    obs.printed_value = printed.into();
+    obs.alias_group = "ldl_c".into();
+    store_lab(app, &obs, EffectivePrecision::Date).await
+}
+
+/// The correction that turns the glucose row of 92 mg/dL into that LDL result.
+fn to_ldl() -> Value {
+    json!({"alias_group":"ldl_c"})
+}
+
+/// An archive file whose glucose row of 92 mg/dL can be corrected: a saved glucose result has another value.
+async fn correctable_row(app: &App) -> anyhow::Result<Uuid> {
+    saved_lab(app, "103").await?;
+    upload_archive_pdf(app, &glucose_report("14/09/2026", "70 - 110")).await
+}
+
+async fn preview_version(app: &App, id: Uuid) -> anyhow::Result<Value> {
+    let (status, preview) = app.get("alex", &format!("/documents/{id}/archive")).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    Ok(preview["version"].clone())
+}
+
+async fn retract(app: &App, result: Uuid) -> R {
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_core::observations::retract_observation(&mut conn, result, "typed twice").await?;
+    Ok(())
+}
+
+/// The answer counts for the saved results that the question was about. Another one, which the preview does not show,
+/// is asked about too.
+#[tokio::test]
+async fn a_result_saved_after_the_question_is_asked_about_too() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let version = preview_version(&app, id).await?;
+    let (saved, question) = asked(&app, id, to_ldl(), None).await?;
+    assert_eq!(saved, BTreeSet::from([first]));
+    let second = saved_ldl(&app, "92.0").await?;
+    assert_eq!(preview_version(&app, id).await?, version);
+    let (saved, again) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([first, second]));
+    assert_ne!(again, question);
+    let stored = correct_row(&app, id, to_ldl(), Some(&again)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// A corrected result is another version, so the question about the earlier one does not cover it.
+#[tokio::test]
+async fn a_result_corrected_after_the_question_is_asked_about_again() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let version = preview_version(&app, id).await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let mut corrected = lab_observation(&app, "92")?;
+    corrected.printed_name = "LDL".into();
+    corrected.alias_group = "ldl_c".into();
+    let mut conn = app.rt.pool.acquire().await?;
+    let second = ownhealth_core::observations::supersede_observation_with_precision(
+        &mut conn,
+        first,
+        &corrected,
+        &SrcRef::New(SrcIn::manual(Some(app.family.user("alex")))),
+        "person",
+        "typing error",
+        None,
+        EffectivePrecision::Date,
+    )
+    .await?;
+    drop(conn);
+    assert_eq!(preview_version(&app, id).await?, version);
+    let (saved, _) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([second.id]));
+    Ok(())
+}
+
+/// One of two results is withdrawn: the question is another one. Without any left there is no question.
+#[tokio::test]
+async fn a_result_withdrawn_after_the_question_changes_the_question() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let second = saved_ldl(&app, "92.0").await?;
+    let version = preview_version(&app, id).await?;
+    let (saved, question) = asked(&app, id, to_ldl(), None).await?;
+    assert_eq!(saved, BTreeSet::from([first, second]));
+    retract(&app, second).await?;
+    assert_eq!(preview_version(&app, id).await?, version);
+    let (saved, _) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([first]));
+    retract(&app, first).await?;
+    let stored = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// The answer counts for the edits it was given on, in any order of their names.
+#[tokio::test]
+async fn an_answer_does_not_count_for_other_edits() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let result = saved_ldl(&app, "92").await?;
+    let version = preview_version(&app, id).await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let with_unit = json!({"alias_group":"ldl_c", "unit_ucum":"mg/dL"});
+    let (saved, question) = asked(&app, id, with_unit, Some(&question)).await?;
+    assert_eq!(saved, BTreeSet::from([result]));
+    assert_eq!(preview_version(&app, id).await?, version);
+    let turned = json!({"unit_ucum":"mg/dL", "alias_group":"ldl_c"});
+    let stored = correct_row(&app, id, turned, Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// Two rows of one file can become the same saved result. The answer for one says nothing about the other.
+#[tokio::test]
+async fn an_answer_does_not_count_for_another_row() -> R {
+    use ownhealth_core::demo_pdf::{LabReport, LabRow, lab_report_pdf};
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let mut total = lab_observation(&app, "150")?;
+    total.printed_name = "Colesterol total".into();
+    total.alias_group = "total_cholesterol".into();
+    store_lab(&app, &total, EffectivePrecision::Date).await?;
+    let result = saved_ldl(&app, "92").await?;
+    let (pdf, _) = lab_report_pdf(&LabReport {
+        lab: "LabNorte",
+        title: "Informe",
+        patient: "RIVERA, ALEX",
+        birth: "14/05/1979",
+        collected: "14/09/2026",
+        report_id: "LN-ARCHIVE-TWO-ROWS",
+        pages: vec![vec![
+            LabRow::new("Glucosa", "92", "mg/dL", "70 - 110"),
+            LabRow::new("Colesterol total", "182", "mg/dL", "< 200"),
+        ]],
+    });
+    let id = upload_archive_pdf(&app, &pdf).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let rows = preview["rows"].as_array().context("rows")?;
+    assert_eq!(rows.len(), 2, "{preview}");
+    assert!(rows.iter().all(|row| row["can_edit"] == true), "{preview}");
+    let mut question = Value::Null;
+    for row in rows {
+        // the second row is sent with the answer to the question about the first one
+        let decision = json!({
+            "version":preview["version"], "key":row["key"], "separate_for":question,
+            "edits":{"alias_group":"ldl_c", "value_num":"92"},
+        });
+        let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{answer}");
+        assert_eq!(answer["detail"]["result_ids"], json!([result]), "{answer}");
+        assert_ne!(answer["detail"]["question"], question, "{answer}");
+        question = answer["detail"]["question"].clone();
+    }
+    assert_eq!(app.count("select count(*) from observation").await?, 3);
+    Ok(())
+}
+
+/// An answer to an older preview is refused as any decision on it, before the question.
+#[tokio::test]
+async fn an_answer_does_not_open_an_older_preview() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    saved_lab(&app, "104").await?;
+    let decision = json!({
+        "version":preview["version"], "key":preview["rows"][0]["key"], "edits":to_ldl(), "separate_for":question,
+    });
+    let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "conflict", "{answer}");
+    assert_eq!(app.count("select count(*) from observation").await?, 3);
+    Ok(())
+}
+
+/// The answer counts for the preview it was given on. With the version of the new preview it is asked again, although
+/// the same saved results are named.
+#[tokio::test]
+async fn an_answer_to_the_question_of_an_older_preview_is_asked_again() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let before = preview_version(&app, id).await?;
+    let (saved, question) = asked(&app, id, to_ldl(), None).await?;
+    // another glucose of that day: the row shows it, and the question about the LDL result does not name it
+    saved_lab(&app, "104").await?;
+    assert_ne!(preview_version(&app, id).await?, before);
+    let (named, next) = asked(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(named, saved);
+    assert_ne!(next, question);
+    let stored = correct_row(&app, id, to_ldl(), Some(&next)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    assert_eq!(app.count("select count(*) from observation").await?, 4);
+    Ok(())
+}
+
+/// Only the value of the question is an answer to it.
+#[tokio::test]
+async fn a_made_up_answer_is_asked_again() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let zeros = format!("v1:{}", "0".repeat(64));
+    for (name, value) in [
+        ("separate_for", json!(zeros)),
+        ("separate_for", json!("")),
+        ("separate_for", Value::Null),
+        ("separate", json!(true)),
+    ] {
+        let mut decision = json!({"version":preview["version"], "key":preview["rows"][0]["key"], "edits":to_ldl()});
+        decision[name] = value.clone();
+        let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{name} {value}: {answer}");
+        assert_eq!(
+            answer["detail"]["code"], "result_may_be_saved",
+            "{name} {value}: {answer}"
+        );
+    }
+    assert_eq!(app.count("select count(*) from observation").await?, 2);
+    Ok(())
+}
+
+/// An audit row of the question: the document, how many results it named, and their sources.
+type ShownResults = (Vec<String>, i32, Vec<String>);
+
+/// The question names saved results, so the audit records who was shown them, with their sources. Nothing else of the
+/// refused accept stays, and an accept that is refused for another reason leaves no such record.
+#[tokio::test]
+async fn the_audit_records_the_saved_results_that_a_question_names() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let results = BTreeSet::from([saved_ldl(&app, "92").await?, saved_ldl(&app, "92.0").await?]);
+    let sources: Vec<String> = sqlx::query_scalar("select src_id from observation where id = any($1) order by id")
+        .bind(Vec::from_iter(results.clone()))
+        .fetch_all(&app.rt.pool)
+        .await?;
+    let recorded = async || -> anyhow::Result<Vec<ShownResults>> {
+        Ok(sqlx::query_as(
+            "select resource_ids, rows_out, src_ids from audit_event \
+             where action = 'archive_match' and actor_id = $1 and profile_id = $2 order by id",
+        )
+        .bind(app.family.user("alex"))
+        .bind(app.family.profile("alex"))
+        .fetch_all(&app.rt.pool)
+        .await?)
+    };
+    let row = json!({"version":preview_version(&app, id).await?, "key":"no such row", "edits":to_ldl()});
+    let (status, answer) = app.post("alex", &format!("/documents/{id}/archive"), Some(row)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "conflict", "{answer}");
+    assert!(recorded().await?.is_empty());
+
+    let (named, question) = asked(&app, id, to_ldl(), None).await?;
+    assert_eq!(named, results);
+    let event = (vec![id.to_string()], 2, sources);
+    assert_eq!(recorded().await?, std::slice::from_ref(&event));
+    let accepted = "select count(*) from audit_event where action = 'archive_approve'";
+    assert_eq!(app.count(accepted).await?, 0);
+
+    // the answer stores the row, and that is the accept's own record
+    let stored = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    assert_eq!(recorded().await?, [event]);
+    assert_eq!(app.count(accepted).await?, 1);
+    Ok(())
+}
+
+/// The value comes from health data: no table keeps it, so neither the audit nor an export holds it.
+#[tokio::test]
+async fn the_answer_is_kept_nowhere() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    saved_ldl(&app, "92").await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let stored = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(stored, (StatusCode::OK, json!({"accepted":1})));
+    let holding = async |text: &str| -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "select (select count(*) from audit_event t where strpos(t::text, $1) > 0)
+                  + (select count(*) from review_item t where strpos(t::text, $1) > 0)
+                  + (select count(*) from observation t where strpos(t::text, $1) > 0)
+                  + (select count(*) from src t where strpos(t::text, $1) > 0)",
+        )
+        .bind(text)
+        .fetch_one(&app.rt.pool)
+        .await?)
+    };
+    assert!(holding(&id.to_string()).await? > 0);
+    assert_eq!(holding(question.trim_start_matches("v1:")).await?, 0);
+    Ok(())
+}
+
+/// The answer says that a saved result is another one. It does not let a row replace a result that has a newer version.
+#[tokio::test]
+async fn an_answer_does_not_replace_a_result_with_a_newer_version() -> R {
+    let app = app().await?;
+    let old = saved_lab(&app, "104").await?;
+    let mut conn = app.rt.pool.acquire().await?;
+    ownhealth_core::observations::supersede_observation_with_precision(
+        &mut conn,
+        old,
+        &lab_observation(&app, "103")?,
+        &SrcRef::New(SrcIn::manual(Some(app.family.user("alex")))),
+        "person",
+        "typing error",
+        None,
+        EffectivePrecision::Date,
+    )
+    .await?;
+    drop(conn);
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    sqlx::query(
+        "update review_item set payload = payload || jsonb_build_object('supersedes', $2::text)
+         where document_id = $1 and kind = 'candidate_row'",
+    )
+    .bind(id)
+    .bind(old.to_string())
+    .execute(&app.rt.pool)
+    .await?;
+    saved_ldl(&app, "92").await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let (status, answer) = correct_row(&app, id, to_ldl(), Some(&question)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "conflict", "{answer}");
+    assert_eq!(app.count("select count(*) from observation").await?, 3);
+    Ok(())
+}
+
+/// #652: a value that no saved result holds is stored at once. Another category than lab results does not count.
+#[tokio::test]
+async fn a_corrected_archive_row_without_a_saved_match_is_stored_at_once() -> R {
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let mut exam = lab_observation(&app, "94")?;
+    exam.category = "exam".into();
+    store_lab(&app, &exam, EffectivePrecision::Date).await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let (status, answer) = correct_row(&app, id, json!({"value_num":"94"}), None).await?;
+    assert_eq!((status, answer), (StatusCode::OK, json!({"accepted":1})));
+    Ok(())
+}
+
+/// #652: the preview lists ten saved results of a row. A match is found among more than that.
+#[tokio::test]
+async fn a_corrected_archive_row_is_compared_with_every_saved_result_of_its_day() -> R {
+    let app = app().await?;
+    for value in 101..=111 {
+        saved_lab(&app, &value.to_string()).await?;
+    }
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    for value in 101..=111 {
+        assert_asked(&app, id, json!({"value_num":value.to_string()})).await?;
+    }
+    Ok(())
+}
+
+/// #652: a row that waits for another reason shows no list of matches. Saving it as it is asks too.
+#[tokio::test]
+async fn a_skipped_archive_row_that_may_be_saved_already_asks_too() -> R {
+    let app = app().await?;
+    saved_lab(&app, "92").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    sqlx::query(
+        "update review_item set reasons = array['duplicate'] where document_id = $1 and kind = 'candidate_row'",
+    )
+    .bind(id)
+    .execute(&app.rt.pool)
+    .await?;
+    assert_asked(&app, id, json!({})).await
+}
+
+/// #652: the answer is for one corrected row, never for a batch, a link or a row without a correction.
+#[tokio::test]
+async fn an_archive_decision_without_a_correction_cannot_be_separate() -> R {
+    let app = app().await?;
+    let target = saved_lab(&app, "92").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let path = format!("/documents/{id}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    let (version, key) = (&preview["version"], &preview["rows"][0]["key"]);
+    for decision in [
+        json!({"version":version, "separate_for":"v1:0"}),
+        json!({"version":version, "key":key, "separate_for":"v1:0"}),
+        json!({"version":version, "key":key, "target":target, "separate_for":"v1:0"}),
+        json!({"version":version, "edits":{"value_num":"94"}, "separate_for":"v1:0"}),
+    ] {
+        let (status, answer) = app.post("alex", &path, Some(decision.clone())).await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{decision}: {answer}");
+    }
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    Ok(())
+}
+
+/// #652: a result typed by hand can name its lab. The person says that another lab is another result.
+#[tokio::test]
+async fn a_corrected_archive_row_of_another_lab_is_stored_after_the_question() -> R {
+    let app = app().await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let mut tx = app.rt.pool.begin().await?;
+    let src = SrcIn {
+        lab: Some("Lab Sur".into()),
+        ..SrcIn::manual(Some(app.family.user("alex")))
+    };
+    commit_observation(
+        &mut tx,
+        &lab_observation(&app, "94")?,
+        &SrcRef::New(src),
+        CommitOptions {
+            effective_precision: EffectivePrecision::Date,
+            ..CommitOptions::new("person")
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert_94_asked_then_stored(&app, id).await
+}
+
+/// #652: a reviewer without sensitive access gets the same answer with and without a sensitive result.
+#[tokio::test]
+async fn a_correction_tells_a_reviewer_nothing_about_a_sensitive_result() -> R {
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    sqlx::query(
+        "insert into profile_grant (profile_id, user_id, role, categories)
+         values ($1, $2, 'caregiver', array['read:records', 'read:labs'])
+         on conflict (profile_id, user_id) do update set role = excluded.role, categories = excluded.categories",
+    )
+    .bind(app.family.profile("alex"))
+    .bind(app.family.user("sam"))
+    .execute(&app.rt.pool)
+    .await?;
+    let path = format!("/documents/{id}/archive");
+    let correct = async || -> anyhow::Result<(Value, StatusCode, Value)> {
+        let (status, preview) = app.get("sam", &path).await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["rows"][0]["can_edit"], false, "{preview}");
+        let key = &preview["rows"][0]["key"];
+        let decision = json!({"version":preview["version"], "key":key, "edits":{"value_num":"94"}});
+        let (status, answer) = app.post("sam", &path, Some(decision)).await?;
+        Ok((preview, status, answer))
+    };
+    let without = correct().await?;
+    assert_eq!(without.1, StatusCode::CONFLICT, "{without:?}");
+    let mut sensitive = lab_observation(&app, "94")?;
+    sensitive.sensitivity = vec!["mental_health".into()];
+    store_lab(&app, &sensitive, EffectivePrecision::Date).await?;
+    assert_eq!(correct().await?, without);
+    // the result is there: a reviewer who may read it is asked
+    assert_asked(&app, id, json!({"value_num":"94"})).await
+}
+
+/// #652: a result that is saved by hand while the correction waits for its turn is found.
+#[tokio::test]
+async fn a_corrected_archive_row_is_compared_after_waiting_for_a_manual_entry() -> R {
+    use std::time::Duration;
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("14/09/2026", "70 - 110")).await?;
+    let mut blocker = app.rt.pool.begin().await?;
+    ownhealth_core::dedup::lock_manual_entry(&mut blocker, app.family.profile("alex"), "glucose").await?;
+    let (answer, inserted) = tokio::join!(correct_row(&app, id, json!({"value_num":"94"}), None), async {
+        let wait = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_locks waiting join pg_locks held using (database, classid, objid, objsubid)
+                     where waiting.locktype = 'advisory' and held.locktype = 'advisory'
+                     and held.pid = pg_backend_pid() and not waiting.granted)",
+                )
+                .fetch_one(&mut *blocker)
+                .await?;
+                if waiting {
+                    break Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let result = if matches!(wait, Ok(Ok(()))) {
+            saved_lab(&app, "94").await.map(|_| ())
+        } else {
+            Err(anyhow::anyhow!("The correction did not wait for the manual entry lock"))
+        };
+        blocker.commit().await?;
+        result
+    });
+    inserted?;
+    let (status, answer) = answer?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{answer}");
+    assert_eq!(
+        app.count("select count(*) from observation where document_id is not null")
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+/// The same for the second request: the answer is compared after the wait, with the result saved meanwhile.
+#[tokio::test]
+async fn an_answer_is_compared_after_waiting_for_a_manual_entry() -> R {
+    let app = app().await?;
+    let id = correctable_row(&app).await?;
+    let first = saved_ldl(&app, "92").await?;
+    let (_, question) = asked(&app, id, to_ldl(), None).await?;
+    let mut blocker = app.rt.pool.begin().await?;
+    ownhealth_core::dedup::lock_manual_entry(&mut blocker, app.family.profile("alex"), "ldl_c").await?;
+    let (answer, second) = tokio::join!(correct_row(&app, id, to_ldl(), Some(&question)), async {
+        let second = match lock_wait(&app.rt.pool, None, &["advisory"]).await {
+            Ok(()) => saved_ldl(&app, "92.0").await,
+            Err(e) => Err(e),
+        };
+        blocker.commit().await?;
+        second
+    });
+    let second = second?;
+    let (status, answer) = answer?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["detail"]["code"], "result_may_be_saved", "{answer}");
+    let saved: BTreeSet<Uuid> = serde_json::from_value(answer["detail"]["result_ids"].clone())?;
+    assert_eq!(saved, BTreeSet::from([first, second]));
+    assert_ne!(answer["detail"]["question"], json!(question), "{answer}");
+    assert_eq!(
+        app.count("select count(*) from observation where document_id is not null")
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+/// #647: a row that an earlier version left on the day of the other order is not linked to a result of that day,
+/// neither alone nor in a batch.
+#[tokio::test]
+async fn an_archive_row_on_the_misread_day_is_not_linked() -> R {
+    let app = app().await?;
+    // the saved result and the row are on 10 September, one of the two days of the printed date. The earlier version
+    // did not keep how the date was read.
+    let day = "2026-09-10T00:00:00Z";
+    let mut saved = lab_observation(&app, "92")?;
+    saved.effective_at = day.parse()?;
+    let target = store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    let (file, _) = original(&app).await?;
+    let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
+    sqlx::query(
+        "update review_item set payload = jsonb_set(payload - 'date_read_in', '{observation,effective_at}', $2) \
+         where document_id = $1",
+    )
+    .bind(doc)
+    .bind(json!(day))
+    .execute(&app.rt.pool)
+    .await?;
+    let read = |day: &str| json!({"birth": null, "collected": day, "reported": null});
+    let choose = async |order: &str| -> R {
+        sqlx::query("update document set flags = flags || $2 where id = $1")
+            .bind(doc)
+            .bind(json!({"date_order": {
+                "printed": read("09/10/2026"), "short_year": false, "unclear": true,
+                "read_as": order, "chosen": order,
+                "readings": {"day_first": read("2026-10-09"), "month_first": read("2026-09-10")},
+            }}))
+            .execute(&app.rt.pool)
+            .await?;
+        Ok(())
+    };
+    let path = format!("/documents/{doc}/archive");
+    choose("day_first").await?;
+    let (_, preview) = app.get("alex", &path).await?;
+    let row = &preview["rows"][0];
+    assert_eq!(row["outcome"], "exact", "{preview}");
+    let batch = json!({"version":preview["version"]});
+    let alone = json!({"version":preview["version"], "key":row["key"], "target":target});
+    for decision in [batch.clone(), alone] {
+        let (status, answer) = app.post("alex", &path, Some(decision)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["detail"]["code"], "date_order_unanswered", "{answer}");
+    }
+    assert_eq!(app.count("select count(*) from observation_link").await?, 0);
+    assert_eq!(
+        app.count("select count(*) from review_item where kind = 'candidate_row' and status = 'open'")
+            .await?,
+        1
+    );
+    // on the day of the chosen order it is linked
+    choose("month_first").await?;
+    assert_eq!(
+        app.post("alex", &path, Some(batch)).await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    Ok(())
+}
+
+/// #647: the order of a report is changed and changed back while an archive row is rejected, and the same result was
+/// saved by hand meanwhile. The reopened row still matches that result and is linked to it, so it is stored once.
+#[tokio::test]
+async fn a_rejected_archive_row_keeps_its_match_when_the_order_changes_and_changes_back() -> R {
+    let app = app().await?;
+    let (file, _) = original(&app).await?;
+    let doc: Uuid = serde_json::from_value(file["document_id"].clone())?;
+    let read = |day: &str| json!({"birth": null, "collected": day, "reported": null});
+    sqlx::query("update document set flags = flags || $2 where id = $1")
+        .bind(doc)
+        .bind(json!({"date_order": {
+            "printed": read("10/09/2026"), "short_year": false, "unclear": true,
+            "read_as": "day_first", "chosen": null,
+            "readings": {"day_first": read("2026-09-10"), "month_first": read("2026-10-09")},
+        }}))
+        .execute(&app.rt.pool)
+        .await?;
+    // the file itself prints a clear date, which the row says
+    sqlx::query("update review_item set payload = payload - 'date_read_in' where document_id = $1")
+        .bind(doc)
+        .execute(&app.rt.pool)
+        .await?;
+    let row: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and kind = 'candidate_row'")
+        .bind(doc)
+        .fetch_one(&app.rt.pool)
+        .await?;
+    let answer = |order: &str| Some(json!({"document_id": doc, "order": order}));
+    let (status, answered) = app.post("alex", "/review/date-order", answer("day_first")).await?;
+    assert_eq!(
+        (status, &answered["held"]),
+        (StatusCode::OK, &json!([row])),
+        "{answered}"
+    );
+    let reason = Some(json!({"reason": "misread"}));
+    let (status, rejected) = app.post("alex", &format!("/review/{row}/reject"), reason).await?;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    let mut saved = lab_observation(&app, "92")?;
+    saved.effective_at = "2026-09-10T00:00:00Z".parse()?;
+    let target = store_lab(&app, &saved, EffectivePrecision::Date).await?;
+    for order in ["month_first", "day_first"] {
+        let (status, answered) = app.post("alex", "/review/date-order", answer(order)).await?;
+        assert_eq!(
+            (status, &answered["changed"]),
+            (StatusCode::OK, &json!(true)),
+            "{answered}"
+        );
+    }
+    let (status, reopened) = app.post("alex", &format!("/review/{row}/reopen"), None).await?;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+
+    let path = format!("/documents/{doc}/archive");
+    let (_, preview) = app.get("alex", &path).await?;
+    assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+    assert_eq!(preview["rows"][0]["can_edit"], false, "{preview}");
+    assert_eq!(preview["rows"][0]["matches"][0]["id"], json!(target), "{preview}");
+    assert_eq!(
+        app.post("alex", &path, Some(json!({"version":preview["version"]})))
+            .await?,
+        (StatusCode::OK, json!({"accepted":1}))
+    );
+    assert_eq!(app.count("select count(*) from observation").await?, 1);
+    assert_eq!(app.count("select count(*) from observation_link").await?, 1);
     Ok(())
 }
 
@@ -1792,7 +2627,7 @@ async fn accept_archive_pdf_refuses_non_archive_review_item() -> R {
     .fetch_one(&app.rt.pool)
     .await?;
     let mut tx = app.rt.pool.begin().await?;
-    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None)
+    let err = ownhealth_core::review::accept_archive_pdf(&mut tx, item_id, app.family.user("alex"), None, None)
         .await
         .expect_err("accept_archive_pdf must refuse a non-archive review item");
     assert!(
@@ -2194,6 +3029,119 @@ async fn an_undated_pdf_reading_cannot_be_edited_or_saved_on_the_import_day() ->
             .await?,
         0
     );
+    Ok(())
+}
+
+/// #648: the archive skips a row without a date. An answer about the date order can give it one, and then it is offered
+/// like any other row.
+#[tokio::test]
+async fn an_undated_archive_row_is_offered_once_an_answer_dates_it() -> R {
+    let app = app().await?;
+    saved_lab(&app, "103").await?;
+    let id = upload_archive_pdf(&app, &glucose_report("", "70 - 110")).await?;
+    let read = |day: Option<&str>| json!({"birth": null, "collected": day, "reported": null});
+    sqlx::query("update document set flags = flags || $2 where id = $1")
+        .bind(id)
+        .bind(json!({"date_order": {
+            "printed": read(Some("14/09/2026")), "short_year": false, "unclear": true,
+            "read_as": "month_first", "chosen": null,
+            "readings": {"day_first": read(Some("2026-09-14")), "month_first": read(None)},
+        }}))
+        .execute(&app.rt.pool)
+        .await?;
+    let path = format!("/documents/{id}/archive");
+    let first_row = async || -> anyhow::Result<Value> { Ok(app.get("alex", &path).await?.1["rows"][0].clone()) };
+    let row = first_row().await?;
+    assert_eq!(
+        (&row["outcome"], &row["can_edit"]),
+        (&json!("skipped"), &json!(false)),
+        "{row}"
+    );
+    // `14/09/2026` reads day first only: month first leaves the row without a date
+    for (order, offered) in [("day_first", true), ("month_first", false), ("day_first", true)] {
+        let body = json!({"document_id": id, "order": order});
+        let (status, answer) = app.post("alex", "/review/date-order", Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let row = first_row().await?;
+        assert_eq!(row["outcome"] != "skipped", offered, "{order}: {row}");
+        assert_eq!(row["can_edit"], json!(offered), "{order}: {row}");
+        if offered {
+            assert_eq!(row["date"], "2026-09-14", "{row}");
+        }
+    }
+    // an earlier version of the app dated the row and left its timing as the import wrote it
+    sqlx::query(
+        "update review_item set payload = payload || '{\"archive_timing\": \"undated\"}' where document_id = $1",
+    )
+    .bind(id)
+    .execute(&app.rt.pool)
+    .await?;
+    let row = first_row().await?;
+    assert_ne!(row["outcome"], "skipped", "{row}");
+    assert_eq!(
+        (&row["can_edit"], &row["date"]),
+        (&json!(true), &json!("2026-09-14")),
+        "{row}"
+    );
+    // the import had dated the row: an order that reads no day takes the date away, and the timing with it
+    sqlx::query("update review_item set payload = payload || '{\"archive_timing\": \"date\"}' where document_id = $1")
+        .bind(id)
+        .execute(&app.rt.pool)
+        .await?;
+    let body = json!({"document_id": id, "order": "month_first"});
+    let (status, answer) = app.post("alex", "/review/date-order", Some(body)).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let row = first_row().await?;
+    assert_eq!(
+        (&row["outcome"], &row["can_edit"]),
+        (&json!("skipped"), &json!(false)),
+        "{row}"
+    );
+    Ok(())
+}
+
+/// #648: an earlier version of the app dated the row and left its timing at `undated`. The report can have printed a
+/// clock in another zone, so the row says that its clock is not kept, and it joins a saved result of that day only when
+/// a person links the two.
+#[tokio::test]
+async fn an_archive_row_that_an_earlier_version_dated_is_linked_only_by_a_person() -> R {
+    for dated in [
+        "update review_item set payload = payload || '{\"archive_timing\": \"undated\"}' where document_id = $1",
+        "update review_item set payload = (payload - 'effective_precision') || '{\"archive_timing\": \"undated\"}' \
+         where document_id = $1",
+    ] {
+        let app = app().await?;
+        let target = saved_lab(&app, "92").await?;
+        let (file, _) = original(&app).await?;
+        let id: Uuid = serde_json::from_value(file["document_id"].clone())?;
+        let path = format!("/documents/{id}/archive");
+        // control: the row as the import dated it is that saved result
+        let (_, preview) = app.get("alex", &path).await?;
+        assert_eq!(preview["rows"][0]["outcome"], "exact", "{preview}");
+        let changed = sqlx::query(dated).bind(id).execute(&app.rt.pool).await?;
+        assert_ne!(changed.rows_affected(), 0);
+
+        let (_, preview) = app.get("alex", &path).await?;
+        let row = &preview["rows"][0];
+        assert_eq!(row["outcome"], "ambiguous", "{row}");
+        assert_eq!(row["matches"], json!([{"id": target, "exact": true}]), "{row}");
+        assert!(
+            row["reasons"]
+                .as_array()
+                .context("reasons")?
+                .contains(&json!("clock_not_kept")),
+            "{row}"
+        );
+        let approve = async |body: Value| app.post("alex", &path, Some(body)).await;
+        assert_eq!(
+            approve(json!({"version": preview["version"]})).await?,
+            (StatusCode::OK, json!({"accepted": 0}))
+        );
+        assert_eq!(
+            approve(json!({"version": preview["version"], "key": row["key"], "target": target})).await?,
+            (StatusCode::OK, json!({"accepted": 1}))
+        );
+    }
     Ok(())
 }
 
@@ -2681,6 +3629,436 @@ async fn a_correction_waits_for_a_batch_that_holds_the_record_writer_lock() -> R
         .fetch_one(&app.rt.pool)
         .await?;
     assert_eq!(current, "current");
+    Ok(())
+}
+
+/// A kind of record that keeps its versions, with the values of one record of it (issue 626).
+struct Versioned {
+    kind: &'static str,
+    table: &'static str,
+    /// Its collection, and one record's `correct` route below it.
+    path: &'static str,
+    label: (&'static str, &'static str),
+    date: (&'static str, &'static str),
+    /// What the agent proposes to change.
+    proposed: (&'static str, &'static str),
+}
+
+const VERSIONED: [Versioned; 3] = [
+    Versioned {
+        kind: "appointment",
+        table: "appointment",
+        path: "/profiles/alex/appointments",
+        label: ("title", "Synthetic review"),
+        date: ("starts_at", "2027-02-12T10:30:00Z"),
+        proposed: ("location", "Room 2"),
+    },
+    Versioned {
+        kind: "supplement_plan",
+        table: "supplement_plan",
+        path: "/profiles/alex/supplement-plans",
+        label: ("name", "Omega-3"),
+        date: ("starts_on", "2027-01-15"),
+        proposed: ("dose_text", "500 mg"),
+    },
+    Versioned {
+        kind: "condition",
+        table: "condition",
+        path: "/profiles/alex/records/condition",
+        label: ("text", "Dermatitis"),
+        date: ("onset", "2026-09-14"),
+        proposed: ("text", "Contact dermatitis"),
+    },
+];
+
+impl Versioned {
+    /// The record as a person types it, `extra` on top.
+    fn typed(&self, extra: Value) -> Value {
+        let mut body = json!({ self.label.0: self.label.1, self.date.0: self.date.1 });
+        if self.kind == "supplement_plan" {
+            body["decision"] = json!("planned");
+        }
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            body[key] = value.clone();
+        }
+        body
+    }
+
+    async fn add(&self, app: &App) -> anyhow::Result<Uuid> {
+        let (status, saved) = app.post("alex", self.path, Some(self.typed(json!({})))).await?;
+        anyhow::ensure!(status == StatusCode::CREATED, "{}: {status} {saved}", self.kind);
+        Ok(serde_json::from_value(saved["id"].clone())?)
+    }
+
+    async fn status(&self, app: &App, id: Uuid) -> anyhow::Result<String> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select status from {} where id = $1",
+            self.table
+        )))
+        .bind(id)
+        .fetch_one(&app.rt.pool)
+        .await?)
+    }
+
+    /// An agent's change of the one record of this kind, queued for review.
+    async fn propose(&self, app: &App) -> anyhow::Result<String> {
+        let token = app.pat().await?;
+        let listed = call_mcp(
+            app,
+            &token,
+            "list_records",
+            json!({"profile": "alex", "kind": self.kind}),
+        )
+        .await?;
+        let rows = listed["data"]["records"].as_array().context("records")?;
+        anyhow::ensure!(rows.len() == 1, "{}: {listed}", self.kind);
+        let queued = call_mcp(
+            app,
+            &token,
+            "propose_change",
+            json!({
+                "profile": "alex", "request_id": Uuid::new_v4(), "record_kind": self.kind, "op": "correct",
+                "target": {"id": rows[0]["id"], "version": rows[0]["version"]},
+                "reason": "synthetic", "fields": { self.proposed.0: self.proposed.1 },
+            }),
+        )
+        .await?;
+        let proposal = queued["data"]["proposal_id"].as_str();
+        Ok(proposal.with_context(|| format!("{}: {queued}", self.kind))?.to_owned())
+    }
+}
+
+/// One MCP tool call that has to succeed: its structured answer.
+async fn call_mcp(app: &App, token: &str, name: &str, args: Value) -> anyhow::Result<Value> {
+    use tower::ServiceExt;
+    ownhealth_mcp::register();
+    let payload = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": name, "arguments": args,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let req = Request::post("/mcp")
+        .header("host", "127.0.0.1:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", name)
+        .body(Body::from(payload.to_string()))?;
+    let res = ownhealth_mcp::router(app.rt.clone()).oneshot(req).await?;
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(
+        status == StatusCode::OK && body["result"]["isError"] == json!(false),
+        "{name}: {status} {body}"
+    );
+    Ok(body["result"]["structuredContent"].clone())
+}
+
+/// Wait until `count` backends of this database wait for a lock at the same time.
+/// A commit that queues a job sends a notification, and the server makes such commits of all its databases take
+/// turns. That short wait has the event `object` and is not a wait for a row, so it does not count.
+async fn lock_waits(pool: &sqlx::PgPool, count: i64) -> anyhow::Result<()> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity where datname = current_database() \
+                 and pid <> pg_backend_pid() and wait_event_type = 'Lock' and wait_event <> 'object'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if waiting >= count {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("fewer than {count} backends waited for a lock"))?
+}
+
+/// A request waits for the transaction of backend `$1`.
+const BEHIND_THE_GATE: &str = "select exists (select 1 from pg_stat_activity a \
+     where a.datname = current_database() and a.wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(a.pid)))";
+
+/// One request waits for the transaction of backend `$1`, and another one waits for that request at the
+/// profile's row.
+const SECOND_AT_THE_PROFILE: &str = "select exists (select 1 from pg_stat_activity a \
+     join pg_stat_activity b on a.pid = any(pg_blocking_pids(b.pid)) \
+     where a.datname = current_database() and b.datname = current_database() \
+     and a.wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(a.pid)) \
+     and b.wait_event_type = 'Lock' and b.query like 'select id from profile where id = $1%')";
+
+/// Wait until `check` holds for the backend `gate`. It names who waits for whom, so a short wait of
+/// another backend does not count, as it does for [`lock_waits`].
+async fn gate_wait(pool: &sqlx::PgPool, gate: i32, check: &'static str) -> anyhow::Result<()> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(check).bind(gate).fetch_one(pool).await?;
+            if waiting {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the expected lock wait did not come")?
+}
+
+/// Issue 626: a person corrects a record by hand while a person accepts an agent's change of the same record.
+/// The correction takes the record-writer lock and then the record. An accept that takes the record first waits
+/// for that lock while the correction waits for the record, until the server aborts one of the two.
+#[tokio::test]
+async fn an_agent_change_and_a_hand_correction_of_one_record_take_turns() -> R {
+    let mut wrong = Vec::new();
+    for of in &VERSIONED {
+        let app = app().await?;
+        let record = of.add(&app).await?;
+        let proposal = of.propose(&app).await?;
+        // The gate holds the record: the accept stops at it first, the correction comes second.
+        let mut gate = app.rt.pool.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select 1 from {} where id = $1 for update",
+            of.table
+        )))
+        .bind(record)
+        .execute(&mut *gate)
+        .await?;
+        let accept = format!("/review/{proposal}/accept");
+        let correct = format!("{}/{record}/correct", of.path);
+        let (accepted, corrected, released) = tokio::join!(
+            app.post("alex", &accept, Some(json!({}))),
+            async {
+                lock_waits(&app.rt.pool, 1).await?;
+                app.post("alex", &correct, Some(of.typed(json!({"reason": "synthetic"}))))
+                    .await
+            },
+            async {
+                let waited = lock_waits(&app.rt.pool, 2).await;
+                gate.rollback().await?;
+                waited
+            }
+        );
+        released.with_context(|| of.kind)?;
+        let (accepted, corrected) = (accepted?, corrected?);
+        // the accept came first; the correction then finds a record that was replaced
+        if (accepted.0, corrected.0) != (StatusCode::OK, StatusCode::CONFLICT) {
+            wrong.push(format!("{}: accept {accepted:?}, correction {corrected:?}", of.kind));
+            continue;
+        }
+        assert_eq!(of.status(&app, record).await?, "superseded", "{}", of.kind);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The other pair of issue 626: an archive batch that cites the record. Both hold the profile, in modes that
+/// exclude each other, before either takes the record-writer lock or the record, so the second waits for the first
+/// with neither lock in hand.
+#[tokio::test]
+async fn an_agent_change_and_an_archive_batch_take_turns_on_the_profile() -> R {
+    for of in &VERSIONED {
+        for batch_first in [true, false] {
+            let what = format!("{}, batch first {batch_first}", of.kind);
+            let app = app().await?;
+            let lab = saved_lab(&app, "92").await?;
+            let record = of.add(&app).await?;
+            let proposal = of.propose(&app).await?;
+            // the date as the archive comparison reads it from the saved record
+            let date: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "select to_jsonb(r)->>'{}' from {} r where id = $1",
+                of.date.0, of.table
+            )))
+            .bind(record)
+            .fetch_one(&app.rt.pool)
+            .await?;
+            let (file, _) = original(&app).await?;
+            let row = json!({
+                "kind": of.kind, "source": {"sha256": file["sha256"], "page": 1},
+                "fields": { of.label.0: of.label.1, of.date.0: date },
+            });
+            let path = sidecar_path(&app, &[lab_row(&file["sha256"], "92"), row]).await?;
+            let (_, preview) = app.get("alex", &path).await?;
+            for row in 0..2_usize {
+                assert_eq!(preview["rows"][row]["outcome"], "exact", "{what}: {preview}");
+            }
+            // The gate stops the first of the two: the batch at the lab row, with the record-writer lock taken and
+            // the record still to come; the accept at the record.
+            let (gated, gated_id) = if batch_first {
+                ("observation", lab)
+            } else {
+                (of.table, record)
+            };
+            let mut gate = app.rt.pool.begin().await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "select 1 from {gated} where id = $1 for update"
+            )))
+            .bind(gated_id)
+            .execute(&mut *gate)
+            .await?;
+            let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+                .fetch_one(&mut *gate)
+                .await?;
+            let accept = format!("/review/{proposal}/accept");
+            let (accepted, batch, released) = tokio::join!(
+                async {
+                    if batch_first {
+                        gate_wait(&app.rt.pool, gate_pid, BEHIND_THE_GATE).await?;
+                    }
+                    app.post("alex", &accept, Some(json!({}))).await
+                },
+                async {
+                    if !batch_first {
+                        gate_wait(&app.rt.pool, gate_pid, BEHIND_THE_GATE).await?;
+                    }
+                    app.post("alex", &path, Some(json!({"version": preview["version"]})))
+                        .await
+                },
+                async {
+                    let waited = gate_wait(&app.rt.pool, gate_pid, SECOND_AT_THE_PROFILE).await;
+                    gate.rollback().await?;
+                    waited
+                }
+            );
+            released.with_context(|| format!("{what}: the second waits for the profile"))?;
+            let (accepted, batch) = (accepted?, batch?);
+            assert_eq!(accepted.0, StatusCode::OK, "{what}: {}", accepted.1);
+            // a batch that comes second finds the record its preview showed replaced
+            let expected = if batch_first {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            };
+            assert_eq!(batch.0, expected, "{what}: {}", batch.1);
+        }
+    }
+    Ok(())
+}
+
+/// A medicine, for the label photo tests of issue 641.
+const MEDICINE: Versioned = Versioned {
+    kind: "medication",
+    table: "medication_statement",
+    path: "/profiles/alex/records/medication",
+    label: ("name", "Synthetic medicine"),
+    date: ("started", "2026-09-14"),
+    proposed: ("dose_text", "1 capsule"),
+};
+
+/// Add a label photo to a medicine of Alex, as the app sends it.
+async fn add_label_photo(app: &App, medicine: Uuid) -> anyhow::Result<(StatusCode, Value)> {
+    let boundary = "ownhealth-label-boundary";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"label.png\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(b"\x89PNG\r\n\x1a\nsynthetic label");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let req = Request::post(format!("{}/{medicine}/label", MEDICINE.path))
+        .header(header::COOKIE, app.cookie("alex").await?)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))?;
+    app.send(req).await
+}
+
+/// Hold the medicine's row until two backends wait for a lock, then let it go.
+async fn hold_medicine_until_two_wait(app: &App, medicine: Uuid, held: tokio::sync::oneshot::Sender<()>) -> R {
+    let mut gate = app.rt.pool.begin().await?;
+    sqlx::query("select 1 from medication_statement where id = $1 for update")
+        .bind(medicine)
+        .execute(&mut *gate)
+        .await?;
+    let _ = held.send(());
+    let waited = lock_waits(&app.rt.pool, 2).await;
+    gate.rollback().await?;
+    waited
+}
+
+/// Issue 641: a person adds a label photo to a medicine while a person accepts an agent's change of it. The
+/// photo needs the profile and the medicine. If it takes the medicine first, it waits for the profile, which the
+/// accept holds while the accept waits for the medicine, until the server aborts one of the two.
+#[tokio::test]
+async fn a_label_photo_and_an_agent_change_of_one_medicine_take_turns() -> R {
+    let app = app().await?;
+    let medicine = MEDICINE.add(&app).await?;
+    let proposal = MEDICINE.propose(&app).await?;
+    let accept = format!("/review/{proposal}/accept");
+    let (held, gate) = tokio::sync::oneshot::channel();
+    // The gate holds the medicine: the photo stops at it first, the accept comes second.
+    let (released, photo, accepted) = tokio::join!(
+        hold_medicine_until_two_wait(&app, medicine, held),
+        async {
+            gate.await?;
+            add_label_photo(&app, medicine).await
+        },
+        async {
+            lock_waits(&app.rt.pool, 1).await?;
+            app.post("alex", &accept, Some(json!({}))).await
+        }
+    );
+    released?;
+    let (photo, accepted) = (photo?, accepted?);
+    assert_eq!(
+        (photo.0, accepted.0),
+        (StatusCode::CREATED, StatusCode::OK),
+        "photo {}, accept {}",
+        photo.1,
+        accepted.1
+    );
+    assert_eq!(MEDICINE.status(&app, medicine).await?, "superseded");
+    assert_eq!(
+        app.count(
+            "select count(*) from medication_label l join medication_statement m on m.id = l.medication_id \
+             where m.status = 'current'"
+        )
+        .await?,
+        1,
+        "the version the accept made keeps the photo"
+    );
+    Ok(())
+}
+
+/// The same with the deletion of the profile, which holds the profile while it waits for the medicine.
+#[tokio::test]
+async fn a_label_photo_and_the_deletion_of_its_profile_take_turns() -> R {
+    let app = app().await?;
+    let medicine = MEDICINE.add(&app).await?;
+    let (held, gate) = tokio::sync::oneshot::channel();
+    let (released, photo, deleted) = tokio::join!(
+        hold_medicine_until_two_wait(&app, medicine, held),
+        async {
+            gate.await?;
+            add_label_photo(&app, medicine).await
+        },
+        async {
+            lock_waits(&app.rt.pool, 1).await?;
+            let mut tx = app.rt.pool.begin().await?;
+            ownhealth_auth::household::delete_profile(&mut tx, app.family.profile("alex")).await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        }
+    );
+    released?;
+    let photo = photo?;
+    assert!(
+        photo.0 == StatusCode::CREATED && deleted.is_ok(),
+        "photo {photo:?}, deletion {deleted:?}"
+    );
+    assert_eq!(app.count("select count(*) from medication_statement").await?, 0);
+    assert_eq!(app.count("select count(*) from medication_label").await?, 0);
     Ok(())
 }
 

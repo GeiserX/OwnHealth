@@ -25,6 +25,25 @@ export interface DatePick {
 	rows: number;
 }
 
+/**
+ * Whether no date was read for a waiting row, so the day it holds is the one of its import (#648). The server refuses
+ * its accept until a person gives the day. An earlier version did not say so in the check of a page that mixes date
+ * formats, but the key of its report has `nodate` in place of the day. The rule is the server's own, `undated` in
+ * ownhealth-core/src/review.rs: change both.
+ */
+export function undated(payload: Record<string, unknown>): boolean {
+	const checks = payload.checks as { name?: string; ok?: boolean; detail?: string | null }[] | undefined;
+	const dates = Array.isArray(checks) ? checks.find((c) => c.name === 'dates') : undefined;
+	if (dates?.ok !== false) return false;
+	const key = (payload.observation as { report_key?: unknown } | null | undefined)?.report_key;
+	return !!dates.detail?.includes('no collection date') || (typeof key === 'string' && key.split(':').at(-2) === 'nodate');
+}
+
+type Held = { reasons: readonly string[]; row_conf?: number | null };
+/** The rows that an accept on the picked day takes: those held only for their dates, and clean ones. The server asks the same. */
+export const dayRows = <T extends Held>(rows: readonly T[], minRowConf: number): T[] =>
+	rows.filter((r) => r.reasons.every((x) => x === 'date_invalid') && (r.row_conf ?? 0) >= minRowConf);
+
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
@@ -36,7 +55,7 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
  */
 export function datePick(
 	flags: Record<string, unknown> | null | undefined,
-	rows: readonly { reasons: readonly string[]; row_conf?: number | null }[],
+	rows: readonly Held[],
 	minRowConf: number,
 	orderChoiceShown: boolean
 ): DatePick | null {
@@ -45,8 +64,7 @@ export function datePick(
 	const problems = DATE_PROBLEMS.filter((p) => (d.problems as unknown[]).includes(p));
 	if (!problems.length || (orderChoiceShown && problems.includes('date_order_unclear'))) return null;
 	if (!rows.some((r) => r.reasons.includes('date_invalid'))) return null;
-	const n = rows.filter((r) => r.reasons.every((x) => x === 'date_invalid') && (r.row_conf ?? 0) >= minRowConf).length;
-	return { problems, chosen: typeof d.chosen === 'string' && DAY.test(d.chosen) ? d.chosen : '', rows: n };
+	return { problems, chosen: typeof d.chosen === 'string' && DAY.test(d.chosen) ? d.chosen : '', rows: dayRows(rows, minRowConf).length };
 }
 
 /**

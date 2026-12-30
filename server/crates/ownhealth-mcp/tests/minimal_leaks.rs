@@ -217,10 +217,16 @@ fn raised_codes() -> anyhow::Result<BTreeSet<String>> {
 }
 
 /// Codes no minimal-mode call can raise on a working server, and why.
-const UNRAISED: [(&str, &str); 1] = [(
-    "internal_error",
-    "only a server fault raises it, and its message is fixed text",
-)];
+const UNRAISED: [(&str, &str); 2] = [
+    (
+        "internal_error",
+        "only a server fault raises it, and its message is fixed text",
+    ),
+    (
+        "schema_newer",
+        "only a server older than its database raises it, and its message is fixed text",
+    ),
+];
 
 /// The world with ids that would carry a date, a lab and initials: a report key, one analyte from
 /// two labs, a lab report file, a dated document handle and a value read by a vendor template.

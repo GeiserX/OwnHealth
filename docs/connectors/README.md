@@ -53,3 +53,9 @@ do not reach them, so they have no page here and are served.
 | [Withings](withings.md) | Open Wearables | withheld |
 | [Dexcom](dexcom.md) | Dexcom API v3 | withheld |
 | [Strava](strava.md) | none: account export only | withheld |
+
+## Wearable and smart-scale hardware
+
+Looking for compatible hardware in Spain and the EU? **Withings** smart scales and BP monitors, **Garmin** watches, **Oura** rings, **Polar** straps and watches, and **WHOOP** accessories are available via **[Amazon.es](https://www.amazon.es/?tag=cashpilotclub-21)**. See [Tools & Discounts](../tools.md) for genome sequencing kits and encrypted off-site backup options as well.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you. As an Amazon Associate I earn from qualifying purchases.</sub>

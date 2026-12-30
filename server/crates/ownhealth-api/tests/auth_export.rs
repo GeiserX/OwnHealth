@@ -560,12 +560,12 @@ async fn the_export_audit_row_carries_the_time_the_read_began() -> R {
     let sent_at: chrono::DateTime<chrono::Utc> =
         sqlx::query_scalar("select clock_timestamp()").fetch_one(&pool).await?;
     let mut lock = pool.begin().await?;
-    // the last table the export reads; nothing the new value writes touches it
-    sqlx::query("lock table schema_migrations in access exclusive mode")
+    // the last table of the record the export reads; saving the new value never touches it
+    sqlx::query("lock table family_member_document in access exclusive mode")
         .execute(&mut *lock)
         .await?;
     let meanwhile = async {
-        let stalled_at = blocked_on(&pool, "schema_migrations").await?;
+        let stalled_at = blocked_on(&pool, "family_member_document").await?;
         // a new LDL value for Alex, saved with its audit row while the export waits
         let mut tx = pool.begin().await?;
         let src = SrcRef::New(SrcIn::manual(Some(env.user("alex"))));

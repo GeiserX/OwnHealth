@@ -15,6 +15,9 @@
 //! - Members read whole (clinical JSON, ECG CSV) are capped in size, each and per group in total, and
 //!   the zip in member count, so a small zip that inflates to gigabytes stops the job instead of the
 //!   process.
+//! - The space the import needs is estimated and checked before the first write, and again with every
+//!   batch it spools. An import with too little of it waits, leaves nothing behind and runs again
+//!   (`ownhealth_core::storage`).
 //!
 //! Errors: `Error::Upload` is Python's `PermanentJobError` raised by the importer itself (the job
 //! fails for good with that message); `Error::Invalid` is a file that does not read (bad zip, XML or
@@ -26,22 +29,24 @@ pub mod synthetic;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, Read, Write as _};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::get_profile;
-use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, Hold, hold_request_files};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::lock_set::{RowMode, lock_document};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use ownhealth_core::review_locks;
+use ownhealth_core::storage::{Full, HEADROOM, Room, Volume};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use tokio::io::AsyncBufReadExt as _;
 use uuid::Uuid;
+use zip::result::ZipError;
 
 use crate::fhir::{self, Entry};
 use crate::wearables;
@@ -51,8 +56,11 @@ pub const BATCH: usize = 10_000;
 pub const PROVIDER: &str = "apple_health";
 pub const MAX_MEMBERS: usize = 50_000;
 const MAX_SAMPLE_SPOOL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-#[cfg(unix)]
-const SAMPLE_SPOOL_HEADROOM: u64 = 32 * 1024 * 1024;
+/// How many bytes of export.xml count as one byte of the sample spool in the check before the work
+/// starts. A record of the synthetic export takes 4.8, and a real export also holds records that are not
+/// imported. The number is higher on purpose: an estimate that is too low is caught by the check of each
+/// batch, and one that is too high would hold back an import that fits.
+const XML_PER_SPOOLED_BYTE: u64 = 8;
 /// One FHIR resource.
 pub const MAX_CLINICAL_BYTES: u64 = 20 * 1024 * 1024;
 /// One 30 s recording is a few hundred KB.
@@ -66,29 +74,40 @@ fn unreadable(e: impl std::fmt::Display) -> Error {
     Error::Invalid(e.to_string())
 }
 
+/// A zip that does not read. A full disk stays one.
+fn bad_zip(error: ZipError) -> Error {
+    let invalid = unreadable(&error);
+    match error {
+        ZipError::Io(e) => Some(Error::Io(e)).filter(|e| Full::of(e).is_some()).unwrap_or(invalid),
+        _ => invalid,
+    }
+}
+
 struct Members {
     /// The index of the main export member.
     export: usize,
     clinical: Vec<String>,
     ecg: Vec<String>,
+    /// An estimate of the sample spool, from the size the zip declares for the export: never a limit.
+    samples_bytes: u64,
+    /// The declared size of all ECG recordings.
+    ecg_bytes: u64,
 }
 
 fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>> {
-    zip::ZipArchive::new(std::fs::File::open(path)?).map_err(unreadable)
+    zip::ZipArchive::new(std::fs::File::open(path)?).map_err(bad_zip)
 }
 
 /// The members, checked before anything is read or written: the member count, and the declared size
 /// of every member read whole (reads are cut at that size too).
-fn members(path: &Path) -> Result<Members> {
-    let mut z = open_zip(path)?;
+fn members<R: Read + Seek>(z: &mut zip::ZipArchive<R>) -> Result<Members> {
     if z.len() > MAX_MEMBERS {
         return Err(Error::Upload(format!(
             "the zip holds more than {MAX_MEMBERS} files: not an Apple Health export"
         )));
     }
     // every XML member, so a second export is never skipped (the member count was checked above)
-    let exports =
-        ownhealth_core::documents::apple_health_exports(&mut z, ownhealth_core::documents::ExportScan::Import);
+    let exports = ownhealth_core::documents::apple_health_exports(z, ownhealth_core::documents::ExportScan::Import);
     let export = match exports.as_slice() {
         [export] => *export,
         [] => return Err(Error::Upload("no export.xml in the zip".into())),
@@ -108,10 +127,12 @@ fn members(path: &Path) -> Result<Members> {
         export,
         clinical: Vec::new(),
         ecg: Vec::new(),
+        samples_bytes: 0,
+        ecg_bytes: 0,
     };
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
     for i in 0..z.len() {
-        let f = z.by_index_raw(i).map_err(unreadable)?;
+        let f = z.by_index_raw(i).map_err(bad_zip)?;
         let name = f.name().map_err(unreadable)?.to_string();
         let low = name.to_lowercase();
         let rooted = format!("/{low}");
@@ -120,12 +141,16 @@ fn members(path: &Path) -> Result<Members> {
         } else if rooted.contains("/electrocardiograms/") && low.ends_with(".csv") {
             m.ecg.push(name.clone());
         }
+        if i == export {
+            m.samples_bytes = (f.size() / XML_PER_SPOOLED_BYTE).min(MAX_SAMPLE_SPOOL_BYTES);
+        }
         sizes.insert(name, f.size());
     }
     m.clinical.sort();
     m.ecg.sort();
     check_sizes(&m.clinical, &sizes, MAX_CLINICAL_BYTES, MAX_CLINICAL_TOTAL_BYTES)?;
     check_sizes(&m.ecg, &sizes, MAX_ECG_BYTES, MAX_ECG_TOTAL_BYTES)?;
+    m.ecg_bytes = m.ecg.iter().filter_map(|name| sizes.get(name)).sum();
     Ok(m)
 }
 
@@ -166,7 +191,7 @@ fn read_members(path: &Path, names: &[String], cap: u64, total: u64) -> Result<V
     let mut out = Vec::with_capacity(names.len());
     let mut left = total;
     for name in names {
-        let f = z.by_name(name).map_err(unreadable)?;
+        let f = z.by_name(name).map_err(bad_zip)?;
         let limit = cap.min(left);
         let mut data = Vec::new();
         f.take(limit + 1).read_to_end(&mut data).map_err(unreadable)?;
@@ -232,47 +257,115 @@ impl ParsedExport {
     }
 }
 
-/// Recheck free space and write under the same lock for every spool on this store.
-fn write_sample_batch(out: &mut File, dir: &File, batch: &[u8]) -> Result<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    dir.lock()?;
-    let written = (|| {
-        #[cfg(unix)]
-        {
-            let fs = rustix::fs::fstatvfs(&*out).map_err(std::io::Error::from)?;
-            let available = fs.f_bavail.saturating_mul(fs.f_frsize);
-            if available.saturating_sub(SAMPLE_SPOOL_HEADROOM) < batch.len() as u64 {
-                return Err(staging_volume_full());
-            }
+/// `error` of a write to the store's tmp folder, naming the volume when it is full.
+fn temporary_io(blobs: &BlobStore, error: std::io::Error) -> Error {
+    blobs.name_full(Volume::Temporary, error).into()
+}
+
+/// The free space of the two spools of one export.
+struct SpoolSpace<'a> {
+    blobs: &'a BlobStore,
+    /// What this import holds in the tmp folder: its decrypted copy, then the spools. All of it goes
+    /// when the import stops, so the next run finds it free.
+    held: u64,
+    /// The estimate of all the import needs there.
+    expected: u64,
+}
+
+impl<'a> SpoolSpace<'a> {
+    /// Check that the import `m` describes fits. `copy` is the size of the decrypted copy of the zip,
+    /// and `held` how much of it is on disk already.
+    fn check(blobs: &'a BlobStore, m: &Members, copy: u64, held: u64) -> Result<SpoolSpace<'a>> {
+        let mut spaces = blobs.spaces()?;
+        spaces.temporary.free = spaces.temporary.free.saturating_add(held);
+        if spaces.temporary.volume == spaces.documents.volume {
+            spaces.documents.free = spaces.temporary.free;
         }
-        out.write_all(batch).map_err(spool_io)
-    })();
-    let unlocked = dir.unlock();
-    written?;
-    unlocked?;
-    Ok(())
+        let temporary = copy.saturating_add(m.samples_bytes).saturating_add(m.ecg_bytes);
+        // the recordings are stored as documents while their spool still exists
+        spaces.check(temporary, m.ecg_bytes)?;
+        Ok(SpoolSpace {
+            blobs,
+            held,
+            expected: temporary.saturating_add(HEADROOM),
+        })
+    }
+
+    /// Recheck free space and write under the same lock for every spool on this store.
+    fn write(&mut self, out: &mut impl Write, dir: &File, batch: &[u8]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let bytes = batch.len() as u64;
+        dir.lock()?;
+        let written = (|| {
+            let spaces = self.blobs.spaces()?;
+            let free = spaces.temporary.free;
+            if free.saturating_sub(HEADROOM) < bytes {
+                return Err(Full {
+                    volume: spaces.role(Volume::Temporary),
+                    room: Some(Room {
+                        needed: self.expected.max(self.held + bytes + HEADROOM),
+                        free: free.saturating_add(self.held),
+                    }),
+                }
+                .into());
+            }
+            out.write_all(batch).map_err(|e| temporary_io(self.blobs, e))
+        })();
+        let unlocked = dir.unlock();
+        written?;
+        unlocked?;
+        self.held += bytes;
+        Ok(())
+    }
+}
+
+/// Keeps the recordings the import of an uploaded file stores until its rows commit: a file lands before
+/// the row that names it, and an import that stops after that leaves the file to nobody else. The import of
+/// a stored document takes none: it runs in its caller's transaction, and its next run writes the same
+/// files.
+pub(crate) struct RecordingHold<'a> {
+    pool: &'a PgPool,
+    hold: Option<Hold>,
+}
+
+impl<'a> RecordingHold<'a> {
+    pub(crate) fn new(pool: &'a PgPool) -> RecordingHold<'a> {
+        RecordingHold { pool, hold: None }
+    }
+
+    /// Hold the recordings of `parsed`, committed on a connection of its own before any of them lands.
+    pub(crate) async fn cover(&mut self, household: Uuid, profile: Uuid, parsed: &ParsedExport) -> Result<()> {
+        if !parsed.ecgs.is_empty() {
+            let files: Vec<&str> = parsed.ecgs.iter().map(|(_, _, _, sha)| sha.as_str()).collect();
+            let mut conn = self.pool.acquire().await?;
+            self.hold = Some(hold_request_files(&mut conn, household, profile, &files).await?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn held(&self) -> Option<&Hold> {
+        self.hold.as_ref()
+    }
+
+    /// The import ended. A committed one released the hold; after any other its files go now, not when
+    /// the hold's time comes, so the next run finds their space free.
+    pub(crate) async fn end(self) {
+        let Some(hold) = self.hold else { return };
+        let ended: Result<()> = async {
+            let mut conn = self.pool.acquire().await?;
+            hold.give_up(&mut conn).await
+        }
+        .await;
+        if let Err(error) = ended {
+            tracing::warn!(%error, "the recordings of an import that failed stay until their hold ends");
+        }
+    }
 }
 
 fn spool_full() -> Error {
     Error::Upload("Apple Health sample spool exceeds the configured staging disk budget".into())
-}
-
-fn staging_volume_full() -> Error {
-    std::io::Error::new(
-        std::io::ErrorKind::StorageFull,
-        "Apple Health sample spool has insufficient free space on the staging volume",
-    )
-    .into()
-}
-
-fn spool_io(error: std::io::Error) -> Error {
-    if error.kind() == std::io::ErrorKind::StorageFull {
-        staging_volume_full()
-    } else {
-        error.into()
-    }
 }
 
 /// An ECG member's name, offset and length in the spool, and its SHA-256 hex.
@@ -280,9 +373,15 @@ type SpooledEcg = (String, u64, usize, String);
 
 /// Copy the ECG members into a locked private spool, one member in memory at a time, under the same
 /// size caps as [`read_members`].
-fn spool_ecgs(path: &Path, names: &[String], spool: &TempFile) -> Result<(Vec<SpooledEcg>, File)> {
+fn spool_ecgs(
+    path: &Path,
+    names: &[String],
+    spool: &TempFile,
+    space: &mut SpoolSpace<'_>,
+) -> Result<(Vec<SpooledEcg>, File)> {
     use sha2::Digest as _;
-    let mut out = ownhealth_core::blobs::create_locked_private(spool.path())?;
+    let mut out =
+        ownhealth_core::blobs::create_locked_private(spool.path()).map_err(|e| temporary_io(space.blobs, e))?;
     let dir = File::open(
         spool
             .path()
@@ -293,7 +392,7 @@ fn spool_ecgs(path: &Path, names: &[String], spool: &TempFile) -> Result<(Vec<Sp
     let mut spooled = Vec::with_capacity(names.len());
     let (mut offset, mut left) = (0u64, MAX_ECG_TOTAL_BYTES);
     for name in names {
-        let f = z.by_name(name).map_err(unreadable)?;
+        let f = z.by_name(name).map_err(bad_zip)?;
         let limit = MAX_ECG_BYTES.min(left);
         let mut data = Vec::new();
         f.take(limit + 1).read_to_end(&mut data).map_err(unreadable)?;
@@ -306,7 +405,7 @@ fn spool_ecgs(path: &Path, names: &[String], spool: &TempFile) -> Result<(Vec<Sp
             });
         }
         left -= n;
-        write_sample_batch(&mut out, &dir, &data)?;
+        space.write(&mut out, &dir, &data)?;
         spooled.push((
             name.clone(),
             offset,
@@ -318,8 +417,18 @@ fn spool_ecgs(path: &Path, names: &[String], spool: &TempFile) -> Result<(Vec<Sp
     Ok((spooled, out))
 }
 
-fn parse_export_sync(path: &Path, temp_path: PathBuf, ecg_path: PathBuf, max_bytes: u64) -> Result<ParsedExport> {
-    let m = members(path)?;
+/// `copied` is the size of the zip at `path` when it is a decrypted copy, which takes space, and 0 when it
+/// is a link to the stored file.
+fn parse_export_sync(
+    blobs: &BlobStore,
+    path: &Path,
+    copied: u64,
+    temp_path: PathBuf,
+    ecg_path: PathBuf,
+    max_bytes: u64,
+) -> Result<ParsedExport> {
+    let m = members(&mut open_zip(path)?)?;
+    let mut space = SpoolSpace::check(blobs, &m, copied, copied)?;
     let mut samples_file = TempFile {
         path: temp_path,
         _held: None,
@@ -330,11 +439,12 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, ecg_path: PathBuf, max_byt
     let mut staged = 0i64;
     let info = {
         let mut z = open_zip(path)?;
-        let f = z.by_index(m.export).map_err(unreadable)?;
+        let f = z.by_index(m.export).map_err(bad_zip)?;
         let mut reader = ExportReader::new(BufReader::with_capacity(64 * 1024, f));
         // Create under an unswept name, acquire the exclusive lock, and rename into place so
         // BlobStore::sweep_tmp can never observe or unlink an unlocked live temp file.
-        let mut out = ownhealth_core::blobs::create_locked_private(samples_file.path())?;
+        let mut out =
+            ownhealth_core::blobs::create_locked_private(samples_file.path()).map_err(|e| temporary_io(blobs, e))?;
         let dir = File::open(
             samples_file
                 .path()
@@ -369,11 +479,11 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, ecg_path: PathBuf, max_byt
             budget_remaining = budget_remaining.checked_sub(bytes).ok_or_else(spool_full)?;
             staged += 1;
             if staged % BATCH as i64 == 0 {
-                write_sample_batch(&mut out, &dir, batch.as_bytes())?;
+                space.write(&mut out, &dir, batch.as_bytes())?;
                 batch.clear();
             }
         }
-        write_sample_batch(&mut out, &dir, batch.as_bytes())?;
+        space.write(&mut out, &dir, batch.as_bytes())?;
         samples_file._held = Some(out);
         ReadInfo {
             birth_date: reader.birth_date(),
@@ -395,7 +505,7 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, ecg_path: PathBuf, max_byt
         path: ecg_path,
         _held: None,
     };
-    let (ecgs, held) = spool_ecgs(path, &m.ecg, &ecg_file)?;
+    let (ecgs, held) = spool_ecgs(path, &m.ecg, &ecg_file, &mut space)?;
     ecg_file._held = Some(held);
     Ok(ParsedExport {
         samples_file,
@@ -412,12 +522,30 @@ fn parse_export_sync(path: &Path, temp_path: PathBuf, ecg_path: PathBuf, max_byt
 }
 
 pub(crate) async fn parse_export(blobs: &BlobStore, owner: BlobOwner, sha: &str) -> Result<ParsedExport> {
+    // A sealed export is decrypted into a copy: look into it and check the space before that copy is
+    // made. A plain one is only linked, and checked through the link.
+    let copied = if blobs.is_sealed(owner, sha)? {
+        let (store, sha) = (blobs.clone(), sha.to_string());
+        tokio::task::spawn_blocking(move || -> Result<u64> {
+            let size = store.size(owner, &sha)?;
+            let mut z = zip::ZipArchive::new(store.open_seek(owner, &sha)?).map_err(bad_zip)?;
+            SpoolSpace::check(&store, &members(&mut z)?, size, 0)?;
+            Ok(size)
+        })
+        .await
+        .map_err(unreadable)??
+    } else {
+        0
+    };
     let copy = blobs.with_local_copy(owner, sha)?;
     let temp_path = blobs.staging_path(&format!("copy-ah-{}.tsv", Uuid::new_v4()))?;
     let ecg_path = blobs.staging_path(&format!("copy-ah-ecg-{}.csv", Uuid::new_v4()))?;
-    tokio::task::spawn_blocking(move || parse_export_sync(copy.path(), temp_path, ecg_path, MAX_SAMPLE_SPOOL_BYTES))
-        .await
-        .map_err(unreadable)?
+    let store = blobs.clone();
+    tokio::task::spawn_blocking(move || {
+        parse_export_sync(&store, copy.path(), copied, temp_path, ecg_path, MAX_SAMPLE_SPOOL_BYTES)
+    })
+    .await
+    .map_err(unreadable)?
 }
 
 /// The reason code of a `document_identity` item filed for an export whose birth date is one day
@@ -762,9 +890,9 @@ pub(crate) async fn import_apple_health_for_profile(
                 .as_ref()
                 .and_then(|f| f.get("import"))
                 .filter(|d| crate::py::truthy(Some(d)))
-                .map_or_else(|| not_assigned_or_retracted(document_id), fhir::summary_from));
+                .map_or_else(|| not_assigned_or_retracted(document_id), fhir::repeat_of));
         }
-        return Ok(fhir::summary_from(done));
+        return Ok(fhir::repeat_of(done));
     }
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
     let parsed = match parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await {
@@ -791,24 +919,34 @@ pub(crate) async fn import_apple_health_for_profile(
     if !locked {
         return Ok(not_assigned_or_retracted(document_id));
     }
-    import_apple_health_parsed(conn, blobs, document_id, profile_id, parsed).await
+    import_apple_health_parsed(conn, blobs, document_id, profile_id, parsed, None).await
 }
 
 /// Apply a pre-parsed Apple Health export after the caller has acquired `profile_id`'s lock.
 /// Locks the ECG files the import will file, the documents the profile holds for them and the export's
 /// row in the lock order, then reads the row again, so a concurrent retraction, move, or duplicate
 /// import stops cleanly before writing, and filing an ECG waits for no lock while the row is held.
+/// `held` keeps the ECG files until the caller's transaction commits ([`RecordingHold`]).
 pub(crate) async fn import_apple_health_parsed(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
     locked_profile_id: Uuid,
     mut parsed: ParsedExport,
+    held: Option<&Hold>,
 ) -> Result<ImportSummary> {
     // the digests taken while staging: no read of the spool while the profile is locked
     let ecg_files: Vec<String> = parsed.ecgs.iter().map(|(_, _, _, sha)| sha.clone()).collect();
     if !review_locks::lock_export_with_files(&mut *conn, document_id, locked_profile_id, &ecg_files).await? {
         return Ok(not_assigned_or_retracted(document_id));
+    }
+    // locked from here on, the hold's jobs cannot start before this transaction ends
+    if let Some(held) = held
+        && !held.lock_waiting(&mut *conn).await?
+    {
+        return Err(Error::Lifecycle(
+            "the hold of the recordings ended before they were stored; the import runs again".into(),
+        ));
     }
     let locked: Option<(Option<Uuid>, Uuid, String, String, Value)> = sqlx::query_as(
         "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1",
@@ -823,7 +961,7 @@ pub(crate) async fn import_apple_health_parsed(
         return Ok(not_assigned_or_retracted(document_id));
     }
     if let Some(done) = cur_flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
-        return Ok(fhir::summary_from(done));
+        return Ok(fhir::repeat_of(done));
     }
     let profile = get_profile(&mut *conn, locked_profile_id)
         .await?
@@ -908,6 +1046,9 @@ pub(crate) async fn import_apple_health_parsed(
             spool.seek(std::io::SeekFrom::Start(*offset)).await?;
             spool.read_exact(&mut data).await?;
             store_ecg(&mut *conn, blobs, household_id, profile.id, name, &data, document_id).await?;
+        }
+        if let Some(held) = held {
+            held.release(&mut *conn).await?;
         }
     }
 
@@ -1089,7 +1230,7 @@ async fn store_ecg(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use ownhealth_core::storage::{Space, Spaces};
 
     use super::*;
 
@@ -1109,6 +1250,19 @@ mod tests {
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_zip_read_on_a_full_disk_is_no_unreadable_file() {
+        let full = bad_zip(ZipError::Io(std::io::ErrorKind::StorageFull.into()));
+        assert!(Full::of(&full).is_some(), "{full:?}");
+        for other in [
+            ZipError::Io(std::io::ErrorKind::UnexpectedEof.into()),
+            ZipError::FileNotFound,
+        ] {
+            let words = other.to_string();
+            assert!(matches!(bad_zip(other), Error::Invalid(m) if m == words));
+        }
     }
 
     #[test]
@@ -1141,11 +1295,161 @@ mod tests {
         }
     }
 
+    const MB: u64 = 1024 * 1024;
+
+    fn spaces(temporary: u64, documents: u64, shared: bool) -> Spaces {
+        Spaces {
+            temporary: Space {
+                volume: 1,
+                free: temporary,
+            },
+            documents: Space {
+                volume: if shared { 1 } else { 2 },
+                free: documents,
+            },
+        }
+    }
+
+    /// Takes `room` bytes, then fails as a full disk or a full quota does.
+    struct Filling {
+        room: usize,
+        kind: std::io::ErrorKind,
+    }
+
+    impl Write for Filling {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let n = data.len().min(self.room);
+            if n == 0 {
+                return Err(self.kind.into());
+            }
+            self.room -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn temporary_sample_spool_exhaustion_stays_retryable() {
-        let error = spool_io(std::io::Error::from(std::io::ErrorKind::StorageFull));
-        assert!(matches!(error, Error::Io(_)), "{error:?}");
-        assert!(!ownhealth_core::jobs::JobError::from(error).permanent);
+    fn a_spool_write_that_fills_the_disk_names_the_volume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lock = File::open(dir.path())?;
+        for (shared, volume) in [(true, Volume::Documents), (false, Volume::Temporary)] {
+            let blobs = BlobStore::new(dir.path())?.with_spaces(move || spaces(1 << 40, 1 << 40, shared));
+            for kind in [std::io::ErrorKind::StorageFull, std::io::ErrorKind::QuotaExceeded] {
+                let mut space = SpoolSpace {
+                    blobs: &blobs,
+                    held: 0,
+                    expected: 0,
+                };
+                let mut out = Filling { room: 10, kind };
+                space.write(&mut out, &lock, b"12345678")?;
+                let full = space
+                    .write(&mut out, &lock, b"12345678")
+                    .expect_err("no room for the second batch");
+                assert_eq!(Full::of(&full), Some(Full::unmeasured(volume)), "{full:?}");
+                assert_eq!(space.held, 8, "only what was written counts");
+            }
+        }
+        Ok(())
+    }
+
+    /// The message of a batch that does not fit counts what the import gives back when it stops.
+    #[test]
+    fn a_batch_without_room_says_what_the_whole_import_needs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lock = File::open(dir.path())?;
+        let blobs = BlobStore::new(dir.path())?.with_spaces(|| spaces(40 * MB, 40 * MB, true));
+        for (expected, needed) in [(500 * MB, 500 * MB), (50 * MB, 141 * MB)] {
+            let mut space = SpoolSpace {
+                blobs: &blobs,
+                held: 100 * MB,
+                expected,
+            };
+            let mut out = Vec::<u8>::new();
+            let full = space
+                .write(&mut out, &lock, &vec![b'0'; 9 * MB as usize])
+                .expect_err("9 MB do not fit in 8");
+            assert_eq!(
+                Full::of(&full).and_then(|f| f.room),
+                Some(Room { needed, free: 140 * MB })
+            );
+            assert!(out.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_check_counts_the_copy_the_spools_and_the_documents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let m = Members {
+            export: 0,
+            clinical: Vec::new(),
+            ecg: Vec::new(),
+            samples_bytes: 20 * MB,
+            ecg_bytes: 3 * MB,
+        };
+        // copy 10 + samples 20 + ECG spool 3 + 32 kept free; the documents take the 3 of the ECGs
+        for (free, documents, shared, short) in [
+            (65, 35, false, None),
+            (64, 35, false, Some((Volume::Temporary, 65, 64))),
+            (65, 34, false, Some((Volume::Documents, 35, 34))),
+            (68, 68, true, None),
+            (67, 67, true, Some((Volume::Documents, 68, 67))),
+        ] {
+            let expected = short.map(|(volume, needed, free)| Full {
+                volume,
+                room: Some(Room {
+                    needed: needed * MB,
+                    free: free * MB,
+                }),
+            });
+            let before = BlobStore::new(dir.path())?.with_spaces(move || spaces(free * MB, documents * MB, shared));
+            let got = SpoolSpace::check(&before, &m, 10 * MB, 0).err();
+            assert_eq!(got.as_ref().and_then(Full::of), expected, "{free} {documents} {shared}");
+            // the same answer once the copy is on disk
+            let documents = if shared { documents - 10 } else { documents };
+            let after =
+                BlobStore::new(dir.path())?.with_spaces(move || spaces((free - 10) * MB, documents * MB, shared));
+            let got = SpoolSpace::check(&after, &m, 10 * MB, 10 * MB).err();
+            assert_eq!(got.as_ref().and_then(Full::of), expected, "{free} {documents} {shared}");
+        }
+        Ok(())
+    }
+
+    /// The estimate stays under what the import really spools, or it would hold back one that fits.
+    #[test]
+    fn the_estimate_is_not_above_the_real_spool() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::new(dir.path())?;
+        let zip = dir.path().join("synthetic.zip");
+        synthetic::write_export_to(
+            &mut File::create(&zip)?,
+            &synthetic::ExportSpec {
+                days: 5,
+                hr_every_min: 5,
+                ecg_count: 2,
+                ..Default::default()
+            },
+        )?;
+        let m = members(&mut open_zip(&zip)?)?;
+        let parsed = parse_export_sync(
+            &blobs,
+            &zip,
+            0,
+            blobs.staging_path("copy-samples.tsv")?,
+            blobs.staging_path("copy-ecg.csv")?,
+            MAX_SAMPLE_SPOOL_BYTES,
+        )?;
+        let real = std::fs::metadata(parsed.samples_file.path())?.len();
+        assert!(
+            m.samples_bytes > 0 && m.samples_bytes <= real,
+            "{} of {real}",
+            m.samples_bytes
+        );
+        assert_eq!(m.ecg_bytes, std::fs::metadata(parsed.ecg_file.path())?.len());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1380,12 +1684,14 @@ mod spool_tests {
                 ..Default::default()
             },
         )?;
+        let blobs = BlobStore::new(dir.path())?;
         let writer = File::open(dir.path())?;
         writer.lock()?;
         let spool = staged.clone();
         let ecgs = dir.path().join("copy-synthetic-ecg.csv");
-        let mut parse =
-            tokio::task::spawn_blocking(move || parse_export_sync(&zip, spool, ecgs, MAX_SAMPLE_SPOOL_BYTES));
+        let mut parse = tokio::task::spawn_blocking(move || {
+            parse_export_sync(&blobs, &zip, 0, spool, ecgs, MAX_SAMPLE_SPOOL_BYTES)
+        });
         // The spool exists before its writer performs the shared check. Its first batch cannot
         // land until the other writer releases the volume check.
         let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1415,10 +1721,11 @@ mod spool_tests {
             },
         )?;
         let ecgs = dir.path().join("copy-synthetic-ecg.csv");
-        let result = parse_export_sync(&zip, staged.clone(), ecgs.clone(), 64);
+        let blobs = BlobStore::new(dir.path())?;
+        let result = parse_export_sync(&blobs, &zip, 0, staged.clone(), ecgs.clone(), 64);
         assert!(matches!(result, Err(Error::Upload(ref message)) if message.contains("sample spool")));
         assert!(!staged.exists(), "a rejected spool should be removed");
-        let parsed = parse_export_sync(&zip, staged, ecgs, MAX_SAMPLE_SPOOL_BYTES)?;
+        let parsed = parse_export_sync(&blobs, &zip, 0, staged, ecgs, MAX_SAMPLE_SPOOL_BYTES)?;
         assert!(parsed.staged > 0, "the same export fits the normal budget");
         Ok(())
     }

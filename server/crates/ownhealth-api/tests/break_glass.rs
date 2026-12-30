@@ -1052,6 +1052,10 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
         assert!(!clinical.is_empty());
         (sections.clone(), clinical.to_vec())
     };
+    let note = json!({"kind": "visit_prep", "body": "Synthetic question?"});
+    let note = b.alex.post("/api/profiles/alex/notes", &note).await?;
+    assert_eq!(note.status, 201, "{:?}", note.json);
+    let note = note.json["id"].as_str().unwrap_or_default().to_string();
     let own = sam.post("/api/profiles/alex/export", &json!({"fmt": "ips"})).await?;
     assert_eq!(own.status, 200, "{:?}", own.json);
     b.open_for(b.env.user("sam"), &mut sam, json!(["read:labs", "read:records"]))
@@ -1064,6 +1068,13 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
     let pdf = sam.post("/api/profiles/alex/summary.pdf", &json!({})).await?;
     assert_eq!(pdf.status, 200, "{:?}", pdf.json);
     assert!(pdf.bytes.starts_with(b"%PDF"));
+    let print = pdf.header("x-ownhealth-summary");
+    let r = sam.get(&format!("/api/profiles/alex/summary/{print}/check")).await?;
+    assert_eq!(
+        (r.status.as_u16(), &r.json),
+        (200, &json!({"may_be_outdated": false})),
+        "his own grant is enough"
+    );
     // the next-draw PDF and a gap letter print labs and records his own grant lacks; the plan on
     // screen still reads through the request
     let r = sam.get("/api/profiles/alex/next-draw.pdf").await?;
@@ -1072,6 +1083,16 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
     assert_eq!(r.status, 200, "{:?}", r.json);
     let r = sam.get("/api/profiles/alex/gaps/any/letter.pdf").await?;
     assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    // the questions sheet has no reader through the request either, though the note itself opens
+    let r = sam.get(&format!("/api/profiles/alex/notes/{note}")).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    let r = sam.get("/api/profiles/alex/visit-questions").await?;
+    assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    for path in ["visit-questions/preview", "visit-questions.pdf"] {
+        let body = json!({"ids": [format!("note:{note}:1")]});
+        let r = sam.post(&format!("/api/profiles/alex/{path}"), &body).await?;
+        assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    }
 
     // Carmen reaches the profile only through her request: no summary PDF either
     b.name(b.carmen_id, json!({})).await?;
@@ -1082,6 +1103,8 @@ async fn exports_read_with_the_contacts_own_grant_only() -> R {
     b.settle_at(opens).await?;
     assert!(b.reads(&mut carmen).await?);
     let r = carmen.post("/api/profiles/alex/summary.pdf", &json!({})).await?;
+    assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
+    let r = carmen.get("/api/profiles/alex/summary/0/check").await?;
     assert_eq!((r.status.as_u16(), r.code()), (403, "break_glass"), "{:?}", r.json);
     Ok(())
 }
@@ -2859,6 +2882,87 @@ async fn single_review_needs_the_ordinary_scope_of_the_source_document() -> R {
     Ok(())
 }
 
+/// An open row of the report `doc` for the test and time of [`candidate`], with `change` over its observation.
+async fn second_row(b: &Bg, doc: Uuid, change: Value, src: Value) -> anyhow::Result<Uuid> {
+    let mut observation = serde_json::to_value(lab(b.alex_id(), "98", false)?)?;
+    if let (Value::Object(observation), Value::Object(change)) = (&mut observation, change) {
+        observation.extend(change);
+    }
+    let mut conn = b.env.pool().acquire().await?;
+    Ok(create_item(
+        &mut conn,
+        &ReviewItemIn {
+            household_id: Some(b.env.fam().household_id),
+            profile_id: Some(b.alex_id()),
+            document_id: Some(doc),
+            kind: "candidate_row".into(),
+            payload: json!({"observation": observation, "src": src}),
+            ..Default::default()
+        },
+    )
+    .await?)
+}
+
+/// An accept can ask that its row is the only one for its test and time. Emergency access only reads, so a second row
+/// that only it shows refuses nothing, and no use of it is recorded. On the own grant the same row refuses the accept.
+#[tokio::test]
+async fn a_second_row_that_only_break_glass_shows_does_not_refuse_an_accept() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary", "read:labs"]).await?;
+    let doc = lab_document(&b).await?;
+    let row = candidate(&b, Some(doc)).await?;
+    let src = json!({"kind": "manual", "profile_id": b.alex_id()});
+    let second = second_row(&b, doc, json!({"category": "activity"}), src).await?;
+    let mut sam = b.sam().await?;
+    let id = b
+        .open_for(b.env.user("sam"), &mut sam, json!(["read:wearables"]))
+        .await?;
+    let list = sam.get(&format!("/api/review?document_id={doc}")).await?;
+    assert_eq!(list.json["open"], 2, "the request shows it: {:?}", list.json);
+
+    let before = record_uses(&b, id).await?;
+    let alone = json!({"alone": true});
+    let r = sam.post(&format!("/api/review/{row}/accept"), &alone).await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(record_uses(&b, id).await?, before);
+    let status = "select status from review_item where id = $1";
+    assert_eq!(b.text(status, second).await?, "open");
+
+    b.grant_sam("guardian", &["read:summary", "read:labs", "read:wearables"])
+        .await?;
+    let row = candidate(&b, Some(doc)).await?;
+    let r = sam.post(&format!("/api/review/{row}/accept"), &alone).await?;
+    assert_eq!((r.status.as_u16(), r.code()), (409, "row_not_alone"), "{:?}", r.json);
+    assert_eq!(b.text(status, row).await?, "open");
+    Ok(())
+}
+
+/// The issuer of a row can need another right than the row. A second row that is not shown at all, emergency access or
+/// not, is not read either: the accept records no use for its issuer.
+#[tokio::test]
+async fn the_issuer_of_a_hidden_second_row_records_no_use() -> R {
+    let mut b = setup().await?;
+    b.grant_sam("guardian", &["read:summary", "read:labs"]).await?;
+    let doc = lab_document(&b).await?;
+    let row = candidate(&b, Some(doc)).await?;
+    let letter = issued_document(&b, "discharge", "GenLab", "2025-09-14").await?;
+    let src = json!({"kind": "document_region", "profile_id": b.alex_id(), "document_id": letter,
+        "label": "GenLab · 2025-09-14 · p1"});
+    let second = second_row(&b, doc, json!({"sensitivity": ["sexual_health"]}), src).await?;
+    let mut sam = b.sam().await?;
+    let id = b.open_for(b.env.user("sam"), &mut sam, json!(["read:records"])).await?;
+    let r = sam.get(&format!("/api/review/{second}")).await?;
+    assert_eq!(r.status, 404, "{:?}", r.json);
+
+    let before = record_uses(&b, id).await?;
+    let r = sam
+        .post(&format!("/api/review/{row}/accept"), &json!({"alone": true}))
+        .await?;
+    assert_eq!(r.status, 200, "{:?}", r.json);
+    assert_eq!(record_uses(&b, id).await?, before);
+    Ok(())
+}
+
 /// The review counts (`review_open` on `/api/me`, `open` in the list) hold only what the list shows: a
 /// lab row is left out for a reviewer without read:labs, and counted once an open request adds it.
 #[tokio::test]
@@ -2938,7 +3042,7 @@ async fn record_history_keeps_sensitive_versions_behind_read_sensitive() -> R {
         .alex
         .post(
             &format!("/api/profiles/alex/records/condition/{id}/correct"),
-            &json!({"text": "Plain condition", "onset": "2023-01-01"}),
+            &json!({"text": "Plain condition", "onset": "2023-01-01", "sensitivity": []}),
         )
         .await?;
     assert_eq!(fixed.status, 201, "{:?}", fixed.json);
@@ -4264,9 +4368,11 @@ async fn emergency_patterns_leave_out_a_shared_relative_that_is_sensitive_now() 
 
 /// The facts of a shared relative and the sensitivity of its current revision are read together.
 /// Here a correction that makes the relative sensitive commits after the patterns listed it as not
-/// sensitive but before they read its earlier facts (the second connection holds `src`, which only
-/// the facts read needs, until the first is waiting on it). The facts read then sees the sensitive
-/// revision too, so Sam's emergency read:sensitive alone still does not count the relative.
+/// sensitive but before they read its facts (the second connection holds `src`, which only the
+/// facts read needs, until the first is waiting on it). The facts read then sees the correction, so
+/// Sam's emergency read:sensitive alone still does not count the relative. The patterns are read in
+/// one read committed transaction, as a tool call reads them. A repeatable read (the pedigree page)
+/// answers from the state it began with.
 #[tokio::test]
 async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
     use ownhealth_core::access::{Principal, effective_permission};
@@ -4343,26 +4449,29 @@ async fn a_relative_made_sensitive_during_the_patterns_read_is_left_out() -> R {
         .await?;
     let commit_when_waiting = async {
         loop {
-            let waiting: bool = sqlx::query_scalar(
-                "select coalesce(bool_or(wait_event_type = 'Lock'), false) from pg_stat_activity where pid = $1",
-            )
-            .bind(reader)
-            .fetch_one(&pool)
-            .await?;
-            if waiting {
-                break;
+            let waiting: Option<String> =
+                sqlx::query_scalar("select query from pg_stat_activity where pid = $1 and wait_event_type = 'Lock'")
+                    .bind(reader)
+                    .fetch_optional(&pool)
+                    .await?;
+            if let Some(statement) = waiting {
+                writer.commit().await?;
+                return anyhow::Ok(statement);
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        writer.commit().await?;
-        anyhow::Ok(())
     };
+    let mut read = sqlx::Connection::begin(&mut *conn).await?;
     // The read must come to wait on `src`; a read that never does fails here instead of hanging.
     let (counted, committed) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        tokio::join!(reads(&mut conn, sam_id), commit_when_waiting)
+        tokio::join!(reads(&mut read, sam_id), commit_when_waiting)
     })
     .await?;
-    committed?;
+    let waited = committed?;
+    assert!(
+        waited.contains("from family_authored_change c left join src s"),
+        "the correction came before the facts read: {waited}"
+    );
     assert!(!counted?, "a sensitive relative needs Sam's own read:sensitive");
     Ok(())
 }

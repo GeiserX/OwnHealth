@@ -1,0 +1,3 @@
+### Fixed
+
+- **The 14-day glucose summary now says which readings its figures leave out.** LibreView and Dexcom Clarity write a reading outside the sensor's range as Low or High, with no number. These rows were left out of time in range, the mean and GMI, and the summary did not say so: days with many Low marks could read as no time under range. The wearables page and `GET /profiles/{p}/cgm/summary` now give the number of readings counted and of Low and High marks left out (`outside_range`). The figures themselves have not changed. For a file imported before this version the summary says that its marks are not counted. Upload the same file again to count them.

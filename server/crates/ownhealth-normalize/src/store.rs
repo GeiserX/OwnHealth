@@ -1,7 +1,7 @@
 //! The parts of `normalize/__init__.py` that read or write the database: `normalize_row` with its
 //! duplicate check, household aliases, `rederive` and its job.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use futures::future::BoxFuture;
@@ -9,6 +9,7 @@ use ownhealth_core::acceptance::Check;
 use ownhealth_core::access::Permission;
 use ownhealth_core::fhir::{Received, ValuePart, sent_ucum};
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
+use ownhealth_core::lock_set::LockSet;
 pub use ownhealth_core::observations::{BoundsSource, RefBasis};
 use ownhealth_core::observations::{
     CommitOptions, Edited, EffectiveTiming, Observation, ObservationIn, register_judge,
@@ -17,6 +18,7 @@ use ownhealth_core::observations::{
 use ownhealth_core::provenance::SrcRef;
 use ownhealth_core::pyjson::py_decimal_str;
 use ownhealth_core::review::{ReviewItemIn, create_item};
+use ownhealth_core::review_locks::{RESULTS_ARRIVED, lock_rederived_documents};
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -557,12 +559,39 @@ pub fn matched_observation(check: &Value) -> Option<Uuid> {
     matched_result(check["name"].as_str()?, check["detail"].as_str())
 }
 
+/// What the check of a copy's row says when the original has no result for it. There is none to name: the original
+/// itself is found by [`copied_files`].
+pub const COPY_ROW_UNMATCHED: &str = "the original report has no stored result for this row";
+
+/// The files each of `documents` is a copy of, on any profile of the household: (document, earlier file). The import
+/// keeps no link to them, so they are recognised as it did, by the same page layers (`matching_copies` of the import).
+pub async fn copied_files(conn: &mut PgConnection, documents: &[Uuid]) -> Result<Vec<(Uuid, Uuid)>> {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        // the first page finds the few files to compare in full
+        "select c.id, d.id from document c \
+           join document_page mine on mine.document_id = c.id and mine.page_no = 1 \
+           join document_page theirs on theirs.page_no = 1 and theirs.words_blob = mine.words_blob \
+           join document d on d.id = theirs.document_id and d.household_id = c.household_id and d.id <> c.id \
+             and d.pages = c.pages and d.created_at <= c.created_at \
+         where c.id = any($1) and c.pages > 0 \
+           and (select count(*) from document_page a join document_page b on a.page_no = b.page_no \
+                where a.document_id = c.id and b.document_id = d.id \
+                  and a.words_blob = b.words_blob and a.phash is not distinct from b.phash) = c.pages",
+    )
+    .bind(documents)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Whether `reader` may be shown a check that speaks of a stored result without naming it. The PDF import wrote
 /// them so before issue 551: a `duplicate` or a `conflict` may be about any result of the analyte within a day
 /// of the held `observation`, so the reader must be allowed to read them all. Where none is left there, and
 /// for an `edition` check, nothing says which result was meant: only a reader of every result of the category
-/// is shown it. That holds for "the original report has no stored result" too, which would otherwise tell by
-/// its absence that there is one.
+/// is shown it. That holds for [`COPY_ROW_UNMATCHED`] too, which would otherwise tell by its absence that there is
+/// one. It shows only while a file with the same pages opens to the reader.
 pub async fn unnamed_match_readable<R: ResultReader>(
     conn: &mut PgConnection,
     reader: &R,
@@ -572,7 +601,20 @@ pub async fn unnamed_match_readable<R: ResultReader>(
     let category = observation["category"].as_str().unwrap_or("laboratory");
     let reads_all = reader.reads_sensitive(ownhealth_core::observations::category_scope(category));
     if check["name"] == "edition" {
-        return Ok(reads_all);
+        if !reads_all || check["detail"] != COPY_ROW_UNMATCHED {
+            return Ok(reads_all);
+        }
+        // the check tells that there was an original: who may open a file with these pages is told, on whichever
+        // profile it is (issue 636)
+        let document = observation["document_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        for (_, original) in copied_files(&mut *conn, document.as_slice()).await? {
+            if reader.opens_file(&mut *conn, original).await? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     let at = observation["effective_at"].as_str();
     let (Some(group), Some(at)) = (
@@ -597,41 +639,130 @@ pub async fn unnamed_match_readable<R: ResultReader>(
 }
 
 /// Whether `reader` may read all of these results of the profile, each in its later versions too: one marked
-/// sensitive since is sensitive.
+/// sensitive since is sensitive. A result whose file is on another profile now was withdrawn here when the file
+/// moved: only who opens the file there still reads it (issue 621).
 pub async fn observations_readable<R: ResultReader>(conn: &mut PgConnection, reader: &R, ids: &[Uuid]) -> Result<bool> {
     Ok(unreadable_observations(conn, reader, ids).await?.is_empty())
 }
 
-/// Those of these results that `reader` may not read ([`observations_readable`]), an unknown one among them.
+/// Those of these results that `reader` may not read ([`observations_readable`]), an unknown one among them. A result
+/// whose file moved to another profile shows only to who may open that file there. One that is no longer on file and has
+/// lost its file shows to nobody ([`results_without_their_file`]).
 pub async fn unreadable_observations<R: ResultReader>(
     conn: &mut PgConnection,
     reader: &R,
     ids: &[Uuid],
 ) -> Result<HashSet<Uuid>> {
-    if ids.is_empty() {
-        return Ok(HashSet::new());
+    let lines = result_lines(&mut *conn, ids).await?;
+    let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !lines.contains_key(id)).collect();
+    let mut opens: HashMap<Uuid, bool> = HashMap::new();
+    for (named, line) in lines {
+        let readable = line.iter().filter(|version| version.depth >= 0).all(|version| {
+            version.profile_id == reader.profile_id() && may_compare(reader, &version.category, &version.sensitivity)
+        });
+        if !readable || lost_its_file(&line) {
+            unreadable.insert(named);
+            continue;
+        }
+        let Some(file) = moved_file(&line) else {
+            continue;
+        };
+        let open = match opens.get(&file) {
+            Some(open) => *open,
+            None => {
+                let open = reader.opens_file(&mut *conn, file).await?;
+                opens.insert(file, open);
+                open
+            }
+        };
+        if !open {
+            unreadable.insert(named);
+        }
     }
-    let versions: Vec<(Uuid, Uuid, String, Vec<String>)> = sqlx::query_as(
-        "with recursive version as ( \
-           select id as named, id, profile_id, category, sensitivity from observation where id = any($1) \
-           union select v.named, o.id, o.profile_id, o.category, o.sensitivity \
-           from observation o join version v on o.supersedes = v.id) \
-         select named, profile_id, category, sensitivity from version",
+    Ok(unreadable)
+}
+
+/// Among these results, those that came from a file, are no longer on file and have lost the link to it. Such a result
+/// stays in the history when its file is deleted, and nothing says any more whether that file had moved to another
+/// profile first. So it counts as one of a file nobody may open (issue 636).
+pub async fn results_without_their_file(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+    let lines = result_lines(conn, ids).await?;
+    Ok(lines
+        .into_iter()
+        .filter(|(_, line)| lost_its_file(line))
+        .map(|(named, _)| named)
+        .collect())
+}
+
+/// One version of a result, seen from the version that was asked for.
+#[derive(sqlx::FromRow)]
+struct LineVersion {
+    named: Uuid,
+    /// 0 for the version asked for, above it for the later ones, below it for the earlier ones.
+    depth: i32,
+    profile_id: Uuid,
+    category: String,
+    sensitivity: Vec<String>,
+    /// Whether this version is on file: neither replaced nor withdrawn.
+    live: bool,
+    /// Whether its source is a file, or cited one that is deleted now.
+    from_file: bool,
+    file: Option<Uuid>,
+    /// Whether that file is on another profile now.
+    moved: bool,
+}
+
+/// Every version of each of these results, by the id asked for.
+async fn result_lines(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<LineVersion>>> {
+    let mut lines: HashMap<Uuid, Vec<LineVersion>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(lines);
+    }
+    let versions: Vec<LineVersion> = sqlx::query_as(
+        "with recursive line (named, id, depth) as ( \
+           select id, id, 0 from observation where id = any($1) \
+           union \
+           select line.named, next.id, next.depth from line cross join lateral ( \
+             select o.id, line.depth + 1 as depth from observation o where o.supersedes = line.id and line.depth >= 0 \
+             union all \
+             select o.supersedes, line.depth - 1 from observation o \
+               where o.id = line.id and o.supersedes is not null and line.depth <= 0) next) \
+         select line.named, line.depth, o.profile_id, o.category, o.sensitivity, \
+           o.status in ('current', 'provisional') as live, \
+           coalesce(s.kind in ('document_region', 'fhir_import') or s.document_detached, false) as from_file, \
+           d.id as file, \
+           d.id is not null and d.profile_id is distinct from o.profile_id as moved \
+         from line join observation o on o.id = line.id left join src s on s.id = o.src_id \
+           left join document d on d.id = coalesce(o.document_id, s.document_id) \
+         order by line.named, line.depth",
     )
     .bind(ids)
     .fetch_all(conn)
     .await?;
-    let known: HashSet<Uuid> = versions.iter().map(|(named, ..)| *named).collect();
-    let mut unreadable: HashSet<Uuid> = ids.iter().copied().filter(|id| !known.contains(id)).collect();
-    unreadable.extend(
-        versions
-            .into_iter()
-            .filter(|(_, profile, category, sensitivity)| {
-                *profile != reader.profile_id() || !may_compare(reader, category, sensitivity)
-            })
-            .map(|(named, ..)| named),
-    );
-    Ok(unreadable)
+    for version in versions {
+        lines.entry(version.named).or_default().push(version);
+    }
+    Ok(lines)
+}
+
+/// The version whose file the one asked for came from: itself, or, when it is no longer on file and has no file of its
+/// own, a correction by hand, the nearest one it replaced that came from a file. An earlier one does not answer for it.
+fn origin(line: &[LineVersion]) -> Option<&LineVersion> {
+    let live = line.iter().any(|version| version.depth == 0 && version.live);
+    let lowest = if live { 0 } else { i32::MIN };
+    line.iter()
+        .rev()
+        .find(|version| (lowest..=0).contains(&version.depth) && (version.from_file || version.file.is_some()))
+}
+
+fn lost_its_file(line: &[LineVersion]) -> bool {
+    let live = line.iter().any(|version| version.depth == 0 && version.live);
+    !live && origin(line).is_some_and(|version| version.file.is_none())
+}
+
+/// The file the version asked for came from, when it is on another profile now.
+fn moved_file(line: &[LineVersion]) -> Option<Uuid> {
+    origin(line).filter(|version| version.moved)?.file
 }
 
 fn may_compare<R: ResultReader>(reader: &R, category: &str, sensitivity: &[String]) -> bool {
@@ -1768,7 +1899,9 @@ pub fn read_basis(source: BoundsSource, unit: Option<UnitInput<'_>>, lang: &str)
 /// to a UCUM unit that differs from reading `display` as display text (or when `display` is
 /// unreadable/absent). Returns `None` when `display` alone already resolves to the same unit.
 pub fn carried_ucum_for(source_ucum: Option<&str>, display: Option<&str>) -> Option<String> {
-    let code = source_ucum.map(str::trim).filter(|c| !c.is_empty())?;
+    let code = source_ucum
+        .map(str::trim)
+        .filter(|c| !crate::units::is_absent_unit(Some(c)))?;
     let Some(resolved) = crate::units::read_unit(Some(code), crate::units::UnitOrigin::UcumCode) else {
         // An unreadable received code (for example `103/uL` or `Mil/mcL`) beside a readable display
         // unit (`10³/uL` or `M/uL`) must still be carried across corrections so rederive and later
@@ -2046,7 +2179,8 @@ pub enum ReviewedUnit<'a> {
 /// The single source of truth for an observation's explicit UCUM code: returns ONLY a
 /// reviewer-entered code (`edited.ucum` when `edited.unit`), `basis.carried_ucum`, or the received
 /// FHIR `valueQuantity.code` on the row's own part of the resource (unless `basis.unit_cleared`
-/// marks an explicit unit removal). Never reads or infers from derived `unit_ucum`.
+/// marks an explicit unit removal). A placeholder a source sent as its code (`-`, `--`, `.`) is no
+/// code (issue 431). Never reads or infers from derived `unit_ucum`.
 pub fn explicit_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option<String> {
     if let ReviewedUnit::Edit(edited) = reviewed
         && edited.unit
@@ -2056,12 +2190,16 @@ pub fn explicit_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Opt
     if source.unit_cleared {
         return None;
     }
-    source.carried_ucum.map(str::to_string).or_else(|| {
-        source
-            .resource
-            .and_then(|res| sent_ucum(res, source.part, source.loinc))
-            .map(|code| crate::units::received_code(&code))
-    })
+    source
+        .carried_ucum
+        .map(str::to_string)
+        .or_else(|| {
+            source
+                .resource
+                .and_then(|res| sent_ucum(res, source.part, source.loinc))
+                .map(|code| crate::units::received_code(&code))
+        })
+        .filter(|code| !crate::units::is_absent_unit(Some(code)))
 }
 
 /// The UCUM code a row's value is read with, delegating to [`explicit_ucum`].
@@ -3306,6 +3444,8 @@ fn validate_kept_bound(
 }
 
 fn judge_non_lab(mut obs: ObservationIn, part: Option<ValuePart>, edited: &Edited) -> Result<ObservationIn> {
+    // a row queued with a placeholder as its code, or proposed with one, has no code (issue 593)
+    obs.drop_placeholder_code();
     let received = part.is_some();
     let mut orig_src = ValueSource::committing(&obs, part);
     orig_src.carried_ucum = None;
@@ -3989,9 +4129,52 @@ pub fn judge<'c>(
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
 /// the changed count. Runs that touch the same profile take turns ([`lock_rederivation`]).
 pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: Option<NaiveDate>) -> Result<i64> {
-    lock_rederivation(&mut *conn, profile_id).await?;
-    // the queued archive rows first: an accept locks its review item before the observations it writes
-    refresh_archive_rows(&mut *conn, profile_id).await?;
+    rederive_in_order(conn, profile_id.as_ref().map(std::slice::from_ref), since).await
+}
+
+/// [`rederive`] for several profiles in one transaction: the locks of all of them come before the
+/// first result of any.
+pub async fn rederive_profiles(conn: &mut PgConnection, profiles: &[Uuid]) -> Result<i64> {
+    rederive_in_order(conn, Some(profiles), None).await
+}
+
+/// Take every lock of a re-derivation in the lock order (`lock_set.rs`), then derive the results: the
+/// run's own turn, the profiles and documents, the queued archive rows (an accept locks its review item
+/// before the observations it writes), and the results last. In a transaction of its own under a bare
+/// connection, so the locks hold until the results are stored.
+async fn rederive_in_order(
+    conn: &mut PgConnection,
+    profiles: Option<&[Uuid]>,
+    since: Option<NaiveDate>,
+) -> Result<i64> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    let targets: BTreeSet<Option<Uuid>> = match profiles {
+        Some(ids) => ids.iter().copied().map(Some).collect(),
+        None => BTreeSet::from([None]),
+    };
+    for &target in &targets {
+        lock_rederivation(&mut tx, target).await?;
+    }
+    let held = lock_rederived_documents(&mut tx, profiles).await?;
+    for &target in &targets {
+        refresh_archive_rows(&mut tx, target).await?;
+    }
+    let mut changed = 0;
+    for &target in &targets {
+        changed += rederive_results(&mut tx, target, since, &held).await?;
+    }
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Derive the current lab results of `profile_id` (every profile when none) again. `locks` are the
+/// profiles and documents the run holds.
+async fn rederive_results(
+    conn: &mut PgConnection,
+    profile_id: Option<Uuid>,
+    since: Option<NaiveDate>,
+    locks: &LockSet,
+) -> Result<i64> {
     let version = derivation_version();
     let since = since.and_then(|d| {
         let midnight = d.and_hms_opt(0, 0, 0)?;
@@ -4006,12 +4189,28 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                left join document d on d.id = o.document_id where o.status = 'current' and o.superseded_at is null \
                and o.category = 'laboratory' and ($1::uuid is null or o.profile_id = $1) \
                and ($2::timestamptz is null or o.effective_at >= $2) \
-               order by o.profile_id, o.effective_at, o.id for update of o";
-    let rows: Vec<RederiveRow> = sqlx::query_as(AssertSqlSafe(sql))
+               order by o.id for update of o";
+    // locked by id, as a move or a retraction of a document takes them, then derived in date order
+    let mut rows: Vec<RederiveRow> = sqlx::query_as(AssertSqlSafe(sql))
         .bind(profile_id)
         .bind(since)
         .fetch_all(&mut *conn)
         .await?;
+    rows.sort_by_key(|row| (row.o.profile_id, row.o.effective_at, row.o.id));
+    // results stored since the profiles and documents were locked, that name one the run does not hold
+    let late: HashSet<Uuid> = sqlx::query_scalar(
+        "select id from observation where id = any($1) and (profile_id <> all($3) \
+           or (document_id is not null and document_id <> all($2))) \
+         union select observation_id from observation_link where observation_id = any($1) \
+         and document_id is not null and document_id <> all($2)",
+    )
+    .bind(rows.iter().map(|row| row.o.id).collect::<Vec<_>>())
+    .bind(locks.documents().collect::<Vec<_>>())
+    .bind(locks.profiles().collect::<Vec<_>>())
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
     let mut changes: indexmap::IndexMap<Uuid, (Uuid, Vec<Value>)> = indexmap::IndexMap::new();
     // rows whose re-derived value the plausibility check refused: kept, and left for a person. The
     // notice names the row only, never a value: a reader shows the stored value live, under the
@@ -4156,6 +4355,11 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
         }
         if changed.is_empty() {
             continue;
+        }
+        // Waiting for its document or profile here could deadlock with a move or a deletion, and leaving
+        // it out would let the job finish as if it were derived: the run stops, and the job runs again.
+        if late.contains(&r.id) {
+            return Err(Error::Lifecycle(RESULTS_ARRIVED.into()));
         }
         let new = ObservationIn {
             profile_id: r.profile_id,
@@ -4408,16 +4612,15 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// worker moved the saved readings on and left the queued rows on the old tables, so no saved
 /// reading is outdated and only such a job brings the rows back to matching them (#424). A profile
 /// whose re-derivation for a corrected sex at birth or birth date ran out of retries is queued again
-/// too (issue 531). Returns how many jobs it queued.
+/// too (issue 531), and so is one whose last attempt a stopped server left running (issue 584). One that
+/// loses its last worker while the service runs is queued again by the reaper ([`repair_reaped`]).
+/// Returns how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
     // Two starts at once: the lock holds the check and the inserts in one transaction, so the second
     // start sees the first one's jobs, whatever state they reached.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
-        .bind(&version)
-        .execute(&mut *tx)
-        .await?;
+    lock_repairs(&mut tx).await?;
     // A finished job counts only when a worker of this version ran it and says so: an older worker
     // that claimed it applied its own rules.
     let profiles: Vec<Uuid> = sqlx::query_scalar(
@@ -4467,10 +4670,15 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     // one may have read the profile before the correction was committed. `enqueue_after_commit` gives the job no key when two are
     // already running, and nothing else queues a re-derivation without one. The profile is compared as
     // text: a lost job that names none, or one deleted since, is left out and never fails the start.
+    // A job still running on its last attempt counts as lost, under any key: the server that ran it most
+    // likely stopped (issue 584). When a worker does still run it, the repair derives the same rows once
+    // more. The reaper, which marks it dead when its lease ends, then finds this repair
+    // ([`repair_reaped`]).
     let lost: Vec<(Uuid, i64)> = sqlx::query_as(
         "select p.id, max(d.id) from job d join profile p on p.id::text = d.payload->>'profile_id' \
-         where d.kind = 'normalize.rederive' and d.state = 'dead' \
-         and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%') \
+         where d.kind = 'normalize.rederive' \
+         and ((d.state = 'running' and d.attempts >= d.max_attempts) or (d.state in ('dead', 'failed') \
+           and (d.dedupe_key is null or d.dedupe_key like 'normalize.rederive:identity:%'))) \
          and not exists (select 1 from job j where j.kind = 'normalize.rederive' \
            and (j.state = 'queued' or (j.state in ('running', 'done') \
              and (j.created_at >= d.finished_at \
@@ -4481,9 +4689,7 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     .fetch_all(&mut *tx)
     .await?;
     for (pid, job) in lost {
-        // the lost job's id: a repair of an earlier one that is still running holds another key. The
-        // prefix stays, so a repair that is lost too is found by the next start
-        let key = format!("normalize.rederive:identity:{pid}:repair:{job}");
+        let key = repair_key(pid, job);
         let payload = json!({"profile_id": pid.to_string()});
         if jobs::enqueue(
             &mut tx,
@@ -4501,11 +4707,67 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     Ok(queued)
 }
 
+/// The lock under which a repair is looked for and queued, until the transaction ends: a start and the
+/// reaper that see one lost job at the same time queue one repair.
+async fn lock_repairs(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
+        .bind(derivation_version())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The key of the re-derivation that replaces the lost job `job`. It has the lost job's id: a repair of
+/// an earlier one that is still running holds another key. The prefix stays, so a repair that is lost
+/// too is found by the next start.
+fn repair_key(profile: Uuid, job: i64) -> String {
+    format!("normalize.rederive:identity:{profile}{REPAIR}{job}")
+}
+
+const REPAIR: &str = ":repair:";
+
+/// The reaper marked `job` dead: its worker died on the last attempt while the service ran, so no start
+/// comes to queue the profile again (issue 584). One repair is queued in the same transaction, by the
+/// rule of the start ([`enqueue_outdated`]), with two differences. A job that is a repair itself gets
+/// none, so a re-derivation that kills every worker ends. A repair of this job that a start queued
+/// counts in whatever state it is, so the job never gets a second one.
+fn repair_reaped<'c>(conn: &'c mut PgConnection, job: &'c Job) -> BoxFuture<'c, sqlx::Result<()>> {
+    Box::pin(async move {
+        if job.dedupe_key.as_deref().is_some_and(|key| key.contains(REPAIR)) {
+            return Ok(());
+        }
+        let named = job.payload.get("profile_id").and_then(Value::as_str);
+        let Some(pid) = named.and_then(|id| Uuid::parse_str(id).ok()) else {
+            return Ok(());
+        };
+        lock_repairs(&mut *conn).await?;
+        let key = repair_key(pid, job.id);
+        let needed: bool = sqlx::query_scalar(
+            "select exists (select 1 from profile where id = $1) \
+             and not exists (select 1 from job j join job d on d.id = $2 where j.kind = 'normalize.rederive' \
+               and (j.dedupe_key = $3 \
+                 or ((j.state = 'queued' or (j.state in ('running', 'done') and j.created_at >= d.finished_at)) \
+                   and (j.payload->>'profile_id' is null or j.payload->>'profile_id' = $1::text))))",
+        )
+        .bind(pid)
+        .bind(job.id)
+        .bind(&key)
+        .fetch_one(&mut *conn)
+        .await?;
+        if needed {
+            let payload = json!({"profile_id": pid.to_string()});
+            jobs::enqueue(conn, "normalize.rederive", &payload, jobs::EnqueueOptions::dedupe(&key)).await?;
+        }
+        Ok(())
+    })
+}
+
 /// Register lane A's job handler (`normalize.rederive`) and the judge core runs a row through before
 /// it commits it from the review queue. Lane A has no demo hook.
 pub fn register() {
     tracing::debug!(lane = LANE, "register");
     jobs::register_handler("normalize.rederive", rederive_job);
+    jobs::register_lost_hook("normalize.rederive", repair_reaped);
     register_judge(judge);
 }
 
@@ -4549,6 +4811,17 @@ mod tests {
         let r = sent("not a unit");
         assert_eq!(stored(&r, Some("mmol/L")).as_deref(), Some("mmol/L"));
         assert_eq!(stored(&r, None).as_deref(), Some("not a unit"));
+    }
+
+    /// Issue 431: a placeholder sent as the code, or carried by a row stored before, is no code, and
+    /// a correction carries none.
+    #[test]
+    fn a_placeholder_sent_or_carried_is_no_code() {
+        for code in ["-", "--", "."] {
+            assert_eq!(stored(&sent(code), None), None, "{code} sent");
+            assert_eq!(stored(&sent(code), Some(code)), None, "{code} carried");
+            assert_eq!(carried_ucum_for(Some(code), Some("mmol/L")), None, "{code} corrected");
+        }
     }
 
     #[test]
@@ -5081,5 +5354,30 @@ mod tests {
             ..Edited::default()
         };
         assert!(judge_non_lab(obs, part, &both_supplied_edit).is_ok());
+    }
+
+    /// Every writer that commits a queued or proposed row through core has it judged here, with or
+    /// without a reviewer's edits (issue 593).
+    #[test]
+    fn a_non_lab_row_queued_with_a_placeholder_code_is_judged_without_one() {
+        let queued = |code: &str| -> ObservationIn {
+            serde_json::from_value(serde_json::json!({
+                "profile_id": Uuid::nil(), "category": "vital-signs", "source_kind": "clinical",
+                "printed_name": "Synthetic weight", "printed_value": "70", "value_num": "70",
+                "printed_unit": "kg", "unit_ucum": code, "alias_group": "synthetic_593",
+                "derivation_version": "test", "effective_at": "2026-06-01T08:00:00Z",
+            }))
+            .expect("obs")
+        };
+        for code in ["-", "--", "."] {
+            let judged = judge_non_lab(queued(code), None, &Edited::default()).expect("judged");
+            assert_eq!(
+                (judged.unit_ucum, judged.printed_unit.as_deref()),
+                (None, Some("kg")),
+                "{code}"
+            );
+        }
+        let judged = judge_non_lab(queued("kg"), None, &Edited::default()).expect("judged");
+        assert_eq!(judged.unit_ucum.as_deref(), Some("kg"));
     }
 }

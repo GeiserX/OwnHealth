@@ -42,6 +42,10 @@ export function cgmLines(result: unknown): CgmLine[] | null {
 		if ((CGM_REASONS as readonly string[]).includes(code) || num(v) <= 0) continue;
 		lines.push({ key: 'i2_cgm_r_other', n: num(v), vars: { code } });
 	}
+	// Low and High rows counted above whose time is not known: no 14-day summary can count them
+	const markers = details.markers && typeof details.markers === 'object' ? (details.markers as Record<string, unknown>) : {};
+	const untimed = num(markers.untimed);
+	if (untimed > 0) lines.push({ key: 'i2_cgm_markers_untimed', n: untimed });
 	const other = num(details.other_rows);
 	if (other > 0) lines.push({ key: 'i2_cgm_other_rows', n: other });
 	const unknown = Array.isArray(details.unknown_columns) ? details.unknown_columns.filter((c): c is string => typeof c === 'string') : [];
@@ -107,6 +111,42 @@ export function tileIds(devices: TileDevice[]): Record<number, string> {
 	const out: Record<number, string> = {};
 	for (const d of devices) if ((count.get(label(d)) ?? 0) > 1 && d.device_id) out[d.source_id] = d.device_id;
 	return out;
+}
+
+/** What a CGM summary says of the readings its figures count and the Low and High marks they leave out. */
+export interface CgmCounts {
+	readings: number;
+	outside_range?: { below: number | null; above: number | null; exports_not_counted: number } | null;
+}
+
+/** Whether the summary's days hold a Low or High mark. */
+export const cgmMarked = (g: CgmCounts): boolean => num(g.outside_range?.below) + num(g.outside_range?.above) > 0;
+
+/** Whether a summary without a reading still has something to say: known marks, or files nobody counted. */
+export const cgmSays = (g: CgmCounts): boolean => cgmMarked(g) || num(g.outside_range?.exports_not_counted) > 0;
+
+/** The day `last` of the older report the card reads instead, only when the window has no reading and no
+ * known mark: marks of these days are never hidden behind older ones. */
+export const cgmOlderEnd = (g: CgmCounts | null, last: string | null): string | null =>
+	g && g.readings === 0 && !cgmMarked(g) ? last : null;
+
+/**
+ * The lines under the CGM figures: how many readings they count, how many marks they leave out, and
+ * how many files may hold marks nobody counted. A count the server does not know is never shown as 0,
+ * and "none" is said only when every file is counted.
+ */
+export function cgmCounted(g: CgmCounts): CgmLine[] {
+	const lines: CgmLine[] = [{ key: 'h1_cgm_n', n: g.readings }];
+	const out = g.outside_range;
+	if (!out) return lines;
+	if (cgmMarked(g)) {
+		if (out.below != null) lines.push({ key: 'h1_cgm_out_low', n: out.below });
+		if (out.above != null) lines.push({ key: 'h1_cgm_out_high', n: out.above });
+	} else if (out.exports_not_counted === 0) {
+		lines.push({ key: 'h1_cgm_out_none' });
+	}
+	if (out.exports_not_counted > 0) lines.push({ key: 'h1_cgm_out_unknown', n: out.exports_not_counted });
+	return lines;
 }
 
 /** What the CGM card shows for the time with readings: the percent, whole, and whether it is shown as

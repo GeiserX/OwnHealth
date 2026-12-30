@@ -52,6 +52,10 @@ for k in ["doc_type", "provider_name", "collected_at", "pages", "status"] {
 "group": k.map(|k| k.group.as_str()),
 "label": with_texts(json!({}), "", Some(&rel.names())),
 
+== ownhealth-api/src/routes/imports.rs
+-- leaves an agent's readings out when it looks for the run of an import; only the id of the job comes out, never the extractor
+join extraction_run r on r.document_id = asked.document and r.job_id is null and r.extractor <> 'agent' \
+
 == ownhealth-api/src/routes/observations.rs
 -- the source label and lab come from Shown, built from the returned rows through issuer::src_labels and DocIssuer::shown
 "src_label": issuers.src_label(r),
@@ -86,9 +90,22 @@ let lab = text("lab", true, 0, 120, false).filter(|l| !l.is_empty());
 -- alias_group is set above through issuer::shown_groups and GroupsShown::group_shown
 "alias_group": alias_group,
 
+== ownhealth-api/src/routes/review_page.rs
+-- compares the group of a row with that of another open row of the same report, both as this reader is shown them; nothing of it is answered
+match field(card, "alias_group") {
+
+== ownhealth-api/src/routes/review_seen.rs
+-- the token of a review card: the next line takes the lab out of the group before anything is hashed
+if let Some(Value::String(group)) = observation.get_mut("alias_group") {
+
 == ownhealth-api/src/routes/shc.rs
 -- the label of a SMART Health Card link the owner made
 json!({"host": link.host, "label": link.label, "expires": link.exp, "passcode": link.needs_passcode(),
+
+== ownhealth-api/src/routes/source_printed.rs
+-- reads the source's facts and profile only; its label is not returned
+use ownhealth_core::provenance::resolve_src;
+let Some(source) = resolve_src(&mut tx, &src_id).await? else {
 
 == ownhealth-api/src/routes/timeline.rs
 -- the lab event type and its scope
@@ -158,6 +175,8 @@ pub provider_name: Option<String>,
 "provider_name",
 
 == ownhealth-core/src/review.rs
+-- reads the document's provider only to match a corrected archive row to an already stored result, as the import does; never shown
+let lab: Option<String> = sqlx::query_scalar("select provider_name from document where id = $1")
 -- writes the extraction run
 extractor: &str,
 "insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \
@@ -195,6 +214,8 @@ out.entry(r.try_get("alias_group")?).or_default().push(old_obs(r)?);
 -- names the generic extractor
 pub extractor: String,
 extractor: "rules:generic-table".into(),
+-- selects the generic table reading rules without displaying the extractor name
+self.extractor == GENERIC.extractor
 
 == ownhealth-ingest-pdf/src/templates.rs
 -- loads a vendor template, named after its lab; shown only through issuer::parser_shown
@@ -401,6 +422,14 @@ let why = json!({"group": o.group, "unit": unit});
 template(data, "group", group, lang).unwrap_or(group).to_string()
 ("group", Value::String(g)) => group_name(data, g, lang),
 let g = i["group"].as_str().unwrap_or_default().to_string();
+
+== ownhealth-rules/src/claims.rs
+-- compares a claim's names with the visits and documents this reader may open; none of them is shown
+.map(|m| &m["provider"]),
+"select {}, nullif(trim(e.provider_name), '') \
+"select d.id, {}, nullif(trim(d.provider_name), '') from document d \
+-- the name inside a claims file; claims::pulls returns only the files this reader may open
+m.insert("provider".into(), json!(p));
 
 == ownhealth-rules/src/drugs.rs
 -- lab keys of the rule pack, never an unmapped name@lab group

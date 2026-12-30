@@ -48,6 +48,7 @@ use ownhealth_core::jobs::{EnqueueOptions, HandlerResult, Job, JobContext, JobEr
 use ownhealth_core::orthanc::lock_study;
 use ownhealth_core::provenance::{SrcIn, create_src};
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, create_item};
+use ownhealth_core::storage::Volume;
 use ownhealth_core::{Error, ids};
 use ownhealth_ingest_pdf::classify::identity_match;
 use serde_json::{Value, json};
@@ -58,6 +59,7 @@ use zip::result::ZipError;
 
 use crate::orthanc::{FILE_CHUNK, Orthanc, OrthancError, SeriesInfo, Stored, resource_id};
 use crate::part10::{Header, Part10Error, encapsulated_file, is_part10, read_header};
+use crate::upload::zip_io;
 
 /// The job kind.
 pub const JOB: &str = "import.dicom";
@@ -235,9 +237,16 @@ pub fn scan(reader: BlobReader) -> Result<Scan, JobError> {
     scan_archive(&mut open_archive(reader)?)
 }
 
+/// A failed read of the stored upload: the job runs again, and waits first when a disk is full.
+fn unread(what: &str, error: ZipError) -> JobError {
+    let retry = JobError::retry(format!("{what}: {error}"));
+    let told = JobError::from(Error::from(zip_io(error)));
+    if told.waits { told } else { retry }
+}
+
 fn open_archive(reader: BlobReader) -> Result<Archive, JobError> {
     zip::ZipArchive::new(ZipSource(reader)).map_err(|e| match e {
-        zip::result::ZipError::Io(_) => JobError::retry(format!("the upload zip could not be read: {e}")),
+        ZipError::Io(_) => unread("the upload zip could not be read", e),
         _ => JobError::permanent(format!("the upload is not a zip that reads: {e}")),
     })
 }
@@ -362,7 +371,7 @@ fn rebuild_without(zip: &mut Archive, s: &mut Scan, dropped: &BTreeSet<usize>) -
             match again {
                 Ok(Ok(h)) => add(s, entry.index, h),
                 Ok(Err(e)) => return Err(JobError::retry(format!("a DICOM header did not read again: {e}"))),
-                Err(e) => return Err(JobError::retry(format!("a DICOM entry could not be read again: {e}"))),
+                Err(e) => return Err(unread("a DICOM entry could not be read again", e)),
             }
         }
     }
@@ -375,9 +384,7 @@ fn rebuild_without(zip: &mut Archive, s: &mut Scan, dropped: &BTreeSet<usize>) -
 fn entry_hash(zip: &mut Archive, index: usize) -> Result<Option<[u8; 32]>, JobError> {
     let damaged = |error: ZipError| {
         if entry_io_failed(&error) {
-            Err(JobError::retry(format!(
-                "a duplicate DICOM entry could not be read: {error}"
-            )))
+            Err(unread("a duplicate DICOM entry could not be read", error))
         } else {
             Ok(None)
         }
@@ -624,6 +631,7 @@ pub async fn run(ctx: JobContext, job: Job) -> HandlerResult {
 pub(crate) struct StudyFiles {
     zip: Arc<Mutex<Archive>>,
     dir: PathBuf,
+    blobs: BlobStore,
 }
 
 pub(crate) struct Staged {
@@ -650,6 +658,7 @@ impl StudyFiles {
                 Self {
                     zip: Arc::new(Mutex::new(zip)),
                     dir,
+                    blobs,
                 },
                 scan,
             ))
@@ -660,22 +669,23 @@ impl StudyFiles {
 
     pub(crate) async fn stage_instance(&self, index: usize) -> Result<Option<Staged>, JobError> {
         let zip = Arc::clone(&self.zip);
-        let dir = self.dir.clone();
-        tokio::task::spawn_blocking(move || stage(&zip, &dir, index))
+        let (dir, blobs) = (self.dir.clone(), self.blobs.clone());
+        tokio::task::spawn_blocking(move || stage(&zip, &blobs, &dir, index))
             .await
             .map_err(|e| JobError::retry(format!("the zip reader stopped: {e}")))?
     }
 }
 
 /// Validate the ZIP CRC before a POST. Release each unlinked spool before opening the next one.
-fn stage(zip: &Mutex<Archive>, dir: &Path, index: usize) -> Result<Option<Staged>, JobError> {
+fn stage(zip: &Mutex<Archive>, blobs: &BlobStore, dir: &Path, index: usize) -> Result<Option<Staged>, JobError> {
+    let spooled = |e| Error::from(blobs.name_full(Volume::Temporary, e));
     let mut zip = zip.lock().map_err(|_| JobError::retry("the zip reader stopped"))?;
     let Ok(entry) = zip.by_index(index) else {
         return Ok(None);
     };
     let expected = entry.size();
     let mut entry = entry.take(MAX_FILE_BYTES + 1);
-    let mut file = tempfile::tempfile_in(dir).map_err(Error::from)?;
+    let mut file = tempfile::tempfile_in(dir).map_err(spooled)?;
     let mut buf = [0; FILE_CHUNK];
     let mut size = 0;
     let mut digest = Sha256::new();
@@ -690,13 +700,13 @@ fn stage(zip: &Mutex<Archive>, dir: &Path, index: usize) -> Result<Option<Staged
         if size > MAX_FILE_BYTES {
             return Ok(None);
         }
-        file.write_all(&buf[..n]).map_err(Error::from)?;
+        file.write_all(&buf[..n]).map_err(spooled)?;
         digest.update(&buf[..n]);
     }
     if size != expected {
         return Ok(None);
     }
-    file.rewind().map_err(Error::from)?;
+    file.rewind().map_err(spooled)?;
     Ok(Some(Staged {
         file,
         size,
@@ -1247,11 +1257,10 @@ async fn record_reports(
         if filed {
             continue;
         }
-        let file = tempfile::tempfile_in(dir).map_err(Error::from)?;
+        let file = tempfile::tempfile_in(dir).map_err(|e| Error::from(ctx.blobs.name_full(Volume::Temporary, e)))?;
         let file = orthanc
-            .download_instance(&instance_id, file, MAX_FILE_BYTES)
-            .await
-            .map_err(retry)?;
+            .download_instance(&ctx.blobs, &instance_id, file, MAX_FILE_BYTES)
+            .await?;
         let blobs = ctx.blobs.clone();
         let staged = tokio::task::spawn_blocking(move || {
             report_pdf(file)?
@@ -1570,6 +1579,15 @@ mod tests {
             assert_eq!(storage.kind(), io::ErrorKind::Other);
             assert!(entry_io_failed(&ZipError::Io(storage)), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_read_of_the_upload_on_a_full_disk_waits_and_any_other_failed_read_retries() {
+        let full = || ZipError::Io(storage_error(io::ErrorKind::StorageFull.into()));
+        assert!(unread("what", full()).waits);
+        let other = unread("what", ZipError::Io(io::ErrorKind::PermissionDenied.into()));
+        assert!(!other.waits && !other.permanent, "{other:?}");
+        assert!(other.text().contains("what: "), "{}", other.text());
     }
 
     #[test]

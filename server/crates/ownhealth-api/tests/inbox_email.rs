@@ -674,3 +674,157 @@ async fn a_release_whose_stored_message_is_gone_names_no_hash() -> R {
     assert!(!body.contains(&sha[..12]), "the answer names the file's hash: {body}");
     Ok(())
 }
+
+/// The removal jobs that wait, run to the end: how many ran.
+async fn removals(env: &Env) -> anyhow::Result<usize> {
+    ownhealth_auth::household::register();
+    let kinds = [ownhealth_core::blobs::REMOVE_UPLOAD_JOB.to_string()];
+    Ok(ownhealth_core::jobs::drain(&job_ctx(env), "core", 10, Some(&kinds)).await?)
+}
+
+/// Whether the profile `slug` has a stored copy of `bytes`.
+fn stored(env: &Env, slug: &str, bytes: &[u8]) -> bool {
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(env.profile(slug));
+    env.rt.blobs.exists(owner, &ownhealth_core::blobs::sha256_of(bytes))
+}
+
+/// A mail from the allowed lab, with its domain proven.
+fn lab_mail(id: &str) -> Mail<'_> {
+    Mail::new(id, LAB).auth(format!(
+        "{TRUSTED}; dkim=pass header.d=labnorte.example; spf=pass smtp.mailfrom={LAB}"
+    ))
+}
+
+async fn ingest(env: &Env, source: Uuid, raw: &[u8]) -> anyhow::Result<email::MessageOutcome> {
+    let mut tx = env.pool().begin().await?;
+    let s = sources::get_source(&mut tx, source)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no source"))?;
+    let out = email::ingest_message(&mut tx, &env.rt.blobs, None, &s, raw, None).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// An attachment that no import reads names no row: its copy goes, also when the mail holds it twice.
+/// The mail itself is kept whole, and it answers as before.
+#[tokio::test]
+async fn an_attachment_no_import_reads_leaves_no_file() -> R {
+    let env = env().await?;
+    let source = mailbox(&env, 1).await?;
+    let unread = b"synthetic device log 1".to_vec();
+    let note = b"synthetic note".to_vec();
+    let raw = lab_mail("unread-1@labnorte.example")
+        .attach("equipo.bin", "application/octet-stream", unread.clone())
+        .attach(
+            "informe.pdf",
+            "application/pdf",
+            fixture("labslips/injection/inj-metadata.pdf")?,
+        )
+        .attach("copia.bin", "application/octet-stream", unread.clone())
+        .attach("nota.txt", "text/plain", note.clone())
+        .build();
+    let out = ingest(&env, source, &raw).await?;
+    assert_eq!(out.document_ids.len(), 1, "{out:?}");
+    assert_eq!(
+        out.skipped,
+        [
+            "attachment 1: unsupported_type",
+            "attachment 3: unsupported_type",
+            "attachment 4: unsupported_type"
+        ]
+    );
+    let ran = removals(&env).await?;
+    assert!(
+        !stored(&env, "alex", &unread),
+        "the attachment no import reads stayed on the disk"
+    );
+    assert_eq!(ran, 1, "one removal for the two copies of one attachment");
+    assert!(!stored(&env, "alex", &note), "a text attachment was stored");
+    assert!(stored(&env, "alex", &raw), "the mail itself went");
+    // the mail was committed: sent again, it is known
+    assert!(ingest(&env, source, &raw).await?.already_seen);
+    Ok(())
+}
+
+/// The same for a held mail that a person releases: the copy under the profile goes, the mail stays.
+#[tokio::test]
+async fn a_released_mail_leaves_no_file_for_an_attachment_no_import_reads() -> R {
+    let env = env().await?;
+    let source = mailbox(&env, 1).await?;
+    let unread = b"synthetic device log 2".to_vec();
+    let raw = Mail::new("unread-2@clinica-norte.example", "citas@clinica-norte.example")
+        .attach("equipo.bin", "application/octet-stream", unread.clone())
+        .build();
+    let held = hold(&env, source, &raw).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    let r = alex
+        .post(
+            &format!("/api/inboxes/quarantine/{held}/release"),
+            &json!({"profile_id": env.profile("lucia")}),
+        )
+        .await?;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    assert_eq!(r.json["document_ids"], json!([]));
+    assert_eq!(
+        r.json["problems"][0],
+        json!({"code": "attachment_skipped", "message": "attachment 1: unsupported_type"})
+    );
+    let ran = removals(&env).await?;
+    assert!(
+        !stored(&env, "lucia", &unread),
+        "the released attachment no import reads stayed on the disk"
+    );
+    assert_eq!(ran, 1);
+    assert!(stored(&env, "lucia", &raw), "the released mail itself went");
+    Ok(())
+}
+
+/// The removal reads who holds the bytes: a document or a waiting import of the profile keeps its file
+/// when a mail brings the same bytes as an attachment that no import reads.
+#[tokio::test]
+async fn an_attachment_no_import_reads_keeps_the_file_of_a_document_and_of_a_waiting_import() -> R {
+    use ownhealth_core::documents::{NewDocument, create_document};
+    use ownhealth_core::jobs::{EnqueueOptions, enqueue};
+    let env = env().await?;
+    let source = mailbox(&env, 1).await?;
+    let (alex, household) = (env.profile("alex"), env.fam().household_id);
+    let owner = ownhealth_core::blobs::BlobOwner::Profile(alex);
+    let filed = b"synthetic file of a document".to_vec();
+    let waiting = b"synthetic file of a waiting import".to_vec();
+    let mut tx = env.pool().begin().await?;
+    let (sha, size) = ownhealth_core::arrive::store_bytes(&mut tx, &env.rt.blobs, owner, filed.clone()).await?;
+    create_document(
+        &mut tx,
+        &NewDocument::upload(
+            household,
+            Some(alex),
+            &sha,
+            "application/octet-stream",
+            i64::try_from(size)?,
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    let mut tx = env.pool().begin().await?;
+    let (sha, _) = ownhealth_core::arrive::store_bytes(&mut tx, &env.rt.blobs, owner, waiting.clone()).await?;
+    enqueue(
+        &mut tx,
+        "import.fit",
+        &json!({"profile_id": alex, "household_id": household, "blob_sha256": sha}),
+        EnqueueOptions::default(),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let raw = lab_mail("unread-3@labnorte.example")
+        .attach("uno.bin", "application/octet-stream", filed.clone())
+        .attach("dos.bin", "application/octet-stream", waiting.clone())
+        .build();
+    let out = ingest(&env, source, &raw).await?;
+    assert_eq!(out.skipped.len(), 2, "{out:?}");
+    let ran = removals(&env).await?;
+    assert!(stored(&env, "alex", &filed), "the file of a document went");
+    assert!(stored(&env, "alex", &waiting), "the file of a waiting import went");
+    assert_eq!(ran, 2, "a removal looked at each of the two files");
+    Ok(())
+}

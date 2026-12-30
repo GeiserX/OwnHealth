@@ -1176,9 +1176,10 @@ async fn import_document(
         )
         .await?;
     }
-    tx.commit().await?;
     let mut out = summary.to_value();
     out[export.flag] = details;
+    // the mark on the document says that this is done, also for a worker that stops right after the commit
+    tx.commit().await?;
     Ok(Some(out))
 }
 

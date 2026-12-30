@@ -29,9 +29,11 @@ use uuid::Uuid;
 
 use crate::carrier::{FileFacts, has_unknown_phase};
 use crate::clinvar::PLP_CATEGORIES;
+use crate::forms::is_pgs_id;
 use crate::is_unread;
 use crate::pgx_result::{self, PgxResult, any_differ};
 use crate::schema::{CHIP_ASSAYS, UNCONFIRMED_ON_CHIP, py_str};
+use crate::sensitive::{is_carrier_gene, is_sensitive_gene};
 use crate::withdrawal::{self, not_withdrawn_sql, withdrawn_sql};
 use crate::{CATEGORIES, CONFIDENCE, EVIDENCE, Gate};
 
@@ -44,8 +46,10 @@ pub const CHIP_PPV_PCT: i64 = 16;
 pub const CHIP_PPV_CITE: &str = "https://pubmed.ncbi.nlm.nih.gov/33589468/";
 /// genomics.md 12: no percentile for a PRS that matched fewer of its variants than this.
 pub const PRS_MIN_MATCHED_PCT: f64 = 75.0;
-/// The keys of a PRS value that place the person in the distribution.
-const PRS_POSITION_KEYS: [&str; 4] = ["percentile", "z_norm1", "z_norm2", "z_score"];
+/// The longest text of the file a refused PRS keeps: the name of its condition, its trait or its reference panel.
+const PRS_TEXT_CHARS: usize = 200;
+/// What a file writes in `most_similar_pop` when no group was assigned, if it writes anything. It names no population.
+const PRS_UNKNOWN_POP: &str = "reference";
 
 #[allow(clippy::expect_used)]
 static NORMAL_PHENOTYPE: LazyLock<Regex> = LazyLock::new(|| {
@@ -161,6 +165,15 @@ pub fn withheld_reason(row: &FindingRow, gate: &Gate) -> Option<&'static str> {
         return Some("sensitive");
     }
     None
+}
+
+/// Whether a call that names `gene` gets one fixed answer under `gate`, decided before anything on file is read:
+/// the gate may hide a finding because of this gene, and no answer may tell whether there is one. For a child
+/// that includes the carrier panel, but not the genes that guide the child's prescriptions.
+pub fn gene_is_closed(gene: &str, gate: &Gate) -> bool {
+    let g = gene.trim().to_uppercase();
+    (is_sensitive_gene(Some(&g)) && (gate.minor || !gate.sensitive))
+        || (gate.minor && is_carrier_gene(Some(&g)) && !is_guided_drug_gene(&g))
 }
 
 const FINDING_COLUMNS: &str = "select f.id, f.dataset_id, f.fact_id, f.category, f.gene, f.rsid, f.hgvs, \
@@ -506,18 +519,54 @@ fn day_of(as_of: Option<NaiveDate>) -> NaiveDate {
 // ------------------------------------------------------------ PRS, chip ----
 
 /// The reason a PRS percentile is not interpretable for this person (genomics.md 12), else None.
-/// A missing match rate or ancestry counts as outside: we never assume the score applies.
+/// A missing match rate or ancestry counts as outside, and so does an ancestry the file calls unknown: we never
+/// assume the score applies.
 fn prs_refusal(value: &Value) -> Option<&'static str> {
     let matched = value.get("matched_pct").and_then(Value::as_f64);
     if matched.is_none_or(|m| m < PRS_MIN_MATCHED_PCT) {
         return Some("low_variant_match");
     }
-    let pop = value.get("most_similar_pop").and_then(Value::as_str);
+    let pop = value
+        .get("most_similar_pop")
+        .and_then(Value::as_str)
+        .filter(|p| !is_unknown_pop(p));
     let inside = value
         .get("evaluated_in")
         .and_then(Value::as_array)
         .is_some_and(|e| pop.is_some_and(|p| e.iter().any(|x| x.as_str() == Some(p))));
     (!inside).then_some("ancestry_outside_evaluation")
+}
+
+/// The reason a finding is a score that does not apply to this person, else None: also None for any other category.
+pub(crate) fn score_refusal(category: &str, fact: &Value) -> Option<&'static str> {
+    (category == "prs")
+        .then(|| prs_refusal(fact.get("value").unwrap_or(&Value::Null)))
+        .flatten()
+}
+
+fn is_unknown_pop(pop: &str) -> bool {
+    let pop = pop.trim();
+    pop.is_empty() || pop.eq_ignore_ascii_case(PRS_UNKNOWN_POP)
+}
+
+/// An ancestry group as the reference panels and the PGS Catalog write one: `EUR`, `SAS`, `NR`.
+fn is_pop_code(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|p| matches!(p.len(), 2 | 3) && p.bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+/// Whether an entry of a refused PRS value stays: which score it is, which groups it was compared with and evaluated
+/// in, and its match rates, which say why it is refused. A list of what stays, each key only in its own form, so that a
+/// position under a key OwnHealth does not know yet, or inside a known one, stays out too. What this cannot tell: the
+/// condition, the trait and the panel are the file's own text, and a match rate is any number under such a name.
+fn kept_when_refused(key: &str, v: &Value) -> bool {
+    match key {
+        "pgs_id" => v.as_str().is_some_and(is_pgs_id),
+        "most_similar_pop" => is_pop_code(v),
+        "evaluated_in" | "effect_evaluated_in" => v.as_array().is_some_and(|groups| groups.iter().all(is_pop_code)),
+        "condition" | "trait" | "reference" => v.as_str().is_some_and(|t| t.chars().count() <= PRS_TEXT_CHARS),
+        _ => (key == "matched_pct" || key.ends_with("_matched_pct")) && v.is_number(),
+    }
 }
 
 /// The note on a finding that rests on two variants of one gene. It names neither the other finding nor its
@@ -595,7 +644,7 @@ fn title(row: &FindingRow) -> String {
     {
         let pct = value
             .get("percentile")
-            .map(|p| format!("{}th percentile", py_str(Some(p))))
+            .map(|p| format!("group rank: percentile {}", py_str(Some(p))))
             .unwrap_or_default();
         parts = vec![py_str(Some(pgs)), pct];
     }
@@ -616,21 +665,36 @@ fn title(row: &FindingRow) -> String {
 }
 
 /// One finding as every surface returns it. Free text is wrapped as untrusted_text. A PRS outside
-/// its validated coverage or ancestry goes out without its position and without the producer's
-/// sentence, which quotes it.
+/// its validated coverage or ancestry goes out without its position, without a word such as "High" that
+/// stands for it, and without the file's own words on it (summary, limitations, drug guidance, why this confidence and
+/// this evidence), which can quote it.
 pub fn finding_out(row: &FindingRow) -> Value {
-    let refusal = (row.category == "prs")
-        .then(|| prs_refusal(row.fact.0.get("value").unwrap_or(&Value::Null)))
-        .flatten();
+    let refusal = score_refusal(&row.category, &row.fact.0);
     let gated;
     let row = if refusal.is_some() {
         let mut r = row.clone();
+        r.diplotype = None;
+        r.phenotype = None;
+        r.activity_score = None;
+        r.guidance_cpic_version = None;
         if let Some(fact) = r.fact.0.as_object_mut() {
             fact.shift_remove("summary");
-            if let Some(Value::Object(v)) = fact.get_mut("value") {
-                for k in PRS_POSITION_KEYS {
-                    v.shift_remove(k);
+            fact.shift_remove("limitations");
+            fact.shift_remove("drug_guidance");
+            for (part, words) in [("evidence", "native"), ("confidence", "basis")] {
+                if let Some(Value::Object(p)) = fact.get_mut(part) {
+                    p.shift_remove(words);
                 }
+            }
+            if let Some(Value::Object(v)) = fact.get_mut("value") {
+                v.retain(|k, x| kept_when_refused(k, x));
+            }
+            if let Some(Value::Object(c)) = fact.get_mut("condition") {
+                c.retain(|k, x| match k.as_str() {
+                    "name" => kept_when_refused("condition", x),
+                    "mondo" | "inheritance" => true,
+                    _ => false,
+                });
             }
         }
         gated = r;
@@ -1173,15 +1237,23 @@ pub async fn collect_findings(
     // Keep the locked counts, but never merge a hidden source into a visible one.
     let may_quote = |r: &FindingRow| ids.contains(&r.dataset_id) && withheld_reason(r, gate).is_none() && !below(r);
     let stored = visible_rows(&mut *conn, profile_id, known_at).await?;
+    // for a backup the order before #561: a hidden or retracted copy can win here, and then the finding does not show
     let rows = if q.for_backup {
-        // the order before #561: a hidden or retracted copy can win here, and then the finding does not show
-        let mut rows = dedupe_with(stored, may_quote, quotable);
-        rows.retain(|r| ids.contains(&r.dataset_id));
-        rows
+        stored
     } else {
-        dedupe_with(taking_part(stored, &ids, gate), may_quote, quotable)
+        taking_part(stored, &ids, gate)
     };
-    for r in rows {
+    // a copy that the minor rule keeps back is not among them, so no answer counts it
+    let mut hidden_sources: HashMap<String, usize> = HashMap::new();
+    if q.hidden_as_absent {
+        for r in rows.iter().filter(|r| withheld_reason(r, gate).is_some()) {
+            *hidden_sources.entry(r.fact_id.clone()).or_default() += 1;
+        }
+    }
+    for mut r in dedupe_with(rows, may_quote, quotable) {
+        if !ids.contains(&r.dataset_id) {
+            continue;
+        }
         if let Some(g) = &want_gene
             && r.gene.as_deref().unwrap_or_default().to_uppercase() != *g
         {
@@ -1190,6 +1262,13 @@ pub async fn collect_findings(
         // a row the minor rule keeps back is not among them, except for a backup: the answer is the one of a
         // child whose file does not hold this result
         let why = withheld_reason(&r, gate);
+        if q.hidden_as_absent {
+            // a child's one copy may show only because of a second variant, and that one may be hidden
+            if why.is_some() || (gate.minor && r.unknown_phase) {
+                continue;
+            }
+            r.n_sources -= hidden_sources.get(&r.fact_id).copied().unwrap_or_default();
+        }
         // read before every filter: a call the filters or the gate hide is still a call. A row that was not
         // read is none, but a hidden one is not told apart: that would say something of a hidden result
         has_call |=
@@ -1251,9 +1330,10 @@ pub async fn collect_findings(
         .map(|c| not_assessed(c))
         .collect();
     if let Some(g) = &want_gene {
+        // the row of a panel is no answer on a gene, although "cpic" and "carrier" read as gene symbols
         result.coverage = newest_cov
             .iter()
-            .filter(|c| c.target.to_uppercase() == *g)
+            .filter(|c| c.scope != "panel" && c.target.to_uppercase() == *g)
             .map(|c| coverage_out(c))
             .collect();
         result.not_assessed.retain(|n| {
@@ -1278,6 +1358,8 @@ pub async fn collect_findings(
             let reason = match covering {
                 None => json!("not_in_coverage_map"),
                 Some(c) if c.state == "not_assessed" => not_assessed(c)["reason"].clone(),
+                // true with a hidden call and without one
+                Some(_) if q.hidden_as_absent => json!("no_visible_call"),
                 // for a minor the file may hold one that the minor rule keeps back
                 Some(_) if gate.minor => json!("none_or_withheld"),
                 Some(_) => json!("no_call"),
@@ -1743,24 +1825,17 @@ mod tests {
         assert!(genes.iter().any(|g| g == "CYP2C19"));
     }
 
-    #[test]
-    fn a_drug_two_guidelines_cover_is_named_once() {
-        let fact = json!({"id": "f_1", "category": "pgx", "gene": "CYP3A5",
-        "drug_guidance": [
-            {"drug": "tacrolimus", "source": "CPIC", "level": "Strong"},
-            {"drug": "tacrolimus", "source": "DPWG", "level": "Unspecified"},
-            {"drug": "voriconazole", "source": "DPWG", "level": "Unspecified"}
-        ]});
-        let row = FindingRow {
+    fn row_of(category: &str, fact: Value) -> FindingRow {
+        FindingRow {
             id: Uuid::nil(),
             dataset_id: Uuid::nil(),
             fact_id: "f_1".into(),
-            category: "pgx".into(),
-            gene: Some("CYP3A5".into()),
+            category: category.into(),
+            gene: None,
             rsid: None,
             hgvs: None,
-            diplotype: Some("*1/*1".into()),
-            phenotype: Some("Normal Metabolizer".into()),
+            diplotype: None,
+            phenotype: None,
             activity_score: None,
             zygosity: None,
             evidence: "E1".into(),
@@ -1784,6 +1859,113 @@ mod tests {
             n_sources: 1,
             guidance_cpic_version: None,
             guidance_src: None,
+        }
+    }
+
+    /// The value of a refused score as it goes out, with one entry of its file changed.
+    fn refused_with(key: &str, v: &Value) -> Value {
+        let mut value = json!({"pgs_id": "PGS000018", "condition": "coronary artery disease",
+            "trait": "synthetic trait", "reference": "HGDP+1kGP", "most_similar_pop": "EUR",
+            "evaluated_in": ["EAS", "NR"], "effect_evaluated_in": ["EAS"], "matched_pct": 97.2, "effect_matched_pct": 66.5});
+        value[key] = v.clone();
+        let out = finding_out(&row_of("prs", json!({"category": "prs", "value": value})));
+        assert_eq!(out["prs"]["status"], "not_interpretable", "{key} {v}");
+        out["value"].clone()
+    }
+
+    /// A known key can carry the position too, in a form it never has: such an entry stays out, and the others stay.
+    #[test]
+    fn a_refused_score_keeps_a_key_only_in_its_own_form() {
+        let whole = refused_with("matched_pct", &json!(97.2));
+        assert_eq!(whole.as_object().map(Map::len), Some(9), "{whole}");
+        let (object, list) = (json!({"percentile": 86.4}), json!([86.4]));
+        let long = json!("x".repeat(PRS_TEXT_CHARS + 1));
+        let text = json!("rank 86.4");
+        let wrong = |key: &str| match key {
+            "condition" | "trait" | "reference" => vec![json!(86.4), json!(["rank 86.4"]), long.clone()],
+            "evaluated_in" | "effect_evaluated_in" => {
+                vec![
+                    json!("EAS"),
+                    text.clone(),
+                    json!(["EAS", "rank 86.4"]),
+                    json!(["EAS", {"rank": 86.4}]),
+                ]
+            }
+            "most_similar_pop" => vec![
+                text.clone(),
+                json!(["reference"]),
+                json!("eur"),
+                json!("EURO"),
+                json!(86.4),
+            ],
+            "pgs_id" => vec![text.clone(), json!("PGS000018 rank 86.4"), json!(86.4)],
+            _ => vec![text.clone(), json!("97.2")],
+        };
+        for key in whole.as_object().into_iter().flat_map(Map::keys) {
+            for v in wrong(key).iter().chain([&object, &list, &Value::Null]) {
+                let mut rest = whole.clone();
+                if let Some(m) = rest.as_object_mut() {
+                    m.shift_remove(key);
+                }
+                assert_eq!(refused_with(key, v), rest, "{key} {v}");
+            }
+        }
+        // the longest name still stays
+        let name = json!("é".repeat(PRS_TEXT_CHARS));
+        assert_eq!(refused_with("reference", &name)["reference"], name);
+    }
+
+    /// The condition a refused score is about keeps its name and codes, and nothing beside them.
+    #[test]
+    fn a_refused_score_keeps_only_the_name_and_codes_of_its_condition() {
+        let known = json!({"name": "coronary artery disease", "mondo": "MONDO:0005010", "inheritance": "complex"});
+        let mut condition = known.clone();
+        condition["rank"] = json!(86.4);
+        condition["note"] = json!("rank 86.4");
+        let said = |matched: f64| {
+            let value = json!({"pgs_id": "PGS000018", "matched_pct": matched, "most_similar_pop": "EUR",
+                "evaluated_in": ["EUR"]});
+            let out = finding_out(&row_of(
+                "prs",
+                json!({"category": "prs", "value": value, "condition": condition}),
+            ));
+            out["condition"].clone()
+        };
+        assert_eq!(said(70.5), known);
+        assert_eq!(said(97.2), condition);
+    }
+
+    /// The name of that condition has the limit of the name in the value; its codes stay without it.
+    #[test]
+    fn a_refused_score_keeps_the_name_of_its_condition_only_up_to_the_limit() {
+        let codes = json!({"mondo": "MONDO:0005010", "inheritance": "complex"});
+        for (matched, chars, stays) in [(70.5, 200, true), (70.5, 201, false), (97.2, 201, true)] {
+            let mut condition = codes.clone();
+            condition["name"] = json!("é".repeat(chars));
+            let value = json!({"pgs_id": "PGS000018", "matched_pct": matched, "most_similar_pop": "EUR",
+                "evaluated_in": ["EUR"]});
+            let out = finding_out(&row_of(
+                "prs",
+                json!({"category": "prs", "value": value, "condition": condition}),
+            ));
+            let expected = if stays { &condition } else { &codes };
+            assert_eq!(&out["condition"], expected, "{matched} {chars}");
+        }
+    }
+
+    #[test]
+    fn a_drug_two_guidelines_cover_is_named_once() {
+        let fact = json!({"id": "f_1", "category": "pgx", "gene": "CYP3A5",
+        "drug_guidance": [
+            {"drug": "tacrolimus", "source": "CPIC", "level": "Strong"},
+            {"drug": "tacrolimus", "source": "DPWG", "level": "Unspecified"},
+            {"drug": "voriconazole", "source": "DPWG", "level": "Unspecified"}
+        ]});
+        let row = FindingRow {
+            gene: Some("CYP3A5".into()),
+            diplotype: Some("*1/*1".into()),
+            phenotype: Some("Normal Metabolizer".into()),
+            ..row_of("pgx", fact)
         };
         let out = finding_out(&row);
         assert_eq!(out["drugs"], json!(["tacrolimus", "voriconazole"]));

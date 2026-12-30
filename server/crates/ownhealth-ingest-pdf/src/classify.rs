@@ -4,6 +4,7 @@
 //! patient block (name, birth date, sample id), the collection and report dates, and the report
 //! status. Every guess is shown to the person, who confirms or corrects it; nothing here is a fact.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -264,6 +265,7 @@ const LABELS: [(&str, &[&str]); 8] = [
             "fecha nac.",
             "fecha nac",
             "date of birth",
+            "birth date",
             "dob",
             "born",
             "geb.-datum",
@@ -308,6 +310,8 @@ const LABELS: [(&str, &[&str]); 8] = [
             "f. extraccion",
             "fecha toma",
             "collected",
+            "collected date/time",
+            "collection date/time",
             "collection date",
             "date collected",
             "entnahmedatum",
@@ -552,17 +556,40 @@ static OF_WHOM: LazyLock<Regex> =
 /// (`Apellidos del tutor RIVERA ORTEGA`, `Nombre tutor: ...`), also with an ordinal (`del 2º tutor`).
 static ROLE: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"^\s*(?:{DE}\s+)?(?:\d+[a-z]{{0,2}}\s+)?{ROLES}")));
 /// A heading line over someone else's block (`DATOS DEL TUTOR LEGAL`, `Datos de la madre:`), folded.
-static THEIR_HEADING: LazyLock<Regex> =
-    LazyLock::new(|| rx(&format!(r"^datos\s+{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}[^:]*:?$")));
+static THEIR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    rx(&format!(
+        r"^(?:mother|father|parent|guardian|caregiver|physician|doctor)(?:['’]s|s)?(?:\s+(?:details|information|info))?\s*:?$|^datos\s+{DE}\s+(?:\d+[a-z]{{0,2}}\s+)?{ROLES}[^:]*:?$"
+    ))
+});
 /// A heading that opens the patient's own block (`Datos del paciente`, `Datos del menor`), folded.
 static OUR_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     rx(&format!(
-        r"^datos\s+(?:{DE}\s+)?(?:paciente|usuari[oa]|menor|personales)\b"
+        r"^patient(?:['’]s)?\s+(?:details|information|info)\s*:?$|^datos\s+(?:{DE}\s+)?(?:paciente|usuari[oa]|menor|personales)\b"
     ))
 });
 /// A line that starts with the patient label (`Paciente: ...`) opens the patient's block too, when that label
 /// is the patient's (`Paciente (tutor):` is not), folded.
-static PATIENT_LINE: LazyLock<Regex> = LazyLock::new(|| rx(r"^paciente\b"));
+static PATIENT_LINE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"^(?:paciente\b|patient(?:in|\(in\)|\(e\))(?:\s*:|$)|patient(?:(?:['’]s)?\s+name)?\s*:)"));
+
+fn inline_patient_name(head: &str) -> bool {
+    const NON_NAMES: &[&str] = &[
+        "guardian",
+        "mother",
+        "father",
+        "parent",
+        "caregiver",
+        "copy",
+        "signature",
+        "consent",
+    ];
+    let Some(name) = head.strip_prefix("patient ") else {
+        return false;
+    };
+    let tokens = name_tokens(name);
+    !head.contains(':') && tokens.len() >= 2 && !NON_NAMES.iter().any(|word| tokens.contains(*word))
+}
+
 /// A role word names someone else: in a birth label's note (`F. Nac. (tutor):`), at the start of a birth value
 /// (`(tutor) 14/05/1979`) or before the colon of a label inside the line. `(edad)` is a note on the date.
 static ROLE_WORD: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"\b{ROLES}")));
@@ -693,6 +720,14 @@ pub fn order_matters(s: &str) -> bool {
     )
 }
 
+/// OCR can join a month-name date to a clock or insert an underscore at the gap.
+/// Only split a complete 4-digit year followed by a valid clock, never a serial number.
+fn separate_clock(s: &str) -> Cow<'_, str> {
+    static JOINED_CLOCK: LazyLock<Regex> =
+        LazyLock::new(|| rx(r"^(\d{1,2}\.?\s+[\p{L}\p{M}]{3,10}\.?\s+\d{4})(?:_\s*)?((?:[01]\d|2[0-3]):[0-5]\d)\b"));
+    JOINED_CLOCK.replace(s, "$1 $2")
+}
+
 /// The first date in `s`. A numeric `nn/nn/yyyy` date reads in `order`; ISO and month-name dates
 /// read the same in both.
 pub fn parse_date_in(s: &str, order: DateOrder) -> Option<NaiveDate> {
@@ -733,7 +768,7 @@ fn zone_not_utc(after_clock: &str) -> bool {
     })
 }
 
-/// The clock printed beside a collection date.
+/// The clock printed beside a collection or report date.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PrintedClock {
     /// Only a date.
@@ -788,8 +823,9 @@ fn datetime_with_clock(s: &str) -> Option<(NaiveDateTime, PrintedClock)> {
 }
 
 fn datetime_with_clock_in(s: &str, order: DateOrder) -> Option<(NaiveDateTime, PrintedClock)> {
-    let d = parse_date_in(s, order)?;
-    Some(match parse_clock(s) {
+    let separated = separate_clock(s);
+    let d = parse_date_in(&separated, order)?;
+    Some(match parse_clock(&separated) {
         Some((t, true)) => (d.and_time(t), PrintedClock::Utc),
         Some((t, false)) => (d.and_time(t), PrintedClock::OtherZone),
         None => (d.and_time(NaiveTime::MIN), PrintedClock::None),
@@ -829,6 +865,8 @@ pub struct Classification {
     /// The clock printed with `collected_at`.
     pub collected_clock: PrintedClock,
     pub reported_at: Option<NaiveDateTime>,
+    /// The clock printed with `reported_at`.
+    pub reported_clock: PrintedClock,
     pub report_status: String,
     /// The printed birth, collection and report values, kept to read again in another date order.
     pub printed_dates: PrintedDates,
@@ -867,12 +905,13 @@ impl Classification {
             .and_then(|v| datetime_with_clock_in(v, order));
         self.collected_at = collected.map(|(d, _)| d);
         self.collected_clock = collected.map_or(PrintedClock::None, |(_, c)| c);
-        self.reported_at = self
+        let reported = self
             .printed_dates
             .reported
             .as_deref()
-            .and_then(|v| datetime_with_clock_in(v, order))
-            .map(|(d, _)| d);
+            .and_then(|v| datetime_with_clock_in(v, order));
+        self.reported_at = reported.map(|(d, _)| d);
+        self.reported_clock = reported.map_or(PrintedClock::None, |(_, c)| c);
     }
 
     /// Settle the order of the page's numeric dates (`11/03/2026`: 3 November in the US, 11 March in
@@ -919,8 +958,8 @@ impl Classification {
     /// What is wrong with the dates as read, for the import's dates check, as codes
     /// ([`date_problem_text`] says each in English): a collection after `now` (`date_future`) or a
     /// report on a later day (`report_future`), a collection before the profile's birth
-    /// (`before_birth`) or after the report (`after_report`), only a report date (`report_only`), no
-    /// date at all (`date_missing`), a page that mixes day-first and month-first dates
+    /// (`before_birth`) or after the report (`after_report`; by day when the report prints no clock), only a
+    /// report date (`report_only`), no date at all (`date_missing`), a page that mixes day-first and month-first dates
     /// (`mixed_date_formats`), an order nothing settles (`date_order_unclear`), a two-digit year
     /// (`short_year_date`). A date read in the wrong order (`12/03/2026` beside a report on
     /// `11/14/2026`) usually fails one of them.
@@ -950,8 +989,13 @@ impl Classification {
         {
             problems.push("before_birth");
         }
+        // a report date printed without a clock names a day and not its midnight (#656)
+        let after = |collected: NaiveDateTime, reported: NaiveDateTime| match self.reported_clock {
+            PrintedClock::None => collected.date() > reported.date(),
+            PrintedClock::Utc | PrintedClock::OtherZone => collected > reported,
+        };
         if let (Some(a), Some(b)) = (self.collected_at, self.reported_at)
-            && a > b
+            && after(a, b)
         {
             problems.push("after_report");
         }
@@ -1012,6 +1056,7 @@ impl Default for Classification {
             collected_at: None,
             collected_clock: PrintedClock::None,
             reported_at: None,
+            reported_clock: PrintedClock::None,
             report_status: "final".into(),
             printed_dates: PrintedDates::default(),
             page_dates: PageDates::NoProof,
@@ -1069,7 +1114,18 @@ fn after_staff_word(before: &str, patient_label: bool) -> bool {
 
 /// Every label on the line with its value, empty values included, in line order.
 fn scan(line: &str) -> Vec<(&'static str, String)> {
+    // In "Patient's Name:" the possessive would otherwise become the value of "Patient".
+    // Start at the explicit Name label so the usual checks on its value still apply.
+    static NAME_PREFIX: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)^\s*patient(?:['’]s)?\s+(name\s*:)"));
+    let line = NAME_PREFIX
+        .captures(line)
+        .and_then(|m| m.get(1))
+        .map_or(line, |label| &line[label.start()..]);
     let f = fold(line);
+    // A section heading resets ownership but never supplies a name.
+    if f.trim_start().starts_with("patient") && OUR_HEADING.is_match(f.trim()) {
+        return Vec::new();
+    }
     // (start, end) in characters of the folded line, as Python indexed it
     let mut hits: Vec<(usize, usize, &str, bool)> = Vec::new();
     let mut taken: Vec<(usize, usize)> = Vec::new();
@@ -1149,7 +1205,14 @@ fn scan(line: &str) -> Vec<(&'static str, String)> {
             // (`Apellidos del tutor RIVERA ORTEGA`)
             let role = no_colon && WHOSE_KINDS.contains(kind) && ROLE.is_match(&f[end..]);
             taken.push((a, b));
-            // still taken: a doctor's name label ends the value before it, it is just never read
+            // An inline family or staff member's birth date must not become
+            // the patient's. A stand-alone English label starts the line.
+            if *lab == "birth date"
+                && (!matches!(f[..i].trim(), "" | "patient") || f[end..].trim_start().starts_with("of "))
+            {
+                of_whom = true;
+            }
+            // A staff label ends the preceding value but is not itself a patient name.
             let staff = NAME_KINDS.contains(kind) && after_staff_word(&f[..i], PATIENT_LABELS.contains(lab));
             let kind = if of_whom || role || staff { &"other" } else { kind };
             hits.push((a, b, kind, no_colon));
@@ -1206,7 +1269,8 @@ fn opens_with_role(f: &str) -> bool {
 /// never a value.
 fn next_line_value(kind: &str, next: &str) -> Option<String> {
     let v = strip_chars(next, " :|;,\t");
-    let f = fold(v);
+    let date_time = matches!(kind, "collected" | "reported");
+    let f = if date_time { fold(&separate_clock(v)) } else { fold(v) };
     if v.is_empty() || !scan(next).is_empty() || labelish(&f) || OUR_HEADING.is_match(&f) || THEIR_HEADING.is_match(&f)
     {
         return None;
@@ -1231,7 +1295,7 @@ fn next_line_value(kind: &str, next: &str) -> Option<String> {
         }
         // a two-digit year comes back too, so `classify` flags it instead of passing the page
         "birth" => (reads_as_date(v) || SHORT_YEAR_DATE.is_match(v)) && !opens_with_role(&f),
-        "collected" | "reported" => reads_as_date(v) || SHORT_YEAR_DATE.is_match(v),
+        "collected" | "reported" => reads_as_date(&f) || SHORT_YEAR_DATE.is_match(v),
         "sample" => v.split_whitespace().next().is_some_and(|t| DIGIT.is_match(t)),
         _ => false,
     };
@@ -1305,16 +1369,21 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
     let mut surnames: [Option<String>; 2] = [None, None];
     // under a heading for someone else (`DATOS DEL TUTOR`) the names and birth date are theirs, up to the
     // patient's own heading or `Paciente` line
-    let mut theirs = false;
+    let mut other_heading: Option<&str> = None;
     for (n, line) in lines.iter().enumerate() {
         let head = folded[n].trim();
+        // A guardian's form can say "Patient copy" above the guardian's own details.
+        // Only restore the inline, colonless layout after a clinician heading.
+        let clinician = other_heading.is_some_and(|h| h.starts_with("doctor") || h.starts_with("physician"));
+        let bare_patient = head == "patient" || (clinician && inline_patient_name(head));
         let ours = OUR_HEADING.is_match(head)
-            || (PATIENT_LINE.is_match(head) && scan(line).first().is_some_and(|(k, _)| *k == "name"));
+            || ((PATIENT_LINE.is_match(head) || bare_patient) && scan(line).first().is_some_and(|(k, _)| *k == "name"));
         if ours {
-            theirs = false;
+            other_heading = None;
         } else if THEIR_HEADING.is_match(head) {
-            theirs = true;
+            other_heading = Some(head);
         }
+        let theirs = other_heading.is_some();
         let mut found = label_values(line);
         found.retain(|(k, _)| !(theirs && WHOSE_KINDS.contains(k)));
         // `Nombre:` alone at the end of its line, the value on the next one
@@ -1345,10 +1414,10 @@ pub(crate) fn classify_with_language_margin(lines: &[String]) -> (Classification
                         c.sample_id = Some(tok.to_string());
                     }
                 }
-                "collected" if c.printed_dates.collected.is_none() && reads_as_date(&value) => {
+                "collected" if c.printed_dates.collected.is_none() && reads_as_date(&separate_clock(&value)) => {
                     c.printed_dates.collected = Some(value)
                 }
-                "reported" if c.printed_dates.reported.is_none() && reads_as_date(&value) => {
+                "reported" if c.printed_dates.reported.is_none() && reads_as_date(&separate_clock(&value)) => {
                     c.printed_dates.reported = Some(value)
                 }
                 "birth" | "collected" | "reported" if !reads_as_date(&value) && SHORT_YEAR_DATE.is_match(&value) => {
@@ -1693,6 +1762,31 @@ mod tests {
             c.date_problems(Some(d(2026, 11, 4)), now),
             vec!["report_future", "before_birth"]
         );
+    }
+
+    /// #656: a report date without a clock names a day, so a sample of that day is not after it. A report of the day
+    /// before is, and a report that prints a clock is compared by its time, 00:00 included.
+    #[test]
+    fn test_a_report_without_a_clock_is_compared_by_its_day() {
+        let now = d(2026, 12, 20).and_hms_opt(9, 0, 0).expect("time");
+        for (collected, reported, after) in [
+            ("2025-05-20 10:00", "2025-05-20", false),
+            ("2025-05-20", "2025-05-20", false),
+            ("2025-05-20 10:00", "2025-05-21", false),
+            ("2025-05-20 10:00", "2025-05-19", true),
+            ("2025-05-20", "2025-05-19", true),
+            ("2025-05-20 10:00", "2025-05-20 12:00", false),
+            ("2025-05-20 10:00", "2025-05-20 09:00", true),
+            ("2025-05-20 10:00", "2025-05-20 00:00", true),
+        ] {
+            let mut c = classify(&report_with(&[
+                &format!("Collected: {collected}"),
+                &format!("Reported: {reported}"),
+            ]));
+            c.settle_date_order(None, None);
+            let problems: &[&str] = if after { &["after_report"] } else { &[] };
+            assert_eq!(c.date_problems(None, now), problems, "{collected}, reported {reported}");
+        }
     }
 
     /// #438: a two-digit year is never expanded by a guessed century: it is flagged, and no date is

@@ -384,7 +384,9 @@ async fn reimport_is_idempotent_and_wrong_profile_is_refused() -> R {
     let sam = fam.profile("sam");
     let doc_sam = store_doc(&mut tx, &env.blobs, &fam, "sam", &data, "e.zip", ZIP).await?;
     let first = import_apple_health(&mut tx, &env.blobs, doc).await?;
-    assert_eq!(import_apple_health(&mut tx, &env.blobs, doc).await?, first);
+    let mut repeat = first.clone();
+    repeat.reasons.insert("already_imported".into(), 1);
+    assert_eq!(import_apple_health(&mut tx, &env.blobs, doc).await?, repeat);
     // a later export repeats the old samples: none counted twice
     let spec2 = ExportSpec {
         end: end() + Duration::days(1),
@@ -922,7 +924,8 @@ async fn a_fresh_apple_health_job_returns_the_saved_import_without_staging() -> 
     let alex = fam.profile("alex");
     let zip = zip_of(&spec(1));
     let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &zip, "export.zip", ZIP).await?;
-    let summary = import_apple_health(&mut tx, &env.blobs, doc).await?.to_value();
+    let mut repeat = import_apple_health(&mut tx, &env.blobs, doc).await?.to_value();
+    repeat["reasons"]["already_imported"] = json!(1);
     let sha: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
         .bind(doc)
         .fetch_one(&mut *tx)
@@ -949,7 +952,7 @@ async fn a_fresh_apple_health_job_returns_the_saved_import_without_staging() -> 
         dedupe_key: None,
     };
     let actual = ownhealth_ingest_structured::jobs::import_apple_health_job(ctx, job).await?;
-    assert_eq!(actual, Some(summary));
+    assert_eq!(actual, Some(repeat));
     let arrivals: i64 = sqlx::query_scalar("select count(*) from document_source where document_id = $1")
         .bind(doc)
         .fetch_one(&env.db.pool)

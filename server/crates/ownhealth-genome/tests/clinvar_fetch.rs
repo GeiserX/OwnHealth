@@ -202,6 +202,39 @@ async fn the_weekly_poll_fetches_the_release_diffs_it_and_deletes_the_file() -> 
     Ok(())
 }
 
+/// A full disk is not a failed download: the job waits with its attempts and compares the genome later.
+/// `/dev/full` refuses every byte.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_without_space_waits_and_the_genome_is_compared_later() -> R {
+    let f = fx(false).await?;
+    f.alex_genome().await?;
+    let (url, _hits) = serve(200, bgzipped(RELEASE)?).await?;
+    let s = f.source(json!({"url": url, "allow_private": true}), true).await?;
+    let file = f.e.blobs.staging_path(&format!("clinvar-{}.vcf.gz", s.id))?;
+    std::os::unix::fs::symlink("/dev/full", &file)?;
+    let run = f.poll(s.id).await?.ok_or_else(|| anyhow::anyhow!("no run"))?;
+    assert_eq!(run.status, "error", "{run:?}");
+    let job = run.job_id.ok_or_else(|| anyhow::anyhow!("no job"))?;
+    let (state, attempts, error): (String, i32, String) =
+        sqlx::query_as("select state, attempts, last_error from job where id = $1")
+            .bind(job)
+            .fetch_one(&f.e.db.pool)
+            .await?;
+    assert_eq!((state.as_str(), attempts), ("queued", 0), "{error}");
+    assert!(error.starts_with("StorageFullError: "), "{error}");
+
+    // the link went with the failed run; the same job runs again
+    sqlx::query("update job set run_after = now() where id = $1")
+        .bind(job)
+        .execute(&f.e.db.pool)
+        .await?;
+    jobs::drain(&f.ctx, "core", 10, None).await?;
+    assert_eq!(f.scalar("select count(*) from genome_event").await?, 1);
+    assert!(f.tmp_files()?.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn with_the_switch_off_nothing_is_fetched() -> R {
     let f = fx(false).await?;

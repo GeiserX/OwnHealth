@@ -1,0 +1,3 @@
+### Added
+
+- **OwnHealth can tell you when Health Auto Export stops bringing readings.** The app can stop without an error, or keep sending empty pushes, and the missing days were easy to overlook. In Connections you can now set, for each phone, how long may pass without new readings: from 6 hours to 30 days, with 36 hours as a suggestion. When it takes longer, one notice opens in the review queue of the profile. It says since when nothing new arrived, and it closes by itself when new readings come in. The Wearables page and the `get_wearables` tool then say the same. A day without readings is never shown as zero. This is off until you set a time, so the upgrade opens no notice.

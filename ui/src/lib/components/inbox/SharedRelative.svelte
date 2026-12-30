@@ -74,7 +74,7 @@
 	const keep = $derived(pending ? null : keepLocalEdits(preview));
 	const notices = $derived(previewNotices(ready));
 	// a stale approval leaves the item in place: its preview is asked for again
-	const send = (edits: Record<string, unknown>) => onact(reloadOnStale(() => acceptReview(item.id, edits), () => load(target)));
+	const send = (edits: Record<string, unknown>) => onact(reloadOnStale(() => acceptReview(item, edits), () => load(target)));
 	const accept = () => {
 		if (ready) send(acceptEdits(ready, choices));
 	};

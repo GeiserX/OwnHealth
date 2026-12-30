@@ -321,14 +321,13 @@ async fn an_agent_reads_the_note_on_one_of_two_variants_and_nothing_of_the_other
     let other_id = other["id"].as_str().unwrap_or_default().to_string();
     seed_all(&w, "lucia", &[shown, other]).await?;
     let c = guardians_agent(&w).await?;
+    // the list without a gene: a call that names HFE has one fixed answer for every child
     let list = c
-        .call_tool(
-            "get_genome_findings",
-            json!({"profile": "lucia", "gene": "HFE", "min_evidence": "E4"}),
-        )
+        .call_tool("get_genome_findings", json!({"profile": "lucia", "min_evidence": "E4"}))
         .await?
         .ok();
-    let found = list["data"]["findings"].as_array().cloned().unwrap_or_default();
+    let mut found = list["data"]["findings"].as_array().cloned().unwrap_or_default();
+    found.retain(|f| f["gene"] == "HFE");
     assert_eq!(found.len(), 1, "{list}");
     assert_eq!(found[0]["phase_note"]["code"], "phase_unknown", "{list}");
     for named in ["OTHER-TEXT", "26091128", "rs999000560", other_id.as_str()] {

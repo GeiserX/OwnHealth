@@ -26,7 +26,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::findings::{
-    CoverageRow, DatasetRow, FindingRow, coverage_rows, coverage_short, current_datasets, truthy, visible_rows,
+    CoverageRow, DatasetRow, FindingRow, coverage_rows, coverage_short, current_datasets, score_refusal, truthy,
+    visible_rows,
 };
 use crate::ingest::label_flags;
 use crate::schema::{int_of, py_repr, variant_extent};
@@ -999,10 +1000,12 @@ pub async fn lookup(
                 .filter(|_| span_reason(gate).is_none())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            // the words on a score that does not apply can quote its position
+            let refused = score_refusal(&r.category, &r.fact.0).is_some();
             json!({
                 "variation_id": v["clinvar_variation_id"],
                 "stars": ev.get("clinvar_stars").cloned().unwrap_or(Value::Null),
-                "native": ev.get("native").cloned().unwrap_or(Value::Null),
+                "native": ev.get("native").filter(|_| !refused).cloned().unwrap_or(Value::Null),
             })
         });
     let newest_cov = datasets.first().and_then(|d| cov_by_ds.get(&d.id));

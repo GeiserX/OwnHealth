@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::Result;
 use ownhealth_core::family::intake;
-use ownhealth_core::review::{HIDDEN_CHECKS, MCP_CHANGE_KIND, RECORD_SOURCE_ACCESS, STORED_MATCHES};
+use ownhealth_core::review::{
+    DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, MOVED_FROM, RECORD_SOURCE_ACCESS, STORED_MATCHES,
+};
 use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_normalize::{RefBasis, ResultReader};
 use serde_json::{Map, Value, json};
@@ -114,9 +116,25 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
         Some(payload) if kind == intake::ADOPT => {
             relative_shows(conn, caller, payload.get("suggested_ancestor_id")).await?
         }
+        // it asks to replace a result, and shows to who may read that one, as the review list does
+        Some(payload) if kind == "amended_report" => {
+            result_shows(conn, caller, payload.get("old_observation_id")).await?
+        }
+        Some(payload) if kind == "candidate_row" => {
+            result_shows(&mut *conn, caller, payload.get("supersedes")).await?
+                && result_shows(conn, caller, payload.get(MOVED_FROM)).await?
+        }
         _ => true,
     };
     Ok(shows.then_some(item))
+}
+
+/// Whether the caller reads the result an item would replace, when it names one.
+async fn result_shows(conn: &mut PgConnection, caller: &Caller<'_>, old: Option<&Value>) -> Result<bool> {
+    let Some(old) = old.and_then(Value::as_str).and_then(|id| id.parse::<Uuid>().ok()) else {
+        return Ok(true);
+    };
+    ownhealth_normalize::observations_readable(conn, caller, &[old]).await
 }
 
 /// The entries of a re-derivation that name only results this caller reads as the re-derivation did
@@ -195,11 +213,18 @@ async fn relative_shows(conn: &mut PgConnection, caller: &Caller<'_>, ancestor: 
     Ok(sensitive == Some(false))
 }
 
-/// The lists of checks an item keeps for the card's rules. They have been read by now ([`Items`]).
-const KEPT_CHECKS: [&str; 4] = [HIDDEN_CHECKS, STORED_MATCHES, "routing_checks", "unassessed_checks"];
+/// The lists of checks an item keeps for the card's rules, which have been read by now ([`Items`]), and how the date
+/// of a held row was read, which only the question about the date order uses.
+const KEPT_CHECKS: [&str; 5] = [
+    HIDDEN_CHECKS,
+    STORED_MATCHES,
+    "routing_checks",
+    "unassessed_checks",
+    DATE_READ_IN,
+];
 
 /// Take out of an item what the review card shows nobody: the relatives and fields only the family preview
-/// lists, which sources an agent could read, and the lists its checks were chosen from.
+/// lists, which sources an agent could read, the lists its checks were chosen from, and how its date was read.
 pub(super) fn without_internal_fields(item: &mut Value) {
     let kind = item["kind"].as_str().unwrap_or_default().to_string();
     if intake::is_family_kind(&kind) {
@@ -212,6 +237,7 @@ pub(super) fn without_internal_fields(item: &mut Value) {
     if kind == MCP_CHANGE_KIND {
         payload.shift_remove(RECORD_SOURCE_ACCESS);
     }
+    payload.shift_remove(MOVED_FROM);
     for key in KEPT_CHECKS {
         payload.shift_remove(key);
     }

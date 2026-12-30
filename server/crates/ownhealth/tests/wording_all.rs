@@ -42,6 +42,7 @@ const SOURCES: &[(&str, Source)] = &[
     ("dashboard", |s| Box::pin(dashboards(s))),
     ("check_drug", |s| Box::pin(drug_checks(s))),
     ("summary", |s| Box::pin(summaries(s))),
+    ("summary_stale", |_| Box::pin(async { dict_words("sum_stale") })),
     ("timeline", |_| {
         Box::pin(async {
             let mut words = dict_words("tl_end_unknown")?;
@@ -51,6 +52,23 @@ const SOURCES: &[(&str, Source)] = &[
     }),
     ("wearables_left_out", |_| {
         Box::pin(async { Ok(vec![ownhealth_ingest_structured::wearables::phrases()]) })
+    }),
+    ("wearables_partial_day", |_| {
+        Box::pin(async {
+            Ok(vec![json!([
+                ownhealth_ingest_structured::partial_days::PARTIAL_DAY_SENTENCE
+            ])])
+        })
+    }),
+    ("silent_feeds", |_| {
+        Box::pin(async {
+            let mut words = dict_words("pf_")?;
+            words.push(ownhealth_core::feeds::phrases());
+            Ok(words)
+        })
+    }),
+    ("queue_health", |_| {
+        Box::pin(async { Ok(vec![ownhealth_core::queue_health::phrases()]) })
     }),
     ("clinvar_alerts", |_| Box::pin(clinvar_alerts())),
     ("due", |s| Box::pin(due(s))),
@@ -107,6 +125,13 @@ const SOURCES: &[(&str, Source)] = &[
             words.push(json!(date_problem_text("")));
             words.push(json!(SHORT_YEAR_NO_DATE));
             words.push(json!(ownhealth_ingest_pdf::date_order::NO_PRINTED_DATES));
+            words.push(json!(ownhealth_core::review::DATE_ORDER_UNANSWERED_MESSAGE));
+            words.push(json!(ownhealth_core::review::COLLECTION_DATE_MISSING_MESSAGE));
+            words.extend(dict_words("err_collection_date_")?);
+            words.push(json!(ownhealth_ingest_pdf::AMENDED_ANOTHER_DAY));
+            words.push(json!(ownhealth_ingest_pdf::AMENDED_CHOOSE_ORDER));
+            words.extend(dict_words("err_date_order_")?);
+            words.push(json!(ownhealth_core::review::RESULT_MAY_BE_SAVED_MESSAGE));
             Ok(words)
         })
     }),
@@ -115,12 +140,26 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async { dict_words("i2_transfer_") })
     }),
     ("derived_wearables", |_| Box::pin(async { dict_words("wd_") })),
+    ("cgm_outside_range", |_| Box::pin(async { dict_words("h1_cgm_out_") })),
     ("wearables_setup", |_| Box::pin(async { dict_words("ow_setup_") })),
     ("apple_health_birth_date", |_| Box::pin(async { dict_words("i2_bd_") })),
+    ("storage_full", |_| {
+        Box::pin(async {
+            use ownhealth_core::storage::{Full, GAVE_UP, NOTHING_CHANGED, RUNS_AGAIN, Volume};
+            let mut words = dict_words("err_storage_")?;
+            words.extend([json!(NOTHING_CHANGED), json!(RUNS_AGAIN), json!(GAVE_UP)]);
+            for volume in [Volume::Temporary, Volume::Documents, Volume::Database, Volume::Server] {
+                words.push(json!(Full::unmeasured(volume).to_string()));
+            }
+            Ok(words)
+        })
+    }),
     ("search_suggestions", |_| Box::pin(async { dict_words("sg_") })),
+    ("trend_text", |_| Box::pin(async { dict_words("tt_") })),
     ("review_select_all_scope", |_| {
         Box::pin(async { dict_words("i2_sa_more") })
     }),
+    ("cited_answer", |_| Box::pin(async { dict_words("cc_") })),
     ("profile_identity", |_| Box::pin(async { dict_words("pid_") })),
     ("project_support", |_| {
         Box::pin(async { dict_words("st_project_support") })
@@ -129,6 +168,14 @@ const SOURCES: &[(&str, Source)] = &[
         Box::pin(async {
             let mut words = dict_words("cp_")?;
             words.push(ownhealth_api::routes::care_plans::phrases());
+            Ok(words)
+        })
+    }),
+    ("visit_questions", |_| {
+        Box::pin(async {
+            let mut words = dict_words("vq_")?;
+            words.push(ownhealth_api::routes::visit_questions::phrases());
+            words.push(ownhealth_ops::visit_questions_pdf::phrases());
             Ok(words)
         })
     }),
@@ -230,7 +277,8 @@ const SOURCES: &[(&str, Source)] = &[
     }),
 ];
 
-/// The UI string files the gate reads: dict.ts (en, es) and one file per other registry language.
+/// The UI string files the gate reads: dict.ts (en, es), one file per other registry language, and the
+/// files of single cards (en, es).
 const UI_TABLES: &[&str] = &[
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/dict.ts")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/de.ts")),
@@ -238,6 +286,10 @@ const UI_TABLES: &[&str] = &[
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/ca.ts")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/it.ts")),
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ui/src/lib/i18n/pt.ts")),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../ui/src/lib/i18n/cited.ts"
+    )),
 ];
 
 fn fitbit_takeout_words() -> anyhow::Result<Vec<Value>> {
@@ -502,6 +554,8 @@ async fn gaps(s: &Seeded) -> anyhow::Result<Vec<Value>> {
          "provider": "Hospital Norte", "src": ["src_example"]},
         {"key": "hole:2016-05-10:2021-11-09", "rule": "records_hole", "from": "2016-05-10", "to": "2021-11-09",
          "days": 2009, "src": ["src_example"]},
+        {"key": "claim:2025-11-10", "rule": "claim_without_report", "date": "2025-11-10",
+         "provider": "Hospital Norte", "src": []},
     ]});
     for lang in LANGS {
         out.push(render(&each, lang, &all_scopes())?);

@@ -166,6 +166,14 @@ fn always_sensitive(kind: &str) -> bool {
     health_log::kind(kind).is_some_and(|spec| !spec.forced_labels.is_empty())
 }
 
+/// A log entry without the document and the job of an accepted upload ([`documents::import_transfer`], #635).
+fn without_landed(entry: &mut Value) {
+    let [action, about] = ["action", "resource_type"].map(|key| entry[key].as_str().map(str::to_string));
+    if let Some(ids) = entry.get_mut("resource_ids").and_then(Value::as_array_mut) {
+        documents::import_transfer::without_landed_ids(action.as_deref(), about.as_deref(), ids);
+    }
+}
+
 impl Withheld {
     /// List what `reach` may not read on `profile` and hide its ids in `hidden`, which the writer
     /// checks every line against.
@@ -282,6 +290,17 @@ impl Withheld {
             sources.extend(src);
         }
         out.hide_sources(&mut *conn, sources).await?;
+        // a decision about a claim gap names the day of a claim, whose file needs read:sensitive
+        if !reach.sensitive_records {
+            let decisions: Vec<Uuid> = sqlx::query_scalar(
+                "select id from prevention_decision where profile_id = $1 and starts_with(item_key, $2)",
+            )
+            .bind(profile)
+            .bind(ownhealth_rules::claims::DUE_PREFIX)
+            .fetch_all(&mut *conn)
+            .await?;
+            out.rows.extend(decisions.iter().map(Uuid::to_string));
+        }
         for id in &out.rows {
             hidden.hide(id.clone());
         }
@@ -373,14 +392,33 @@ impl Withheld {
     async fn closed_documents(conn: &mut PgConnection, profile: Uuid, reach: ExportReach) -> Result<HashSet<Uuid>> {
         let rows: Vec<(Uuid, String, bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
             "select d.id, {}, {}, coalesce(d.flags ? 'archive_private', false),
-             exists (select 1 from observation o left join src s on s.id = o.src_id
-                     where (o.document_id = d.id or s.document_id = d.id) and cardinality(o.sensitivity) > 0)
+             exists (with recursive version(id, sensitive) as (
+                         (select f.id, cardinality(f.sensitivity) > 0 from observation f where f.document_id = d.id
+                          union all
+                          select f.id, cardinality(f.sensitivity) > 0 from observation f
+                              join src s on s.id = f.src_id where s.document_id = d.id)
+                         union
+                         select n.id, n.sensitive from version v cross join lateral (
+                             select n.id, cardinality(n.sensitivity) > 0 as sensitive from observation n
+                             where n.supersedes = v.id offset 0) n)
+                     select 1 from version where sensitive)
+             or exists (select 1 from observation_link l join observation o on o.id = l.observation_id
+                        where l.document_id = d.id and cardinality(o.sensitivity) > 0)
+             or exists (select 1 from src s join observation_link l on l.src_id = s.id
+                        join observation o on o.id = l.observation_id
+                        where s.document_id = d.id and cardinality(o.sensitivity) > 0)
              or exists (select 1 from review_item r
                         where r.document_id = d.id and oh_held_is_sensitive(r.payload->'observation'))
              or coalesce(d.flags ? 'unprojected', false)
              or (not $2 and exists (
-                 select 1 from note n join src s on s.id = n.src_id
-                 where s.document_id = d.id and cardinality(n.sensitivity) > 0 and n.kind = any($3)))
+                 with recursive version(id, hidden) as (
+                         (select f.id, cardinality(f.sensitivity) > 0 and f.kind = any($3) from note f
+                              join src s on s.id = f.src_id where s.document_id = d.id)
+                         union
+                         select n.id, n.hidden from version v cross join lateral (
+                             select n.id, cardinality(n.sensitivity) > 0 and n.kind = any($3) as hidden from note n
+                             where n.supersedes = v.id offset 0) n)
+                     select 1 from version where hidden))
              or exists (select 1 from wearable_derivation w where w.document_id = d.id and w.sensitive)
              or (coalesce(d.flags ? 'sensitive', false) and not (
                  d.flags->'sensitive' = 'true'::jsonb
@@ -601,6 +639,9 @@ impl Withheld {
 
     /// A stored row as the caller may have it, or None when it traces a hidden record.
     pub(super) fn raw_row(&self, table: &str, mut row: Value) -> Option<Value> {
+        if table == "audit_event" {
+            without_landed(&mut row);
+        }
         let Some(reach) = self.reach else {
             return Some(row);
         };
@@ -819,6 +860,38 @@ mod tests {
         );
         withheld.forget_documents(&mut resource, true, true);
         assert_eq!(resource, json!({"text": text, "flags": flags}));
+    }
+
+    /// #635: no archive names the document and the job of an accepted upload, also not a full one. Without them the
+    /// entry stays when the document is hidden: its absence would tell that there is one.
+    #[test]
+    fn a_hidden_document_keeps_the_entry_of_its_accepted_upload() {
+        let closed = Uuid::from_u128(7);
+        let mut hidden = ProfileIds::default();
+        hidden.hide(closed.to_string());
+        for reach in [None, Some(NO_RECORDS)] {
+            let withheld = Withheld {
+                documents: HashSet::from([closed]),
+                reach,
+                ..Withheld::default()
+            };
+            let shown = |action: &str, ids: Value| {
+                let entry = json!({"action": action, "resource_type": "import_transfer", "resource_ids": ids});
+                withheld.raw_row("audit_event", entry).unwrap_or_default()
+            };
+            for ids in [
+                json!(["upload", "proposal", closed, "9"]),
+                json!(["upload", "proposal"]),
+            ] {
+                let entry = shown("mcp_change_apply", ids);
+                assert_eq!(entry["resource_ids"], json!(["upload", "proposal"]), "{reach:?}");
+                assert!(!hidden.names(&entry), "{reach:?}");
+            }
+            let other = json!(["upload", "proposal", closed]);
+            let entry = shown("import_status", other.clone());
+            assert_eq!(entry["resource_ids"], other, "{reach:?}");
+            assert!(hidden.names(&entry), "{reach:?}");
+        }
     }
 
     #[test]

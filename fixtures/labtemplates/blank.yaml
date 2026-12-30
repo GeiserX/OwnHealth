@@ -1,0 +1,30 @@
+# A blank lab template definition. Copy it to <country>-<lab>.yaml and change every line.
+# See CONTRIBUTING.md, "How to add a lab template".
+#
+# It says how a report looks, never what one says. There is no field for a person, a date, a result
+# or a file: the kit makes those up. Never paste text from a real report, not even in a comment.
+
+id: es/laboratorio-ejemplo      # <country>/<lab>, unique
+lab: Laboratorio Ejemplo        # the made-up lab name printed at the top
+languages: [es, en]             # one page each; the first one sets the decimal separator
+layout:
+  font_size: 9                  # points, 6 to 12
+  row_height: 15                # points from one row to the next
+  sections: false               # true prints a title above each group (blood, biochemistry, urine)
+columns:                        # x = left edge in points on an A4 page (595 wide); headers as printed
+  - { kind: name, x: 50, es: Prueba, en: Test }
+  - { kind: value, x: 250, es: Resultado, en: Result }
+  - { kind: unit, x: 320, es: Unidades, en: Units }
+  - { kind: ref_range, x: 400, es: Valores de referencia, en: Reference range }
+  - { kind: flag, x: 520, es: Indicador, en: Flag }      # optional
+analytes:                       # keys from tests/support/catalog.rs in ownhealth-ingest-pdf
+  - hemoglobin
+  - wbc
+  - platelets
+  - glucose
+  - creatinine
+  - cholesterol_total
+  - ldl_c
+  - triglycerides
+  - tsh
+  - ferritin

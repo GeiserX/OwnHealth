@@ -6,7 +6,8 @@
 	// marked done or dismissed: a gap decided there is listed dimmed under the open ones, with what was
 	// decided, and only open gaps count. The server's own day is the day of the list, as for the letter,
 	// so a gap listed here always has its letter. `stamp` changes when the timeline reloads, so a new
-	// record refreshes the card.
+	// record refreshes the card. A visit that only an insurance claim shows has no letter: its title leaves
+	// the provider out, because a claim may name none.
 	import { gapLetterUrl, getGaps } from '#lib/api';
 	import type { GapItem, Gaps } from '#lib/api/types';
 	import NotReady from '#lib/components/pages1/NotReady.svelte';
@@ -50,6 +51,7 @@
 				<div class="w">
 					<div>{g.title}</div>
 					<div class="meta">
+						{#if g.rule === 'claim_without_report' && g.provider}<span>{g.provider}</span>{/if}
 						<span>{g.why}</span>
 						{#if g.rule === 'visit_without_report'}
 							{#if g.letter}
@@ -69,7 +71,7 @@
 				</div>
 			</div>
 		{:else}
-			{#if !d.hidden?.length}<div class="dim" style="font-size:12px">{d.withheld ? '' : t('gap_none')}</div>{/if}
+			{#if !d.hidden?.length}<div class="dim" style="font-size:12px">{d.withheld || d.claims_unread ? '' : t('gap_none')}</div>{/if}
 		{/each}
 		{#each d.hidden ?? [] as g (g.key)}
 			<div class="due gap decided">
@@ -80,6 +82,7 @@
 				</div>
 			</div>
 		{/each}
+		{#if d.claims_unread}<div class="note" style="margin-top:6px">{t('gap_claims_unread')}</div>{/if}
 		{#if d.withheld}<div class="note" style="margin-top:6px">{tp('gap_withheld', d.withheld, { scopes: d.withheld_scopes.join(', ') })}</div>{/if}
 		{#if d.items.length || d.hidden?.length}<div class="dim" style="font-size:11.5px;margin-top:6px"><a href="/due">{t('gap_due_link')}</a></div>{/if}
 	{/if}

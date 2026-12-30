@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `GET /inboxes` | the household's sources the person manages, with their health |
 //! | `POST /inboxes` | `{kind, label, profile_id?, config, secret?, poll_seconds?}`; a secret is sealed (`core::secrets`) |
+//! |  | `config.expected_hours` of a push feed (6 to 720; absent: no notice): `core::feeds` |
 //! | `GET /inboxes/{id}`, `PATCH /inboxes/{id}`, `DELETE /inboxes/{id}` | one source |
 //! | `GET /inboxes/{id}/runs?limit=` | recent runs and their errors |
 //! | `POST /inboxes/{id}/token` | a new push token, shown once (step-up) |
@@ -25,8 +26,10 @@
 //! `reconsent_needed_at`, `grant_expires_at`, `access_expires_at`, `server`, the open sync-gap
 //! alerts filed on the source's profile (`open_gaps`), and for Blue Button the distinct Medicare
 //! claims the latest pull read (`claim_count`, absent when that pull failed or its claim search did
-//! not answer): a viewer is sent no more than before v1.0. A source token gets none of them and no
-//! `can_manage`.
+//! not answer) and whether visits that only a claim shows are listed as gaps (`claim_prompts`): a
+//! viewer is sent no more than before v1.0. A source token gets none of them and no
+//! `can_manage`. A connection's row also carries `recovery` then: which period it is known to have
+//! read (`routes::recovery`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -42,6 +45,7 @@ use ownhealth_auth::sessions;
 use ownhealth_core::access::{Permission, Principal, accessible_profiles};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::features::Feature;
+use ownhealth_core::feeds;
 use ownhealth_core::secrets::{self, SecretBox, SecretString};
 use ownhealth_core::sources::{self, ManagedHealth, NewSource, Source, SourceHealth, SourcePatch, TOKEN_PREFIX};
 use ownhealth_core::{Error, Runtime};
@@ -51,6 +55,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::auth::{self, Body, R, ok};
+use super::recovery::{self, Recovery};
 use crate::Caller;
 use crate::error::ApiError;
 use crate::extract::SourceCaller;
@@ -109,6 +114,7 @@ fn check_config(kind: &str, config: &Value) -> Result<(), Error> {
         "paperless" => ownhealth_inbox::paperless::check_config(config),
         "nightscout" => ownhealth_devices::nightscout::check_config(config).map_err(Error::Invalid),
         "clinvar" => ownhealth_genome::clinvar_fetch::check_config(config).map_err(Error::Invalid),
+        k if feeds::feed_name(k).is_some() => feeds::check_config(config).map_err(Error::Invalid),
         _ => Ok(()),
     }
 }
@@ -642,6 +648,9 @@ struct HealthOut<'a> {
     managed: Option<&'a ManagedHealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
     can_manage: Option<bool>,
+    /// The period a connection has read ([`recovery`]), for who manages it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<&'a Recovery>,
 }
 
 /// Rows with their `can_manage` (none for a source token), as JSON rows and as plain rows.
@@ -652,9 +661,27 @@ fn out(rows: &[(SourceHealth, Option<bool>)]) -> (Vec<HealthOut<'_>>, Vec<Source
             row,
             managed: (*can_manage == Some(true)).then_some(&row.managed),
             can_manage: *can_manage,
+            recovery: None,
         })
         .collect();
     (json, rows.iter().map(|(h, _)| h.clone()).collect())
+}
+
+/// The recovery of the rows the caller manages; nothing for Prometheus, which does not carry it.
+async fn recoveries(
+    conn: &mut PgConnection,
+    rows: &[(SourceHealth, Option<bool>)],
+    q: &HealthQuery,
+) -> Result<HashMap<Uuid, Recovery>, ApiError> {
+    let managed: Vec<Uuid> = rows
+        .iter()
+        .filter(|(_, manages)| *manages == Some(true))
+        .map(|(h, _)| h.id)
+        .collect();
+    if managed.is_empty() || !matches!(q.format.as_deref(), None | Some("json")) {
+        return Ok(HashMap::new());
+    }
+    Ok(recovery::of_connections(conn, &managed, chrono::Utc::now()).await?)
 }
 
 /// The scopes that read what a source of `kind` brings in. A source's kind and label say what the
@@ -741,12 +768,16 @@ async fn health_all(State(rt): State<Runtime>, who: HealthCaller, Query(q): Quer
                 .map(|h| (h, None))
                 .collect(),
         };
+        let recovery = recoveries(&mut tx, &rows, &q).await?;
         tx.commit().await?;
-        Ok::<_, ApiError>(rows)
+        Ok::<_, ApiError>((rows, recovery))
     };
     match rows.await {
-        Ok(rows) => {
-            let (json, plain) = out(&rows);
+        Ok((rows, recovery)) => {
+            let (mut json, plain) = out(&rows);
+            for row in &mut json {
+                row.recovery = recovery.get(&row.row.id);
+            }
             answer(&json, &plain, &q)
         }
         Err(e) => e.into_response(),
@@ -786,12 +817,14 @@ async fn health_one(
         {
             audit_health(&mut tx, &c, "GET /api/inboxes/{id}/health", std::slice::from_ref(&row)).await?;
         }
+        let recovery = recoveries(&mut tx, std::slice::from_ref(&row), &q).await?;
         tx.commit().await?;
-        Ok::<_, ApiError>(row)
+        Ok::<_, ApiError>((row, recovery))
     };
     match row.await {
-        Ok(row) => {
-            let (json, plain) = out(std::slice::from_ref(&row));
+        Ok((row, recovery)) => {
+            let (mut json, plain) = out(std::slice::from_ref(&row));
+            json[0].recovery = recovery.get(&row.0.id);
             answer(&json[0], &plain, &q)
         }
         Err(e) => e.into_response(),
@@ -950,6 +983,7 @@ mod tests {
                 open_gaps: 0,
                 server: Some("https://fhir.labnorte.example/r4".into()),
                 claim_count: (kind == "bluebutton").then_some(42),
+                claim_prompts: (kind == "bluebutton").then_some(false),
             },
         }
     }
@@ -1000,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_count_is_visible_to_the_connection_manager() {
+    fn claim_count_and_claim_prompts_are_visible_to_the_connection_manager() {
         for manager in [Some(true), Some(false), None] {
             let rows = [(row("bluebutton"), manager)];
             let (json, _) = out(&rows);
@@ -1008,6 +1042,10 @@ mod tests {
             assert_eq!(
                 value.get("claim_count").and_then(Value::as_i64),
                 (manager == Some(true)).then_some(42)
+            );
+            assert_eq!(
+                value.get("claim_prompts").and_then(Value::as_bool),
+                (manager == Some(true)).then_some(false)
             );
         }
     }

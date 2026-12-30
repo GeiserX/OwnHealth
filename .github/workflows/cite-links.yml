@@ -16,8 +16,8 @@ permissions:
   issues: write
 
 concurrency:
-  group: cite-links
-  cancel-in-progress: false
+  group: cite-links-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check:

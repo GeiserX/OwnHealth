@@ -1,0 +1,1 @@
+- **More lab results appear for review.** OwnHealth can now read tables with centred headings and scanned rows that line up even when the heading is missing. You can check each recovered value against its place on the page. Text results such as “Amber” stay visible alongside numeric results.

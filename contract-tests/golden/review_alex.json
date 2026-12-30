@@ -261,6 +261,7 @@
           "null"
         ]
       },
+      "seen": "string",
       "status": "=open"
     }
   },

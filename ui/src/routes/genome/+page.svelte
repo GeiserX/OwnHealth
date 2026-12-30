@@ -14,10 +14,11 @@
 	import GenomeComparisons from './GenomeComparisons.svelte';
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
+	import HlaFileText from '#lib/components/HlaFileText.svelte';
 	import { day, plain } from '#lib/components/pages2/fmt';
 	import { withStepUp } from '#lib/components/pages2/stepup.svelte';
-	import { i18n, t, type Key } from '#lib/i18n/index.svelte';
-	import { dataSize, datasetsWithFiles, draftAfterSubmit, genomeEmpty, genomeQuery, gridCall, groupHla, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
+	import { fmtNum, i18n, t, type Key } from '#lib/i18n/index.svelte';
+	import { dataSize, datasetsWithFiles, draftAfterSubmit, findingTexts, genomeEmpty, genomeQuery, gridCall, groupHla, hlaConditions, hlaFileNotes, hlaMarkerText, hlaMoreInOwnGenome, hlaResult, hlaTyping, limitLines, lookupKey, releaseParts, resultCell as resultCellOf, svNote, type HlaMarker } from '#lib/logic/genome';
 	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import { reinterpText } from '#lib/logic/inbox';
@@ -174,7 +175,7 @@
 		const ids = f.variants?.length ? f.variants.map((x) => x.rsid).filter(Boolean) : [f.rsid];
 		return [ids.join(', '), f.hgvs].filter(Boolean).join(' · ');
 	}
-	const resultCell = (f: GenomeFindingFull) => resultCellOf(f, t, tf);
+	const resultCell = (f: GenomeFindingFull) => resultCellOf(f, t, tf, fmtNum);
 	// One table row per HLA gene: OwnGenome writes one finding per tested allele with the same typing.
 	const rows = $derived(groupHla(g?.findings ?? []));
 	const rowResult = (f: GenomeFindingFull & { hla_markers?: HlaMarker[] }) =>
@@ -393,6 +394,14 @@
 							{#if f.confirm_clinically || f.chip_note}<div class="dim" style="font-size:11px">{t('i2_confirm_clin')}</div>{/if}
 							{#if f.chip_note}<div class="dim" style="font-size:11px">{tf('gen_chip_note', { pct: f.chip_note.ppv_pct })} <a href={f.chip_note.cite} target="_blank" rel="noopener">PubMed</a></div>{/if}
 							{#if f.phase_note}<div class="dim" style="font-size:11px">{t('gen_phase_note')}</div>{/if}
+							<!-- The file's own words, shown as plain text: a label alone does not say that a call is uncertain. -->
+							{#each findingTexts(f) as w, i (i)}
+								<div class="gsrc dim">
+									{#if w.summary}<div>{w.label ? w.label + ' · ' : ''}{t('gen_src_summary')}: {w.summary}</div>{/if}
+									{#if w.basis}<div>{w.label && !w.summary ? w.label + ' · ' : ''}{t('gen_src_basis')}: {w.basis}</div>{/if}
+								</div>
+							{/each}
+							{#if f.hla_markers}<HlaFileText conditions={hlaConditions(f.hla_markers, t)} says={t('gen_src_summary')} notes={hlaFileNotes(f.hla_markers, t)} title={t('gen_hla_file_more')} none={t('gen_hla_none')} unread={t('gen_hla_unread')} />{/if}
 						</td>
 						<td>{#each f.hla_evidences?.length ? f.hla_evidences : [f.evidence] as ev, i (ev)}{i ? ' ' : ''}<span class="pgx ev-{ev}" title={t('i2_ev_' + ev)}>{ev}</span>{/each}</td>
 						<td>{#if f.confidence}<span class="pill {conf(f.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + f.confidence)}</span>{:else}<span class="dim">—</span>{/if}</td>
@@ -460,7 +469,8 @@
 				<li>
 					<span class="chip" title={w.category}>{catLabel(w.category)}</span>
 					<b>{w.gene ?? '—'}</b>
-					<span class="muted">{resultCellOf(w, t, tf)}</span>
+					<span class="muted">{resultCellOf(w, t, tf, fmtNum)}</span>
+					{#if w.category === 'prs' && w.confidence}<span class="pill {conf(w.confidence)}"><i aria-hidden="true"></i>{t('i2_conf_' + w.confidence)}</span>{/if}
 					<span class="dim">· {tf('gen_wd_on', { date: day(w.withdrawn_at) })}</span>
 					<div class="wdreason">{w.reason}</div>
 					{#if canWrite}<button class="btn sm" onclick={() => restore(w)}>{t('gen_wd_restore')}</button>{/if}
@@ -536,6 +546,14 @@
 		.gtab td:nth-child(7) {
 			display: none;
 		}
+	}
+	/* Text from the genome file can be long or hold one long word: it wraps in its cell and never widens the page. */
+	.gsrc {
+		min-width: 18ch;
+		max-width: 60ch;
+		margin-top: 4px;
+		font-size: 11px;
+		overflow-wrap: anywhere;
 	}
 	.locks {
 		display: flex;

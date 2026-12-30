@@ -14,12 +14,14 @@ use axum::Router;
 use axum::routing::get;
 use common::{Env, JSON, R, family, store_doc};
 use ownhealth_core::Error;
-use ownhealth_core::blobs::BlobStore;
+use ownhealth_core::blobs::{BlobOwner, BlobStore, REMOVE_UPLOAD_JOB, sha256_of};
 use ownhealth_core::connector_oauth::SourceHttp;
+use ownhealth_core::dedup::record_pulled;
 use ownhealth_core::demo::Family;
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{DROP_MOVED_JOB, NewDocument, create_document};
 use ownhealth_core::health_log::RECORD_KIND_SYSTEM;
 use ownhealth_core::ingest::ImportSummary;
+use ownhealth_core::jobs::{JobContext, drain};
 use ownhealth_core::net::Egress;
 use ownhealth_core::records::list_records;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
@@ -900,6 +902,126 @@ async fn a_pull_moved_to_another_profile_imports_again_for_its_own() -> R {
         "{again:?}"
     );
     assert_eq!(conditions(&mut tx, p).await?, 1);
+    Ok(())
+}
+
+/// The removals of old files that wait: `(profile, file)`.
+async fn queued_removals(conn: &mut PgConnection) -> anyhow::Result<Vec<(Uuid, String)>> {
+    Ok(sqlx::query_as(
+        "select (payload->>'profile_id')::uuid, payload->>'blob' from job \
+         where kind = $1 and state = 'queued' order by id",
+    )
+    .bind(REMOVE_UPLOAD_JOB)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// A pull moves to Sam and the same resources come again for Alex: Alex's copy of the first pull goes
+/// once no item names it, and the moved document keeps its own.
+#[tokio::test]
+async fn a_pull_after_a_move_lets_the_first_copy_go() -> R {
+    let env = Env::new().await?;
+    ownhealth_auth::household::register();
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let (alex, sam) = (fam.profile("alex"), fam.profile("sam"));
+    let (alexs, sams) = (BlobOwner::Profile(alex), BlobOwner::Profile(sam));
+    let source = smart_source(&mut c, &fam, "alex").await?;
+    let first = searchset("a", vec![htn("1", "2015-03"), care_plan()]);
+    let second = searchset("b", vec![htn("1", "2015-03"), care_plan()]);
+    let (old, new) = (sha256_of(&first), sha256_of(&second));
+    let (doc, _) = pull(&mut c, &env.blobs, &fam, source, &first).await?;
+    let mut tx = env.db.pool.begin().await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, doc, sam, fam.user("alex"), None).await?;
+    tx.commit().await?;
+    let settings = Arc::new(env.db.settings(env.dir.path())?);
+    let ctx = JobContext::new(env.db.pool.clone(), settings, env.blobs.clone());
+    let kinds = [DROP_MOVED_JOB.to_string(), REMOVE_UPLOAD_JOB.to_string()];
+    assert_eq!(
+        drain(&ctx, "core", 10, Some(&kinds)).await?,
+        1,
+        "the move's own removal"
+    );
+    assert!(
+        env.blobs.exists(alexs, &old),
+        "the first copy went while the ledger names it"
+    );
+    assert!(env.blobs.exists(sams, &old), "the moved document has no copy");
+
+    let (_, again) = pull(&mut c, &env.blobs, &fam, source, &second).await?;
+    assert_eq!((again.new, again.duplicate), (2, 0), "{again:?}");
+    assert_eq!(
+        queued_removals(&mut c).await?,
+        [(alex, old.clone())],
+        "one removal for both items"
+    );
+    drain(&ctx, "core", 10, Some(&kinds)).await?;
+    assert!(!env.blobs.exists(alexs, &old), "the first copy stayed");
+    assert!(env.blobs.exists(sams, &old), "the moved document lost its copy");
+    assert!(env.blobs.exists(alexs, &new), "the new pull lost its file");
+    Ok(())
+}
+
+/// What an item that comes again lets go: the file it named before, for the profile whose copy it was.
+#[tokio::test]
+async fn an_item_that_comes_again_lets_go_only_the_copy_it_held() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (alex, sam) = (fam.profile("alex"), fam.profile("sam"));
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let bytes = searchset("a", vec![care_plan()]);
+    let doc = store_pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    let (old, new) = (sha256_of(&bytes), sha256_of(b"a later synthetic pull"));
+    let held: Uuid = sqlx::query_scalar(
+        "insert into quarantine_item (household_id, source_id, raw_blob, reason) \
+         values ($1, $2, decode($3, 'hex'), 'no_profile') returning id",
+    )
+    .bind(fam.household_id)
+    .bind(source)
+    .bind(&old)
+    .fetch_one(&mut *tx)
+    .await?;
+    let nothing: Vec<(Uuid, String)> = Vec::new();
+    for (n, (row, profile, sha, goes)) in [
+        // the same bytes for the same profile
+        ("seen_at = seen_at", alex, &old, nothing.clone()),
+        // other bytes, or another profile
+        ("seen_at = seen_at", alex, &new, vec![(alex, old.clone())]),
+        ("seen_at = seen_at", sam, &old, vec![(alex, old.clone())]),
+        // a row from before the ledger named a profile: its document's profile
+        ("profile_id = null", alex, &new, vec![(alex, old.clone())]),
+        ("profile_id = null", alex, &old, nothing.clone()),
+        // held mail has no owner yet, and a released file was let go before
+        (
+            "profile_id = null, document_id = null, quarantine_id = $3",
+            alex,
+            &new,
+            nothing.clone(),
+        ),
+        ("raw_released_at = now()", alex, &new, nothing.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = format!("CarePlan/{n}");
+        record_pulled(&mut tx, source, &item, &old, doc, alex).await?;
+        assert_eq!(queued_removals(&mut tx).await?, nothing, "case {n}: a new item");
+        let sql =
+            format!("update source_item set {row} where source_id = $1 and external_id = $2 and $3::uuid is not null");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(source)
+            .bind(&item)
+            .bind(held)
+            .execute(&mut *tx)
+            .await?;
+        record_pulled(&mut tx, source, &item, sha, doc, profile).await?;
+        assert_eq!(queued_removals(&mut tx).await?, goes, "case {n}: {row}");
+        sqlx::query("delete from job where kind = $1")
+            .bind(REMOVE_UPLOAD_JOB)
+            .execute(&mut *tx)
+            .await?;
+    }
     Ok(())
 }
 

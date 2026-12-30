@@ -10,6 +10,7 @@ pub mod clinvar_fetch;
 pub mod couple;
 mod extents;
 pub mod findings;
+pub mod forms;
 pub mod ingest;
 pub mod lookup;
 pub mod pgx_result;
@@ -404,6 +405,9 @@ pub struct FindingsQuery<'a> {
     /// hidden copy of a finding can win over one that shows. Only for the hash in a backup's manifest
     /// (`ownhealth_rules::backup_hash`), never for an answer, a page or a stored state.
     pub for_backup: bool,
+    /// Answer as if a finding the gate hides were not on file: no count, no reason and no number comes from one.
+    /// The caller then says that one could exist, and gives no count.
+    pub hidden_as_absent: bool,
 }
 
 /// Gated findings with evidence, confidence, call_state and src; coverage first for a gene query.

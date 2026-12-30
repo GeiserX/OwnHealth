@@ -101,7 +101,13 @@
 //! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
 //! `Rank::closes_the_order`). Step 9 rows are taken outside this file and not recorded: a path that
 //! saves a version of a record it locked (a correction) takes the writer lock of its table first, so
-//! it never waits for that lock while it holds a row an archive batch waits for.
+//! it never waits for that lock while it holds a row an archive batch waits for. A correction of a result
+//! takes the documents its new version names before that row too
+//! (`review_locks::lock_correction_documents`): a move of one holds it and waits for the row. An accept
+//! that replaces a result takes them with its item (`review_locks::lock_review_item`), and after that only
+//! without waiting (`review_locks::hold_replaced_result`, `review_locks::hold_newest_version`). A
+//! re-derivation takes those of every result it reads, after their profiles
+//! (`review_locks::lock_rederived_documents`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1166,6 +1172,45 @@ fn require_transaction(conn: &PgConnection) -> Result<()> {
             "locks of the review order are taken inside a transaction".into(),
         ))
     }
+}
+
+/// Take `documents` `FOR KEY SHARE` without waiting, in `conn`'s open transaction: the documents a path
+/// finds only after it holds rows of a later step. A lock that never waits closes no cycle wherever it is
+/// taken, so the order check records it without refusing it. A document that another transaction moves or
+/// removes fails with `lock_not_available` (55P03): the caller's transaction ends and the request runs again.
+pub(crate) async fn share_documents_now(conn: &mut PgConnection, documents: &[Uuid]) -> Result<()> {
+    require_transaction(conn)?;
+    let found: Vec<Uuid> =
+        sqlx::query_scalar("select id from document where id = any($1) order by id for key share nowait")
+            .bind(documents)
+            .fetch_all(&mut *conn)
+            .await?;
+    if cfg!(debug_assertions) {
+        let mut order = HeldOrder::read(&mut *conn, Check::Off).await?;
+        for id in found {
+            order.record(Rank::Row(Step::Document, id), RowMode::KeyShare as u8);
+        }
+        order.write(conn).await?;
+    }
+    Ok(())
+}
+
+/// Try a document row `FOR SHARE` without waiting, in `conn`'s open transaction: the pass over the expired leases
+/// asks for the document of an import that may still be open, while it holds the job's row. A try never waits, so it
+/// closes no cycle wherever it is taken, and the order check records it without refusing it. False, holding nothing,
+/// when another transaction holds the row, and also when the document is gone: the caller's read tells the two apart.
+pub(crate) async fn try_share_document(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
+    require_transaction(conn)?;
+    let found: Option<Uuid> = sqlx::query_scalar("select id from document where id = $1 for share skip locked")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if cfg!(debug_assertions) && found.is_some() {
+        let mut order = HeldOrder::read(&mut *conn, Check::Off).await?;
+        order.record(Rank::Row(Step::Document, id), RowMode::Share as u8);
+        order.write(conn).await?;
+    }
+    Ok(found.is_some())
 }
 
 /// Try the shared write claims of `copies` (`(owner id, sha)`, None for a plain-only owner) without

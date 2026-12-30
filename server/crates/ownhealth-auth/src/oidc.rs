@@ -358,6 +358,12 @@ fn verify_id_token(cfg: &OidcConfig, issuer: &str, id_token: &str, jwks: Value, 
 
 #[cfg(test)]
 mod tests {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::rsa::KeySize;
+    use aws_lc_rs::signature::{
+        KeyPair, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512, RSA_PSS_SHA256, RsaKeyPair, RsaSignatureEncoding,
+    };
+
     use super::*;
 
     #[test]
@@ -394,5 +400,69 @@ mod tests {
         // the trimmed config value is not what the provider signs
         assert!(verify_id_token(&cfg, &cfg.issuer, &token(published), jwks.clone(), "n").is_err());
         assert!(verify_id_token(&cfg, published, &token(&cfg.issuer), jwks, "n").is_err());
+    }
+
+    fn b64u(b: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    }
+
+    /// The JWKS of a provider with this one RSA key. `zero`: the modulus keeps the leading zero byte of
+    /// its DER form, as some providers publish it.
+    fn rsa_jwks(key: &RsaKeyPair, zero: bool) -> Value {
+        // RSAPublicKey for 2048 bits and e = 65537: 8 bytes of headers, a zero, the modulus, a header, e
+        let der = key.public_key().as_ref();
+        assert_eq!((der.len(), der[8], &der[265..]), (270, 0, &[2, 3, 1, 0, 1][..]));
+        let n = &der[if zero { 8 } else { 9 }..265];
+        json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "n": b64u(n), "e": b64u(&der[267..])}]})
+    }
+
+    /// Header and claims, and the signature over them.
+    fn rsa_jwt(key: &RsaKeyPair, alg: &str, how: &'static RsaSignatureEncoding, claims: &Value) -> (String, Vec<u8>) {
+        let header = json!({"alg": alg, "typ": "JWT", "kid": "k1"}).to_string();
+        let input = format!("{}.{}", b64u(header.as_bytes()), b64u(claims.to_string().as_bytes()));
+        let mut signature = vec![0; key.public_modulus_len()];
+        key.sign(how, &SystemRandom::new(), input.as_bytes(), &mut signature)
+            .expect("an RSA signature");
+        (input, signature)
+    }
+
+    /// The keys are made here, and AWS-LC signs: the library that checks an ID token did not write it.
+    #[test]
+    fn an_rsa_signed_id_token_counts_only_with_the_signature_of_its_provider() {
+        let issuer = "https://id.example";
+        let cfg = OidcConfig::new(issuer, "ownhealth");
+        let new_key = || RsaKeyPair::generate(KeySize::Rsa2048).expect("an RSA key");
+        let (key, other) = (new_key(), new_key());
+        let now = Utc::now().timestamp();
+        let claims = |sub: &str| json!({"iss": issuer, "aud": "ownhealth", "sub": sub, "exp": now + 300, "iat": now, "nonce": "n"});
+        let subject = |input: &str, signature: &[u8], jwks: Value| {
+            let token = format!("{input}.{}", b64u(signature));
+            verify_id_token(&cfg, issuer, &token, jwks, "n").map(|c| c["sub"].clone())
+        };
+        let ways: [(&str, &'static RsaSignatureEncoding); 4] = [
+            ("RS256", &RSA_PKCS1_SHA256),
+            ("RS384", &RSA_PKCS1_SHA384),
+            ("RS512", &RSA_PKCS1_SHA512),
+            ("PS256", &RSA_PSS_SHA256),
+        ];
+        for (alg, how) in ways {
+            let (input, signature) = rsa_jwt(&key, alg, how, &claims("alex"));
+            for zero in [false, true] {
+                let got = subject(&input, &signature, rsa_jwks(&key, zero));
+                assert_eq!(got, Ok(json!("alex")), "{alg}, leading zero: {zero}");
+            }
+            // the same token with one thing wrong
+            let (other_claims, _) = rsa_jwt(&key, alg, how, &claims("sam"));
+            let mut changed = signature.clone();
+            changed[100] ^= 1;
+            for (what, input, signature, signer) in [
+                ("the key of another provider", &input, &signature, &other),
+                ("a changed signature", &input, &changed, &key),
+                ("a signature of other claims", &other_claims, &signature, &key),
+            ] {
+                let got = subject(input, signature, rsa_jwks(signer, false));
+                assert_eq!(got, Err("Signature verification failed".into()), "{alg}: {what}");
+            }
+        }
     }
 }

@@ -503,9 +503,11 @@ async fn the_history_and_physical_imports_into_the_matching_profile_and_holds_th
         .await?;
     assert_eq!(flags["ccda"]["sections"].as_array().map(Vec::len), Some(17));
     assert_eq!(flags["import"]["accepted"], json!(s.accepted));
-    // a second run reads the stored summary and adds nothing
+    // a second run reads the stored summary, marks it as a repeat and adds nothing
     let again = import_ccda(&mut tx, &env.blobs, doc).await?;
-    assert_eq!(again, s);
+    let mut repeat = s.clone();
+    repeat.reasons.insert("already_imported".into(), 1);
+    assert_eq!(again, repeat);
     assert_eq!(open_items(&mut tx, doc, "fhir_unmapped_summary").await?.len(), 8);
     Ok(())
 }
@@ -2307,7 +2309,9 @@ async fn slice_21_the_note_count_and_original_are_kept_on_the_document() -> R {
         env.blobs
             .get_bytes(ownhealth_core::blobs::BlobOwner::Profile(p), &sha)?
     );
-    assert_eq!(import_ccda(&mut tx, &env.blobs, doc).await?, s);
+    let mut repeat = s.clone();
+    repeat.reasons.insert("already_imported".into(), 1);
+    assert_eq!(import_ccda(&mut tx, &env.blobs, doc).await?, repeat);
     Ok(())
 }
 

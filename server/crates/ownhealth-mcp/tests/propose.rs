@@ -1004,7 +1004,8 @@ fn one_ldl(w: &World) -> Value {
 
 /// Issue 549: a repeated proposal to stop a medication names the match only while the agent may read
 /// that record. Afterwards it is answered as a new call would be, also when only the number of matches
-/// told of a sensitive one, or when the record became sensitive later.
+/// told of a sensitive one, or when the record became sensitive later. It never names a record that its
+/// own review does not change (issue 583).
 #[tokio::test]
 async fn a_repeated_medication_proposal_never_tells_of_a_sensitive_one() -> R {
     let w = world().await?;
@@ -1063,7 +1064,12 @@ async fn a_repeated_medication_proposal_never_tells_of_a_sensitive_one() -> R {
     w.exec("update mcp_rate set tokens = 20").await?;
     for (name, id, first) in &calls {
         let repeated = proposed(&c, &stop(name), *id).await?;
-        let new = proposed(&c, &stop(name), Uuid::new_v4()).await?;
+        let mut new = proposed(&c, &stop(name), Uuid::new_v4()).await?;
+        if *name == "Synthetic tablet B" {
+            // two records matched the first call, so its proposal holds neither
+            let left = new.as_object_mut().and_then(|data| data.shift_remove("matched"));
+            assert!(left.is_some_and(|matched| matched.is_object()), "{name}");
+        }
         // as text: the order of the keys would tell the two apart too
         assert_eq!(repeated.to_string(), new.to_string(), "{name}");
         let ordinary = ["Atorvastatin 20 mg", "Synthetic tablet D"].contains(name);
@@ -1086,6 +1092,61 @@ async fn a_repeated_medication_proposal_never_tells_of_a_sensitive_one() -> R {
     let older = "update mcp_receipt set response = (response::jsonb #- '{basis,results}')::json where request_id = $1";
     sqlx::query(older).bind(id).execute(&w.db.pool).await?;
     assert_eq!(proposed(&c, &stop(name), *id).await?, *first);
+    Ok(())
+}
+
+/// Issue 583: once the agent may no longer read the record its proposal would stop, a repeat does not
+/// name another current record with the same name. It names that one when the proposal holds it.
+#[tokio::test]
+async fn a_repeated_medication_proposal_names_only_the_record_its_review_changes() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut conn = w.conn().await?;
+    let name = "Synthetic tablet E";
+    let med = |labels: Value| json!({"profile_id": alex, "name": name, "started": "2026-03-10", "sensitivity": labels});
+    add_record_json(&mut conn, "medication", med(json!([])), alex).await?;
+    let current = "select id from medication_statement where profile_id = $1 and name = $2 \
+                   and superseded_at is null and sensitivity = '{}'";
+    let old: Uuid = sqlx::query_scalar(current)
+        .bind(alex)
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await?;
+    let token = w.tok_scopes(scopes(&["read:records", "write:propose"]));
+    let c = w.connect(&token.await?).await?;
+    let mut call = stop(name);
+    let id = Uuid::new_v4();
+    call["request_id"] = json!(id);
+    let answer = c.call_tool("propose", call).await?.ok();
+    let handle = answer["data"]["proposal_id"].as_str().unwrap_or_default().to_string();
+    let first = told(&answer);
+    assert!(first["matched"].is_object(), "{first}");
+
+    let marked = RecordIn::from_json("medication", med(json!(["mental_health"])))?;
+    let src = SrcRef::New(manual(alex));
+    supersede_record(&mut conn, old, &marked, &src, "person", "synthetic").await?;
+    add_record_json(&mut conn, "medication", med(json!([])), alex).await?;
+    let other: Uuid = sqlx::query_scalar(current)
+        .bind(alex)
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await?;
+
+    let repeated = proposed(&c, &stop(name), id).await?;
+    assert_eq!(item(&w, &handle).await?["payload"]["match_id"], json!(old));
+    assert!(
+        repeated.get("matched").is_none(),
+        "it names a record its review does not change: {repeated}"
+    );
+    // the control: a call with the same content and no request id moves the open proposal to the other
+    let new = told(&c.call_tool("propose", stop(name)).await?.ok());
+    assert_eq!(item(&w, &handle).await?["payload"]["match_id"], json!(other));
+    assert!(
+        new["matched"].is_object() && new["matched"] != first["matched"],
+        "{new}"
+    );
+    let repeated = proposed(&c, &stop(name), id).await?;
+    assert_eq!(repeated["matched"], new["matched"]);
     Ok(())
 }
 

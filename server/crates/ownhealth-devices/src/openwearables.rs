@@ -37,6 +37,9 @@ use crate::{scores, store};
 #[path = "gaps.rs"]
 mod gaps;
 use gaps::{ConnectionHealth, Connections, Status};
+#[path = "coverage.rs"]
+mod coverage;
+pub use coverage::{Earlier, Feed, Preview, feeds};
 
 const KIND: &str = "openwearables";
 const PURPOSE: &str = "openwearables_api_key";
@@ -697,6 +700,8 @@ fn mark(cursor: Option<&Value>, provider: &str) -> Option<DateTime<Utc>> {
 /// Failed re-reads a vendor still owes: the starts of the UTC days that did not read, oldest first, at
 /// most this many (the oldest go first).
 const MAX_HOLES: usize = 31;
+/// Days one poll reads per vendor at most, the owed ones included.
+const READS_PER_POLL: usize = MAX_DAYS_PER_POLL + MAX_HOLES;
 
 /// The starts of the UTC days that [from, to) touches.
 fn utc_days(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<DateTime<Utc>> {
@@ -801,23 +806,34 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
     // nothing of it arrives. Its rows that do not read on days it already stored are read again for the
     // overlap; that is not news.
     let mut unreadable = Vec::new();
+    let known = gaps::observed_connections(cursor.as_ref());
     for &provider in &active {
         let new_before = out.new;
         let mut unreadable_new = 0;
-        let stored_until = mark(cursor.as_ref(), provider).map(|t| t.min(now));
+        let saved = mark(cursor.as_ref(), provider);
+        let stored_until = saved.map(|t| t.min(now));
         let window = stored_until.map_or(now - Duration::days(BACKFILL_DAYS), |t| {
             t - Duration::days(OVERLAP_DAYS)
         });
         // The days that failed before and fell out of the re-read window are read first, one day each,
         // then the window. A day that fails again stays owed; one that reads is settled.
-        let owed: Vec<DateTime<Utc>> = holes(cursor.as_ref(), provider)
+        let (owed, in_window): (Vec<DateTime<Utc>>, Vec<_>) = holes(cursor.as_ref(), provider)
             .into_iter()
-            .filter(|day| *day < window)
-            .collect();
+            .partition(|day| *day < window);
+        // What this poll's window proves read. The report came before these reads, so they hold all the
+        // vendor had sent by its last sync. A report without a sync time keeps the last known one.
+        let stretch = coverage::Stretch {
+            from: window,
+            synced: connections
+                .get(provider)
+                .and_then(|report| report.last_synced_at)
+                .or_else(|| known.get(provider).and_then(|health| health.last_synced_at)),
+            first_pull: stored_until.is_none(),
+        };
         let mut still_owed: Vec<DateTime<Utc>> = owed.clone();
         let mut queue = owed.into_iter();
         let mut next_from = window;
-        for _ in 0..MAX_DAYS_PER_POLL + MAX_HOLES {
+        for _ in 0..READS_PER_POLL {
             let (from, owed_day) = match queue.next() {
                 Some(day) => (day, true),
                 None => (next_from, false),
@@ -888,12 +904,20 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
                     observed_at: Some(now),
                     ..*report
                 });
+            // A day of the window that failed before stays owed until this poll has read it again, so a
+            // poll that stops first does not lose it. Up to the saved mark, not the one cut to now: after a
+            // clock set back, the days between the two are not read here.
+            let unread = in_window
+                .iter()
+                .filter(|day| saved.is_some_and(|until| (**day + Duration::days(1)).min(until) > to));
+            let owes: Vec<DateTime<Utc>> = still_owed.iter().chain(unread).copied().collect();
             let Some(next) = store_day(
                 ctx,
                 source,
                 &binding,
                 cursor.as_ref(),
-                (provider, &still_owed),
+                (provider, &owes),
+                (!owed_day).then_some(stretch),
                 to,
                 bundle,
                 unreadable_start,
@@ -985,6 +1009,7 @@ async fn poll(ctx: &JobContext, base: &Url, source: Uuid) -> Result<RunOutcome> 
     }
     let mut next = cursor.unwrap_or_else(|| json!({}));
     next[gaps::CURSOR_KEY] = json!(observed);
+    next[coverage::REPORTED_AT_KEY] = json!(now);
     if let Some(next) = next.as_object_mut() {
         next.shift_remove(gaps::REPORT_FAILED_KEY);
     }
@@ -1089,7 +1114,8 @@ async fn lock_live_binding(
 }
 
 /// Store one vendor's day and move its cursor to `to`, in one transaction, with the days it still
-/// owes (`holes`). None when the binding changed since the poll read it: nothing is written then. `unreadable_start` starts the vendor's clock
+/// owes (`holes`) and the period known to be read (`covered`; `stretch` is what this poll's window has
+/// read, none for a single owed day). None when the binding changed since the poll read it: nothing is written then. `unreadable_start` starts the vendor's clock
 /// for rows that do not read, if it is not running, when the day stores no new usable row; it is the
 /// vendor's whole health when the cursor holds none yet.
 #[allow(clippy::too_many_arguments)]
@@ -1099,6 +1125,7 @@ async fn store_day(
     binding: &Binding,
     cursor: Option<&Value>,
     (provider, owed): (&str, &[DateTime<Utc>]),
+    stretch: Option<coverage::Stretch>,
     to: DateTime<Utc>,
     bundle: Bundle,
     unreadable_start: Option<ConnectionHealth>,
@@ -1118,7 +1145,8 @@ async fn store_day(
     let mut owed = owed.to_vec();
     owed.sort_unstable();
     owed.dedup();
-    let owed = &owed[owed.len().saturating_sub(MAX_HOLES)..];
+    let (forgotten, owed) = owed.split_at(owed.len().saturating_sub(MAX_HOLES));
+    coverage::advance(&mut next, provider, stretch, to, forgotten.last().copied());
     if owed.is_empty() {
         if let Some(holes) = next.get_mut("holes").and_then(Value::as_object_mut) {
             holes.shift_remove(provider);

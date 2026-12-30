@@ -802,6 +802,28 @@ mod tests {
         assert_eq!(c.rows[0]["risk"], Value::Null);
         assert_eq!(c.rows[0]["b"]["label"], text("side.carrier_unconfirmed", "es", &[]));
         assert!(!c.rows[0]["text"].as_str().unwrap_or_default().contains("1 entre 4"));
+        // the way to a figure that exists: nothing records a clinical test as the confirmation
+        for (lang, end) in [
+            ("en", "until both results are confirmed by sequencing."),
+            (
+                "es",
+                "hasta que los dos resultados estén confirmados por secuenciación.",
+            ),
+            ("de", "wenn beide Ergebnisse durch Sequenzierung bestätigt sind."),
+            (
+                "fr",
+                "tant que les deux résultats ne sont pas confirmés par séquençage.",
+            ),
+            ("ca", "fins que els dos resultats estiguin confirmats per seqüenciació."),
+            (
+                "it",
+                "finché entrambi i risultati non sono confermati con il sequenziamento.",
+            ),
+            ("pt", "até os dois resultados estarem confirmados por sequenciação."),
+        ] {
+            let said = text("row.ar_both_unconfirmed", lang, &[]);
+            assert!(said.ends_with(end), "{lang}: {said}");
+        }
         Ok(())
     }
 

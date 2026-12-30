@@ -1,16 +1,13 @@
 // The UI language registry. Adding a language is one data PR:
-// - its file next to this one (`de.ts`: `export const de: Table = { ... }`, every key of dict.en), and
-//   its entry below. The Table type fails `pnpm run check` on a missing or unknown key, and
-//   tests/langs.test.ts fails on an empty one;
+// - its file next to this one (`de.ts`: `export const de: Table = { ... }`, every key of dict.en),
+//   its entry below and its line in tables.ts. The Table type fails `pnpm run check` on a missing or
+//   unknown key, and tests/langs.test.ts fails on an empty one;
 // - its code in the server registry, `ownhealth_core::langs::LANGS` (a server test keeps the two lists
 //   equal), its strings in data/ and its wording-lint patterns (the server tests name each one missing).
 // en and es stay in dict.ts, where every UI slice adds its keys.
+// The browser fetches a language when it is shown: this file imports no table but dict.ts, and tables.ts
+// (every language at once) is for the tests. English and Spanish share dict.ts, so both are always there.
 import { dict, type Key } from './dict.ts';
-import { de } from './de.ts';
-import { fr } from './fr.ts';
-import { ca } from './ca.ts';
-import { it } from './it.ts';
-import { pt } from './pt.ts';
 
 /** Every UI string of one language. */
 export type Table = Readonly<Record<Key, string>>;
@@ -24,18 +21,19 @@ export interface LangEntry {
 	name: string;
 	/** The BCP 47 locale for numbers, dates and plurals. */
 	intl: string;
-	table: Table;
+	/** Fetches its strings. Rejects when the file cannot be read, as with no connection. */
+	load: () => Promise<Table>;
 }
 
 /** The languages, in picker order. The first is the default of a new login on the server. */
 export const LANGS = [
-	{ code: 'es', label: 'ES', name: 'Español', intl: 'es-ES', table: dict.es },
-	{ code: 'en', label: 'EN', name: 'English', intl: 'en-GB', table: dict.en },
-	{ code: 'de', label: 'DE', name: 'Deutsch', intl: 'de-DE', table: de },
-	{ code: 'fr', label: 'FR', name: 'Français', intl: 'fr-FR', table: fr },
-	{ code: 'ca', label: 'CA', name: 'Català', intl: 'ca-ES', table: ca },
-	{ code: 'it', label: 'IT', name: 'Italiano', intl: 'it-IT', table: it },
-	{ code: 'pt', label: 'PT', name: 'Português', intl: 'pt-PT', table: pt }
+	{ code: 'es', label: 'ES', name: 'Español', intl: 'es-ES', load: async () => dict.es },
+	{ code: 'en', label: 'EN', name: 'English', intl: 'en-GB', load: async () => dict.en },
+	{ code: 'de', label: 'DE', name: 'Deutsch', intl: 'de-DE', load: async () => (await import('./de.ts')).de },
+	{ code: 'fr', label: 'FR', name: 'Français', intl: 'fr-FR', load: async () => (await import('./fr.ts')).fr },
+	{ code: 'ca', label: 'CA', name: 'Català', intl: 'ca-ES', load: async () => (await import('./ca.ts')).ca },
+	{ code: 'it', label: 'IT', name: 'Italiano', intl: 'it-IT', load: async () => (await import('./it.ts')).it },
+	{ code: 'pt', label: 'PT', name: 'Português', intl: 'pt-PT', load: async () => (await import('./pt.ts')).pt }
 ] as const satisfies readonly LangEntry[];
 
 export type Lang = (typeof LANGS)[number]['code'];
@@ -62,9 +60,9 @@ export function isLang(v: unknown): v is Lang {
 	return typeof v === 'string' && byCode.has(v);
 }
 
-/** The strings of a registry language. */
-export function tableOf(lang: Lang): Table {
-	return byCode.get(lang)!.table;
+/** Fetches the strings of a registry language. */
+export function loadTable(lang: Lang): Promise<Table> {
+	return byCode.get(lang)!.load();
 }
 
 /** The Intl locale of a registry language. */

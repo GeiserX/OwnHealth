@@ -4,7 +4,8 @@
 mod common;
 
 use common::*;
-use serde_json::json;
+use ownhealth_genome::{fact_id, synthetic};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -159,5 +160,83 @@ async fn a_withdrawal_in_flight_at_the_first_page_refuses_its_cursor() -> R {
     next["cursor"] = json!(cursor);
     let e = cl.call_tool("search_observations", next).await?.err();
     assert_eq!(e["code"], "bad_input", "{e}");
+    Ok(())
+}
+
+/// The state hash of a status answer, and whether one of its flags, on any page, cites `src`.
+async fn status_as_of(w: &World, at: &str, src: &str) -> anyhow::Result<(Value, bool)> {
+    let c = w.connect_real(&w.tok().await?).await?;
+    let mut args = json!({"profile": "alex", "as_of": at});
+    let (mut hash, mut cited) = (Value::Null, false);
+    for _ in 0..20 {
+        let page = c.call_tool("get_health_status", args.clone()).await?.ok();
+        assert!(page["data"]["state_hash"].is_string(), "{page}");
+        hash = page["data"]["state_hash"].clone();
+        cited |= page["data"]["flags"].to_string().contains(src);
+        let Some(next) = page["next_cursor"].as_str() else {
+            return Ok((hash, cited));
+        };
+        args["cursor"] = json!(next);
+    }
+    anyhow::bail!("the status has more than 20 pages, {hash}, {cited}")
+}
+
+/// The status reads whole days, and the source rule judges a withdrawal at the end of the same day. The flags an agent
+/// sees and the hash then tell of the same genome: for a result restored that day both hold it, and for one that
+/// stays withdrawn both are those of a person without it (#628).
+#[tokio::test]
+async fn the_status_flags_and_the_state_hash_tell_of_the_same_genome() -> R {
+    let w = world().await?;
+    let alex = w.pid("alex");
+    let mut c = w.conn().await?;
+    // Alex takes atorvastatin, so this result gives a flag
+    let id = fact_id("pgx", "SLCO1B1", "SLCO1B1");
+    let mut doc = synthetic::sam_facts();
+    doc["subject"]["sample_id"] = json!("HM-STATUS");
+    doc["facts"] = json!([{
+        "id": id,
+        "category": "pgx",
+        "gene": "SLCO1B1",
+        "value": {"diplotype": "*1/*5", "phenotype": "Decreased Function", "call_state": "alt"},
+        "summary": "Made up.",
+        "evidence": {"level": "E1", "native": "synthetic"},
+        "confidence": {"level": "high", "basis": "synthetic"},
+        "sensitivity": {"level": "normal"},
+    }]);
+    let (blobs, home) = (&w.rt.blobs, w.family.household_id);
+    let imported = Some("2026-06-01T08:00:00Z".parse()?);
+    synthetic::seed_genome(&mut c, blobs, home, alex, &doc, &[], "genome-facts.json", imported).await?;
+    let src: String = sqlx::query_scalar("select src_id from genome_finding where profile_id = $1 and fact_id = $2")
+        .bind(alex)
+        .bind(&id)
+        .fetch_one(&mut *c)
+        .await?;
+    sqlx::query(
+        "insert into genome_finding_withdrawal (profile_id, fact_id, reason, withdrawn_at, restored_at) values \
+         ($1, $2, 'Synthetic', '2026-06-10T10:00:00Z', '2026-06-10T14:00:00Z'), \
+         ($1, $2, 'Synthetic', '2026-06-12T10:00:00Z', null)",
+    )
+    .bind(alex)
+    .bind(&id)
+    .execute(&mut *c)
+    .await?;
+
+    let day = status_as_of(&w, "2026-06-10", &src).await?;
+    assert!(day.1, "the flag is there at the end of the day");
+    let noon = status_as_of(&w, "2026-06-10T12:00:00Z", &src).await?;
+    assert_eq!(noon, day, "the hash and the flag of one moment");
+
+    let gone = status_as_of(&w, "2026-06-12T12:00:00Z", &src).await?;
+    assert!(!gone.1, "no flag cites a withdrawn result");
+    // the same person without the result
+    sqlx::query("delete from genome_finding where profile_id = $1 and fact_id = $2")
+        .bind(alex)
+        .bind(&id)
+        .execute(&mut *c)
+        .await?;
+    let never = status_as_of(&w, "2026-06-12T12:00:00Z", &src).await?;
+    assert_eq!(gone, never, "the hash of a person without the result");
+    let never = status_as_of(&w, "2026-06-10T12:00:00Z", &src).await?;
+    assert_ne!(never.0, day.0, "the result is part of the hash");
     Ok(())
 }

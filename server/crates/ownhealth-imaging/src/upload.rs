@@ -12,6 +12,7 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 use zip::CompressionMethod;
+use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 
 use crate::import::JOB;
@@ -72,10 +73,10 @@ pub fn zip_folder(files: &[(String, PathBuf)], out: &Path) -> io::Result<()> {
         let opts = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Stored)
             .large_file(size >= u64::from(u32::MAX));
-        zip.start_file(name, opts).map_err(io::Error::other)?;
+        zip.start_file(name, opts).map_err(zip_io)?;
         io::copy(&mut file, &mut zip)?;
     }
-    zip.finish().map_err(io::Error::other)?;
+    zip.finish().map_err(zip_io)?;
     spool.persist_noclobber(out)?;
     Ok(())
 }
@@ -92,6 +93,14 @@ fn allocate_name(
         if claim(name.clone()) {
             return name;
         }
+    }
+}
+
+/// A failed write of the zip keeps its own error, so a full disk is still told by its type.
+pub(crate) fn zip_io(error: ZipError) -> io::Error {
+    match error {
+        ZipError::Io(e) => e,
+        other => io::Error::other(other),
     }
 }
 

@@ -38,7 +38,7 @@ use ownhealth_core::fhir::versions::{
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{EffectiveTiming, ObservationIn};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
-use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record};
+use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record_from_source};
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, RouteFact, create_item, route_fact};
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize as normalize;
@@ -341,7 +341,19 @@ pub(crate) fn summary_from(v: &Value) -> ImportSummary {
             .and_then(Value::as_object)
             .map(|m| m.iter().map(|(k, c)| (k.clone(), c.as_i64().unwrap_or(0))).collect())
             .unwrap_or_default(),
+        run: None,
     }
+}
+
+/// The reason of an import that saved nothing because the file was imported before.
+pub(crate) const ALREADY_IMPORTED: &str = "already_imported";
+
+/// The answer for a file that was imported before: the counts of that import, marked as a repeat. A
+/// retry of the job that saved the entries never shows it ([`crate::jobs::keep_result`]).
+pub(crate) fn repeat_of(done: &Value) -> ImportSummary {
+    let mut summary = summary_from(done);
+    summary.reasons.insert(ALREADY_IMPORTED.into(), 1);
+    summary
 }
 
 /// A FHIR/IPS bundle (json or ndjson) already stored as a blob.
@@ -398,7 +410,7 @@ pub(crate) async fn import_fhir_for_profile(
         return Ok(summary);
     }
     if let Some(done) = flags.get("import").filter(|d| truthy(Some(d))) {
-        return Ok(summary_from(done)); // the job ran before (a retry, or the same bytes uploaded again)
+        return Ok(repeat_of(done)); // the same bytes uploaded again, or another run of this import
     }
     if approved_profile.is_some() {
         ownhealth_core::documents::mark_reviewed_ingest(&mut *conn, document_id).await?;
@@ -2738,6 +2750,9 @@ async fn accept_fhir_item(
     }
     let src = SrcRef::New(held_src(payload, user_id)?);
     lock_versions(conn, record.common().profile_id).await?;
+    // The writer lock comes before the stored version, as a correction by hand takes them: the other way round
+    // the two wait for each other until the server aborts one.
+    ownhealth_core::lock_set::lock_record_writers(conn, record.common().profile_id, &[record.table()]).await?;
     let received = received.get("fhir");
     let version = held_version(
         conn,
@@ -2751,7 +2766,9 @@ async fn accept_fhir_item(
     .await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
-        Version::Changed(old) => supersede_record(conn, old, &record, &src, "person", "updated at the source").await?,
+        Version::Changed(old) => {
+            supersede_record_from_source(conn, old, &record, &src, "person", "updated at the source").await?
+        }
         Version::New => add_record(conn, &record, &src, RecordOptions::new("person")).await?,
     };
     if let Some(check) = dropped {
@@ -2881,16 +2898,7 @@ async fn accept_family_item(
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
         Version::Changed(old) => {
-            family::supersede(
-                conn,
-                old,
-                &member,
-                &src,
-                "person",
-                "updated at the source",
-                family::LinkChange::Keep,
-            )
-            .await?
+            family::supersede_from_source(conn, old, &member, &src, "person", "updated at the source").await?
         }
         Version::New => family::add(conn, &member, &src, "person", None, None).await?,
     };

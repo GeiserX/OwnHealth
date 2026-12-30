@@ -23,7 +23,10 @@
 //! exports print mmol/L with one decimal, so the stored value gives the printed mmol/L back, and a
 //! printed 10.0 mmol/L stays in range (180, not 180.156). `Low` and `High` (`Niedrig`, `Hoch`, `Bajo`,
 //! `Alto`) mark a reading outside the sensor's range, with no number: they are counted as not imported
-//! (`below_sensor_range`, `above_sensor_range`).
+//! (`below_sensor_range`, `above_sensor_range`), and kept with their time in `cgm_marker`, never as a
+//! reading, so the summary can say how many its figures leave out (`cgm::OutsideRange`). Each export
+//! keeps its own marks. `flags.cgm_csv.markers` counts those it holds, and the rows whose time cannot be
+//! placed (`untimed`: a bad, ambiguous or skipped time); a file read before marks were kept has no such key.
 //!
 //! Times: the exports print local wall-clock times without an offset. They are read in the install's
 //! time zone (`OWNHEALTH_TIMEZONE`, the zone the MCP day budget already uses) when it is set, else in
@@ -54,9 +57,11 @@
 //! cut from 131 to 13 is never stored. A last row that holds every cell this importer reads stays a
 //! reading, line break or not.
 //!
-//! Each sensor of the file becomes a `wearable_source`, whose id is a counter of the whole install: a
-//! file that names more than [`MAX_DEVICES`] sensors is refused before anything is written. Device names
-//! and serials are cut to 80 characters.
+//! Each sensor of the file with a number becomes a `wearable_source`, whose id is a counter of the whole
+//! install: a file that names more than [`MAX_DEVICES`] sensors is refused before anything is written.
+//! Device names and serials are cut to 80 characters. Of two sensors of equal rank the summary prefers the
+//! lower id, so a sensor that only has Low and High rows gets no source: it takes its place with its first
+//! number, in whichever file that comes, and its marks name it by its own names (`cgm_marker`).
 //!
 //! Re-import: `Conflict::Keep`, the first file to bring a reading owns it. The same file again, or a
 //! longer export that holds it, adds only readings that are not stored yet; the rest count as
@@ -90,7 +95,7 @@ use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, Job, JobContext, JobError};
 use ownhealth_ingest_structured::fhir::mark_imported;
-use ownhealth_ingest_structured::jobs::document_of_type;
+use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, saved_upload_result};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -291,13 +296,53 @@ pub struct Reading {
     pub mg_dl: f64,
 }
 
+/// The side of the sensor's range a Low or High row lies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Below,
+    Above,
+}
+
+impl Side {
+    /// `cgm_marker.side`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Side::Below => "below",
+            Side::Above => "above",
+        }
+    }
+
+    /// The reason its row counts under in the import result.
+    fn reason(self) -> &'static str {
+        match self {
+            Side::Below => "below_sensor_range",
+            Side::Above => "above_sensor_range",
+        }
+    }
+}
+
+/// A Low or High row before its instant is known: a time and a side, never a number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    /// Index into `Parsed::devices`.
+    pub device: usize,
+    pub local: NaiveDateTime,
+    pub side: Side,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parsed {
     pub vendor: Vendor,
     /// The unit of the (first) glucose column.
     pub unit: Unit,
     pub devices: Vec<Device>,
+    /// How many of `devices` have a row with a number. They come first; the others only have marks.
+    pub numbered: usize,
     pub readings: Vec<Reading>,
+    /// The Low and High rows whose time reads. `skipped` counts every one, whatever its time.
+    pub markers: Vec<Marker>,
+    /// The Low and High rows whose time does not read.
+    pub markers_untimed: i64,
     /// Reading rows not imported, by reason.
     pub skipped: BTreeMap<&'static str, i64>,
     /// Header cells the tables do not know, as the file writes them.
@@ -503,11 +548,9 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
     let mut devices: Vec<(String, String)> = Vec::new();
     // Clarity's header block: source device id -> device name
     let mut names: HashMap<String, String> = HashMap::new();
-    let mut pending: Vec<(usize, String, f64)> = Vec::new();
-    // Low and High rows: no reading, but they count toward the cap, and a LibreView row's date still
-    // tells the order of day and month (Clarity's ISO times need no such hint)
-    let mut out_of_range = 0usize;
-    let mut hints: Vec<Stamp> = Vec::new();
+    // readings, and Low and High rows with the side they lie on: those count toward the cap too, and
+    // their dates also tell the order of day and month
+    let mut pending: Vec<(usize, String, std::result::Result<f64, Side>)> = Vec::new();
     let too_many = || {
         Error::Upload(format!(
             "the export holds more than {cap} readings: export a shorter period"
@@ -563,31 +606,18 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
             bump(&mut skipped, "cut_row");
             continue;
         }
-        let outside = match glucose(cell(Some(col)), unit) {
+        let value = match glucose(cell(Some(col)), unit) {
             Glucose::Mg(v) => Ok(v),
-            Glucose::Low => Err("below_sensor_range"),
-            Glucose::High => Err("above_sensor_range"),
+            Glucose::Low => Err(Side::Below),
+            Glucose::High => Err(Side::Above),
             Glucose::Bad => {
                 bump(&mut skipped, "bad_value");
                 continue;
             }
         };
-        let mg = match outside {
-            Ok(v) => v,
-            Err(reason) => {
-                bump(&mut skipped, reason);
-                out_of_range += 1;
-                if pending.len() + out_of_range > cap {
-                    return Err(too_many());
-                }
-                if vendor == Vendor::LibreView
-                    && let Some(s) = stamp(cell(Some(time_col)))
-                {
-                    hints.push(s);
-                }
-                continue;
-            }
-        };
+        if let Err(side) = value {
+            bump(&mut skipped, side.reason());
+        }
         let key = (cut(cell(cols.device)), cut(cell(cols.serial)));
         let device = match device_ids.get(&key) {
             Some(d) => *d,
@@ -602,25 +632,48 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
                 devices.len() - 1
             }
         };
-        pending.push((device, cell(Some(time_col)).to_string(), mg));
-        if pending.len() + out_of_range > cap {
+        pending.push((device, cell(Some(time_col)).to_string(), value));
+        if pending.len() > cap {
             return Err(too_many());
         }
     }
     let (times, assumed_day_first): (Vec<Option<NaiveDateTime>>, Option<bool>) = match vendor {
         Vendor::Clarity => (pending.iter().map(|p| iso_time(&p.1)).collect(), None),
-        Vendor::LibreView => libre_times_ordered(&pending.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), &hints),
+        Vendor::LibreView => libre_times_ordered(&pending.iter().map(|p| p.1.as_str()).collect::<Vec<_>>()),
     };
-    let earliest = NaiveDate::from_ymd_opt(EARLIEST_YEAR, 1, 1).unwrap_or_default();
-    let mut readings = Vec::with_capacity(pending.len());
-    for ((device, _, mg_dl), local) in pending.into_iter().zip(times) {
-        match local.filter(|l| l.date() >= earliest) {
-            Some(local) => readings.push(Reading { device, local, mg_dl }),
-            None => bump(&mut skipped, "bad_time"),
+    // Of two sensors of equal rank the summary prefers the source made first, and they are made in this
+    // order. A mark has no number and may change no figure: the sensors come in the order of their first
+    // row with a number, then those that only have marks.
+    let numbers = pending.iter().filter(|p| p.2.is_ok());
+    let marks = pending.iter().filter(|p| p.2.is_err());
+    let numbered = numbers.clone().map(|p| p.0).collect::<BTreeSet<_>>().len();
+    let mut order: Vec<usize> = Vec::with_capacity(devices.len());
+    for (device, ..) in numbers.chain(marks) {
+        if !order.contains(device) {
+            order.push(*device);
         }
     }
-    let devices = devices
+    let mut place = vec![0; devices.len()];
+    for (new, old) in order.iter().enumerate() {
+        place[*old] = new;
+    }
+    let earliest = NaiveDate::from_ymd_opt(EARLIEST_YEAR, 1, 1).unwrap_or_default();
+    let mut readings = Vec::with_capacity(pending.len());
+    let mut markers = Vec::new();
+    let mut markers_untimed = 0i64;
+    for ((device, _, value), local) in pending.into_iter().zip(times) {
+        let device = place[device];
+        match (value, local.filter(|l| l.date() >= earliest)) {
+            (Ok(mg_dl), Some(local)) => readings.push(Reading { device, local, mg_dl }),
+            (Ok(_), None) => bump(&mut skipped, "bad_time"),
+            (Err(side), Some(local)) => markers.push(Marker { device, local, side }),
+            // counted already, under its side
+            (Err(_), None) => markers_untimed += 1,
+        }
+    }
+    let devices = order
         .into_iter()
+        .map(|old| devices[old].clone())
         .map(|(device, serial)| match vendor {
             Vendor::LibreView => Device {
                 name: if device.is_empty() {
@@ -646,7 +699,10 @@ fn parse_capped(bytes: &[u8], cap: usize) -> Result<Parsed> {
         vendor,
         unit: cols.glucose[0].1,
         devices,
+        numbered,
         readings,
+        markers,
+        markers_untimed,
         skipped,
         unknown_columns: cols.unknown,
         other_rows,
@@ -777,20 +833,14 @@ fn date_order(stamps: &[Stamp]) -> (bool, bool) {
 /// `.`, the order of day and month decided once for the whole file.
 #[cfg(test)]
 fn libre_times(raw: &[&str]) -> Vec<Option<NaiveDateTime>> {
-    libre_times_with(raw, &[])
+    libre_times_ordered(raw).0
 }
 
-/// [`libre_times`], with the times of the file's other rows (`hints`, its Low and High rows) also
-/// deciding the order of day and month.
-#[cfg(test)]
-fn libre_times_with(raw: &[&str], hints: &[Stamp]) -> Vec<Option<NaiveDateTime>> {
-    libre_times_ordered(raw, hints).0
-}
-
-/// [`libre_times_with`], and the order of day and month when it was a guess ([`date_order`]).
-fn libre_times_ordered(raw: &[&str], hints: &[Stamp]) -> (Vec<Option<NaiveDateTime>>, Option<bool>) {
+/// The times of the file's readings and of its Low and High rows, and the order of day and month when
+/// it was a guess ([`date_order`]).
+fn libre_times_ordered(raw: &[&str]) -> (Vec<Option<NaiveDateTime>>, Option<bool>) {
     let stamps: Vec<Option<Stamp>> = raw.iter().map(|s| stamp(s)).collect();
-    let known: Vec<Stamp> = stamps.iter().flatten().chain(hints).copied().collect();
+    let known: Vec<Stamp> = stamps.iter().flatten().copied().collect();
     let (df, guessed) = date_order(&known);
     let times = stamps
         .iter()
@@ -982,6 +1032,48 @@ async fn delete_own(conn: &mut PgConnection, profile_id: Uuid, document_id: Uuid
     Ok(gone.len() as i64)
 }
 
+/// Make `markers` the Low and High marks document `document_id` holds: those it held before go, so an
+/// import again, in whatever zone, never leaves one behind. A sensor's marks at one instant count once,
+/// the first in the file. `provider` and the device name the sensor, as its `wearable_source` would.
+/// Returns how many it holds now, below and above the sensor's range.
+async fn store_markers(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    document_id: Uuid,
+    provider: &str,
+    markers: &[(&Device, DateTime<Utc>, Side)],
+) -> Result<(i64, i64)> {
+    sqlx::query("delete from cgm_marker where document_id = $1")
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
+    let mut seen: HashSet<(&str, &str, DateTime<Utc>)> = HashSet::new();
+    let own: Vec<(&str, &str, DateTime<Utc>, Side)> = markers
+        .iter()
+        .map(|(d, t, side)| (d.name.as_str(), d.external_id.as_deref().unwrap_or_default(), *t, *side))
+        .filter(|m| seen.insert((m.0, m.1, m.2)))
+        .collect();
+    for chunk in own.chunks(ZONE_CHUNK) {
+        sqlx::query(
+            "insert into cgm_marker (document_id, profile_id, provider, device, external_id, t, side) \
+             select $1, $2, $3, x.device, x.external_id, x.t, x.side \
+             from unnest(cast($4 as text[]), cast($5 as text[]), cast($6 as timestamptz[]), cast($7 as text[])) \
+               as x(device, external_id, t, side)",
+        )
+        .bind(document_id)
+        .bind(profile_id)
+        .bind(provider)
+        .bind(chunk.iter().map(|m| m.0).collect::<Vec<&str>>())
+        .bind(chunk.iter().map(|m| m.1).collect::<Vec<&str>>())
+        .bind(chunk.iter().map(|m| m.2).collect::<Vec<DateTime<Utc>>>())
+        .bind(chunk.iter().map(|m| m.3.as_str()).collect::<Vec<&str>>())
+        .execute(&mut *conn)
+        .await?;
+    }
+    let below = own.iter().filter(|m| m.3 == Side::Below).count() as i64;
+    Ok((below, own.len() as i64 - below))
+}
+
 /// The import in a transaction of its own: a savepoint under the job's transaction, a transaction under
 /// a bare connection. Its locks hold until its writes are done either way.
 async fn import_in(
@@ -1110,8 +1202,10 @@ async fn import_locked(
         0
     };
     let provider = parsed.vendor.provider();
-    let mut sources = Vec::with_capacity(parsed.devices.len());
-    for d in &parsed.devices {
+    // a source for each sensor with a number, and none for one that only has marks: its place among sensors
+    // of equal rank is that of its first number
+    let mut sources = Vec::with_capacity(parsed.numbered);
+    for d in parsed.devices.iter().take(parsed.numbered) {
         sources.push(
             store::device_source(
                 &mut *conn,
@@ -1124,8 +1218,14 @@ async fn import_locked(
             .await?,
         );
     }
-    let locals: Vec<NaiveDateTime> = parsed.readings.iter().map(|r| r.local).collect();
-    let at = instants(&mut *conn, zone.as_deref(), &locals).await?;
+    let locals: Vec<NaiveDateTime> = parsed
+        .readings
+        .iter()
+        .map(|r| r.local)
+        .chain(parsed.markers.iter().map(|m| m.local))
+        .collect();
+    let mut at = instants(&mut *conn, zone.as_deref(), &locals).await?;
+    let marked_at = at.split_off(parsed.readings.len());
     let mut reasons = parsed.skipped.clone();
     let latest = Utc::now() + Duration::days(1);
     let mut seen: HashSet<(i16, DateTime<Utc>)> = HashSet::new();
@@ -1153,6 +1253,17 @@ async fn import_locked(
         }
     }
     let w = store::write(&mut *conn, profile.id, Some(document_id), samples, Conflict::Keep).await?;
+    // the Low and High rows, at the instants a reading there would have
+    let mut untimed = parsed.markers_untimed;
+    let mut marked = Vec::with_capacity(parsed.markers.len());
+    for (m, i) in parsed.markers.iter().zip(marked_at) {
+        match i {
+            Instant::At(t, _) if t <= latest => marked.push((&parsed.devices[m.device], t, m.side)),
+            _ => untimed += 1,
+        }
+    }
+    let (below, above) = store_markers(&mut *conn, profile.id, document_id, provider, &marked).await?;
+    let markers = json!({"below": below, "above": above, "untimed": untimed});
     if replaced > 0 {
         // the instants this file left may hold readings another export brings, which this file kept out
         // until now: the profile's other CGM exports are read again, each in its own zone, as after a
@@ -1182,6 +1293,7 @@ async fn import_locked(
         "readings": w.new,
         "duplicates": w.duplicate(),
         "held": held,
+        "markers": markers,
         "devices": parsed.devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
         "unknown_columns": parsed.unknown_columns,
         "other_rows": parsed.other_rows,
@@ -1208,13 +1320,15 @@ async fn import_locked(
         mark_imported(conn, document_id, &summary, None).await?;
     } else {
         // an import again keeps the first summary, but the count of readings the file holds moves: it
-        // gains those a retracted export held before it
+        // gains those a retracted export held before it. A file read before marks were kept has them now.
         sqlx::query(
-            "update document set flags = jsonb_set(flags, '{cgm_csv,held}', to_jsonb(cast($1 as bigint))) \
+            "update document set flags = jsonb_set(jsonb_set(flags, '{cgm_csv,held}', to_jsonb(cast($1 as bigint))), \
+             '{cgm_csv,markers}', cast($3 as jsonb)) \
              where id = $2 and jsonb_typeof(flags->'cgm_csv') = 'object'",
         )
         .bind(held)
         .bind(document_id)
+        .bind(&details["markers"])
         .execute(&mut *conn)
         .await?;
     }
@@ -1241,6 +1355,11 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         ownhealth_core::access::lock_profile_for_share(&mut tx, p).await?;
         ownhealth_ingest_structured::retract::lock_exports(&mut tx, p, "cgm_csv").await?;
     }
+    // under the lock, which another run of this job holds until its import is saved, and before the file: the
+    // document may have moved since, and its file with it
+    if let Some(done) = saved_upload_result(&mut *tx, &job).await? {
+        return Ok(Some(done));
+    }
     let doc = document_of_type(&mut tx, &ctx.blobs, &job.payload, mime, &channel, WEARABLES_DOC_TYPE).await?;
     let server = std::env::var("OWNHEALTH_TIMEZONE").ok();
     let (server, browser) = known_zones(&mut tx, server.as_deref(), job.str("timezone")).await?;
@@ -1258,9 +1377,10 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
         Error::Upload(m) | Error::Invalid(m) => JobError::permanent(m),
         other => JobError::from(other),
     })?;
-    tx.commit().await?;
     let mut out = summary.to_value();
     out["cgm_csv"] = details;
+    keep_upload_result(&mut tx, &job, &out).await?;
+    tx.commit().await?;
     Ok(Some(out))
 }
 

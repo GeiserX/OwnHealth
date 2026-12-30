@@ -225,13 +225,27 @@ fn audit_trace_sql(e: &str) -> String {
     )
 }
 
+/// How the audit row of a decision about a claim gap names it (`dismiss gap:claim`): the key on the Due
+/// list without the day.
+pub const CLAIM_DECISION_ARG: &str = "gap:claim";
+
+/// SQL boolean, never NULL: the audit row `e` is a decision about a claim gap. The claims open with the
+/// same scopes as the cycle history, so the log shows both to the same readers.
+fn claim_decision_sql(e: &str) -> String {
+    format!(
+        "coalesce({e}.resource_type = 'prevention_decision' and {e}.args_summary like '% {CLAIM_DECISION_ARG}%', false)"
+    )
+}
+
 /// The audit rows a reader may see, as a FROM item named `alias`: every row that is no trace of the
-/// cycle history, and the traces on the profiles in `readers` (a SQL uuid array expression, bound
-/// from [`readers`]). The only way the server reads `audit_event` to show it.
+/// cycle history and no decision about a claim gap, and those too on the profiles in `readers` (a SQL
+/// uuid array expression, bound from [`readers`]). The only way the server reads `audit_event` to show
+/// it.
 pub fn audit_rows_sql(alias: &str, readers: &str) -> String {
     format!(
-        "(select * from audit_event shown where shown.profile_id = any({readers}) or not {}) {alias}",
-        audit_trace_sql("shown")
+        "(select * from audit_event shown where shown.profile_id = any({readers}) or not ({} or {})) {alias}",
+        audit_trace_sql("shown"),
+        claim_decision_sql("shown")
     )
 }
 
