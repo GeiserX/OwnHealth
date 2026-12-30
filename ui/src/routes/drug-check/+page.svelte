@@ -170,7 +170,7 @@
 								</div>
 							{/if}
 							{#if badges(r).length || chips.length}<div class="chips">
-								{#each badges(r) as x (x.gene)}
+								{#each badges(r) as x, i (`${x.gene}:${i}`)}
 									{@const na = x.evidence == null && x.diplotype == null}
 									<a
 										class="pill {na ? 'p-stale' : guided(r, x.gene) && isActionable(x.phenotype) ? 'p-watch' : 'p-info'}"

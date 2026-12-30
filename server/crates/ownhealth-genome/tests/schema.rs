@@ -582,3 +582,18 @@ fn structural_facts_hold_structural_variants_only() {
     // One id per fact across both arrays.
     assert!(any(&e, |x| x.contains("duplicate fact id")), "{e:?}");
 }
+
+/// The database stores no NUL character. The check says so for each fact, wherever it is, like for every other
+/// problem of a single fact.
+#[test]
+fn a_nul_character_in_a_fact_is_a_problem_of_that_fact() {
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"][0]["a_made_up_field"] = json!({"list": ["fine", "not\u{0}fine"]});
+    let errors = errors(&doc);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("$.facts[0]: a NUL character is not allowed")),
+        "{errors:?}"
+    );
+}

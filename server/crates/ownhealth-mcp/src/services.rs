@@ -232,6 +232,7 @@ impl Services for Lanes {
                 as_of: Some(q.as_of),
                 known_at: q.known_at,
                 hidden_as_absent: q.hidden_as_absent,
+                for_backup: false,
             };
             let mut found = ownhealth_genome::list_findings(&mut *conn, profile_id, gate, &lane_q).await?;
             ownhealth_genome::clinvar::attach_now(conn, profile_id, q.as_of, gate, &mut found).await?;

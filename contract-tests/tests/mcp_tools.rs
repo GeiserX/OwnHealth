@@ -49,11 +49,33 @@ fn calls() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// How many findings the first page held when `mcp_6_get_genome_findings` was recorded.
+const GOLDEN_FINDINGS: usize = 9;
+
+/// The findings of the answer `first` to `args` and of every page after it.
+async fn every_finding(m: &Mcp, args: &Value, first: &Value) -> anyhow::Result<Vec<Value>> {
+    let (mut page, mut rows) = (first.clone(), Vec::new());
+    for _ in 0..20 {
+        let on_page = page["data"]["findings"].as_array().context("findings")?;
+        anyhow::ensure!(!on_page.is_empty(), "an empty page: {page}");
+        rows.extend(on_page.iter().cloned());
+        assert_eq!(page["budget"]["truncated"], page["next_cursor"].is_string());
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            return Ok(rows);
+        };
+        let mut next = args.clone();
+        next["cursor"] = json!(cursor);
+        page = m.ok("get_genome_findings", next).await?;
+    }
+    anyhow::bail!("the pages of {args} do not end")
+}
+
 #[tokio::test]
 #[ignore = "needs a running backend: contract-tests/run.sh rust"]
 async fn every_tool_answers_in_the_envelope_with_its_shape() -> anyhow::Result<()> {
     let c = Client::new()?;
     let m = c.mcp(&ALL_SCOPES, &["alex"]).await?;
+    let mut in_full: Vec<Value> = Vec::new();
     for (i, (name, args)) in calls().into_iter().enumerate() {
         let r = m.call(name, args.clone()).await?;
         anyhow::ensure!(!r.is_error, "{name} {args}: {}", r.sc);
@@ -79,7 +101,23 @@ async fn every_tool_answers_in_the_envelope_with_its_shape() -> anyhow::Result<(
             "{name}: {}",
             &r.text[..80.min(r.text.len())]
         );
-        assert_shape(&format!("mcp_{i}_{name}"), &r.sc)?;
+        let mut answer = r.sc.clone();
+        if name == "get_genome_findings" {
+            let rows = every_finding(&m, &args, &r.sc).await?;
+            let ids: Vec<Value> = rows.iter().map(|f| f["id"].clone()).collect();
+            if args["detail"] == "full" {
+                in_full = ids;
+            } else {
+                // The token budget cuts this answer, and where depends on the length of the source ids. So the
+                // pages together hold every finding once, and the golden is compared with the rows it was
+                // recorded from, which were on the first page then.
+                assert!(r.sc["next_cursor"].is_string(), "the budget cuts it");
+                assert_eq!(ids, in_full, "the pages hold what one full answer holds");
+                assert!(rows.len() > GOLDEN_FINDINGS, "{ids:?}");
+                answer["data"]["findings"] = json!(rows[..GOLDEN_FINDINGS]);
+            }
+        }
+        assert_shape(&format!("mcp_{i}_{name}"), &answer)?;
     }
     // get_source on a fact the status cites
     let st = m

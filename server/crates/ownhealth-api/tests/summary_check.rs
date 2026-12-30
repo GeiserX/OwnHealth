@@ -837,3 +837,47 @@ async fn a_withdrawn_genome_finding_counts_until_it_is_restored() -> R {
     );
     Ok(())
 }
+
+/// Two files of a child hold the same finding, and the minor rule keeps the copy in the newer one back. The copy
+/// that was printed counts when the finding is withdrawn, as for a child without the hidden copy.
+#[tokio::test]
+async fn a_withdrawn_finding_of_a_child_counts_beside_a_hidden_copy_of_it() -> R {
+    for hidden_copy in [false, true] {
+        let env = Env::new(true).await?;
+        let mut facts = synthetic::lucia_facts();
+        if let Some(all) = facts["facts"].as_array_mut() {
+            all.retain(|f| f["gene"] == "TPMT");
+        }
+        // the label of the hidden copy may cite no site outside the sensitive genes, so neither copy cites one
+        facts["facts"][0]["variants"] = json!([]);
+        facts["facts"][0]["value"]["call_state"] = json!("alt");
+        let finding = facts["facts"][0]["id"].as_str().unwrap_or_default().to_string();
+        let mut files = vec![facts.clone()];
+        if hidden_copy {
+            facts["subject"]["sample_id"] = json!("LR-02");
+            facts["facts"][0]["sensitivity"]["level"] = json!("adult_onset");
+            files.push(facts);
+        }
+        let mut c = env.pool().acquire().await?;
+        let (house, lucia) = (env.fam().household_id, env.profile("lucia"));
+        for file in &files {
+            synthetic::seed_genome(&mut c, &env.rt.blobs, house, lucia, file, &[], "g.json", None).await?;
+        }
+        let mut alex = env.as_user(env.user("alex")).await?;
+        let sheet = print(&mut alex, "lucia").await?;
+        assert!(sheet.text.contains("TPMT"), "{hidden_copy}: {}", sheet.text);
+        assert!(!outdated(&mut alex, "lucia", &sheet).await?, "{hidden_copy}");
+        let r = alex
+            .post(
+                &format!("/api/profiles/lucia/genome/findings/{finding}/withdraw"),
+                &json!({"reason": "a clinical test did not confirm it"}),
+            )
+            .await?;
+        assert_eq!(r.status, StatusCode::OK, "{hidden_copy}: {:?}", r.json);
+        assert!(
+            outdated(&mut alex, "lucia", &sheet).await?,
+            "the printed finding was withdrawn, hidden copy: {hidden_copy}"
+        );
+    }
+    Ok(())
+}

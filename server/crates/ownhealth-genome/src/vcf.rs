@@ -823,6 +823,71 @@ fn auxiliary_contig(name: &str) -> bool {
     })
 }
 
+/// A tabix query that is being read ([`VcfFile::query`]). It holds one line, however many the chunks have.
+pub(crate) struct Query {
+    name: String,
+    start: i64,
+    end: i64,
+    chunks: std::vec::IntoIter<Chunk>,
+    /// Where the chunk being read ends; None before the first and between two chunks.
+    chunk_end: Option<bgzf::VirtualPosition>,
+    head: LineHead,
+}
+
+impl Query {
+    /// The next record, in file order; None at the end. `file` is the one the query was made on, and no
+    /// other query reads it in between: the place in the file is the file's.
+    pub(crate) fn next(&mut self, file: &mut VcfFile) -> io::Result<Option<Record>> {
+        loop {
+            let chunk_end = match self.chunk_end {
+                Some(end) => end,
+                None => {
+                    let Some(chunk) = self.chunks.next() else {
+                        return Ok(None);
+                    };
+                    file.reader.seek(chunk.start())?;
+                    self.chunk_end = Some(chunk.end());
+                    chunk.end()
+                }
+            };
+            if file.reader.virtual_position() >= chunk_end || !self.head.read(&mut file.reader)? {
+                self.chunk_end = None;
+                continue;
+            }
+            if let Some(rec) = self.record() {
+                return Ok(Some(rec));
+            }
+        }
+    }
+
+    /// The record of the line just read, when it answers the query.
+    fn record(&self) -> Option<Record> {
+        let head = &self.head;
+        // CHROM, POS and the reach decide first, so a line the query does not need (another
+        // record of the bin, however long or oddly encoded) is passed over and raises nothing.
+        if head.is_header() || head.cols < 8 || head.chrom_over || head.chrom != self.name.as_bytes() {
+            return None;
+        }
+        let pos = head.pos()?;
+        // By reach: a structural variant sized by SVLEN ends past its own `end`.
+        let (rec_end, reach) = head.end_and_reach(pos);
+        if pos > self.end || reach < self.start {
+            return None;
+        }
+        if head.raw_over {
+            return Some(Record::unreadable(
+                self.name.clone(),
+                pos,
+                rec_end,
+                reach,
+                head.breakend,
+            ));
+        }
+        Record::parse(&String::from_utf8_lossy(&head.raw))
+            .filter(|rec| rec.chrom == self.name && rec.pos <= self.end && rec.reach >= self.start)
+    }
+}
+
 /// A bgzipped VCF opened with its tabix index.
 pub struct VcfFile {
     reader: bgzf::io::Reader<Box<dyn ReadSeek>>,
@@ -904,9 +969,9 @@ impl VcfFile {
         Ok(())
     }
 
-    /// Records of contig `name` overlapping [start, end] (1-based, closed). None when the index does
-    /// not know the contig (pysam raised ValueError then).
-    pub fn fetch_contig(&mut self, name: &str, start: i64, end: i64) -> io::Result<Option<Vec<Record>>> {
+    /// A query for the records of contig `name` overlapping [start, end] (1-based, closed), read one at a
+    /// time by [`Query::next`]. None when the index does not know the contig (pysam raised ValueError then).
+    pub(crate) fn query(&self, name: &str, start: i64, end: i64) -> io::Result<Option<Query>> {
         let Some(id) = self
             .index
             .header()
@@ -916,40 +981,47 @@ impl VcfFile {
         };
         let to_pos = |p: i64| Position::try_from(usize::try_from(p.max(1)).unwrap_or(1)).unwrap_or(Position::MIN);
         let interval: Interval = (to_pos(start)..=to_pos(end.max(start))).into();
-        let chunks = self.index.query(id, interval)?;
+        Ok(Some(Query {
+            name: name.to_string(),
+            start,
+            end,
+            chunks: self.index.query(id, interval)?.into_iter(),
+            chunk_end: None,
+            head: LineHead::new(true),
+        }))
+    }
+
+    /// Records of contig `name` overlapping [start, end] (1-based, closed). None when the index does
+    /// not know the contig.
+    pub fn fetch_contig(&mut self, name: &str, start: i64, end: i64) -> io::Result<Option<Vec<Record>>> {
+        let Some(mut query) = self.query(name, start, end)? else {
+            return Ok(None);
+        };
         let mut out = Vec::new();
-        let mut head = LineHead::new(true);
-        for chunk in chunks {
-            self.reader.seek(chunk.start())?;
-            while self.reader.virtual_position() < chunk.end() {
-                if !head.read(&mut self.reader)? {
-                    break;
-                }
-                // CHROM, POS and the reach decide first, so a line the query does not need (another
-                // record of the bin, however long or oddly encoded) is passed over and raises nothing.
-                if head.is_header() || head.cols < 8 || head.chrom_over || head.chrom != name.as_bytes() {
-                    continue;
-                }
-                let Some(pos) = head.pos() else { continue };
-                // By reach: a structural variant sized by SVLEN ends past its own `end`.
-                let (rec_end, reach) = head.end_and_reach(pos);
-                if pos > end || reach < start {
-                    continue;
-                }
-                if head.raw_over {
-                    out.push(Record::unreadable(name.to_string(), pos, rec_end, reach, head.breakend));
-                    continue;
-                }
-                if let Some(rec) = Record::parse(&String::from_utf8_lossy(&head.raw))
-                    && rec.chrom == name
-                    && rec.pos <= end
-                    && rec.reach >= start
-                {
-                    out.push(rec);
-                }
-            }
+        while let Some(rec) = query.next(self)? {
+            out.push(rec);
         }
         Ok(Some(out))
+    }
+
+    /// Hands each record of `chrom` overlapping [start, end] to `each` and keeps none: name by name
+    /// ([`VcfFile::names_for`]), in file order.
+    pub(crate) fn for_each(
+        &mut self,
+        chrom: &str,
+        start: i64,
+        end: i64,
+        mut each: impl FnMut(Record),
+    ) -> io::Result<()> {
+        for name in self.names_for(chrom) {
+            let Some(mut query) = self.query(&name, start, end)? else {
+                continue;
+            };
+            while let Some(rec) = query.next(self)? {
+                each(rec);
+            }
+        }
+        Ok(())
     }
 
     /// Every one of `names` the index knows, fetched and merged in position order; empty when none is
@@ -1027,7 +1099,9 @@ pub fn write_indexed(header: &[String], lines: &[String]) -> io::Result<(Vec<u8>
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LINE, Record, UNKNOWN_REACH, read_line_bounded};
+    use std::io::{self, Read, Seek};
+
+    use super::{MAX_LINE, Record, UNKNOWN_REACH, VcfFile, read_line_bounded, write_indexed};
 
     #[test]
     fn a_symbolic_allele_reaches_as_far_as_end_or_svlen_says() {
@@ -1066,5 +1140,56 @@ mod tests {
         let long = "a".repeat(MAX_LINE as usize + 10);
         line.clear();
         assert!(read_line_bounded(&mut long.as_bytes(), &mut line).is_err());
+    }
+
+    /// Counts the bytes read of a file.
+    struct Counted(io::Cursor<Vec<u8>>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_query_hands_out_its_first_record_before_it_has_read_the_chunk() -> io::Result<()> {
+        let header = [
+            "##fileformat=VCFv4.2".to_string(),
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO".to_string(),
+        ];
+        // 4,000 deletions over one site, with names that do not compress away
+        let lines: Vec<String> = (0..4_000_u64)
+            .map(|i| {
+                let name: String = (0..16)
+                    .map(|k| format!("{:016x}", (i * 16 + k).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+                    .collect();
+                format!("chr1\t{}\t{name}\tN\t<DEL>\t.\tPASS\tSVLEN=-9000", 1_000 + i)
+            })
+            .collect();
+        let (data, index) = write_indexed(&header, &lines)?;
+        let (size, read) = (data.len(), std::sync::Arc::default());
+        let mut file = VcfFile::from_readers(Counted(io::Cursor::new(data), std::sync::Arc::clone(&read)), &index[..])?;
+        let mut query = file
+            .query("chr1", 6_000, 6_000)?
+            .ok_or_else(|| io::Error::other("chr1 is not in the index"))?;
+        let first = query.next(&mut file)?.ok_or_else(|| io::Error::other("no record"))?;
+        assert_eq!(first.pos, 1_000);
+        let after_one = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after_one < size / 2, "{after_one} of {size} bytes read for one record");
+        let mut n = 1;
+        while query.next(&mut file)?.is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 4_000);
+        assert_eq!(file.fetch_chrom("chr1", 6_000, 6_000)?.len(), 4_000);
+        Ok(())
     }
 }

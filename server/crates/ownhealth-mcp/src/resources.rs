@@ -304,11 +304,15 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission, token: Option<Uu
         Option<String>,
         Option<i32>,
         Option<Value>,
+        Option<String>,
     );
+    // an entry about a minor's genome shows no count (#561)
+    let aom = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
+    let minor = perm.profile.is_minor(ownhealth_core::access::today(), aom);
     // a trace of the cycle history shows only to a token that reads it on this profile
     let sql = format!(
         "select coalesce(actor_kind = 'token' and token_id = $3, false), ts, actor_kind, client, via, action, tool, \
-         result_kind, rows_out, withheld from {} \
+         result_kind, rows_out, withheld, resource_type from {} \
          where profile_id = $1 and ts > now() - interval '30 days' order by id desc limit 200",
         ownhealth_core::cycle_reach::audit_rows_sql("e", "$2")
     );
@@ -319,12 +323,12 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission, token: Option<Uu
         .fetch_all(&mut *conn)
         .await?;
     let mut entries = Vec::new();
-    for (own, ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld) in rows {
+    for (own, ts, actor_kind, client, via, action, tool, result_kind, rows_out, withheld, about) in rows {
         let client = match client.as_deref().filter(|c| !c.is_empty()) {
             Some(c) => untrusted(Some(c), "person_note")?,
             None => Value::Null,
         };
-        entries.push(json!({
+        let mut entry = json!({
             "ts": z_time(&ts),
             "actor_kind": actor_kind,
             "client": client,
@@ -334,7 +338,11 @@ async fn access_log(conn: &mut PgConnection, perm: &Permission, token: Option<Uu
             "result_kind": result_kind,
             "rows_out": rows_out.filter(|_| own),
             "withheld": withheld.filter(|_| own),
-        }));
+        });
+        if minor {
+            ownhealth_core::audit::show_for_a_minor(&mut entry, about.as_deref());
+        }
+        entries.push(entry);
     }
     Ok(json!({"entries": entries, "days": 30}))
 }

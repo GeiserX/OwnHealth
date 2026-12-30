@@ -260,6 +260,7 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
         return super::profiles::resolve_source(call, src_id).await;
     }
     let (mut resolved, perm, g) = authorize_source(call.conn, call.principal, src_id).await?;
+    call.majority = access::majority(&mut *call.conn, perm.profile.household_id).await?;
     call.perm = Some(perm.clone());
     // the provider shows only with the document's own scope, whatever the cited fact's scope
     resolved.hide_issuer(&perm);

@@ -6,6 +6,7 @@ use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
 
 use super::{Answer, Call, ToolResult, ToolSpec, source};
+use crate::gate;
 use crate::redact;
 use crate::v2_contract;
 
@@ -215,6 +216,9 @@ pub async fn resolve_source(call: &mut Call<'_>, id: &str) -> ToolResult<Answer>
         .ok_or_else(source::unknown)?;
 
     let printed = identity(call, &perm)?;
+    // the call has no profile of its own, so the one of the source says whether the minor rule applies
+    let majority = access::majority(&mut *call.conn, perm.profile.household_id).await?;
+    let minor = gate::genome_gate(&perm, access::today(), majority).minor && perm.has("read:genome");
     let data = Map::from_iter([
         ("src_id".into(), json!(id)),
         ("status".into(), json!("current")),
@@ -223,6 +227,7 @@ pub async fn resolve_source(call: &mut Call<'_>, id: &str) -> ToolResult<Answer>
     ]);
     let mut answer = Answer::new(data);
     answer.profile_slug = Some(v2_contract::profile_handle(secret, call.principal, &perm));
+    answer.withheld = Some(json!({"sensitive": 0, "by_scope": [], "minor_rule": i64::from(minor)}));
     answer.audit_profile_id = Some(perm.profile.id);
     answer.audit_resources = Some(("profile", vec![perm.profile.id.to_string()]));
     answer.prune = false;

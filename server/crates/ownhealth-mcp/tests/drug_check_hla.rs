@@ -424,3 +424,75 @@ async fn a_file_imported_later_that_day_is_whole_in_the_drug_check() -> R {
     assert!(says.contains("data recorded later that day can be included"), "{says}");
     Ok(())
 }
+
+/// The results differ and so do the CPIC texts.
+#[tokio::test]
+async fn an_agent_and_the_page_agree_when_pgx_files_disagree() -> R {
+    // one result that changes the dose, and one that leads to the usual-dose text for one population
+    for (diplotype, phenotype) in [("*2/*2", "Poor Metabolizer"), ("*1/*17", "Rapid Metabolizer")] {
+        let normal = pgx("CYP2C19", "*1/*1", "Normal Metabolizer", None, "high");
+        let other = pgx("CYP2C19", diplotype, phenotype, None, "medium");
+        for files in [[&normal, &other], [&other, &normal]] {
+            page_and_agent_agree("clopidogrel", files, "the CPIC text is not the same for every result").await?;
+        }
+    }
+    Ok(())
+}
+
+/// The results differ, but the CPIC text is the same.
+#[tokio::test]
+async fn an_agent_and_the_page_agree_when_two_results_lead_to_one_text() -> R {
+    let two = pgx("CYP2D6", "*1/*1", "Normal Metabolizer", Some(2.0), "high");
+    let less = pgx("CYP2D6", "*1/*9", "Normal Metabolizer", Some(1.5), "medium");
+    for files in [[&two, &less], [&less, &two]] {
+        page_and_agent_agree("codeine", files, "lead to the same CPIC text").await?;
+    }
+    Ok(())
+}
+
+/// Both answers show the two results with their sources, name the disagreement and say `note`.
+async fn page_and_agent_agree(drug: &str, files: [&Value; 2], note: &str) -> R {
+    let w = world().await?;
+    let mut c = w.conn().await?;
+    let pid = w.pid("alex");
+    for (n, fact) in files.iter().enumerate() {
+        let mut doc = synthetic::sam_facts();
+        doc["subject"]["sample_id"] = json!(format!("HM-PGX-{n}"));
+        doc["facts"] = json!([*fact]);
+        synthetic::seed_genome(
+            &mut c,
+            &w.rt.blobs,
+            w.family.household_id,
+            pid,
+            &doc,
+            &[],
+            "genome-facts.json",
+            None,
+        )
+        .await?;
+    }
+    drop(c);
+    let agent = w.connect_real(&w.tok().await?).await?;
+    let mut c = w.conn().await?;
+    let page = ownhealth_rules::check_drug(&mut c, pid, drug, &all_scopes(), "en", None).await?;
+    drop(c);
+    let env = agent
+        .call_tool("check_drug", json!({"profile": "alex", "drug": drug}))
+        .await?
+        .ok();
+    assert_eq!(page["pgx"].as_array().map(Vec::len), Some(2), "{page}");
+    assert_ne!(page["pgx"][0]["src"], page["pgx"][1]["src"], "{page}");
+    assert_eq!(env["data"]["pgx"], page["pgx"]);
+    assert_eq!(env["data"]["guidance"], page["guidance"]);
+    for part in ["not_assessed", "limitations"] {
+        let told = env[part].as_array().cloned().unwrap_or_default();
+        for line in page[part].as_array().into_iter().flatten() {
+            assert!(told.contains(line), "{part}: {line} is not in {told:?}");
+        }
+    }
+    let gene = files[0]["gene"].as_str().unwrap_or_default();
+    for text in [format!("disagree on {gene}").as_str(), note] {
+        assert!(env["limitations"].to_string().contains(text), "{text}: {env}");
+    }
+    Ok(())
+}

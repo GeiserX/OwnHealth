@@ -178,8 +178,19 @@ async fn findings(c: &Client, args: &Value) -> anyhow::Result<String> {
     Ok(whole(&c.call_tool("get_genome_findings", args.clone()).await?))
 }
 
-/// These readers get the same answer to every question on `gene` from both worlds. The list without a gene
-/// differs, so the hidden finding is on file.
+/// How many findings the profile has on file.
+async fn on_file(w: &World, slug: &str) -> anyhow::Result<i64> {
+    let mut c = w.conn().await?;
+    Ok(
+        sqlx::query_scalar("select count(*) from genome_finding where profile_id = $1")
+            .bind(w.pid(slug))
+            .fetch_one(&mut *c)
+            .await?,
+    )
+}
+
+/// These readers get the same answer to every question on `gene` from both worlds. The hidden finding is on
+/// file, and the list without a gene tells an adult's token so by its count. A child's list has no count.
 async fn assert_same(worlds: &[World; 2], readers: &[Reader], gene: &str) -> R {
     let as_of: DateTime<Utc> = sqlx::query_scalar("select now()").fetch_one(&worlds[1].db.pool).await?;
     let as_of = as_of.to_rfc3339_opts(SecondsFormat::Micros, true);
@@ -188,6 +199,14 @@ async fn assert_same(worlds: &[World; 2], readers: &[Reader], gene: &str) -> R {
         for q in questions(reader.slug(), gene, &as_of) {
             let (a, b) = (findings(&without, &q).await?, findings(&with, &q).await?);
             assert_eq!(a, b, "{reader:?} learns of the hidden finding by {q}");
+        }
+        assert_ne!(
+            on_file(&worlds[0], reader.slug()).await?,
+            on_file(&worlds[1], reader.slug()).await?,
+            "{reader:?}: the worlds do not differ"
+        );
+        if *reader == Reader::Child {
+            continue;
         }
         let list = json!({"profile": reader.slug(), "detail": "full", "min_evidence": "E4"});
         assert_ne!(
@@ -278,12 +297,12 @@ async fn the_number_of_sources_does_not_count_a_hidden_copy() -> R {
 
 /// Two files hold the same finding, and the copy that answers for both is labelled sensitive. The finding itself
 /// is withheld then: the weaker copy without the label does not stand in for it, and the answer says what it
-/// says of any gene.
+/// says of any gene. For a child the hidden copy takes no part, so the weaker one answers as if it were alone.
 #[tokio::test]
 async fn a_visible_copy_does_not_stand_in_for_the_hidden_one_that_answers() -> R {
     let weaker = call("CYP2D6", "normal", "medium");
     let worlds = two_worlds(&[weaker], &call("CYP2D6", "sensitive", "high"), true).await?;
-    for reader in [Reader::SwitchOff, Reader::NoScope, Reader::Child, Reader::EveryRight] {
+    for reader in [Reader::SwitchOff, Reader::NoScope, Reader::EveryRight] {
         let [alone, both] = [reader.connect(&worlds[0]).await?, reader.connect(&worlds[1]).await?];
         for detail in ["summary", "full"] {
             let q = json!({"profile": reader.slug(), "gene": "CYP2D6", "detail": detail});
@@ -318,6 +337,17 @@ async fn a_visible_copy_does_not_stand_in_for_the_hidden_one_that_answers() -> R
             );
         }
     }
+    assert_same(&worlds, &[Reader::Child], "CYP2D6").await?;
+    let child = Reader::Child.connect(&worlds[1]).await?;
+    let env = child
+        .call_tool("get_genome_findings", json!({"profile": "lucia", "gene": "CYP2D6"}))
+        .await?
+        .ok();
+    assert_eq!(
+        col(&env["data"]["findings"], "confidence"),
+        vec![json!("medium")],
+        "{env}"
+    );
     Ok(())
 }
 

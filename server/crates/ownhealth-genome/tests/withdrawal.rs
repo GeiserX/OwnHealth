@@ -80,13 +80,13 @@ async fn a_withdrawn_finding_leaves_every_read_and_comes_back_on_restore() -> R 
             .any(|r| r.fact_id == cyp)
     );
 
-    let (listed, hidden) = list_withdrawn(&mut c, alex, |_| false).await?;
+    let (listed, hidden) = list_withdrawn(&mut c, alex, false, |_| false).await?;
     assert_eq!(hidden, 0);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["fact_id"], cyp.as_str());
     assert_eq!(listed[0]["gene"], "CYP2C19");
     assert_eq!(listed[0]["reason"], "Sanger sequencing did not confirm it");
-    let (_, hidden) = list_withdrawn(&mut c, alex, |_| true).await?;
+    let (_, hidden) = list_withdrawn(&mut c, alex, false, |_| true).await?;
     assert_eq!(hidden, 1, "a withheld finding is counted, not listed");
 
     // Twice is a conflict; an unknown id is not found.
@@ -112,7 +112,7 @@ async fn a_withdrawn_finding_leaves_every_read_and_comes_back_on_restore() -> R 
 
     restore(&mut c, alex, &cyp, first, None).await?;
     assert!(fact_ids(&mut c, alex).await?.contains(&cyp));
-    assert!(list_withdrawn(&mut c, alex, |_| false).await?.0.is_empty());
+    assert!(list_withdrawn(&mut c, alex, false, |_| false).await?.0.is_empty());
     assert!(matches!(
         restore(&mut c, alex, &cyp, first, None).await,
         Err(Error::NotFound(_))
@@ -146,7 +146,7 @@ async fn a_reimport_of_the_same_file_keeps_the_finding_withdrawn() -> R {
     // OwnGenome run again: the same deterministic fact ids, a new dataset.
     e.alex_genome(&mut c).await?;
     assert!(!fact_ids(&mut c, alex).await?.contains(&cyp));
-    let (listed, _) = list_withdrawn(&mut c, alex, |_| false).await?;
+    let (listed, _) = list_withdrawn(&mut c, alex, false, |_| false).await?;
     assert_eq!(listed.len(), 1, "listed once, from the newest source");
     Ok(())
 }

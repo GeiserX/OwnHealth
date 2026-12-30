@@ -250,11 +250,15 @@ async fn a_withheld_finding_brings_no_text() -> R {
     let r = c
         .call_tool("get_genome_findings", json!({"profile": "lucia", "min_evidence": "E4"}))
         .await?;
-    assert!(
-        r.ok()["withheld"]["minor_rule"].as_i64().is_some_and(|n| n > 0),
-        "{}",
-        r.sc
-    );
+    let mut db = w.conn().await?;
+    let kept_back: i64 = sqlx::query_scalar(
+        "select count(*) from genome_finding where profile_id = $1 and gene = 'HFE' and (sensitive or adult_onset or carrier)",
+    )
+    .bind(w.pid("lucia"))
+    .fetch_one(&mut *db)
+    .await?;
+    assert_eq!(kept_back, 1, "the finding is on file, and the minor rule keeps it back");
+    assert_eq!(r.ok()["withheld"]["minor_rule"], 1, "{}", r.sc);
     assert!(!told(&r), "{}", r.sc);
     Ok(())
 }

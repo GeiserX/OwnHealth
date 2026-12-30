@@ -110,10 +110,9 @@ pub(super) async fn moved(
     // A withdrawn genome finding keeps its row as imported: the withdrawal lives beside it, and the
     // source gate hides the finding from then on. The genome page lists it to the same reader.
     if genome.genome {
-        let (withdrawn, _) = ownhealth_genome::withdrawal::list_withdrawn(&mut *conn, perm.profile.id, |row| {
-            withheld_reason(row, genome).is_some()
-        })
-        .await?;
+        let hidden = |row: &_| withheld_reason(row, genome).is_some();
+        let (withdrawn, _) =
+            ownhealth_genome::withdrawal::list_withdrawn(&mut *conn, perm.profile.id, genome.minor, hidden).await?;
         for finding in &withdrawn {
             if let Some(id) = finding["src"].as_str().filter(|id| cited.contains(id)) {
                 let fact = finding["fact_id"].as_str().unwrap_or_default();

@@ -78,8 +78,37 @@ pub fn is_carrier_gene(gene: Option<&str>) -> bool {
     gene.is_some_and(|g| CARRIER_GENES.contains(&g.trim().to_uppercase()))
 }
 
-/// The primary GRCh38 sequences, including the accession *versions* for this assembly.
+/// The primary GRCh38 sequences and their other names, including the accession *versions* for this assembly.
 /// https://www.ncbi.nlm.nih.gov/grc/human/data?asm=GRCh38.p14
+const CHROMS: [(&str, &[&str]); 25] = [
+    ("1", &["NC_000001.11", "CM000663.2"]),
+    ("2", &["NC_000002.12", "CM000664.2"]),
+    ("3", &["NC_000003.12", "CM000665.2"]),
+    ("4", &["NC_000004.12", "CM000666.2"]),
+    ("5", &["NC_000005.10", "CM000667.2"]),
+    ("6", &["NC_000006.12", "CM000668.2"]),
+    ("7", &["NC_000007.14", "CM000669.2"]),
+    ("8", &["NC_000008.11", "CM000670.2"]),
+    ("9", &["NC_000009.12", "CM000671.2"]),
+    ("10", &["NC_000010.11", "CM000672.2"]),
+    ("11", &["NC_000011.10", "CM000673.2"]),
+    ("12", &["NC_000012.12", "CM000674.2"]),
+    ("13", &["NC_000013.11", "CM000675.2"]),
+    ("14", &["NC_000014.9", "CM000676.2"]),
+    ("15", &["NC_000015.10", "CM000677.2"]),
+    ("16", &["NC_000016.10", "CM000678.2"]),
+    ("17", &["NC_000017.11", "CM000679.2"]),
+    ("18", &["NC_000018.10", "CM000680.2"]),
+    ("19", &["NC_000019.10", "CM000681.2"]),
+    ("20", &["NC_000020.11", "CM000682.2"]),
+    ("21", &["NC_000021.9", "CM000683.2"]),
+    ("22", &["NC_000022.11", "CM000684.2"]),
+    ("X", &["23", "25", "NC_000023.11", "CM000685.2"]),
+    ("Y", &["24", "NC_000024.10", "CM000686.2"]),
+    ("M", &["MT", "26", "NC_012920.1"]),
+];
+
+/// `chr1` to `chr22`, `chrX`, `chrY` or `chrM` for any name in [`CHROMS`]. None for any other contig.
 pub fn norm_chrom(chrom: &str) -> Option<String> {
     // Bound the original name before stripping padding so every reader can hold it in full.
     if chrom.len() > 256 {
@@ -92,35 +121,23 @@ pub fn norm_chrom(chrom: &str) -> Option<String> {
     } else {
         bare
     };
-    let mapped = match name {
-        "1" | "NC_000001.11" | "CM000663.2" => "1",
-        "2" | "NC_000002.12" | "CM000664.2" => "2",
-        "3" | "NC_000003.12" | "CM000665.2" => "3",
-        "4" | "NC_000004.12" | "CM000666.2" => "4",
-        "5" | "NC_000005.10" | "CM000667.2" => "5",
-        "6" | "NC_000006.12" | "CM000668.2" => "6",
-        "7" | "NC_000007.14" | "CM000669.2" => "7",
-        "8" | "NC_000008.11" | "CM000670.2" => "8",
-        "9" | "NC_000009.12" | "CM000671.2" => "9",
-        "10" | "NC_000010.11" | "CM000672.2" => "10",
-        "11" | "NC_000011.10" | "CM000673.2" => "11",
-        "12" | "NC_000012.12" | "CM000674.2" => "12",
-        "13" | "NC_000013.11" | "CM000675.2" => "13",
-        "14" | "NC_000014.9" | "CM000676.2" => "14",
-        "15" | "NC_000015.10" | "CM000677.2" => "15",
-        "16" | "NC_000016.10" | "CM000678.2" => "16",
-        "17" | "NC_000017.11" | "CM000679.2" => "17",
-        "18" | "NC_000018.10" | "CM000680.2" => "18",
-        "19" | "NC_000019.10" | "CM000681.2" => "19",
-        "20" | "NC_000020.11" | "CM000682.2" => "20",
-        "21" | "NC_000021.9" | "CM000683.2" => "21",
-        "22" | "NC_000022.11" | "CM000684.2" => "22",
-        "X" | "23" | "25" | "NC_000023.11" | "CM000685.2" => "X",
-        "Y" | "24" | "NC_000024.10" | "CM000686.2" => "Y",
-        "M" | "MT" | "26" | "NC_012920.1" => "M",
-        _ => return None,
-    };
-    Some(format!("chr{mapped}"))
+    CHROMS
+        .iter()
+        .find(|(c, names)| *c == name || names.contains(&name))
+        .map(|(c, _)| format!("chr{c}"))
+}
+
+/// [`CHROMS`] as a JSON object, each other name to its chromosome.
+static CHROM_NAMES: LazyLock<String> = LazyLock::new(|| {
+    let names = CHROMS.iter().flat_map(|(c, names)| names.iter().map(|n| (*n, *c)));
+    serde_json::json!(names.collect::<std::collections::BTreeMap<_, _>>()).to_string()
+});
+
+/// SQL for the name [`norm_chrom`] gives the text `expr`, without its `chr`. A name it does not know stays as it
+/// is, in capitals.
+pub fn norm_chrom_sql(expr: &str) -> String {
+    let bare = format!("regexp_replace(regexp_replace(upper(btrim({expr})), '^CHR', ''), '^0+([0-9]+)$', '\\1')");
+    format!("coalesce('{}'::jsonb ->> {bare}, {bare})", *CHROM_NAMES)
 }
 
 fn overlapping(spans: &'static [GeneSpan], chrom: &str, start: i64, end: i64) -> Vec<&'static GeneSpan> {

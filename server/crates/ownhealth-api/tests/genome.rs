@@ -309,7 +309,7 @@ async fn minor_page_withholds_by_the_minor_rule() -> R {
     assert_eq!(s, StatusCode::OK);
     let (_, body) = env.get(&alex, "/api/profiles/lucia/genome?min_evidence=E4").await?;
     assert_eq!(genes(&body), vec!["TPMT".to_string()]);
-    assert_eq!(body["withheld"], json!({"sensitive": 0, "minor_rule": 3}));
+    assert_eq!(body["withheld"], json!({"sensitive": 0, "minor_rule": 1}));
     assert_eq!(body["locked"], json!([]));
     assert_eq!(body["is_minor"], true);
     Ok(())

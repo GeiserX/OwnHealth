@@ -127,6 +127,30 @@ async fn src_resolves_to_the_facts_file() -> R {
     Ok(())
 }
 
+/// A source id has the same form for every import (#577). Alex and Lucia have one finding in common.
+#[tokio::test]
+async fn a_source_id_has_the_same_form_when_the_finding_is_already_stored() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    e.alex_genome(&mut c).await?;
+    e.seed(&mut c, "lucia", &synthetic::lucia_facts(), &[]).await?;
+    let shared: Vec<(String, String)> = sqlx::query_as(
+        "select a.src_id, b.src_id from genome_finding a join genome_finding b on b.fact_id = a.fact_id \
+         where a.profile_id = $1 and b.profile_id = $2",
+    )
+    .bind(e.profile("alex"))
+    .bind(e.profile("lucia"))
+    .fetch_all(&mut *c)
+    .await?;
+    assert!(!shared.is_empty(), "the two files have no finding in common");
+    let form = |id: &str| id.split('_').map(str::len).collect::<Vec<_>>();
+    for (first, second) in &shared {
+        assert_ne!(first, second);
+        assert_eq!(form(first), form(second), "{first} and {second}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn reimporting_the_same_bytes_is_a_no_op() -> R {
     let e = env().await?;

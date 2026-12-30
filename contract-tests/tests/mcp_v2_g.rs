@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use ownhealth_contract_tests::shape::assert_shape;
-use ownhealth_contract_tests::{ALL_SCOPES, Client, Mcp, assert_envelope, fixture, uniq};
+use ownhealth_contract_tests::{ALL_SCOPES, Client, Mcp, assert_envelope, fixture, psql, uniq};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -603,14 +603,26 @@ async fn v2_genome_comparisons_datasets_events_gating_and_audit() -> anyhow::Res
         )
         .await?;
     assert!(!minor_events.is_error, "{}", minor_events.sc);
+    // the answer says that the rule applies, never how much it hides (issue 561): the store says what is held back
+    let held_back = psql(&format!(
+        "select e.id from genome_event e join profile p on p.id = e.profile_id where p.slug = '{minor_p}' \
+         and (e.sensitive or e.adult_onset or e.carrier)"
+    ))?;
     assert!(
-        minor_events.sc["withheld"]["minor_rule"]
-            .as_i64()
-            .unwrap_or(0)
-            >= 2,
-        "minor's carrier/sensitive events should be withheld by minor_rule: {}",
+        held_back.len() >= 2,
+        "the control: the store holds the minor's carrier and sensitive events: {held_back:?}"
+    );
+    assert_eq!(
+        minor_events.sc["withheld"]["minor_rule"], 1,
+        "the rule applies: {}",
         minor_events.sc
     );
+    for id in &held_back {
+        assert!(
+            !minor_events.sc.to_string().contains(id.as_str()),
+            "a hidden event shows"
+        );
+    }
     assert_eq!(minor_events.sc["data"]["items"], json!([]));
     assert!(!minor_events.sc.to_string().contains("APOE"));
     assert!(!minor_events.sc.to_string().contains("CFTR"));

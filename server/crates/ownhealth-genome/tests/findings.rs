@@ -67,7 +67,7 @@ async fn minor_rule_withholds_whatever_the_switches() -> R {
     for gate in [Gate::new(true, true), Gate::new(false, true)] {
         let found = find(&mut c, lucia, &gate, ev("E4")).await?;
         assert_eq!(genes(&found), vec!["TPMT"]); // PGx guides a child's prescriptions; it stays
-        assert_eq!(found.withheld_minor, 3); // carrier, APOE, PRS
+        assert_eq!(found.withheld_minor, 1); // the rule applies: never how many it hides
     }
     let adult = find(&mut c, lucia, &open(), ev("E4")).await?;
     assert_eq!((adult.withheld_minor, adult.findings.len()), (0, 4));
@@ -707,6 +707,105 @@ async fn a_retracted_facts_file_drives_nothing() -> R {
     Ok(())
 }
 
+/// Two files of Alex hold the same findings: the one of 3 October was retracted later, the one of 2 October stays.
+async fn one_file_left(e: &common::Env, c: &mut PgConnection) -> R {
+    let mut newest = None;
+    for (sample, day) in [("AR-01", 2), ("AR-02", 3)] {
+        let mut facts = synthetic::alex_facts();
+        facts["subject"]["sample_id"] = json!(sample);
+        let at = Utc.with_ymd_and_hms(2026, 10, day, 8, 0, 0).single();
+        let (house, alex) = (e.fam.household_id, e.profile("alex"));
+        let (doc, _) = synthetic::seed_genome(&mut *c, &e.blobs, house, alex, &facts, &[], "g.json", at).await?;
+        newest = Some(doc);
+    }
+    let q = FindingsQuery {
+        as_of: NaiveDate::from_ymd_opt(2026, 10, 5),
+        ..gene("CYP2C19")
+    };
+    let both = find(&mut *c, e.profile("alex"), &closed(), q).await?;
+    assert_eq!((both.findings.len(), &both.findings[0]["n_sources"]), (1, &json!(2)));
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(newest)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// A view for a past date answers from the file that is left, not from the one that was retracted later.
+#[tokio::test]
+async fn a_past_date_keeps_the_finding_of_the_file_that_is_left() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    one_file_left(&e, &mut c).await?;
+    let q = FindingsQuery {
+        as_of: NaiveDate::from_ymd_opt(2026, 10, 5),
+        ..gene("CYP2C19")
+    };
+    let found = find(&mut c, e.profile("alex"), &closed(), q).await?;
+    assert_eq!(genes(&found), ["CYP2C19"], "{:?}", found.not_assessed);
+    assert_eq!(found.findings[0]["n_sources"], json!(1));
+    Ok(())
+}
+
+/// The same for a drug.
+#[tokio::test]
+async fn a_past_date_keeps_the_drug_response_of_the_file_that_is_left() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    one_file_left(&e, &mut c).await?;
+    let past = NaiveDate::from_ymd_opt(2026, 10, 5);
+    let found = pgx_for_drug(&mut c, e.profile("alex"), "RxNorm:32968", past).await?;
+    let cyp = entry(&found, "CYP2C19");
+    assert_eq!(cyp["status"], "found", "{cyp}");
+    assert_eq!(cyp["phenotype"], "Intermediate Metabolizer", "{cyp}");
+    Ok(())
+}
+
+/// A second file holds a copy of a child's finding that the minor rule keeps back. The finding of the first file
+/// answers as if the copy were not there: its own row, one source, and the same drug check.
+#[tokio::test]
+async fn a_hidden_copy_of_a_child_s_finding_changes_nothing() -> R {
+    let e = env().await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let minor = Gate::new(false, true);
+    let mut only = synthetic::lucia_facts();
+    if let Some(facts) = only["facts"].as_array_mut() {
+        facts.retain(|f| f["gene"] == "TPMT");
+    }
+    let mut copy = None;
+    for (sample, day) in [("LR-01", 2), ("LR-02", 3)] {
+        only["subject"]["sample_id"] = json!(sample);
+        let at = Utc.with_ymd_and_hms(2026, 10, day, 8, 0, 0).single();
+        let house = e.fam.household_id;
+        let (doc, _) = synthetic::seed_genome(&mut c, &e.blobs, house, lucia, &only, &[], "g.json", at).await?;
+        copy = Some(doc);
+    }
+    let both = find(&mut c, lucia, &minor, ev("E4")).await?;
+    assert_eq!(
+        (genes(&both), &both.findings[0]["n_sources"]),
+        (vec!["TPMT".to_string()], &json!(2))
+    );
+    let hidden = sqlx::query(
+        "update genome_finding set carrier = true where dataset_id in (select id from genome_dataset where document_id = $1)",
+    )
+    .bind(copy)
+    .execute(&mut *c)
+    .await?;
+    assert_eq!(hidden.rows_affected(), 1);
+    let found = find(&mut c, lucia, &minor, ev("E4")).await?;
+    assert_eq!(genes(&found), ["TPMT"]);
+    assert_eq!(found.findings[0]["n_sources"], 1);
+    assert_eq!(found.findings[0]["source"]["sample_id"], "LR-01");
+    // also for a day on which the child is of age
+    for day in [as_of(), NaiveDate::from_ymd_opt(2060, 1, 1).unwrap_or_default()] {
+        let drug = pgx_for_drug(&mut c, lucia, "mercaptopurine", Some(day)).await?;
+        assert_eq!(entry(&drug, "TPMT")["status"], "found", "{day}");
+        assert_eq!(entry(&drug, "TPMT")["src"], found.findings[0]["src"], "{day}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn scope_an_e3_winner_does_not_resurrect_a_weaker_chip_copy() -> R {
     let e = env().await?;
@@ -744,23 +843,30 @@ async fn scope_non_hla_own_guidance_is_preserved() -> R {
     Ok(())
 }
 
+/// Two files with one phenotype and another score can mean another dose: the newer text stays with its own file. With
+/// the same score it is one result, and the newer text wins.
 #[tokio::test]
-async fn scope_same_phenotype_keeps_newer_guidance_across_scores() -> R {
-    let e = env().await?;
-    let mut c = e.conn().await?;
-    let mut old = synthetic::sam_facts();
-    fact_mut(&mut old, "CYP2D6")["confidence"]["level"] = json!("high");
-    let mut new = synthetic::sam_facts();
-    new["subject"]["sample_id"] = json!("RECENT");
-    new["provenance"]["db_versions"]["cpic"] = json!("2026-12");
-    fact_mut(&mut new, "CYP2D6")["value"]["activity_score"] = json!(1.5);
-    fact_mut(&mut new, "CYP2D6")["drug_guidance"][0]["recommendation"] = json!("Newer text");
-    for doc in [&old, &new] {
-        e.seed(&mut c, "sam", doc, &[]).await?;
+async fn scope_same_phenotype_takes_newer_guidance_only_with_the_same_score() -> R {
+    for (slug, score, newer) in [("sam", 1.5, false), ("alex", 2.0, true)] {
+        let e = env().await?;
+        let mut c = e.conn().await?;
+        let mut old = synthetic::sam_facts();
+        fact_mut(&mut old, "CYP2D6")["confidence"]["level"] = json!("high");
+        let mut new = synthetic::sam_facts();
+        new["subject"]["sample_id"] = json!("RECENT");
+        new["provenance"]["db_versions"]["cpic"] = json!("2026-12");
+        fact_mut(&mut new, "CYP2D6")["value"]["activity_score"] = json!(score);
+        fact_mut(&mut new, "CYP2D6")["drug_guidance"][0]["recommendation"] = json!("Newer text");
+        for doc in [&old, &new] {
+            e.seed(&mut c, slug, doc, &[]).await?;
+        }
+        let found = find(&mut c, e.profile(slug), &closed(), gene("CYP2D6")).await?;
+        let f = &found.findings[0];
+        assert_eq!(f["activity_score"], 2.0);
+        assert_eq!(f["drug_guidance"].as_array().map(Vec::len), Some(1), "{f}");
+        assert_eq!(f["drug_guidance"].to_string().contains("Newer text"), newer, "{f}");
+        assert_eq!(f["guidance_cpic_version"] == "2026-12", newer, "{f}");
     }
-    let found = find(&mut c, e.profile("sam"), &closed(), gene("CYP2D6")).await?;
-    assert_eq!(found.findings[0]["activity_score"], 2.0);
-    assert!(found.findings[0]["drug_guidance"].to_string().contains("Newer text"));
     Ok(())
 }
 
@@ -814,8 +920,8 @@ async fn a_withheld_positive_changes_none_of_the_marker_pairs() -> R {
     for (hidden, gate) in [(&hidden, closed()), (&carrier, Gate::new(false, true))] {
         for a in &cases {
             for b in &cases {
-                let plain = drug_rows(vec![a.clone(), b.clone()], &ids, &gate);
-                let extra = drug_rows(vec![a.clone(), hidden.clone(), b.clone()], &ids, &gate);
+                let plain = drug_rows(vec![a.clone(), b.clone()], &ids, &gate, |_| 1);
+                let extra = drug_rows(vec![a.clone(), hidden.clone(), b.clone()], &ids, &gate, |_| 1);
                 assert_eq!(plain.len(), 2);
                 assert_eq!(extra.len(), 2);
                 for (expected, actual) in plain.iter().zip(&extra) {
@@ -849,7 +955,12 @@ async fn a_childs_withheld_row_supplies_no_quote() -> R {
     carrier.fact.0["drug_guidance"][0]["recommendation"] = json!("Withheld text");
     let ids = [own.dataset_id].into_iter().collect();
     for (minor, text) in [(true, "Visible text"), (false, "Withheld text")] {
-        let rows = drug_rows(vec![own.clone(), carrier.clone()], &ids, &Gate::new(false, minor));
+        let rows = drug_rows(
+            vec![own.clone(), carrier.clone()],
+            &ids,
+            &Gate::new(false, minor),
+            |_| 1,
+        );
         assert_eq!(rows.len(), 1, "minor {minor}");
         assert_eq!(
             rows[0].fact.0["drug_guidance"][0]["recommendation"], text,

@@ -10,6 +10,7 @@ use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
 use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
+use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -275,6 +276,8 @@ async fn opens_documents_of(
         // finding 2)
         ("fhir_unmapped", _) => ownhealth_core::family::intake::held_relative_opens(conn, item, perm).await,
         (REDERIVE_DIFF, _) => rederive_shows(conn, item, perm).await,
+        // an alert about a result the minor rule keeps back would say that there is one (#561)
+        (ALERT_KIND, _) => Ok(alert_shown(conn, item, &perm.profile).await?.is_some()),
         // it says that the document reads like an earlier one, so each tells what the other holds: it shows
         // only to who may open both files, as the full export leaves it out too (issue 560)
         (NEAR_DUPLICATE, document) => match (document, item.ref_id) {
@@ -450,6 +453,7 @@ async fn opens_document_once(
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
+        || item.kind == ALERT_KIND
         || item.kind == NEAR_DUPLICATE
         || item.payload["projection"] == "health_log"
         || replaced_result(item).is_some()

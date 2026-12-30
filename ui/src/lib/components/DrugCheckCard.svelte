@@ -19,7 +19,7 @@
 	import { fmtNum, i18n, t } from '#lib/i18n/index.svelte';
 	import { phenotypeText } from '#lib/logic/genome';
 	import { isActionable, withheldBy } from '#lib/logic/health';
-	import { appliesToGene } from '#lib/logic/meds';
+	import { speaksOf } from '#lib/logic/meds';
 	import { statusParts } from '#lib/logic/manual_entry';
 	import { currentProfile } from '#lib/state/app.svelte';
 
@@ -123,9 +123,9 @@
 {:else if c}
 	<div class="drug">
 		<div class="grid" style="align-content:start">
-			{#each c.pgx as x (x.gene)}
-				{@const recs = c.guidance.filter((gd) => gd.source !== 'DPWG' && appliesToGene(gd.applies_to, x.gene))}
-				{@const dpwg = c.guidance.filter((gd) => gd.source === 'DPWG' && appliesToGene(gd.applies_to, x.gene) && quoteText(gd.quote))}
+			{#each c.pgx as x, i (`${x.gene}:${i}`)}
+				{@const recs = c.guidance.filter((gd) => gd.source !== 'DPWG' && speaksOf(gd, x))}
+				{@const dpwg = c.guidance.filter((gd) => gd.source === 'DPWG' && speaksOf(gd, x) && quoteText(gd.quote))}
 				{@const missing = x.evidence == null && x.diplotype == null}
 				<!-- Amber only when the phenotype changes what CPIC says: standard dosing is not a warning. -->
 				{@const act = recs.length > 0 && isActionable(x.phenotype)}
@@ -134,7 +134,7 @@
 						{t('i2_pgx')}
 						{#if missing}<span class="pill p-stale"><i aria-hidden="true"></i>{t('i2_not_assessed')}</span>
 						{:else if recs.length}<span class="pill {act ? 'p-watch' : 'p-info'}"><i aria-hidden="true"></i>{tp('i2_recs', recs.length)}</span>
-						{:else}<span class="pill p-stale"><i aria-hidden="true"></i>{t('i2_no_recs')}</span>{/if}
+						{:else}<span class="pill p-stale"><i aria-hidden="true"></i>{t(x.usual_dose_not_quoted ? 'i2_usual_not_quoted' : 'i2_no_recs')}</span>{/if}
 						{#if x.cpic_level}<span class="r">{t('i2_cpic_level')} {x.cpic_level}</span>{/if}
 					</h3>
 					{#if missing}
@@ -179,7 +179,7 @@
 			{#if c.phenoconversion.length}
 				<section class="card">
 					<h3>{t('i2_phenoconv')}</h3>
-					{#each c.phenoconversion as pc (pc.gene + pc.by)}
+					{#each c.phenoconversion as pc, i (`${pc.gene}:${pc.by}:${i}`)}
 						<div style="display:flex;gap:10px;align-items:center">
 							{#if pc.computed}<span class="pill p-info"><i aria-hidden="true"></i>{t('i2_computed')}</span>{:else}<span class="pill p-stale"><i aria-hidden="true"></i>{t('i2_not_computed')}</span>{/if}
 							<span>{pc.text}</span>

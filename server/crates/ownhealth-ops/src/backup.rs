@@ -236,11 +236,8 @@ async fn state_hashes(conn: &mut PgConnection, as_of: NaiveDate) -> Result<Vec<(
         .await?;
     let mut out = Vec::new();
     for pid in ids {
-        let state = ownhealth_rules::build_state(&mut *conn, pid, as_of, None).await?;
-        let hash = state["state_hash"]
-            .as_str()
-            .ok_or_else(|| ops_error(format!("build_state gave no state_hash for {pid}")))?;
-        out.push((pid.to_string(), hash.to_string()));
+        let hash = ownhealth_rules::backup_hash(&mut *conn, pid, as_of).await?;
+        out.push((pid.to_string(), hash));
     }
     Ok(out)
 }

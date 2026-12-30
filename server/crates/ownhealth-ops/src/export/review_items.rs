@@ -12,8 +12,9 @@ use ownhealth_core::family::intake;
 use ownhealth_core::review::{
     DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, MOVED_FROM, RECORD_SOURCE_ACCESS, STORED_MATCHES,
 };
+use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_normalize::{RefBasis, ResultReader};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -97,6 +98,15 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
             ownhealth_normalize::settle_change_checks(conn, Some(caller), payload).await?;
         }
         return Ok(Some(item));
+    }
+    // the error of a minor's failed genome import names no single fact, as on the review card (#561)
+    if kind == "job_failed"
+        && caller.reach.minor
+        && let Some(payload) = fields.get_mut("payload")
+        && payload["kind"] == GENOME_JOB
+        && let Some(error) = payload["error"].as_str().map(error_for_a_minor)
+    {
+        payload["error"] = json!(error);
     }
     ownhealth_normalize::show_held_judgement(&mut *conn, Some(caller), fields).await?;
     let shows = match fields.get_mut("payload").and_then(Value::as_object_mut) {

@@ -4,7 +4,7 @@
 
 use anyhow::Context;
 use ownhealth_contract_tests::shape::assert_shape;
-use ownhealth_contract_tests::{ALL_SCOPES, Client, Mcp, fixture};
+use ownhealth_contract_tests::{ALL_SCOPES, Client, Mcp, fixture, psql};
 use serde_json::{Value, json};
 
 async fn with_genome(c: &Client) -> anyhow::Result<String> {
@@ -192,11 +192,54 @@ async fn a_minors_genome_and_consent() -> anyhow::Result<()> {
         "the minor rule withholds carrier status: {cats:?}"
     );
     assert!(cats.contains(&"pgx"), "pgx shows for a minor: {cats:?}");
+    // The answer says that the rule applies, never how much it hides (issue 561). So the store itself says which
+    // findings are held back, and no answer names one of them.
+    let stored = |held_back: bool| {
+        psql(&format!(
+            "select f.fact_id from genome_finding f join profile p on p.id = f.profile_id \
+             where p.slug = 'lucia' and f.status = 'current' \
+             and (f.sensitive or f.adult_onset or f.carrier or f.category = 'prs') = {held_back} order by 1"
+        ))
+    };
+    let (hidden, open) = (stored(true)?, stored(false)?);
     assert_eq!(
-        env["withheld"]["minor_rule"], 3,
-        "the control: three findings are held back by the minor rule"
+        hidden.len(),
+        3,
+        "the control: the store holds three findings that the minor rule holds back"
     );
-    assert_eq!(g["withheld"], json!({"sensitive": 0, "minor_rule": 3}));
+    assert!(!open.is_empty(), "the control: and others that show");
+    let every = json!({"profile": "lucia", "detail": "full", "min_evidence": "E4"});
+    let every = m.ok("get_genome_findings", every).await?;
+    let page = c
+        .get("/api/profiles/lucia/genome?min_evidence=E4")
+        .await?
+        .expect(200)?
+        .json;
+    for (what, answer) in [
+        ("agent", &env),
+        ("agent, E4", &every),
+        ("page", &g),
+        ("page, E4", &page),
+    ] {
+        let text = answer.to_string();
+        for id in &hidden {
+            assert!(
+                !text.contains(id.as_str()),
+                "{what}: a hidden finding shows"
+            );
+        }
+        assert_eq!(
+            answer["withheld"]["minor_rule"], 1,
+            "{what}: the rule applies"
+        );
+        assert_eq!(answer["withheld"]["sensitive"], 0, "{what}");
+    }
+    for (what, answer) in [("agent, E4", &every), ("page, E4", &page)] {
+        let text = answer.to_string();
+        for id in &open {
+            assert!(text.contains(id.as_str()), "{what}: {id} shows for a minor");
+        }
+    }
     let r = c
         .post("/api/profiles/sam/genome/consent", &json!({"ui": true}))
         .await?;

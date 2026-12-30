@@ -220,6 +220,15 @@ export function appliesToGene(appliesTo: string, gene: string): boolean {
 }
 
 /**
+ * Whether a guidance row belongs on the card of one result. When genome files disagree on a gene, the row
+ * names in `results` the source of the result it rests on, and the card of the other result leaves it out.
+ */
+export function speaksOf(row: { applies_to: string; results?: Record<string, string | null> }, result: { gene: string; src: string }): boolean {
+	const own = row.results?.[result.gene];
+	return appliesToGene(row.applies_to, result.gene) && (!own || own === result.src);
+}
+
+/**
  * The drug-check answer behind a current row's PGx badges: only from answers asked for this profile, and
  * never for a supplement (supplements are not in CPIC). Answers left from another profile show nothing.
  */

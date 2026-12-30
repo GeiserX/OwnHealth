@@ -29,6 +29,7 @@
 			<a class="pill {v.weekly ? 'p-ok' : 'p-stale'}" href="/settings"><i aria-hidden="true"></i>{t(v.weekly ? 'gen_cv_on' : 'gen_cv_off')}</a>
 		</span>
 	</h3>
+	{#if v.withheld.minor_rule}<p class="dim"><span aria-hidden="true">{'🔒 '}</span>{t('i2_minor_rule')}</p>{/if}
 	{#if !v.events.length}
 		<div class="empty">{words[lang].empty_history}</div>
 	{:else}
