@@ -68,10 +68,11 @@ fn differ<T: PartialEq>(a: Option<&T>, b: Option<&T>) -> bool {
 impl PgxResult {
     pub fn new(gene: &str, phenotype: Option<&str>, score: Option<f64>, diplotype: Option<&str>) -> PgxResult {
         let genotype = bare(gene, diplotype).map(|d| {
-            let alleles: Vec<&str> = d.split(['/', '|']).map(str::trim).collect();
+            // a file can write the gene's name before each allele
+            let alleles: Vec<String> = d.split(['/', '|']).filter_map(|a| bare(gene, Some(a))).collect();
             let (stars, mut alleles) = match alleles.iter().map(|a| star(a)).collect::<Option<Vec<_>>>() {
                 Some(stars) => (true, stars),
-                None => (false, alleles.into_iter().map(str::to_string).collect()),
+                None => (false, alleles),
             };
             alleles.sort();
             if stars {
@@ -86,6 +87,11 @@ impl PgxResult {
             scored_as: score.and_then(|s| scored_as(gene, s)),
             genotype,
         }
+    }
+
+    /// Whether the file gives anything to compare: a phenotype, a score or a genotype.
+    pub fn says_something(&self) -> bool {
+        self.phenotype.is_some() || self.score.is_some() || self.genotype.is_some()
     }
 
     /// Whether both files give the same score, or neither gives one.
@@ -148,6 +154,7 @@ mod tests {
         for b in [
             r("CYP2D6 normal metabolizer", Some(2.0), "*2|*1"),
             r("Normal Metabolizer", Some(2.0), "CYP2D6 *2A/*1.001"),
+            r("Normal Metabolizer", Some(2.0), "CYP2D6*1/CYP2D6*2"),
             r("Normal Metabolizer", Some(2.0), "Reference/Reference"),
             r("Normal Metabolizer", None, "*1/*2"),
             r("Normal Metabolizer", None, ""),
@@ -165,6 +172,7 @@ mod tests {
             r("Normal Metabolizer", Some(1.5), "*1/*2"),
             r("Normal Metabolizer", Some(2.0), "*1/*1"),
             r("Normal Metabolizer", None, "*1x2/*2"),
+            r("Normal Metabolizer", None, "CYP2D6*1/CYP2D6*9"),
         ] {
             assert!(a.differs(&b) && b.differs(&a), "{b:?}");
         }

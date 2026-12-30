@@ -1373,3 +1373,72 @@ async fn a_text_for_another_score_is_not_quoted_for_this_one() -> R {
     }
     Ok(())
 }
+
+/// A file that has a DPWG text lends it to no result that can be another one: another genotype with the gene's name
+/// before each allele, or an opposite call without a phenotype, a score or a genotype. While the files disagree on
+/// CYP2C9, a result without a score does not quote its own text beside the one that changes the dose of phenytoin.
+#[tokio::test]
+async fn a_text_that_may_be_for_another_result_is_not_quoted_for_this_one() -> R {
+    let pgx = |gene: &str, value: Value| {
+        let mut fact = cyp2d6();
+        fact["id"] = json!(fact_id("pgx", gene, gene));
+        fact["gene"] = json!(gene);
+        fact["value"] = value;
+        fact
+    };
+    let poor = |diplotype: &str| json!({"diplotype": diplotype, "phenotype": "Poor Metabolizer", "call_state": "alt"});
+    let less = json!({"diplotype": "*1/*2", "phenotype": "Intermediate Metabolizer", "call_state": "alt"});
+    let least = json!({"diplotype": "*2/*2", "phenotype": "Intermediate Metabolizer", "activity_score": 1.0,
+        "call_state": "alt"});
+    // (drug, gene, the result of the first file, that of the second, how many show, whether the second quotes its text)
+    let cases = [
+        ("phenytoin", "CYP2C9", least, less, 2, false),
+        (
+            "warfarin",
+            "VKORC1",
+            json!({"call_state": "ref"}),
+            json!({"call_state": "alt"}),
+            1,
+            false,
+        ),
+        (
+            "clopidogrel",
+            "CYP2C19",
+            poor("*2/*2"),
+            poor("CYP2C19*3/CYP2C19*3"),
+            2,
+            true,
+        ),
+    ];
+    for (drug, gene, first, second, shown, quotes) in cases {
+        let mut one = text_file(&pgx(gene, first), drug, "high", "Text one", "2026-12");
+        one["facts"][0]["drug_guidance"][0]["source"] = json!("CPIC");
+        let two = text_file(&pgx(gene, second), drug, "medium", "Text two", "2026-09");
+        // phenytoin also reads this marker
+        let marker = hla("HLA-B*15:02", false);
+        let marker = text_file(&marker, "another-drug", "high", "Other text", "2026-03");
+        for in_order in [true, false] {
+            let e = Asked::new().await?;
+            e.seed(&marker).await?;
+            let b = if in_order {
+                e.seed(&one).await?;
+                e.seed(&two).await?
+            } else {
+                let b = e.seed(&two).await?;
+                e.seed(&one).await?;
+                b
+            };
+            let (out, _) = e.ask(drug).await?;
+            let what = format!("{drug}, in order {in_order}: {out}");
+            let rows = out["pgx"].as_array().into_iter().flatten();
+            assert_eq!(rows.filter(|r| r["gene"] == gene).count(), shown, "{what}");
+            let want = if quotes {
+                vec![("Text two", json!([b]))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(file_quotes(&out), want, "{what}");
+        }
+    }
+    Ok(())
+}
