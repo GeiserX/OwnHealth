@@ -252,7 +252,7 @@ async fn a_withheld_finding_brings_no_text() -> R {
         .await?;
     let mut db = w.conn().await?;
     let kept_back: i64 = sqlx::query_scalar(
-        "select count(*) from genome_finding where profile_id = $1 and (sensitive or adult_onset or carrier)",
+        "select count(*) from genome_finding where profile_id = $1 and gene = 'HFE' and (sensitive or adult_onset or carrier)",
     )
     .bind(w.pid("lucia"))
     .fetch_one(&mut *db)
