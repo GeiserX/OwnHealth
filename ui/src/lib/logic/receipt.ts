@@ -2,25 +2,29 @@
 // do next. Pure: tests/receipt.test.ts runs it under node; UploadPanel.svelte turns the keys into words.
 //
 // An import job's result holds three counters (server ownhealth-core ingest.rs, ImportSummary): `accepted`,
-// `queued` (review items made) and `skipped`. Their sum is the total the server reports; it sends no other.
+// `queued` (review items made) and `skipped`. Their sum is the total the server reports. A reader who may not open
+// every file of the household gets `total` in their place for a FHIR, C-CDA or Apple Health file (import_total.rs):
+// the receipt then says how many entries were read, and never what became of them.
 // A result without usable counters has a total that is not known, and the receipt says so. A file is
 // "imported" only when its finished job proves it: `accepted` is above zero. An item the import made for a person,
 // or a row it skipped, saved nothing by itself.
 import type { ImportItem, JobInfo } from '../api/types.ts';
 import { exportNothing, exportSummary, isActivityExportJob } from './garmin_import.ts';
+import { jobSettled } from './poll.ts';
 
 /** What happened to one file, in the order the receipt lists them. Every file has exactly one. `running` is an
  * import the panel follows; `unseen` is any other file whose import nothing here proves. */
 export const OUTCOMES = ['imported', 'review', 'repeated', 'skipped', 'failed', 'running', 'unseen'] as const;
 export type Outcome = (typeof OUTCOMES)[number];
 
-/** The entries an import counted: `total` is always the sum of the three after it. `out` is the rows its result
- * names as left out of those counters. */
+/** The entries an import counted: `total` is always the sum of the four after it. `read` is the entries of a file
+ * whose result gives the total alone. `out` is the rows its result names as left out of those counters. */
 export interface Entries {
 	total: number;
 	imported: number;
 	review: number;
 	skipped: number;
+	read: number;
 	out: number;
 }
 
@@ -69,6 +73,7 @@ export interface Receipt {
 	partial: number;
 }
 
+/** The states with something to show. `failed` can still become `done` (jobSettled), and the row then follows it. */
 const ENDED = new Set(['done', 'failed', 'dead']);
 export const jobEnded = (job: JobInfo | undefined): boolean => !!job && ENDED.has(job.state);
 
@@ -86,9 +91,12 @@ const NOT_READ: Record<string, string> = {
 	encrypted_original: 'rc_locked'
 };
 
+/** The whole export is held as one item, until a person confirms its birth date. */
+const HELD_WHOLE = 'birth_date_one_day';
+
 /** Reasons that make the counters something else than the file's entries: the file was read before, or the
  * whole export is held as one item. */
-const NOT_A_COUNT = ['already_imported', 'birth_date_one_day', ...Object.keys(NOT_READ)];
+const NOT_A_COUNT = ['already_imported', HELD_WHOLE, ...Object.keys(NOT_READ)];
 
 /** Items about the whole file that `queued` counts too: values to type in, and "probably the same as" another file. */
 const ABOUT_THE_FILE = ['pending_document', 'near_duplicate'];
@@ -112,6 +120,10 @@ function reason(job: JobInfo | undefined, code: string): number {
 export function entriesOf(job: JobInfo | undefined): Entries | null {
 	if (job?.state !== 'done' || !job.result || job.kind === GENOME) return null;
 	const r = job.result;
+	if (r.accepted === undefined && isCount(r.total)) {
+		if (NOT_A_COUNT.some((code) => reason(job, code) > 0)) return null;
+		return { total: r.total, imported: 0, review: 0, skipped: 0, read: r.total, out: 0 };
+	}
 	// a device export with no readings at all is answered without `queued`: those imports queue nothing
 	const queued = r.queued === undefined && isActivityExportJob(job.kind) ? 0 : r.queued;
 	if (!isCount(r.accepted) || !isCount(queued) || !isCount(r.skipped)) return null;
@@ -125,7 +137,7 @@ export function entriesOf(job: JobInfo | undefined): Entries | null {
 	if (total === 0 && (asked > 0 || reason(job, 'ocr_queued') > 0)) return null;
 	const other = (r.cgm_csv as { other_rows?: unknown } | undefined)?.other_rows;
 	const out = isCount(other) ? other : (exportSummary(r)?.rows_left_out ?? 0);
-	return { total, imported: r.accepted, review, skipped: r.skipped, out };
+	return { total, imported: r.accepted, review, skipped: r.skipped, read: 0, out };
 }
 
 /** Genome facts are in when the job took some (server ownhealth-genome ingest.rs, `summary.accepted`). */
@@ -166,12 +178,12 @@ function outcomeOf(row: ReceiptInput, entries: Entries | null): Outcome {
 	if (exportNothing(job)) return 'skipped';
 	// what the import queued, until the page has read the document and knows what is still open
 	const queued = job.kind === GENOME ? 0 : job.result?.queued;
-	if (row.open === undefined && isCount(queued) && queued > 0) return 'review';
+	if (row.open === undefined && ((isCount(queued) && queued > 0) || reason(job, HELD_WHOLE) > 0)) return 'review';
 	if (job.kind === GENOME) return factsIn(job) ? 'imported' : 'unseen';
 	if (!entries) return 'unseen';
 	if (entries.imported > 0) return 'imported';
 	// nothing was saved by the import itself: what a person decided, or what the scanned pages brought, is in the document
-	if (entries.review > 0 || reason(job, 'ocr_queued') > 0) return 'unseen';
+	if (entries.review > 0 || entries.read > 0 || reason(job, 'ocr_queued') > 0) return 'unseen';
 	return entries.skipped > 0 && storedBefore(job) === entries.skipped ? 'repeated' : 'skipped';
 }
 
@@ -238,7 +250,7 @@ export function receipt(input: ReceiptInput[]): Receipt {
 		rows.push({ outcome, entries, note: twin ? 'rc_counted' : noteOf(row, outcome, entries), next, doc });
 	}
 	const best = new Map<string, ReceiptRow>();
-	const brought = (e: Entries) => e.imported + e.review;
+	const brought = (e: Entries) => e.imported + e.review + e.read;
 	for (const row of rows) {
 		if (!row.doc || !row.entries) continue;
 		const held = best.get(row.doc);
@@ -262,13 +274,13 @@ export function receipt(input: ReceiptInput[]): Receipt {
 		row.next = nextOf(input[k], row.outcome, undefined);
 	}
 	const files = Object.fromEntries(OUTCOMES.map((o) => [o, 0])) as Record<Outcome, number>;
-	const entries: Entries = { total: 0, imported: 0, review: 0, skipped: 0, out: 0 };
+	const entries: Entries = { total: 0, imported: 0, review: 0, skipped: 0, read: 0, out: 0 };
 	let unknown = 0;
 	let partial = 0;
 	for (const [k, row] of rows.entries()) {
 		files[row.outcome]++;
 		if (row.entries) {
-			for (const key of ['total', 'imported', 'review', 'skipped', 'out'] as const) entries[key] += row.entries[key];
+			for (const key of ['total', 'imported', 'review', 'skipped', 'read', 'out'] as const) entries[key] += row.entries[key];
 			if (reason(input[k].job, 'ocr_queued') > 0) partial++;
 		} else if (['imported', 'review', 'unseen'].includes(row.outcome) && row.note !== 'rc_counted' && !input[k].item.duplicate && !input[k].item.attached_to) unknown++;
 	}
@@ -318,12 +330,25 @@ export interface Upload<F = unknown> {
 	/** The page opens its document when its last import ends; after "send again" the page stays where it is, and the
 	 * upload stays on screen with the answer. */
 	opens: boolean;
-	/** The page knows that its last import ended. */
-	told: boolean;
+	/** What the page knows of its imports: nothing yet, that each one ended, or that each answer is final too. */
+	told: 'nothing' | 'ended' | 'settled';
 }
 
 export const pending = (u: Upload, jobs: Record<number, JobInfo>): boolean =>
 	u.items.some((i) => i.job_id != null && !jobEnded(jobs[i.job_id]));
+
+/** The jobs of the uploads to ask about again: each one whose answer is not final, once. */
+export const toAsk = (uploads: Upload[], jobs: Record<number, JobInfo>): number[] => [
+	...new Set(uploads.flatMap((u) => u.items.flatMap((i) => (i.job_id != null && !jobSettled(jobs[i.job_id]) ? [i.job_id] : []))))
+];
+
+/** What the page has to learn of an upload now, or null: that its last import ended, and later that a failure among
+ * them is final. The review item of a failure and the entries of an import saved after all are there only then. */
+export function newsOf(u: Upload, jobs: Record<number, JobInfo>): 'ended' | 'settled' | null {
+	if (pending(u, jobs)) return null;
+	const now = toAsk([u], jobs).length ? 'ended' : 'settled';
+	return u.told === now ? null : now;
+}
 
 /** The uploads with a new one first. A file that its answer covers leaves the earlier ones, so no file is shown,
  * counted or offered to send again twice. */
@@ -348,14 +373,14 @@ export const onScreen = <V extends { u: Upload; got: Receipt }>(views: V[], jobs
 
 /** The answers of an upload, each with the job the panel already knows for the same file. While that job waits or
  * runs the server starts no second one, and its answer names no job; the first job then says what happened.
- * `known` goes from the newest to the oldest. An ended job changes nothing: the server's answer stands. Genome facts
+ * `known` goes from the newest to the oldest. A settled job changes nothing: the server's answer stands. Genome facts
  * keep the answer too: the first job never gets a VCF that came only now. */
 export function withKnownJobs(answers: ImportItem[], known: ImportItem[], jobs: Record<number, JobInfo>): ImportItem[] {
 	return answers.map((item, k) => {
 		// a second copy in the same upload follows the first one's row
 		if (item.job_id != null || item.attached_to || item.kind === 'genome_facts' || answers.findIndex((a) => a.sha256 === item.sha256) < k) return item;
 		const first = known.find((o) => o.job_id != null && o.sha256 === item.sha256 && o.kind === item.kind)?.job_id;
-		return first == null || jobEnded(jobs[first]) ? item : { ...item, duplicate: false, job_id: first };
+		return first == null || jobSettled(jobs[first]) ? item : { ...item, duplicate: false, job_id: first };
 	});
 }
 

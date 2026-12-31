@@ -33,6 +33,7 @@ pub mod gedcom;
 pub mod genome_raw;
 pub mod health_log;
 pub mod ids;
+pub mod import_total;
 pub mod ingest;
 pub mod issuer;
 pub mod jobs;

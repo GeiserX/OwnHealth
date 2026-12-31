@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore, Hold};
-use ownhealth_core::documents::{NewDocument, create_document};
+use ownhealth_core::documents::{LEFT_WITH_EXPORT, NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::lock_set::{RowMode, lock_document};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
@@ -43,7 +43,7 @@ use ownhealth_core::review_locks;
 use ownhealth_core::storage::{Full, HEADROOM, Room, Volume};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection as _, PgConnection};
 use tokio::io::AsyncBufReadExt as _;
 use uuid::Uuid;
 use zip::result::ZipError;
@@ -803,6 +803,30 @@ pub async fn refresh_birth_date_hold(
     Ok(changed.rows_affected() > 0)
 }
 
+/// The summary of a complete import that the document keeps, if it has one.
+fn imported(flags: &Value) -> Option<&Value> {
+    flags.get("import").filter(|d| crate::py::truthy(Some(d)))
+}
+
+/// Whether an ECG of the file `sha` left `profile_id` together with an export, by a retraction or a move. One
+/// that a person withdrew on its own has no such flag. One that they moved away is on the other profile.
+async fn ecg_left_with_an_export(conn: &mut PgConnection, profile_id: Uuid, sha: &str) -> Result<bool> {
+    // what filing the file would find
+    let filed: Vec<Uuid> = sqlx::query_scalar(review_locks::DOCUMENTS_FOR_FILES)
+        .bind(profile_id)
+        .bind(&[sha][..])
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from document where id = any($1) and status = 'retracted' \
+         and flags ? $2)",
+    )
+    .bind(&filed)
+    .bind(LEFT_WITH_EXPORT)
+    .fetch_one(conn)
+    .await?)
+}
+
 fn not_assigned_or_retracted(document_id: Uuid) -> ImportSummary {
     let mut summary = ImportSummary::new(document_id.to_string());
     summary.reasons.insert("not_assigned_or_retracted".into(), 1);
@@ -835,26 +859,29 @@ pub(crate) async fn import_apple_health_for_profile(
         return Ok(not_assigned_or_retracted(document_id));
     }
     let profile_id = profile_id.ok_or_else(|| Error::Invalid("the document has no profile".into()))?;
-    if let Some(done) = flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
-        if queued_profile.is_some() {
-            ownhealth_core::access::lock_profile_for_update(&mut *conn, profile_id).await?;
-            if !lock_document(&mut *conn, document_id, RowMode::Update).await?.taken() {
-                return Ok(not_assigned_or_retracted(document_id));
-            }
-            let current: Option<Value> = sqlx::query_scalar(
-                "select flags from document where id = $1 and profile_id = $2 and status = 'active'",
-            )
-            .bind(document_id)
-            .bind(profile_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            return Ok(current
-                .as_ref()
-                .and_then(|f| f.get("import"))
-                .filter(|d| crate::py::truthy(Some(d)))
-                .map_or_else(|| not_assigned_or_retracted(document_id), fhir::repeat_of));
+    if imported(&flags).is_some() {
+        // Only the locks make this answer safe: a retraction of another export can be about to clear the mark.
+        // It counts on this job to read the file after it, and queues no other one.
+        let mut look = conn.begin().await?;
+        ownhealth_core::access::lock_profile_for_update(&mut look, profile_id).await?;
+        if !lock_document(&mut look, document_id, RowMode::Update).await?.taken() {
+            return Ok(not_assigned_or_retracted(document_id));
         }
-        return Ok(fhir::repeat_of(done));
+        let current: Option<Value> =
+            sqlx::query_scalar("select flags from document where id = $1 and profile_id = $2 and status = 'active'")
+                .bind(document_id)
+                .bind(profile_id)
+                .fetch_optional(&mut *look)
+                .await?;
+        let Some(current) = current else {
+            return Ok(not_assigned_or_retracted(document_id));
+        };
+        if let Some(done) = imported(&current) {
+            look.commit().await?;
+            return Ok(fhir::repeat_of(done));
+        }
+        // the mark is gone: let the locks go, because the file is read without them
+        look.rollback().await?;
     }
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
     let parsed = match parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await {
@@ -889,6 +916,13 @@ pub(crate) async fn import_apple_health_for_profile(
 /// row in the lock order, then reads the row again, so a concurrent retraction, move, or duplicate
 /// import stops cleanly before writing, and filing an ECG waits for no lock while the row is held.
 /// `held` keeps the ECG files until the caller's transaction commits ([`ownhealth_core::blobs::ImportHold`]).
+/// The import of a stored document has none: a second reading writes only files that a retracted document of the
+/// profile still holds.
+///
+/// An export that was imported before and lost its summary is read a second time, because another export left the
+/// profile and took the readings that both hold (`retract::reimport_kind`). That run stores readings and brings back
+/// ECGs that left with an export. It does not import clinical records again, which would bring back what a person
+/// withdrew, corrected or dismissed. It does not compare the birth date again: the file was matched to the person.
 pub(crate) async fn import_apple_health_parsed(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -922,16 +956,19 @@ pub(crate) async fn import_apple_health_parsed(
     if cur_status != "active" || cur_profile_id != Some(locked_profile_id) {
         return Ok(not_assigned_or_retracted(document_id));
     }
-    if let Some(done) = cur_flags.get("import").filter(|d| crate::py::truthy(Some(d))) {
+    if let Some(done) = imported(&cur_flags) {
         return Ok(fhir::repeat_of(done));
     }
+    // a retraction or a move of this export clears both marks, so its next import is a first one
+    let again = cur_flags.get("apple_health").is_some();
     let profile = get_profile(&mut *conn, locked_profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {locked_profile_id}")))?;
     let mut summary = ImportSummary::new(document_id.to_string());
     let identity = match check_birth_date(parsed.info.birth_date, profile.birth_date) {
-        BirthDateCheck::Matched => "matched",
-        BirthDateCheck::Missing => "missing",
+        _ if again => None,
+        BirthDateCheck::Matched => Some("matched"),
+        BirthDateCheck::Missing => Some("missing"),
         BirthDateCheck::Mismatch => {
             return Err(Error::Upload(format!(
                 "the export's birth date does not match profile '{}': import it into the right profile",
@@ -944,7 +981,7 @@ pub(crate) async fn import_apple_health_parsed(
         } => {
             if birth_date_confirmed(&cur_flags, export, on_profile) {
                 // the owner said this export is theirs: as good as a matching date
-                "matched"
+                Some("matched")
             } else {
                 hold_for_birth_date(&mut *conn, household_id, profile.id, document_id, export, on_profile).await?;
                 summary.queued = 1;
@@ -979,7 +1016,7 @@ pub(crate) async fn import_apple_health_parsed(
         summary.reasons.insert("duplicate".into(), staged - inserted);
     }
 
-    if !parsed.entries.is_empty() {
+    if !again && !parsed.entries.is_empty() {
         let key = format!("apple-{}", &sha[..12]);
         let (s, _) = fhir::import_resources(
             &mut *conn,
@@ -987,7 +1024,7 @@ pub(crate) async fn import_apple_health_parsed(
             &profile,
             document_id,
             &key,
-            Some(identity),
+            identity,
             "Apple Health",
         )
         .await?;
@@ -1003,7 +1040,10 @@ pub(crate) async fn import_apple_health_parsed(
     if !parsed.ecgs.is_empty() {
         use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
         let mut spool = tokio::fs::File::open(parsed.ecg_file.path()).await?;
-        for (name, offset, len, _) in &parsed.ecgs {
+        for (name, offset, len, sha) in &parsed.ecgs {
+            if again && !ecg_left_with_an_export(&mut *conn, profile.id, sha).await? {
+                continue;
+            }
             let mut data = vec![0; *len];
             spool.seek(std::io::SeekFrom::Start(*offset)).await?;
             spool.read_exact(&mut data).await?;
@@ -1036,7 +1076,7 @@ pub(crate) async fn import_apple_health_parsed(
     .bind(document_id)
     .execute(&mut *conn)
     .await?;
-    fhir::mark_imported(conn, document_id, &summary, Some(identity)).await?;
+    fhir::mark_imported(conn, document_id, &summary, identity).await?;
     Ok(summary)
 }
 

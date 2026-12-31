@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { documentYears, scannerLayerNote, uploadStartsOpen } from '../src/lib/logic/documents.ts';
+import { documentState, documentYears, scannerLayerNote, uploadStartsOpen } from '../src/lib/logic/documents.ts';
 import { LANGS } from '../src/lib/i18n/tables.ts';
 
 const doc = (id: string, collected_at: string | null, evidence_day: string | null) => ({ id, collected_at, evidence_day });
@@ -121,4 +121,41 @@ test('the review screen also shows the scanner layer note in the archive panel a
 	const entry = review.slice(review.indexOf('{#if entering === it.id && prof}'), review.indexOf('<ManualEntry'));
 	assert.match(entry, /scannerLayerNote\(summary\?\.flags, [^)]*pages_info[^)]*\)/);
 	assert.match(entry, /role="note"[^>]*>\{t\('i2_scanner_layer_' \+ /);
+});
+
+// A device export whose readings a later import has to bring back (#686) carries `reading`. The job list holds the
+// newest jobs that name a profile, so it never holds the job of such a reading.
+test('an export that still owes its readings never says that it is imported', () => {
+	assert.equal(documentState({ status: 'active', reading: 'failed' }), 'dead');
+	assert.equal(documentState({ status: 'active', reading: 'queued' }), 'queued');
+	// the listed job is the upload of before, done or not: the document knows better
+	assert.equal(documentState({ status: 'active', reading: 'failed' }, 'done'), 'dead');
+	assert.equal(documentState({ status: 'active', reading: 'queued' }, 'dead'), 'queued');
+});
+
+test('a withdrawn document and one with items to review keep their own state', () => {
+	assert.equal(documentState({ status: 'retracted', open_review: 2 }, 'dead'), 'retracted');
+	assert.equal(documentState({ status: 'active', open_review: 2, reading: 'failed' }, 'dead'), 'review');
+});
+
+test('a document that owes nothing shows its newest job, and is imported when that is done or unknown', () => {
+	const shown = (job?: string) => documentState({ status: 'active', open_review: 0 }, job);
+	assert.deepEqual(['queued', 'running', 'failed', 'dead', 'done'].map(shown), ['queued', 'running', 'dead', 'dead', 'imported']);
+	assert.equal(shown(), 'imported');
+});
+
+test('the Documents page prints that state, and tells who may upload the way back', () => {
+	const docs = readFileSync(new URL('../src/routes/documents/+page.svelte', import.meta.url), 'utf8');
+	assert.match(docs, /\{@const docState = documentState\(d, jobs\[d\.id\]\?\.state\)\}/);
+	assert.match(docs, /\{#if d\.reading === 'failed' && canWrite\}<div[^>]*>\{t\('i2_reading_failed'\)\}<\/div>\{\/if\}/);
+	// nor does the pill carry the error of a job
+	assert.match(docs, /title=\{d\.reading \? '' : /);
+	const en = LANGS.find((l) => l.code === 'en')!.table.i2_reading_failed;
+	assert.equal(en, 'The last reading of this file failed, so some of its readings can be missing. Upload the same file again.');
+	for (const l of LANGS) {
+		// the words have no place for a file name or a count
+		for (const key of ['i2_job_queued', 'i2_job_dead', 'i2_reading_failed'] as const) assert.doesNotMatch(l.table[key] ?? '', /[{}\d]/, `${l.code}: ${key}`);
+		assert.ok(l.table.i2_reading_failed?.trim(), l.code);
+		if (l.code !== 'en') assert.notEqual(l.table.i2_reading_failed, en, `${l.code}: left in English`);
+	}
 });

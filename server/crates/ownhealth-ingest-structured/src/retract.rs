@@ -4,7 +4,7 @@
 //! A document reaches the current view three ways: observations carry `document_id`; records,
 //! encounters, notes and genome findings link through their `src.document_id`; wearable samples carry
 //! `document_id` (0200); child documents (an export's ECGs) carry `flags.parent_document` and are
-//! retracted with it. The facts are retracted (kept, out of the current view); samples have no
+//! retracted with it and marked `flags.left_with_export`. The facts are retracted (kept, out of the current view); samples have no
 //! lifecycle, so they are deleted and the rollups they fed rebuilt. The document's import flags are
 //! cleared, so importing it again runs the import instead of returning the old summary. The Low and High
 //! marks of a CGM export (`cgm_marker`) are its own rows: they go with it, and with the flag that says
@@ -12,14 +12,15 @@
 //!
 //! Samples another still-active export also holds belong to whichever export brought them first
 //! (Apple Health, CGM and Garmin exports) or last (Gadgetbridge, whose exports are cumulative); they
-//! leave with that one. A retracted Gadgetbridge, CGM or Garmin export queues the profile's other
-//! active exports of its kind for import again, so what they hold comes back.
+//! leave with that one. A retracted Gadgetbridge, CGM, Garmin or Apple Health export queues the profile's
+//! other active exports of its kind for import again, so what they hold comes back. An ECG that two Apple
+//! Health exports hold does too; their clinical records are not read again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::BoxFuture;
 use ownhealth_core::Result;
-use ownhealth_core::documents::REIMPORTED_EXPORTS;
+use ownhealth_core::documents::{LEFT_WITH_EXPORT, REIMPORTED_EXPORTS};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{Job, JobError};
 use ownhealth_core::lifecycle::{self, LIFECYCLE_TABLES};
@@ -260,12 +261,14 @@ pub fn retract_locked_document_facts<'c>(
         let mut observations: Vec<Value> = Vec::new();
         let mut records = Map::new();
         let children: Vec<Uuid> = sqlx::query_scalar(
-            "update document set status = 'retracted', status_reason = $2 where flags->>'parent_document' = $1 \
+            "update document set status = 'retracted', status_reason = $2, \
+             flags = flags || jsonb_build_object($4::text, true) where flags->>'parent_document' = $1 \
              and status = 'active' and id = any($3) returning id",
         )
         .bind(document_id.to_string())
         .bind(reason)
         .bind(&locked)
+        .bind(LEFT_WITH_EXPORT)
         .fetch_all(&mut *conn)
         .await?;
         for child in &children {
@@ -372,7 +375,8 @@ pub fn retract_locked_document_facts<'c>(
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
-        if !gone.is_empty() {
+        // an ECG that left with an Apple Health export can be in another one that shares no reading with it
+        if !gone.is_empty() || !children.is_empty() {
             reimport_cumulative(&mut *conn, document_id, &state.peers).await?;
         }
         Ok(json!({
@@ -396,9 +400,9 @@ async fn reimport_cumulative(conn: &mut PgConnection, document_id: Uuid, peers: 
 
 /// Queue the profile's other active exports of `kind` (those whose flags hold `flag`) for import again,
 /// with their import summary cleared. A CGM export also calls it when its own readings are replaced.
-/// A CGM export keeps `cgm_csv` from its first import on, so one whose last run again died (its
-/// summary still cleared) is queued too; a Gadgetbridge export needs its summary. Only exports among
-/// `peers` change: the caller locked those with the document, before its row
+/// A CGM export keeps `cgm_csv` from its first import on, and an Apple Health export `apple_health`, so one
+/// whose last run again died (its summary still cleared) is queued too; the others need their summary. Only
+/// exports among `peers` change: the caller locked those with the document, before its row
 /// (`review_locks::DocumentState::peers`, `review_locks::lock_export_import`).
 pub async fn reimport_kind(
     conn: &mut PgConnection,
@@ -415,7 +419,8 @@ pub async fn reimport_kind(
     let others: Vec<Uuid> = sqlx::query_scalar(
         "update document o set flags = o.flags - 'import' from document d where d.id = $1 and d.mime = $2 \
          and o.mime = $2 and o.profile_id = d.profile_id and o.id <> d.id and o.status = 'active' \
-         and o.flags ? $3 and (o.flags ? 'import' or $3 = 'cgm_csv') and o.id = any($4) returning o.id",
+         and o.flags ? $3 and (o.flags ? 'import' or $3 in ('cgm_csv', 'apple_health')) \
+         and o.id = any($4) returning o.id",
     )
     .bind(document_id)
     .bind(mime)

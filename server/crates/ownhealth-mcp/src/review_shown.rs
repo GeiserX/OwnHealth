@@ -541,7 +541,7 @@ pub async fn shown_per_document(
             None => {
                 i.kind != ownhealth_imaging::import::REVIEW_KIND
                     && i.kind != SOURCE_GAP
-                    && household_item_shows(i, true)
+                    && household_item_shows(&mut *conn, i, Some(perm)).await?
             }
             Some(_) => shown_on(&mut *conn, i, perm, &mut decided).await?,
         };
@@ -593,16 +593,54 @@ impl<'k> Scan<'k> {
     }
 }
 
-/// The items of the household itself show only to who can review on some profile.
-pub fn shows_household_items<'a>(perms: impl IntoIterator<Item = &'a Permission>) -> bool {
-    perms.into_iter().any(|p| p.can("review"))
+/// The items of the household itself show only to who can review on some profile: a permission of the
+/// caller that does, for [`household_item_shows`].
+pub fn household_reviewer<'a>(perms: impl IntoIterator<Item = &'a Permission>) -> Option<&'a Permission> {
+    perms.into_iter().find(|p| p.can("review"))
 }
 
-/// Whether item `i`, which names no profile, shows to a caller who sees the household's own items
-/// (`household_items`, [`shows_household_items`]). A shared-relative item never shows without a
-/// profile: its check needs the reader's grant there ([`ownhealth_core::family::intake::item_opens`]).
-pub fn household_item_shows(i: &ReviewItem, household_items: bool) -> bool {
-    household_items && !ownhealth_core::family::intake::is_family_kind(&i.kind)
+/// Whether item `i`, which names no profile, shows to the caller `reviewer` is a permission of
+/// ([`household_reviewer`]). A shared-relative item never shows without a profile: its check needs the
+/// reader's grant there ([`ownhealth_core::family::intake::item_opens`]).
+///
+/// An item that says two documents are alike is filed without a profile when neither had one. It keeps
+/// naming the earlier one after that is assigned to a profile, so from then on it shows only to who may
+/// open that document there (issue 615). The caller's own grant decides on every profile, so the answer
+/// does not depend on which profile `reviewer` is for.
+pub async fn household_item_shows(
+    conn: &mut PgConnection,
+    i: &ReviewItem,
+    reviewer: Option<&Permission>,
+) -> Result<bool> {
+    let Some(reviewer) = reviewer else {
+        return Ok(false);
+    };
+    if ownhealth_core::family::intake::is_family_kind(&i.kind) {
+        return Ok(false);
+    }
+    if i.kind != NEAR_DUPLICATE {
+        return Ok(true);
+    }
+    let (Some(document), Some(earlier)) = (i.document_id, i.ref_id) else {
+        return Ok(false);
+    };
+    let own = reviewer.own_only();
+    for id in [document, earlier] {
+        let on: Option<Option<Uuid>> = sqlx::query_scalar("select profile_id from document where id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let shows = match on {
+            // on no profile: the household's, as the item
+            Some(None) => true,
+            Some(Some(_)) => ownhealth_core::documents::file_opens_anywhere(&mut *conn, &own, id).await?,
+            None => false,
+        };
+        if !shows {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// How many open items the list shows the caller, ordinary and emergency alike: the list's `open` and
@@ -620,7 +658,7 @@ pub async fn count_shown_by_kind(
     household: Uuid,
     perms: &[&Permission],
 ) -> Result<BTreeMap<String, i64>> {
-    let household_items = shows_household_items(perms.iter().copied());
+    let reviewer = household_reviewer(perms.iter().copied());
     let by_profile: HashMap<Uuid, &Permission> = perms.iter().map(|p| (p.profile.id, *p)).collect();
     // the list's own query: a held study or a sync alert counts only where the list shows it
     let imaging_profiles = imaging_review_profiles(perms.iter().copied());
@@ -648,7 +686,7 @@ pub async fn count_shown_by_kind(
         decided.batch = ReviewBatch::read(&mut *conn, &batch).await?;
         for i in batch {
             let show = match i.profile_id.map(|pid| by_profile.get(&pid)) {
-                None => household_item_shows(&i, household_items),
+                None => household_item_shows(&mut *conn, &i, reviewer).await?,
                 Some(Some(p)) => shown_on(&mut *conn, &i, p, &mut decided).await?,
                 Some(None) => false,
             };

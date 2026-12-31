@@ -38,6 +38,26 @@ export function uploadStartsOpen(
 	return !queue.items.length && !openingDocument;
 }
 
+/** What the State column of a document says: a word of its own, or the `i2_job_` word of an import. */
+export type DocumentState = 'retracted' | 'review' | 'imported' | 'queued' | 'running' | 'dead';
+
+/**
+ * The state of a document. Items to review come first, because their link is the way to them. Then a
+ * reading the export still owes (`reading`): the document says it, and it stays true after the job left
+ * the job list. `job` is the state of the newest listed job that names the document.
+ */
+export function documentState(
+	d: { status: string; open_review?: number; reading?: 'queued' | 'failed' },
+	job?: string | null
+): DocumentState {
+	if (d.status === 'retracted') return 'retracted';
+	if (d.open_review) return 'review';
+	if (d.reading) return d.reading === 'failed' ? 'dead' : 'queued';
+	if (job === 'failed' || job === 'dead') return 'dead';
+	if (job === 'queued' || job === 'running') return job;
+	return 'imported';
+}
+
 /** Which sentence a document that carries another tool's OCR layer gets (`scannerLayerNote`). */
 export type ScannerLayerNote = 'unused' | 'read';
 

@@ -607,6 +607,60 @@ mod mapped {
         Ok(())
     }
 
+    /// Issue 631: a card and a link, each sent twice, tell Alex the same total while Alex may not open every file of
+    /// the household, and the breakdown once Alex may. So do the documents that they made.
+    #[tokio::test]
+    async fn i631_a_card_and_a_link_tell_a_limited_reader_only_how_many_entries_were_read() -> R {
+        use ownhealth_core::access::{all_scopes, set_grant};
+        let (port, l) = fake_port().await?;
+        let a = app_mapped(port).await?;
+        let (card, jwks) = signed_card();
+        let m = Manifest {
+            files: one_file(&fhir_file("Rivera", "Alex", "1979-05-14")),
+            jwks: Some(jwks),
+            ..Manifest::default()
+        };
+        serve(l, m);
+        let card = json!({"verifiableCredential": [card]}).to_string();
+        let link = fake_link(None);
+        let every = all_scopes();
+        for (text, host) in [(card, ISS_HOST), (link, FAKE_HOST)] {
+            let fields = [("profile", "alex"), ("text", text.as_str()), ("approve", host)];
+            let mut told = Vec::new();
+            for full in [false, false, true] {
+                let mut conn = a.rt.pool.acquire().await?;
+                for (slug, role) in [("sam", "viewer"), ("carmen", "caregiver")] {
+                    let (alex, categories) = (a.family.user("alex"), full.then_some(&every));
+                    set_grant(&mut conn, alex, a.family.profile(slug), role, categories, None, None).await?;
+                }
+                drop(conn);
+                let (s, v) = send(&a, "alex", &fields).await?;
+                assert_eq!((s, &v["status"]), (StatusCode::OK, &json!("imported")), "{v}");
+                let document = v["document_id"].as_str().unwrap_or_default();
+                let (s, d) = a.get("alex", &format!("/documents/{document}")).await?;
+                assert_eq!(s, StatusCode::OK, "{d}");
+                told.push([v["summary"].clone(), d["flags"]["import"].clone()]);
+            }
+            let [first, again, full] = &told[..] else {
+                anyhow::bail!("{host}: {told:?}");
+            };
+            assert_eq!(
+                first, again,
+                "{host}: the second answer tells that the first one was there"
+            );
+            for (limited, full) in first.iter().zip(full) {
+                assert_eq!(limited["total"], json!(1), "{host}: {limited}");
+                assert_eq!(limited["reasons"], json!({}), "{host}: {limited}");
+                for count in ["accepted", "queued", "skipped"] {
+                    assert!(limited.get(count).is_none(), "{host}: {limited}");
+                    assert!(full[count].is_i64(), "{host}: {full}");
+                }
+                assert!(full.get("total").is_none(), "{host}: {full}");
+            }
+        }
+        Ok(())
+    }
+
     /// Sam may import for Lucía when the request starts; the fake lowers that one grant before it
     /// answers. The import is refused, and the received file is not written under Lucía.
     #[tokio::test]

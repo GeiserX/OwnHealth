@@ -2826,6 +2826,232 @@ async fn test_a_household_item_shows_only_to_who_reviews_somewhere() -> R {
     Ok(())
 }
 
+/// Two documents without a profile that look alike, and the item that says so: (the earlier document, the later one,
+/// the item).
+async fn household_look_alikes(a: &App) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+    let earlier = carmen_document(a, "earlier.pdf", json!({})).await?;
+    let later = carmen_document(a, "later.pdf", json!({})).await?;
+    sqlx::query("update document set profile_id = null where id = any($1)")
+        .bind(vec![earlier, later])
+        .execute(&a.rt.pool)
+        .await?;
+    let near = ownhealth_core::dedup::NearDuplicate {
+        document_id: earlier,
+        pages: 1,
+        max_phash_distance: Some(0),
+        max_simhash_distance: None,
+    };
+    let id = {
+        let mut c = a.conn().await?;
+        ownhealth_core::dedup::flag_near_duplicate(&mut c, later, &near).await?
+    };
+    Ok((earlier, later, id))
+}
+
+/// Puts `document` on the profile of `who` in the database, which closes no item as the app's own move does.
+async fn put_on(a: &App, document: Uuid, who: &str) -> R {
+    sqlx::query("update document set profile_id = $2 where id = $1")
+        .bind(document)
+        .bind(a.family.profile(who))
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
+async fn label_document_sensitive(a: &App, document: Uuid) -> R {
+    sqlx::query("update document set flags = flags || '{\"sensitive\": 1}' where id = $1")
+        .bind(document)
+        .execute(&a.rt.pool)
+        .await?;
+    Ok(())
+}
+
+/// Issue 615: two documents without a profile look alike, so the item that says so has no profile either.
+/// Everybody who reviews in the household is shown it, until the earlier document is assigned to Carmen. From
+/// then on it shows only to who may open that document there: not to Sam, who has no grant on Carmen, and to
+/// Alex as long as his grant opens it. Each place that lists, counts, opens or decides the item answers alike.
+/// Once the earlier document is gone it shows to nobody.
+#[tokio::test]
+async fn i615_a_household_near_duplicate_shows_only_to_who_may_open_the_earlier_document() -> R {
+    let a = app().await?;
+    let (earlier, _, id) = household_look_alikes(&a).await?;
+    let on: Option<Uuid> = sqlx::query_scalar("select profile_id from review_item where id = $1")
+        .bind(id)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(on, None, "the item is the household's");
+    // an item of the household that is about no document: it shows all along
+    let failed = household_item(&a).await?;
+
+    const NO_PROFILE: &str = "both without a profile";
+    let told = async |who: &str, sees: bool, when: &str| -> R {
+        let open = 1 + i64::from(sees);
+        for uri in ["/review".to_string(), format!("/review?profile={who}")] {
+            let (s, v) = a.get(who, &uri).await?;
+            assert_eq!(s, StatusCode::OK, "{when}: {who}: {uri}: {v}");
+            let text = v.to_string();
+            assert!(text.contains(&failed.to_string()), "{when}: {who}: {uri}: {v}");
+            assert_eq!(text.contains(&id.to_string()), sees, "{when}: {who}: {uri}: {v}");
+            assert_eq!(text.contains(&earlier.to_string()), sees, "{when}: {who}: {uri}: {v}");
+            assert_eq!(v["open"], json!(open), "{when}: {who}: {uri}: {v}");
+            assert_eq!(
+                v["open_by_kind"].get("near_duplicate").is_some(),
+                sees,
+                "{when}: {who}: {uri}: {v}"
+            );
+        }
+        let (s, me) = a.get(who, "/me").await?;
+        assert_eq!(s, StatusCode::OK, "{when}: {who}: {me}");
+        assert_eq!(me["review_open"], json!(open), "{when}: {who}: {me}");
+        let agents = mcp_review_open(&a, who, who).await?;
+        // the agent's token reaches that person's own profile only, so never a document on Carmen's
+        let agents_see = sees && when == NO_PROFILE;
+        assert_eq!(
+            agents,
+            json!(1 + i64::from(agents_see)),
+            "{when}: {who}: an agent's count"
+        );
+        let (s, one) = a.get(who, &format!("/review/{id}")).await?;
+        let expected = if sees { StatusCode::OK } else { StatusCode::NOT_FOUND };
+        assert_eq!(s, expected, "{when}: {who}: {one}");
+        if !sees {
+            let missing = a.get(who, &format!("/review/{}", Uuid::new_v4())).await?.1;
+            assert_eq!(one, missing, "{when}: {who}: a hidden item answers as a missing one");
+            for decision in ["accept", "reject", "dismiss"] {
+                let uri = format!("/review/{id}/{decision}");
+                let (s, v) = a.post(who, &uri, Some(json!({"reason": "Not the same"}))).await?;
+                assert_eq!(s, StatusCode::NOT_FOUND, "{when}: {who}: {decision}: {v}");
+            }
+            assert_eq!(status_of(&a, id).await?, "open", "{when}: {who}");
+        }
+        Ok(())
+    };
+    for who in ["alex", "sam"] {
+        told(who, true, NO_PROFILE).await?;
+    }
+
+    put_on(&a, earlier, "carmen").await?;
+    alex_on_carmen(&a, &["read:summary", "read:records"]).await?;
+    told("sam", false, "the earlier one is Carmen's").await?;
+    told("alex", true, "the earlier one is Carmen's").await?;
+
+    label_document_sensitive(&a, earlier).await?;
+    told("alex", false, "the earlier one is sensitive").await?;
+    alex_on_carmen(&a, &["read:summary", "read:records", "read:sensitive"]).await?;
+    told("alex", true, "Alex reads sensitive records of Carmen").await?;
+
+    // the database deletes no document that another one still names
+    sqlx::query("update document set near_duplicate_of = null where near_duplicate_of = $1")
+        .bind(earlier)
+        .execute(&a.rt.pool)
+        .await?;
+    sqlx::query("delete from document where id = $1")
+        .bind(earlier)
+        .execute(&a.rt.pool)
+        .await?;
+    for who in ["alex", "sam"] {
+        told(who, false, "the earlier one is gone").await?;
+    }
+    Ok(())
+}
+
+/// Issue 615: emergency access opens the earlier document to Alex, and an item that only asks for that document shows
+/// to him. The household's item does not: his own grant decides there, whichever profile he asks for.
+#[tokio::test]
+async fn i615_emergency_access_shows_no_household_near_duplicate() -> R {
+    let a = app().await?;
+    let (earlier, _, id) = household_look_alikes(&a).await?;
+    put_on(&a, earlier, "carmen").await?;
+    // his own grant does not open the document: emergency access never adds read:sensitive, so it is read:records here
+    alex_on_carmen(&a, &["read:summary", "read:labs"]).await?;
+    // an item on Carmen's profile that shows to who may open the earlier document
+    let pointer = item(
+        &a,
+        "carmen",
+        "fhir_unmapped_summary",
+        Some(json!({"resource_type": "ExplanationOfBenefit", "count": 1})),
+        json!({}),
+    )
+    .await?;
+    sqlx::query("update review_item set document_id = $1 where id = $2")
+        .bind(earlier)
+        .bind(pointer)
+        .execute(&a.rt.pool)
+        .await?;
+    let (s, v) = a.get("alex", &format!("/review/{pointer}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "without emergency access: {v}");
+
+    sqlx::query(
+        "insert into break_glass_request \
+         (profile_id, contact_user_id, categories, reason, requested_at, activates_at, owner_feed_at, activated_at, expires_at, status) \
+         values ($1, $2, array['read:records'], 'Emergency review', now() - interval '2 minutes', \
+                 now() - interval '1 minute', now() - interval '1 minute', now() - interval '1 minute', \
+                 now() + interval '1 day', 'active')",
+    )
+    .bind(a.family.profile("carmen"))
+    .bind(a.family.user("alex"))
+    .execute(&a.rt.pool)
+    .await?;
+    for uri in ["/review?profile=carmen", "/review"] {
+        let (s, v) = a.get("alex", uri).await?;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        let text = v.to_string();
+        assert!(
+            text.contains(&pointer.to_string()),
+            "{uri}: emergency access is on: {v}"
+        );
+        assert!(
+            !text.contains(&id.to_string()),
+            "{uri}: the household's item shows: {v}"
+        );
+        assert!(
+            v["open_by_kind"].get("near_duplicate").is_none(),
+            "{uri}: it is counted: {v}"
+        );
+    }
+    let (s, v) = a.get("alex", &format!("/review/{pointer}")).await?;
+    assert_eq!(s, StatusCode::OK, "emergency access is on: {v}");
+    let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the household's item opens: {v}");
+    Ok(())
+}
+
+/// Issue 615: how many open items a document has follows the list, for the household's item too. The app closes the item
+/// when it moves the later document, so the database puts that one on Alex's profile here.
+#[tokio::test]
+async fn i615_a_document_counts_a_household_near_duplicate_only_when_the_list_shows_it() -> R {
+    let a = app().await?;
+    let (earlier, later, id) = household_look_alikes(&a).await?;
+    put_on(&a, later, "alex").await?;
+    put_on(&a, earlier, "carmen").await?;
+    alex_on_carmen(&a, &["read:summary", "read:records"]).await?;
+    for (when, open) in [("he may open the earlier one", 1), ("the earlier one is sensitive", 0)] {
+        if open == 0 {
+            label_document_sensitive(&a, earlier).await?;
+        }
+        let (s, one) = a.get("alex", &format!("/documents/{later}")).await?;
+        assert_eq!(s, StatusCode::OK, "{when}: {one}");
+        assert_eq!(one["open_review"], json!(open), "{when}: the document: {one}");
+        let (s, list) = a.get("alex", "/profiles/alex/documents").await?;
+        assert_eq!(s, StatusCode::OK, "{when}: {list}");
+        let row = list["items"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|d| d["id"] == json!(later)))
+            .ok_or_else(|| anyhow::anyhow!("the list leaves the document out: {list}"))?;
+        assert_eq!(row["open_review"], json!(open), "{when}: the document list: {row}");
+        let (s, queue) = a
+            .get("alex", &format!("/review?profile=alex&document_id={later}"))
+            .await?;
+        assert_eq!(s, StatusCode::OK, "{when}: {queue}");
+        assert_eq!(
+            queue["items"].to_string().contains(&id.to_string()),
+            open == 1,
+            "{when}: the review list: {queue}"
+        );
+    }
+    Ok(())
+}
+
 /// A C-CDA document of Carmen's whose import held a sensitive value and a plain one, with the flags
 /// the import writes: the section titles, how many resources were sensitive or not projected, and how
 /// many items it queued for review.
@@ -2936,7 +3162,7 @@ async fn test_a_documents_review_flags_and_count_follow_what_the_reader_sees() -
     let apple = carmen_document(
         &a,
         "export.zip",
-        json!({"apple_health": {"samples": 3, "not_imported": {"skipped:HKCategoryTypeIdentifierSexualActivity": 2}}}),
+        json!({"apple_health": {"samples": 3, "duplicates": 1, "not_imported": {"skipped:HKCategoryTypeIdentifierSexualActivity": 2}}}),
     )
     .await?;
     let (card, card_listed) = carmen_flags(&a, sensitive_card).await?;
@@ -2953,7 +3179,7 @@ async fn test_a_documents_review_flags_and_count_follow_what_the_reader_sees() -
     }
     let (export, export_listed) = carmen_flags(&a, apple).await?;
     for f in [&export, &export_listed] {
-        assert_eq!(f["apple_health"], json!({"samples": 3}), "{f}");
+        assert_eq!(f["apple_health"], json!({"total": 4}), "{f}");
     }
 
     alex_on_carmen(&a, &["read:summary", "read:labs", "read:records", "read:sensitive"]).await?;
@@ -8330,6 +8556,347 @@ async fn carmen_pregnancy(a: &App) -> R {
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Whether Alex may open every profile of the household with full rights of their own, or has the family's own grants
+/// (Sam's profile with a summary only, Carmen's without sensitive records).
+async fn alex_opens_every_profile(a: &App, all: bool) -> R {
+    use ownhealth_core::access::{all_scopes, set_grant};
+    let alex = a.family.user("alex");
+    let every = all_scopes();
+    let mut conn = a.rt.pool.acquire().await?;
+    for (slug, role) in [("sam", "viewer"), ("carmen", "caregiver")] {
+        let categories = all.then_some(&every);
+        set_grant(&mut conn, alex, a.family.profile(slug), role, categories, None, None).await?;
+    }
+    Ok(())
+}
+
+/// The result of the job, the document and its row in the document list, as Alex reads them.
+async fn import_as_alex_reads_it(a: &App, job: i64, document: Uuid) -> anyhow::Result<[Value; 3]> {
+    let (s, jobs) = a.get("alex", &format!("/jobs?ids={job}")).await?;
+    assert_eq!(s, StatusCode::OK, "{jobs}");
+    let result = jobs["jobs"][0]["result"].clone();
+    assert_eq!(result["document_id"], json!(document), "{jobs}");
+    let (s, one) = a.get("alex", &format!("/documents/{document}")).await?;
+    assert_eq!(s, StatusCode::OK, "{one}");
+    let (s, list) = a.get("alex", "/profiles/alex/documents").await?;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let row = list["items"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|d| d["id"] == json!(document)))
+        .ok_or_else(|| anyhow::anyhow!("the list leaves the document out: {list}"))?
+        .clone();
+    Ok([result, one, row])
+}
+
+/// The job, the document and the document list: what each tells Alex of an import that owes no second reading.
+async fn told_of_an_import(a: &App, job: i64, document: Uuid) -> anyhow::Result<[Value; 3]> {
+    let [result, one, row] = import_as_alex_reads_it(a, job, document).await?;
+    for (place, shown) in [("the document", &one), ("the document list", &row)] {
+        assert_eq!(shown.get("reading"), None, "{place} owes a reading: {shown}");
+        assert!(shown["flags"].get("import").is_some(), "{place}: {shown}");
+    }
+    Ok([result, one["flags"].clone(), row["flags"].clone()])
+}
+
+/// Who opens every profile reads how many entries were skipped: `by_job` in the job, and `by_document` in the document
+/// and in the document list. The two differ once the document was read a second time.
+async fn assert_shows_the_breakdown(a: &App, job: i64, document: Uuid, by_job: i64, by_document: i64) -> R {
+    let [result, one, row] = told_of_an_import(a, job, document).await?;
+    for (place, told, skipped) in [
+        ("the job", &result, by_job),
+        ("the document", &one["import"], by_document),
+        ("the document list", &row["import"], by_document),
+    ] {
+        assert!(told["accepted"].is_i64() && told["queued"].is_i64(), "{place}: {told}");
+        assert_eq!(told["skipped"], json!(skipped), "{place}: {told}");
+        let reason = (skipped > 0).then_some(skipped);
+        assert_eq!(told["reasons"]["duplicate"].as_i64(), reason, "{place}: {told}");
+    }
+    Ok(())
+}
+
+/// Issue 631: what the import of `later` tells Alex, who may not open every profile, before and after `earlier` moves
+/// to Lucía's profile and Alex loses that one. Without `earlier` nothing moves.
+/// The move makes OwnHealth read `later` a second time when `read_again` is there (#683). It holds how many entries the
+/// import skipped, and how many the second reading skips. Then the answers while that reading waits come too.
+async fn told_of_a_structured_import(
+    kind: &str,
+    name: &str,
+    earlier: Option<&[u8]>,
+    later: &[u8],
+    read_again: Option<(i64, i64)>,
+) -> anyhow::Result<(Vec<String>, Option<[Value; 3]>)> {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    // the person the C-CDA sample is about; the other files are made for the same one
+    sqlx::query("update profile set display_name = 'Isabella Jones', birth_date = '2005-05-01' where id = $1")
+        .bind(a.family.profile("alex"))
+        .execute(&a.rt.pool)
+        .await?;
+    let import = async |filename: String, bytes: &[u8]| -> anyhow::Result<(i64, Uuid)> {
+        let (s, v) = a
+            .upload("alex", &[("profile", "alex")], &[(filename.as_str(), bytes)])
+            .await?;
+        assert_eq!(s, StatusCode::OK, "{kind}: {v}");
+        let job = v["items"][0]["job_id"]
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("{kind}: no job: {v}"))?;
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&[kind.to_string()])).await?;
+        let (state, document): (String, Option<Uuid>) =
+            sqlx::query_as("select state, (result->>'document_id')::uuid from job where id = $1 and kind = $2")
+                .bind(job)
+                .bind(kind)
+                .fetch_one(&a.rt.pool)
+                .await?;
+        assert_eq!(state, "done", "{kind}: {filename}");
+        Ok((job, document.ok_or_else(|| anyhow::anyhow!("{kind}: no document"))?))
+    };
+    let moved = match earlier {
+        Some(bytes) => Some(import(format!("earlier-{name}"), bytes).await?.1),
+        None => None,
+    };
+    let (job, document) = import(name.to_string(), later).await?;
+    let skipped: i64 = sqlx::query_scalar("select (result->>'skipped')::bigint from job where id = $1")
+        .bind(job)
+        .fetch_one(&a.rt.pool)
+        .await?;
+    // positive control: only the earlier file makes the import skip something
+    assert_eq!(skipped > 0, moved.is_some(), "{kind}: {skipped} skipped");
+    let mut told = Vec::from(told_of_an_import(&a, job, document).await?);
+    alex_opens_every_profile(&a, true).await?;
+    assert_shows_the_breakdown(&a, job, document, skipped, skipped).await?;
+    let mut waiting = None;
+    if let Some(moved) = moved {
+        let to = Some(json!({"profile": "lucia"}));
+        let (s, v) = a.post("alex", &format!("/documents/{moved}/assign"), to).await?;
+        assert_eq!(s, StatusCode::OK, "{kind}: {v}");
+        let mut by_document = skipped;
+        if let Some((by_job, again)) = read_again {
+            assert_eq!(skipped, by_job, "{kind}: the import");
+            alex_opens_every_profile(&a, false).await?;
+            waiting = Some(import_as_alex_reads_it(&a, job, document).await?);
+            ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&[kind.to_string()])).await?;
+            alex_opens_every_profile(&a, true).await?;
+            by_document = again;
+        }
+        // the earlier file still opens to Alex, on Lucía's profile
+        assert_shows_the_breakdown(&a, job, document, skipped, by_document).await?;
+    }
+    alex_opens_every_profile(&a, false).await?;
+    sqlx::query("delete from profile_grant where user_id = $1 and profile_id = $2")
+        .bind(a.family.user("alex"))
+        .bind(a.family.profile("lucia"))
+        .execute(&a.rt.pool)
+        .await?;
+    if let Some(moved) = moved {
+        let (s, v) = a.get("alex", &format!("/documents/{moved}")).await?;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{kind}: {v}");
+    }
+    told.extend(told_of_an_import(&a, job, document).await?);
+    let told = told
+        .iter()
+        .map(ids_and_instants_normalized)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((told, waiting))
+}
+
+/// The breakdown needs a profile that the reader manages and their own full rights on every profile: a reader who
+/// manages none, and one whose rights on a profile are for an emergency, read the total alone.
+#[tokio::test]
+async fn i631_the_breakdown_needs_a_managed_profile_and_own_rights() -> R {
+    use ownhealth_core::access::all_scopes;
+    let a = app().await?;
+    let counts = |document: &str| json!({"document_id": document, "accepted": 1, "queued": 2, "skipped": 40, "reasons": {"duplicate": 40}});
+    let document: Uuid = sqlx::query_scalar(
+        "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, flags) \
+         values ($1, $2, decode($3, 'hex'), 'bundle.json', 'application/fhir+json', 3, $4) returning id",
+    )
+    .bind(a.family.household_id)
+    .bind(a.family.profile("alex"))
+    .bind(ownhealth_core::ids::token_hex(32))
+    .bind(json!({"import": counts("d")}))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let job: i64 = sqlx::query_scalar(
+        "insert into job (kind, state, payload, result) values ('import.fhir_bundle', 'done', $1, $2) returning id",
+    )
+    .bind(json!({"profile_id": a.family.profile("alex"), "filename": "bundle.json"}))
+    .bind(counts(&document.to_string()))
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let every = Vec::from_iter(all_scopes());
+    // every right on every profile: (role on Alex's own, role on Lucía's, Carmen's only in an emergency)
+    for (own, lucia, emergency, breakdown) in [
+        ("owner", "guardian", false, true),
+        ("viewer", "guardian", false, true),
+        ("viewer", "viewer", false, false),
+        ("owner", "guardian", true, false),
+    ] {
+        alex_opens_every_profile(&a, true).await?;
+        for (slug, role, break_glass) in [
+            ("alex", own, false),
+            ("lucia", lucia, false),
+            ("carmen", "caregiver", emergency),
+        ] {
+            sqlx::query(
+                "update profile_grant set role = $3, categories = $4, break_glass = $5, \
+                 expires_at = case when $5 then now() + interval '14 days' end where user_id = $1 and profile_id = $2",
+            )
+            .bind(a.family.user("alex"))
+            .bind(a.family.profile(slug))
+            .bind(role)
+            .bind(&every)
+            .bind(break_glass)
+            .execute(&a.rt.pool)
+            .await?;
+        }
+        let case = format!("{own} of Alex, {lucia} of Lucía, emergency on Carmen: {emergency}");
+        let [result, one, row] = told_of_an_import(&a, job, document).await?;
+        for (place, told) in [
+            ("the job", &result),
+            ("the document", &one["import"]),
+            ("the document list", &row["import"]),
+        ] {
+            if breakdown {
+                assert_eq!(told["skipped"], json!(40), "{case}: {place}: {told}");
+            } else {
+                let told = (&told["total"], told.get("skipped"), &told["reasons"]);
+                assert_eq!(told, (&json!(43), None, &json!({})), "{case}: {place}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// To who may not open every profile the file reads the same with an earlier one as without any, before that one
+/// leaves the profile and after. While a second reading waits (`read_again`), the file says so and tells no count but
+/// its total.
+async fn assert_tells_of_no_earlier_file(
+    kind: &str,
+    name: &str,
+    earlier: &[u8],
+    later: &[u8],
+    read_again: Option<(i64, i64)>,
+) -> R {
+    let (with, waiting) = told_of_a_structured_import(kind, name, Some(earlier), later, read_again).await?;
+    let (without, _) = told_of_a_structured_import(kind, name, None, later, read_again).await?;
+    let places = [
+        "the job, before the move",
+        "the document, before the move",
+        "the document list, before the move",
+        "the job, after the move",
+        "the document, after the move",
+        "the document list, after the move",
+    ];
+    assert_eq!((with.len(), without.len()), (places.len(), places.len()), "{kind}");
+    // every place that differs, not only the first
+    let tell: Vec<&str> = places
+        .into_iter()
+        .zip(with.iter().zip(&without))
+        .filter(|(_, (with, without))| with != without)
+        .map(|(place, _)| place)
+        .collect();
+    assert!(
+        tell.is_empty(),
+        "{kind}: an earlier file shows in {tell:?}: {with:#?} without it: {without:#?}"
+    );
+    assert_eq!(waiting.is_some(), read_again.is_some(), "{kind}");
+    if let (Some([result, one, row]), Some((by_job, again))) = (waiting, read_again) {
+        // the import stored what the second reading skips
+        let total = by_job + again;
+        let alone = json!({"document_id": result["document_id"], "total": total, "reasons": {}});
+        assert_eq!(result, alone, "{kind}: the job, while the reading waits");
+        for (place, shown) in [("the document", &one), ("the document list", &row)] {
+            assert_eq!(
+                shown["reading"], "queued",
+                "{kind}: {place}, while the reading waits: {shown}"
+            );
+            assert_eq!(
+                shown["flags"].get("import"),
+                None,
+                "{kind}: {place}, while the reading waits"
+            );
+            let apple = &shown["flags"]["apple_health"];
+            let counts = (&apple["total"], apple.get("samples"), apple.get("duplicates"));
+            assert_eq!(
+                counts,
+                (&json!(total), None, None),
+                "{kind}: {place}, while the reading waits"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One of the repeated resources is saved and the other waits for review: the second import skips both.
+#[tokio::test]
+async fn i631_a_fhir_import_tells_nothing_of_a_file_that_left_the_profile() -> R {
+    let condition = |id: &str, code: &str, text: &str| {
+        json!({"resource": {"resourceType": "Condition", "id": id,
+            "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+            "verificationStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-ver-status", "code": "confirmed"}]},
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": code, "display": text}]},
+            "subject": {"reference": "Patient/alex"}, "onsetDateTime": "2019-04"}})
+    };
+    // names the person the file is about and the system that sent it, so both files have one issuer
+    let patient = json!({"resource": {"resourceType": "Patient", "id": "alex",
+        "identifier": [{"system": "urn:example:records", "value": "synthetic-631"}],
+        "name": [{"text": "Isabella Jones"}], "birthDate": "2005-05-01"}});
+    let claim = json!({"resource": {"resourceType": "ExplanationOfBenefit", "id": "eob-1", "status": "active", "use": "claim"}});
+    let bundle = |entry: &Value| json!({"resourceType": "Bundle", "type": "collection", "entry": entry}).to_string();
+    let asthma = condition("asthma", "195967001", "Asthma");
+    let earlier = bundle(&json!([patient, asthma, claim]));
+    let later = bundle(&json!([
+        patient,
+        asthma,
+        claim,
+        condition("migraine", "37796009", "Migraine")
+    ]));
+    assert_tells_of_no_earlier_file(
+        "import.fhir_bundle",
+        "bundle.json",
+        earlier.as_bytes(),
+        later.as_bytes(),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn i631_a_ccda_import_tells_nothing_of_a_file_that_left_the_profile() -> R {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/ccda/history-and-physical.xml");
+    let earlier = std::fs::read(&path)?;
+    let mut later = earlier.clone();
+    later.extend_from_slice(b"\n<!-- exported again -->\n");
+    assert_tells_of_no_earlier_file(ownhealth_ingest_structured::ccda::JOB, "hp.xml", &earlier, &later, None).await
+}
+
+/// The later export holds the days of the earlier one and two more. Its import stores 73 samples and skips 108. When the
+/// earlier export leaves, the second reading stores those 108 and skips the 73.
+#[tokio::test]
+async fn i631_an_apple_health_import_tells_nothing_of_a_file_that_left_the_profile() -> R {
+    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
+    let export = |days: i64| -> anyhow::Result<Vec<u8>> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let spec = ExportSpec {
+            days,
+            birth_date: chrono::NaiveDate::from_ymd_opt(2005, 5, 1).unwrap_or_default(),
+            ..ExportSpec::default()
+        };
+        write_export_to(&mut buf, &spec)?;
+        Ok(buf.into_inner())
+    };
+    assert_tells_of_no_earlier_file(
+        "import.apple_health",
+        "export.zip",
+        &export(3)?,
+        &export(5)?,
+        Some((108, 73)),
+    )
+    .await
 }
 
 /// An answer as text with every id (a uuid, a source id) and instant replaced: two scenarios on two

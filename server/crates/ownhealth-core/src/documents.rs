@@ -8,7 +8,7 @@ pub mod import_transfer;
 pub mod page_words;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
@@ -107,11 +107,13 @@ pub fn stored_mime(kind: &str) -> Option<&'static str> {
 
 /// The upload kinds whose other exports are imported again when one is retracted, with the flag their
 /// import writes: Gadgetbridge (samples adopted with `Conflict::Adopt`), the LibreView and Clarity
-/// CSV exports (one job for both; readings kept by the first file with `Conflict::Keep`) and Garmin,
+/// CSV exports (one job for both; readings kept by the first file with `Conflict::Keep`), Garmin,
 /// Strava and Fitbit Takeout account exports (readings kept by the first export, from the readings
-/// document each one stores). The other active exports of one of these kinds on the same profile are
-/// its peers: a retraction locks them with the export (`review_locks::DocumentState::peers`).
-pub const REIMPORTED_EXPORTS: [(&str, &str); 5] = [
+/// document each one stores) and Apple Health exports (readings and ECGs kept by the first export). The
+/// other active exports of one of these kinds on the same profile are its peers: a retraction locks them
+/// with the export (`review_locks::DocumentState::peers`).
+pub const REIMPORTED_EXPORTS: [(&str, &str); 6] = [
+    ("apple_health_zip", "apple_health"),
     ("gadgetbridge_db", "gadgetbridge"),
     ("libreview_csv", "cgm_csv"),
     ("garmin_zip", "garmin"),
@@ -149,6 +151,37 @@ pub(crate) async fn export_peers_on(
     .bind(on)
     .fetch_all(conn)
     .await?)
+}
+
+/// The state of the reading that an active device export among `documents` still owes: `queued` while a job of its
+/// own import that names it waits or runs, else `failed`. An import writes its mark (`flags.import`) with its readings,
+/// and a move or the retraction of another export clears the mark and leaves the export's own flag. So an export with
+/// its flag and no mark has readings to bring back, whatever became of the job, and one that is absent here owes none.
+/// The move of an Apple Health export clears its flag too: that is a first import again, and its job names the profile.
+/// Only its own import counts: other jobs name a document too (`blobs.drop_moved`). It says nothing about what the file
+/// holds, so every reader who may see the document may see it. An upload of the same file names no document, so it
+/// changes the answer only once it is done.
+pub async fn owed_readings(conn: &mut PgConnection, documents: &[Uuid]) -> Result<HashMap<Uuid, &'static str>> {
+    let mimes = REIMPORTED_EXPORTS.map(|(kind, _)| stored_mime(kind).unwrap_or_default());
+    let flags = REIMPORTED_EXPORTS.map(|(_, flag)| flag);
+    let imports = REIMPORTED_EXPORTS.map(|(kind, _)| job_kind(kind).unwrap_or_default());
+    let owed: Vec<(Uuid, bool)> = sqlx::query_as(
+        "select d.id, exists (select 1 from job j where j.kind = k.job and j.state in ('queued', 'running') \
+         and j.payload->>'document_id' = d.id::text) \
+         from document d join unnest($2::text[], $3::text[], $4::text[]) k(mime, flag, job) \
+         on k.mime = d.mime and d.flags ? k.flag \
+         where d.id = any($1) and d.status = 'active' and jsonb_typeof(d.flags->'import') is distinct from 'object'",
+    )
+    .bind(documents)
+    .bind(&mimes[..])
+    .bind(&flags[..])
+    .bind(&imports[..])
+    .fetch_all(conn)
+    .await?;
+    Ok(owed
+        .into_iter()
+        .map(|(id, waits)| (id, if waits { "queued" } else { "failed" }))
+        .collect())
 }
 
 /// The flag and lock key for imports that release their original archive.
@@ -884,6 +917,11 @@ fn short_filename(f: Option<&str>) -> Option<String> {
 /// change its profile uploads the document again ([`restore_studies`]).
 pub const RETRACTED_WITH_DOCUMENT: &str = "document retracted: ";
 
+/// The flag of a document that left together with the export that brought it (an Apple Health export's ECG).
+/// Another export that holds the same file brings back only a document with this flag: the status reason cannot
+/// tell, because a person can type any text there. It goes when the document is active again, whoever sent it.
+pub const LEFT_WITH_EXPORT: &str = "left_with_export";
+
 /// The profile of each imaging study retracted with document `document_id` (its report), each study
 /// locked: the profiles [`restore_studies`] could bring a study back on, for the caller to check its
 /// grant on. None while the document itself is not active: the status is read under its row lock,
@@ -1056,13 +1094,18 @@ async fn store_document(
     let family = DocumentFamily::of_doc_type(d.doc_type);
     let row = find_by_blob(&mut *conn, Some(d.household_id), d.profile_id, &sha, family).await?;
     // The same bytes uploaded again after a retraction bring the document back; its import runs
-    // again (the retraction cleared the import flags).
+    // again (the retraction cleared the import flags). A file that an export brought belongs to nobody until its
+    // importer names the export again: whoever sent it on its own keeps it when that export leaves.
     let reactivated = reactivate && row.as_ref().is_some_and(|r| r.status == "retracted");
     if reactivated && let Some(r) = &row {
-        sqlx::query("update document set status = 'active', status_reason = null where id = $1")
-            .bind(r.id)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(
+            "update document set status = 'active', status_reason = null, \
+             flags = flags - $2::text - 'parent_document'::text where id = $1",
+        )
+        .bind(r.id)
+        .bind(LEFT_WITH_EXPORT)
+        .execute(&mut *conn)
+        .await?;
         // An imaging study retracted with it stays retracted here: only a person who may change the
         // study's profile brings it back ([`restore_studies`], from `POST /api/imports`).
     }

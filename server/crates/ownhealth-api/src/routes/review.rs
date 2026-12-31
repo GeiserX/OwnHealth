@@ -66,8 +66,8 @@ use ownhealth_core::{Error, Runtime};
 use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown, is_minor_now};
 use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_mcp::review_shown::{
-    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, imaging_review_profiles,
-    opens_document_in, opens_review_documents, record_replaced_read, replaced_result, shows_household_items, visible,
+    SOURCE_GAP, Scan, count_shown_by_kind, gap_review_profiles, household_item_shows, household_reviewer,
+    imaging_review_profiles, opens_document_in, opens_review_documents, record_replaced_read, replaced_result, visible,
 };
 pub(super) use ownhealth_mcp::review_shown::{count_shown, count_shown_on_profile, shown_per_document};
 use serde_json::{Map, Value, json};
@@ -903,13 +903,11 @@ async fn check(
 ) -> R<ReviewItem> {
     let item = item.ok_or_else(no_item)?;
     let Some(profile_id) = item.profile_id else {
-        if item.kind == ownhealth_imaging::import::REVIEW_KIND
-            || item.household_id != principal.household_id
-            || !household_item_shows(
-                &item,
-                shows_household_items(&accessible_profiles(&mut *conn, principal).await?),
-            )
-        {
+        if item.kind == ownhealth_imaging::import::REVIEW_KIND || item.household_id != principal.household_id {
+            return Err(no_item());
+        }
+        let perms = accessible_profiles(&mut *conn, principal).await?;
+        if !household_item_shows(&mut *conn, &item, household_reviewer(&perms)).await? {
             return Err(no_item());
         }
         return Ok(item);
@@ -1014,7 +1012,7 @@ async fn listed(
 ) -> R<bool> {
     let perm = item.profile_id.and_then(|pid| by_profile.get(&pid).copied());
     let show = match (item.profile_id, perm) {
-        (None, _) => household_item_shows(item, shows_household_items(counted.iter().copied())),
+        (None, _) => household_item_shows(&mut *conn, item, household_reviewer(counted.iter().copied())).await?,
         (Some(_), Some(p)) => visible(item, p) && opens_document_in(&mut *conn, item, p, cycle).await?,
         (Some(_), None) => false,
     };

@@ -181,7 +181,7 @@
 				<div><span class="chip">{t('shc_signed_by')}</span> <span class="mono">{c.iss}</span></div>
 				<div class="dim" style="font-size:11.5px">{tf('shc_issued', { date: day(c.issued) })}{#if c.expires} · {tf('shc_expires', { date: day(c.expires) })}{/if}</div>
 			{/each}
-			<div style="margin-top:6px">{tf('shc_summary', { accepted: answer.summary.accepted, queued: answer.summary.queued, skipped: answer.summary.skipped })}</div>
+			<div style="margin-top:6px">{answer.summary.total === undefined ? tf('shc_summary', { accepted: answer.summary.accepted, queued: answer.summary.queued, skipped: answer.summary.skipped }) : tf('rc_read', { n: answer.summary.total })}</div>
 			{#if answer.link && receivedBefore(answer.documents)}<div class="dim" style="font-size:11.5px">{t('shlr_again')}{#if countsFromFirstImport(answer.documents)}{' '}{t('shlr_again_first')}{/if}</div>{/if}
 			{#each answer.not_imported ?? [] as n, k (k)}
 				<div class="dim" style="font-size:11.5px">{tf(notImportedKey(n.reason), { type: n.content_type })}</div>

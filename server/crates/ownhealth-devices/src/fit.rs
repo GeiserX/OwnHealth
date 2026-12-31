@@ -71,7 +71,7 @@ use ownhealth_core::error::{Error, Result};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{self, EnqueueOptions, Job, JobContext, JobError};
 use ownhealth_ingest_structured::fhir::mark_imported;
-use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, saved_upload_result};
+use ownhealth_ingest_structured::jobs::{document_of_type, keep_upload_result, refuse_reported, saved_upload_result};
 use ownhealth_ingest_structured::retract::lock_stored_document;
 use serde_json::{Value, json};
 use sqlx::{Connection as _, PgConnection};
@@ -1347,6 +1347,7 @@ async fn run(ctx: JobContext, job: Job) -> jobs::HandlerResult {
     let (summary, details) = import_fit(&mut tx, &ctx.blobs, doc, source_id)
         .await
         .map_err(job_error)?;
+    refuse_reported(&mut tx, &job).await?;
     tx.commit().await?;
     let mut out = summary.to_value();
     out["fit"] = details;

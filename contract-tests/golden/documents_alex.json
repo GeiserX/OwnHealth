@@ -32,14 +32,13 @@
             "absent",
             {
               "clinical_records": "int",
-              "duplicates": "int",
               "ecg_documents": "int",
               "export_date": "string",
               "metrics": {
                 "[]": "string"
               },
               "not_imported": {},
-              "samples": "int"
+              "total": "int"
             }
           ]
         },
@@ -47,11 +46,9 @@
           "|": [
             "absent",
             {
-              "accepted": "int",
               "document_id": "uuid",
-              "queued": "int",
               "reasons": {},
-              "skipped": "int"
+              "total": "int"
             }
           ]
         }

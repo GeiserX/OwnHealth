@@ -17,7 +17,7 @@ use ownhealth_core::lock_set::{BlobMode, Gathered, Held, LockPlan, LockSet, RowM
 use ownhealth_core::zip_directory::{self, DIRECTORY_LIMIT, GARMIN_MAX_FILES, GARMIN_MAX_NAME_BYTES};
 use ownhealth_core::{Error, Result};
 use ownhealth_ingest_structured::fhir::mark_imported;
-use ownhealth_ingest_structured::jobs::document_of_type;
+use ownhealth_ingest_structured::jobs::{document_of_type, hold_upload_job, refuse_reported};
 use ownhealth_ingest_structured::retract::{lock_export_of, lock_exports};
 use ownhealth_ingest_structured::wearables::METRICS;
 use serde::{Deserialize, Serialize};
@@ -1178,6 +1178,7 @@ async fn import_document(
     }
     let mut out = summary.to_value();
     out[export.flag] = details;
+    refuse_reported(&mut tx, job).await?;
     // the mark on the document says that this is done, also for a worker that stops right after the commit
     tx.commit().await?;
     Ok(Some(out))
@@ -1323,6 +1324,7 @@ async fn import(ctx: JobContext, job: Job, export: ExportSettings, hold: &mut Im
     };
     out[export.flag] = details;
     release_source_items(&mut tx, profile, sha, document).await?;
+    hold_upload_job(&mut tx, &job).await?;
     // the job lets the ZIP go with its result: from this commit on, every run answers from the result
     sqlx::query("update job set result = $2, payload = payload || '{\"upload_released\": true}'::jsonb where id = $1")
         .bind(job.id)

@@ -428,32 +428,39 @@ async fn an_upload_goes_although_an_earlier_removal_is_held() -> R {
     Ok(())
 }
 
-/// Somebody holds the job of a FIT import from before its commit until after its end, so the import cannot say on its
-/// job that it let the upload go. A hold removes the upload when its hour is over.
+/// Somebody holds the job from before the end of its import until after it. The import is not saved: its second file
+/// goes with the next clean-up and the upload stays. The next run saves it, and then the upload goes at once.
 #[tokio::test]
-async fn an_upload_goes_although_its_job_is_held() -> R {
-    let env = Env::new().await?;
-    let (job, sent) = upload(&env, "lucia", FIT, &fit_writer::run_with_gps()).await?;
-    let mut holder = env.db.pool.begin().await?;
-    sqlx::query("select id from job where id = $1 for update")
-        .bind(job.id)
-        .execute(&mut *holder)
-        .await?;
-    let answer = run_beside(&env, &job, holder).await?;
-    assert!(jobs::complete(&env.db.pool, &job, &env.ctx.worker_id, Some(&answer)).await?);
-    assert_eq!(
-        holds(&env).await?,
-        [(sent.clone(), false)],
-        "nothing is left to remove the upload"
-    );
-    clean_up(&env).await?;
-    assert!(stored(&env, "lucia", &sent), "the hold ran before its time");
-    end_the_hour(&env).await?;
-    clean_up(&env).await?;
-    assert!(!stored(&env, "lucia", &sent), "the upload stayed");
-    let kept = documents(&env, "lucia").await?;
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert!(stored(&env, "lucia", &kept[0]), "the document lost its file");
+async fn an_upload_goes_once_its_held_job_is_free() -> R {
+    for (kind, bytes) in uploads()? {
+        let env = Env::new().await?;
+        let (job, sent) = upload(&env, "lucia", kind, &bytes).await?;
+        let mut holder = env.db.pool.begin().await?;
+        sqlx::query("select id from job where id = $1 for update")
+            .bind(job.id)
+            .execute(&mut *holder)
+            .await?;
+        let ended = tokio::time::timeout(Duration::from_secs(10), run(&env, &job)).await;
+        holder.commit().await?;
+        let Ok(answer) = ended else {
+            panic!("{kind}: the import waited as long as its job was held");
+        };
+        assert!(answer.is_err(), "{kind}: saved without its job");
+        let held = holds(&env).await?;
+        let [(kept, true)] = held.as_slice() else {
+            panic!("{kind}: the second file is not cleaned up: {held:?}");
+        };
+        clean_up(&env).await?;
+        assert!(!stored(&env, "lucia", kept), "{kind}: the second file stayed");
+        assert!(stored(&env, "lucia", &sent), "{kind}: the refusal let the upload go");
+
+        run(&env, &job).await?;
+        assert!(holds(&env).await?.is_empty(), "{kind}: the upload stays for an hour");
+        clean_up(&env).await?;
+        assert!(!stored(&env, "lucia", &sent), "{kind}: the upload stayed");
+        assert_eq!(documents(&env, "lucia").await?, std::slice::from_ref(kept), "{kind}");
+        assert!(stored(&env, "lucia", kept), "{kind}: the document lost its file");
+    }
     Ok(())
 }
 

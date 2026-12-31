@@ -239,3 +239,35 @@ test('newer imports of another profile do not hide a running one', async ({ page
 	await page.goto('/import-review?lang=en');
 	await expect(page.locator('.ib').filter({ hasText: 'Lab reports' }).locator('.nm')).toHaveText('labnorte.pdf');
 });
+
+for (const end of ['done', 'dead', 'failed'] as const) {
+	test(`an import that says failed shows as failed at once and then with its final answer: ${end}`, async ({ page }) => {
+		test.setTimeout(90_000); // questions come 5 s apart
+		const r = await record(page);
+		r.now.jobs = [r.job('running')];
+		r.now.docs = [{ status: 'active' }];
+		let polls = 0;
+		page.on('request', (request) => {
+			const u = new URL(request.url());
+			if (u.pathname === '/api/jobs' && u.searchParams.has('ids')) polls++;
+		});
+		await page.goto('/?lang=en');
+		await expect(start(page).getByRole('heading', { name: WORDS.en.processing })).toBeVisible();
+		// the reason is not filed yet, so the link leads to the documents
+		r.now.jobs = [r.job('failed')];
+		await expect(start(page).getByRole('heading', { name: WORDS.en.failed })).toBeVisible({ timeout: 15_000 });
+		const reason = start(page).getByRole('link', { name: WORDS.en.reason });
+		await expect(reason).toHaveAttribute('href', '/documents');
+		if (end === 'failed') {
+			const before = polls;
+			await expect.poll(() => polls, { timeout: 30_000 }).toBeGreaterThan(before + 2);
+			await expect(start(page).getByRole('heading', { name: WORDS.en.failed })).toBeVisible();
+			return;
+		}
+		if (end === 'dead') r.now.items = [r.failed()];
+		if (end === 'done') r.now.items = r.held(2);
+		r.now.jobs = [r.job(end)];
+		if (end === 'dead') await expect(reason).toHaveAttribute('href', `/import-review?item=${FAILED_ID}`, { timeout: 15_000 });
+		else await expect(start(page).getByRole('heading', { name: WORDS.en.held })).toBeVisible({ timeout: 15_000 });
+	});
+}
