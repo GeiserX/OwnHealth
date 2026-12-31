@@ -634,16 +634,18 @@ async fn approved_after(
     )
 }
 
-/// Move `file` to Lucía's profile. An entry of it that a person withdrew before stays on Alex's.
-async fn moved_to_lucia(conn: &mut PgConnection, env: &Env, fam: &Family, file: Uuid) -> R {
+/// Move `file` to Lucía's profile. An entry of it that a person withdrew before stays on Alex's. The move locks both
+/// profiles before the file, so it has a transaction of its own, as in the app: the caller commits the import first.
+async fn moved_to_lucia(env: &Env, fam: &Family, file: Uuid) -> R {
     let lucia = fam.profile("lucia");
-    ownhealth_ingest_pdf::assign_document_as_system(&mut *conn, &env.blobs, file, lucia, fam.user("alex"), None)
-        .await?;
+    let mut tx = env.tx().await?;
+    ownhealth_ingest_pdf::assign_document_as_system(&mut tx, &env.blobs, file, lucia, fam.user("alex"), None).await?;
     let on: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
         .bind(file)
-        .fetch_one(conn)
+        .fetch_one(&mut *tx)
         .await?;
     assert_eq!(on, Some(lucia), "the file moved");
+    tx.commit().await?;
     Ok(())
 }
 
@@ -684,7 +686,9 @@ async fn an_approved_entry_comes_after_the_withdrawn_one_whose_file_moved() -> R
         let mut tx = env.tx().await?;
         let fam = family(&mut tx).await?;
         let (file, withdrawn) = imported_and_withdrawn(&mut tx, &env, &fam, from_ref(&sent), &correction).await?;
-        moved_to_lucia(&mut tx, &env, &fam, file).await?;
+        tx.commit().await?;
+        moved_to_lucia(&env, &fam, file).await?;
+        let mut tx = env.tx().await?;
         wrong.extend(
             approved_after(&mut tx, &env, &fam, table, &sent, withdrawn)
                 .await?
@@ -716,7 +720,9 @@ async fn an_update_of_a_withdrawn_visit_can_be_approved_after_its_file_moved() -
     let item = asked(&mut tx, &env, &fam, table, ("update", from_ref(&update)), withdrawn)
         .await?
         .expect("the update waits");
-    moved_to_lucia(&mut tx, &env, &fam, file).await?;
+    tx.commit().await?;
+    moved_to_lucia(&env, &fam, file).await?;
+    let mut tx = env.tx().await?;
     let stored = review::accept(&mut tx, item, fam.user("alex"), None).await?;
     assert_eq!(
         shown(&mut tx, &fam, table).await?,
@@ -763,7 +769,9 @@ async fn an_approval_tells_of_a_restricted_relative_only_who_may_read_it() -> R 
         let fam = family(&mut tx).await?;
         let (file, withdrawn) = imported(&mut tx, &env, &fam, from_ref(&marked), table).await?;
         withdraw(&mut tx, withdrawn, &correction).await?;
-        moved_to_lucia(&mut tx, &env, &fam, file).await?;
+        tx.commit().await?;
+        moved_to_lucia(&env, &fam, file).await?;
+        let mut tx = env.tx().await?;
         let user = sam_reviews(&mut tx, &fam, sensitive).await?;
         let stored = approved(&mut tx, &env, &fam, table, &sent, user).await?;
         let now = shown(&mut tx, &fam, table).await?;
@@ -794,7 +802,9 @@ async fn an_approval_tells_of_an_entry_of_a_sensitive_file_only_who_may_read_it(
         let fam = family(&mut tx).await?;
         let (file, withdrawn) = imported(&mut tx, &env, &fam, &sent, table).await?;
         withdraw(&mut tx, withdrawn, &correction).await?;
-        moved_to_lucia(&mut tx, &env, &fam, file).await?;
+        tx.commit().await?;
+        moved_to_lucia(&env, &fam, file).await?;
+        let mut tx = env.tx().await?;
         assert!(document_is_sensitive(&mut tx, file).await?, "the file is sensitive");
         assert!(
             state(&mut tx, table, withdrawn).await?.1.is_empty(),
@@ -834,7 +844,9 @@ async fn an_update_of_a_visit_of_a_sensitive_file_is_refused_as_if_there_was_non
     let item = asked(&mut tx, &env, &fam, table, ("update", from_ref(&update)), withdrawn)
         .await?
         .expect("the update waits");
-    moved_to_lucia(&mut tx, &env, &fam, file).await?;
+    tx.commit().await?;
+    moved_to_lucia(&env, &fam, file).await?;
+    let mut tx = env.tx().await?;
     assert!(document_is_sensitive(&mut tx, file).await?, "the file is sensitive");
     let user = sam_reviews(&mut tx, &fam, false).await?;
     let mut refused = Vec::new();
