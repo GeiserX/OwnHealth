@@ -46,7 +46,7 @@ use sqlx::{AssertSqlSafe, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::cited::CitedError;
-use crate::engine::{day_end, iso};
+use crate::engine::{DaysLeftOut, day_end, iso};
 use crate::num::{localized, num, quantize};
 use crate::wording::imperative_phrases;
 use units::UnitRow;
@@ -704,6 +704,17 @@ pub async fn document_for(
     as_of: NaiveDate,
     scopes: &Scopes,
 ) -> Result<Value> {
+    document_without(conn, profile_id, as_of, scopes, &DaysLeftOut::new()).await
+}
+
+/// [`document_for`] as if the profile never had the wearable days in `left_out`.
+pub async fn document_without(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    scopes: &Scopes,
+    left_out: &DaysLeftOut,
+) -> Result<Value> {
     let data = data()?;
     let profile = get_profile(&mut *conn, profile_id)
         .await?
@@ -714,13 +725,14 @@ pub async fn document_for(
     groups.sort();
     groups.dedup();
     let draws = draws(&mut *conn, profile_id, as_of, None, &groups).await?;
-    let facts = cardio::facts(
+    let facts = cardio::facts_without(
         &mut *conn,
         cardio::data()?,
         profile_id,
         profile.country.as_deref(),
         as_of,
         scopes,
+        left_out,
     )
     .await?;
     build(data, &profile.slug, as_of, &Person::of(&profile), &draws, &facts)

@@ -254,6 +254,16 @@ async fn referenced_blobs(conn: &mut PgConnection) -> Result<Vec<(BlobOwner, Str
     )
     .fetch_all(&mut *conn)
     .await?;
+    // A restore reads this right after it loaded a dump, which can be older than some of these columns.
+    let columns: BTreeSet<String> = sqlx::query_scalar(
+        "select c.relname::text || '.' || a.attname::text from pg_attribute a join pg_class c on c.oid = a.attrelid \
+         where c.relnamespace = 'public'::regnamespace and a.attnum > 0 and not a.attisdropped \
+         and c.relname in ('quarantine_item', 'source_item', 'imaging_import')",
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
     let mut parts = vec![
         "select profile_id as p, case when profile_id is null then id end as d, blob_sha256 as h from document"
             .to_string(),
@@ -262,20 +272,33 @@ async fn referenced_blobs(conn: &mut PgConnection) -> Result<Vec<(BlobOwner, Str
         cols.iter()
             .map(|c| format!("select profile_id, null::uuid, \"{c}\" from genome_dataset")),
     );
-    parts.push("select null::uuid, id, raw_blob from quarantine_item where status = 'held'".into());
-    parts.push(
-        "select i.profile_id, i.quarantine_id, i.blob_sha256 from source_item i \
-         left join quarantine_item q on q.id = i.quarantine_id \
-         where i.raw_released_at is null and (i.profile_id is not null or i.quarantine_id is null or q.status = 'held')"
-            .into(),
-    );
+    if columns.contains("quarantine_item.raw_blob") {
+        parts.push("select null::uuid, id, raw_blob from quarantine_item where status = 'held'".into());
+    }
+    if columns.contains("source_item.blob_sha256") {
+        let profile = match columns.contains("source_item.profile_id") {
+            true => "i.profile_id",
+            false => "null::uuid",
+        };
+        let kept = match columns.contains("source_item.raw_released_at") {
+            true => "i.raw_released_at is null",
+            false => "true",
+        };
+        parts.push(format!(
+            "select {profile}, i.quarantine_id, i.blob_sha256 from source_item i \
+             left join quarantine_item q on q.id = i.quarantine_id \
+             where {kept} and ({profile} is not null or i.quarantine_id is null or q.status = 'held')"
+        ));
+    }
     if sqlx::query_scalar::<_, bool>("select to_regclass('family_ancestor_document') is not null")
         .fetch_one(&mut *conn)
         .await?
     {
         parts.push("select null::uuid, id, blob_sha256 from family_ancestor_document where revoked_at is null".into());
     }
-    parts.push("select profile_id, null::uuid, zip_blob from imaging_import".into());
+    if columns.contains("imaging_import.zip_blob") {
+        parts.push("select profile_id, null::uuid, zip_blob from imaging_import".into());
+    }
     let q = format!(
         "select distinct p, d, encode(h, 'hex') from ({}) x where h is not null order by 3, 1, 2",
         parts.join(" union ")
@@ -766,10 +789,11 @@ pub async fn backup(settings: &Settings, dest: &Path) -> Result<PathBuf> {
     let mut damaged = BTreeSet::new();
     for (owner, sha) in &referenced {
         let slot = owner.slot();
-        let accepted_loss = match owner {
-            BlobOwner::Profile(id) if lost.get(id).is_some_and(|losses| losses.contains(sha)) => Some(*id),
-            _ => None,
-        };
+        let loss_id = owner.loss_id();
+        let accepted_loss = lost
+            .get(&loss_id)
+            .is_some_and(|losses| losses.contains(sha))
+            .then_some(loss_id);
         if let Some(slot) = slot
             && let Some(dek) = deks.get(&slot)
         {
@@ -779,7 +803,7 @@ pub async fn backup(settings: &Settings, dest: &Path) -> Result<PathBuf> {
                     // A copy that does not open repairs nothing: the loss stays, and the damaged copy
                     // stays out of the backup, so no check takes it for the file.
                     if !sealed_opens(path, id, dek, sha) {
-                        tracing::warn!(profile = %id, file = %key, "a copy of a file a restore accepted as lost does not open: the backup leaves it out and keeps the loss");
+                        tracing::warn!(owner = %id, file = %key, "a copy of a file a restore accepted as lost does not open: the backup leaves it out and keeps the loss");
                         damaged.insert(key);
                         accepted_omissions.entry(id).or_default().insert(sha.clone());
                         continue;
@@ -894,6 +918,7 @@ fn py_repr(v: Option<&Value>) -> String {
     }
 }
 
+/// File hashes by [`BlobOwner::loss_id`]: a profile, or an item without one (`accepted_omissions`).
 type ProfileBlobs = BTreeMap<Uuid, BTreeSet<String>>;
 
 struct ArchivedLosses {
@@ -1009,6 +1034,73 @@ fn corrupt_file(key: &str, path: &Path, listed: &BTreeSet<String>, sealed: &BTre
     })
 }
 
+/// Why a file of a backup is of no use to a restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Missing,
+    Damaged,
+}
+
+impl Fault {
+    fn name(self) -> &'static str {
+        match self {
+            Fault::Missing => "missing",
+            Fault::Damaged => "damaged",
+        }
+    }
+}
+
+/// The files a restore leaves out, by their manifest key.
+type LeftOut = BTreeMap<String, Fault>;
+
+/// Every file of the backup that is missing or damaged, and every file it holds that its manifest
+/// does not list. Those are refused whatever the options say: without the key nothing else shows that
+/// a sealed file was added. A plain file proves itself, because its name is the sha256 of its bytes.
+fn file_faults(manifest: &Value, files: &BTreeMap<String, PathBuf>) -> Result<(LeftOut, Vec<String>)> {
+    let expected = expected_blobs(manifest);
+    let sealed = sealed_list(manifest);
+    let mut faults: LeftOut = expected
+        .iter()
+        .filter(|key| !files.contains_key(*key))
+        .map(|key| (key.clone(), Fault::Missing))
+        .collect();
+    let mut unlisted = Vec::new();
+    for (key, path) in files {
+        let hash = sha256_file(path)?;
+        let listed = match key.contains('/') {
+            true => sealed.get(key),
+            false => expected.get(key),
+        };
+        if listed.unwrap_or(key) == &hash {
+            continue;
+        }
+        if listed.is_some() {
+            faults.insert(key.clone(), Fault::Damaged);
+        } else {
+            unlisted.push(key.clone());
+        }
+    }
+    Ok((faults, unlisted))
+}
+
+/// One line for each file of [`file_faults`]. It names a file by its key alone, because this text ends
+/// up in logs.
+fn fault_lines(faults: &LeftOut, unlisted: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = faults
+        .iter()
+        .map(|(key, fault)| match fault {
+            Fault::Missing => format!("blob {key} the manifest lists is missing from the backup"),
+            Fault::Damaged => format!("blob {key} in the backup is corrupt"),
+        })
+        .collect();
+    lines.extend(
+        unlisted
+            .iter()
+            .map(|key| format!("blob {key} in the backup is corrupt: the manifest does not list it")),
+    );
+    lines
+}
+
 /// Every blob file a backup must hold: the plain and sealed files its manifest lists, and the ones the
 /// database references (older manifests have no "referenced").
 /// A copied file only clears an accepted loss once the matching copy can be read in full.
@@ -1118,6 +1210,9 @@ struct RingKeys {
 
 /// The flag that lets a restore go on without the keys the keyring lacks.
 const ALLOW_MISSING: &str = "--allow-missing-keys";
+
+/// The flag that lets a restore go on without the files the backup lost.
+const ALLOW_MISSING_FILES: &str = "--allow-missing-files";
 
 /// Select and authenticate keys before the restore loads anything. Keyless 0.x backups have no
 /// keys to install.
@@ -1313,35 +1408,47 @@ async fn load_keys(url: &str, ring: &RingKeys, resume_id: Option<&str>) -> Resul
     if let Some(id) = resume_id {
         // Commit the checkpoint with the keys. A populated database without this checkpoint
         // cannot be resumed.
-        sqlx::raw_sql(
-            "create schema ownhealth_restore; create table ownhealth_restore.pending_loss (id text not null)",
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("insert into ownhealth_restore.pending_loss values ($1)")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        save_checkpoint(&mut tx, id).await?;
     }
     tx.commit().await?;
     conn.close().await?;
     Ok(())
 }
 
+async fn save_checkpoint(tx: &mut PgConnection, id: &str) -> Result<()> {
+    sqlx::raw_sql("create schema ownhealth_restore; create table ownhealth_restore.pending_loss (id text not null)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("insert into ownhealth_restore.pending_loss values ($1)")
+        .bind(id)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Bind a retry to the same backup contents, selected keys, and restore options. Restic can
 /// extract the same backup into a new directory for the retry.
-fn loss_resume_id(archive: &Path, manifest: &Value, ring: &RingKeys) -> Result<String> {
-    let identity = json!({
+fn loss_resume_id(
+    archive: &Path,
+    manifest: &Value,
+    ring: Option<&RingKeys>,
+    allow_missing_files: bool,
+) -> Result<String> {
+    let mut identity = json!({
         "dump": sha256_file(&archive.join("db.dump"))?,
         "manifest": manifest,
-        "fingerprint": ring.fingerprint,
-        "keys": ring.keys,
-        "supplemental": ring.supplemental,
-        "missing": ring.missing,
-        "shredded": ring.shredded,
-        "tombstones": ring.tombstones,
-        "allow_missing": ring.allow_missing,
+        "fingerprint": ring.map(|r| &r.fingerprint),
+        "keys": ring.map(|r| &r.keys),
+        "supplemental": ring.map(|r| &r.supplemental),
+        "missing": ring.map(|r| &r.missing),
+        "shredded": ring.map(|r| &r.shredded),
+        "tombstones": ring.map(|r| &r.tombstones),
+        "allow_missing": ring.map(|r| r.allow_missing),
     });
+    // Only when it is set, so a checkpoint of an earlier version still matches its restore.
+    if allow_missing_files {
+        identity["allow_missing_files"] = Value::Bool(true);
+    }
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)))
 }
 
@@ -1359,40 +1466,91 @@ async fn can_resume_loss(conn: &mut PgConnection, resume_id: Option<&str>) -> Re
     Ok(saved.as_deref() == Some(resume_id))
 }
 
-/// Carry forward accepted omissions and sealed references whose key the restore cannot install.
-/// Only references in the restored database without a plain copy count. Holds the keyring lock.
+/// Carry forward accepted omissions and sealed references whose key the restore cannot install, and
+/// add the references whose file this restore leaves out. Only references in the restored database
+/// without another copy count. Holds the keyring lock. Returns the documents of each left-out file.
 async fn record_lost(
     settings: &Settings,
     url: &str,
+    kek: Option<&Kek>,
     losses: &ProfileBlobs,
     backup_blobs: &BTreeMap<String, PathBuf>,
-) -> Result<()> {
+    left_out: &LeftOut,
+) -> Result<BTreeMap<String, BTreeSet<Uuid>>> {
     let mut conn = PgConnection::connect(url).await?;
     let referenced = referenced_blobs(&mut conn).await?;
-    conn.close().await?;
+    let deks = match kek.filter(|_| !left_out.is_empty()) {
+        Some(k) => stored_deks(&mut conn, k).await?,
+        None => HashMap::new(),
+    };
     let mut expected = blobs::RestoreLosses::new();
+    let mut gone: BTreeMap<(BlobOwner, String), Vec<String>> = BTreeMap::new();
     for (owner, sha) in referenced {
-        if let BlobOwner::Profile(p) = owner
-            && losses.get(&p).is_some_and(|files| files.contains(&sha))
-            && !backup_blobs.contains_key(&sha)
+        let id = owner.loss_id();
+        let mut lost = losses.get(&id).is_some_and(|files| files.contains(&sha)) && !backup_blobs.contains_key(&sha);
+        // The two places the store reads this file from: its owner's sealed copy, and the plain one.
+        let mut places = vec![sha.clone()];
+        if let Some(slot) = owner.slot()
+            && let Some(dek) = deks.get(&slot)
         {
-            expected.entry(p).or_default().insert(sha);
+            places.push(blobs::sealed_key(slot, dek, &sha)?);
+        }
+        if !places.iter().any(|key| backup_blobs.contains_key(key)) {
+            places.retain(|key| left_out.contains_key(key));
+            if !places.is_empty() {
+                lost = true;
+                gone.insert((owner, sha.clone()), places);
+            }
+        }
+        if lost {
+            expected.entry(id).or_default().insert(sha);
+        }
+    }
+    // Every document, matched below by its owner and hash: the owner of one without a profile is itself.
+    let rows: Vec<(Uuid, Option<Uuid>, String)> = match gone.is_empty() {
+        true => Vec::new(),
+        false => {
+            sqlx::query_as("select id, profile_id, encode(blob_sha256, 'hex') from document")
+                .fetch_all(&mut conn)
+                .await?
+        }
+    };
+    conn.close().await?;
+    let mut documents: BTreeMap<String, BTreeSet<Uuid>> = BTreeMap::new();
+    for (id, profile, sha) in rows {
+        for key in gone
+            .get(&(BlobOwner::of_document(profile, id), sha))
+            .into_iter()
+            .flatten()
+        {
+            documents.entry(key.clone()).or_default().insert(id);
         }
     }
     blobs::record_restore_losses(settings, &expected)?;
-    Ok(())
+    Ok(documents)
+}
+
+/// The data keys of the database that open under `kek`. None in a database from before the keys.
+async fn stored_deks(conn: &mut PgConnection, kek: &Kek) -> Result<HashMap<keys::Slot, keys::Dek>> {
+    let keyed: bool = sqlx::query_scalar("select to_regclass('public.profile_key') is not null")
+        .fetch_one(&mut *conn)
+        .await?;
+    let mut deks = HashMap::new();
+    if keyed {
+        for (slot, wrapped, fingerprint) in keys::stored_all(conn).await? {
+            if let Ok(dek) = kek.unwrap_slot(slot, &fingerprint, &wrapped) {
+                deks.insert(slot, dek);
+            }
+        }
+    }
+    Ok(deks)
 }
 
 /// The sealed files of `files` that a referenced blob names and that do not open under the restored
 /// keys. Their bytes may match the manifest, which hashed them as they were at backup time: only
 /// opening a file shows that it was whole then.
 async fn unopened_sealed(conn: &mut PgConnection, kek: &Kek, files: &BTreeMap<String, PathBuf>) -> Result<Vec<String>> {
-    let mut deks = HashMap::new();
-    for (slot, wrapped, fingerprint) in keys::stored_all(&mut *conn).await? {
-        if let Ok(dek) = kek.unwrap_slot(slot, &fingerprint, &wrapped) {
-            deks.insert(slot, dek);
-        }
-    }
+    let deks = stored_deks(&mut *conn, kek).await?;
     let mut unopened = BTreeSet::new();
     for (owner, sha) in referenced_blobs(conn).await? {
         let Some(slot) = owner.slot() else { continue };
@@ -1413,13 +1571,15 @@ fn ids_text(ids: &[Uuid]) -> String {
 
 /// Row counts, blob hashes and state_hash per profile against the manifest. With the keyring's keys
 /// (`ring`), the key report also lists the profiles deleted since the backup (`shredded`, whose files
-/// stay closed) and the ones the keyring lacks (`missing`, which fails the check).
+/// stay closed) and the ones the keyring lacks (`missing`, which fails the check). `left_out` holds the
+/// files the person chose to restore without: they do not count as missing.
 async fn compare(
     url: &str,
     manifest: &Value,
     files: &BTreeMap<String, PathBuf>,
     kek: Option<&Kek>,
     ring: Option<&RingKeys>,
+    left_out: &LeftOut,
 ) -> Result<Value> {
     let as_of_text = manifest["as_of"].as_str().unwrap_or_default();
     let as_of = NaiveDate::parse_from_str(as_of_text, "%Y-%m-%d")
@@ -1500,6 +1660,9 @@ async fn compare(
         }
     }
     let mut blobs = check_blobs(manifest, files)?;
+    if let Some(missing) = blobs["missing"].as_array_mut() {
+        missing.retain(|key| !key.as_str().is_some_and(|k| left_out.contains_key(k)));
+    }
     if let Some(corrupt) = blobs["corrupt"].as_array_mut() {
         corrupt.extend(unopened.into_iter().map(Value::String));
         corrupt.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
@@ -1536,17 +1699,47 @@ async fn compare(
 /// the keyring holds open their files, and the others are listed under `keys.missing`, with their
 /// records and without their files.
 ///
+/// [`restore_with_options`] with `allow_missing_files` goes on when the backup lost files: it loads
+/// every record and the files that are left, and lists what it left out under `blobs.left_out`
+/// (`file_faults`): a file that is missing, one whose bytes are not those that the manifest recorded, and
+/// a sealed one that a record names and that does not open with its restored key. Damage from before the
+/// backup is not found in a sealed file that no record names or whose key is missing: that file is put in
+/// place. The lost files become accepted omissions, so a new backup of the restored data does not ask for
+/// them.
+///
 /// When every check passed and the backup's log held, the restored log now ends at the head the
 /// manifest recorded, so the anchor is set to that head: the next backup and the audit page compare
 /// against the log as restored, not against a newer head the restored database never had. Otherwise
 /// the anchor stays as it was. A folder or file the backup would refuse gets no anchor either, and
 /// `audit_anchor_error` says why.
 pub async fn restore(settings: &Settings, archive: &Path) -> Result<Value> {
-    restore_with(settings, archive, false).await
+    restore_with_options(settings, archive, RestoreOptions::default()).await
 }
 
 /// [`restore`], told whether to go on without the keys the keyring lacks (`--allow-missing-keys`).
 pub async fn restore_with(settings: &Settings, archive: &Path, allow_missing_keys: bool) -> Result<Value> {
+    let options = RestoreOptions {
+        allow_missing_keys,
+        ..Default::default()
+    };
+    restore_with_options(settings, archive, options).await
+}
+
+/// What the person who starts a restore chose to go on without. Nothing, unless they say so.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RestoreOptions {
+    /// Go on without the profile keys the keyring lacks (`--allow-missing-keys`).
+    pub allow_missing_keys: bool,
+    /// Go on without the files the backup lost (`--allow-missing-files`).
+    pub allow_missing_files: bool,
+}
+
+/// [`restore`], with the choices of [`RestoreOptions`].
+pub async fn restore_with_options(settings: &Settings, archive: &Path, options: RestoreOptions) -> Result<Value> {
+    let RestoreOptions {
+        allow_missing_keys,
+        allow_missing_files,
+    } = options;
     let (manifest, archived_losses) = read_manifest(archive)?;
     let kek = backup_key(settings, &manifest)?;
     let url = settings.sqlx_url();
@@ -1554,7 +1747,8 @@ pub async fn restore_with(settings: &Settings, archive: &Path, allow_missing_key
     // database holds it from its read of the accepted losses until after its snapshot, so the losses
     // this restore records never land between the two.
     let lock = anchor_lock(&url).await?;
-    let ring_lock = if manifest["keys"].get("keyring").is_some() {
+    // Without the keys too when files may be left out: the loss record is written under this lock.
+    let ring_lock = if allow_missing_files || manifest["keys"].get("keyring").is_some() {
         Some(keyfile::lock(settings).await.map_err(|e| ops_error(e.0))?)
     } else {
         None
@@ -1576,10 +1770,8 @@ pub async fn restore_with(settings: &Settings, archive: &Path, allow_missing_key
         .as_ref()
         .map(|ring| archived_losses.for_restore(ring))
         .unwrap_or_default();
-    let resume_id = ring
-        .as_ref()
-        .filter(|_| !losses.is_empty())
-        .map(|ring| loss_resume_id(archive, &manifest, ring))
+    let resume_id = (allow_missing_files || !losses.is_empty())
+        .then(|| loss_resume_id(archive, &manifest, ring.as_ref(), allow_missing_files))
         .transpose()?;
     let mut conn = PgConnection::connect(&url).await?;
     let tables: i64 = sqlx::query_scalar("select count(*) from pg_tables where schemaname = 'public'")
@@ -1599,27 +1791,30 @@ pub async fn restore_with(settings: &Settings, archive: &Path, allow_missing_key
     }
     // Check every blob before the database is loaded: a corrupt or missing one found after pg_restore
     // would leave a populated database that a second attempt refuses as "not empty".
-    let backup_blobs = blobs::tree_files(&archive.join("blobs"))?;
-    if let Some(gone) = expected_blobs(&manifest)
-        .into_iter()
-        .find(|k| !backup_blobs.contains_key(k))
-    {
+    let mut backup_blobs = blobs::tree_files(&archive.join("blobs"))?;
+    let (mut left_out, unlisted) = file_faults(&manifest, &backup_blobs)?;
+    let faults = fault_lines(&left_out, &unlisted);
+    if !unlisted.is_empty() || (!left_out.is_empty() && !allow_missing_files) {
+        let way_on = match unlisted.is_empty() {
+            true => format!(
+                "Look for a snapshot that still has them. To load every record and the other files, restore with \
+                 {ALLOW_MISSING_FILES}: the files above are then left out"
+            ),
+            false => format!(
+                "A backup with a file its manifest does not list is never loaded, not even with {ALLOW_MISSING_FILES}"
+            ),
+        };
         return Err(ops_error(format!(
-            "blob {gone} the manifest lists is missing from the backup"
+            "{} file(s) of this backup are missing or damaged:\n{}\n{way_on}. Nothing was loaded",
+            faults.len(),
+            faults.join("\n")
         )));
     }
-    // A sealed file the manifest does not list is refused too: without the key nothing else shows
-    // that it was added.
-    let sealed = sealed_list(&manifest);
-    for (key, path) in &backup_blobs {
-        let whole = match key.contains('/') {
-            true => sealed.get(key) == Some(&sha256_file(path)?),
-            false => sha256_file(path)? == *key,
-        };
-        if !whole {
-            return Err(ops_error(format!("blob {key} in the backup is corrupt")));
-        }
+    for line in &faults {
+        tracing::warn!("{line}: the restore goes on without it ({ALLOW_MISSING_FILES})");
     }
+    backup_blobs.retain(|key, _| !left_out.contains_key(key));
+    let sealed = sealed_list(&manifest);
     let expected = backup_blobs
         .keys()
         .map(|key| (key.as_str(), sealed.get(key).unwrap_or(key).as_str()))
@@ -1629,14 +1824,33 @@ pub async fn restore_with(settings: &Settings, archive: &Path, allow_missing_key
         pg_restore(&url, archive).await?;
         if let Some(ring) = &ring {
             load_keys(&url, ring, resume_id.as_deref()).await?;
+        } else if let Some(id) = &resume_id {
+            let mut conn = PgConnection::connect(&url).await?;
+            let mut tx = conn.begin().await?;
+            save_checkpoint(&mut tx, id).await?;
+            tx.commit().await?;
+            conn.close().await?;
         }
     }
     // Keep the lock through blob placement when a checkpoint exists, so another invocation
     // cannot resume this restore while it is still finishing.
+    let mut documents = BTreeMap::new();
     let resume_lock = if resume_id.is_some() {
-        record_lost(settings, &url, &losses, &backup_blobs)
-            .await
-            .map_err(|source| Error::RestoreLoss(Box::new(source)))?;
+        let recorded = async {
+            // A file damaged before the backup has the hash its manifest lists. Only opening it with the
+            // restored key shows the damage, so it is found here and not before the load.
+            if let Some(k) = kek.as_ref().filter(|_| allow_missing_files) {
+                let mut conn = PgConnection::connect(&url).await?;
+                for key in unopened_sealed(&mut conn, k, &backup_blobs).await? {
+                    tracing::warn!("blob {key} in the backup does not open: the restore goes on without it");
+                    backup_blobs.remove(&key);
+                    left_out.insert(key, Fault::Damaged);
+                }
+                conn.close().await?;
+            }
+            record_lost(settings, &url, kek.as_ref(), &losses, &backup_blobs, &left_out).await
+        };
+        documents = recorded.await.map_err(|source| Error::RestoreLoss(Box::new(source)))?;
         ring_lock
     } else {
         drop(ring_lock);
@@ -1665,7 +1879,14 @@ pub async fn restore_with(settings: &Settings, archive: &Path, allow_missing_key
         conn.close().await?;
     }
     drop(resume_lock);
-    let mut report = compare(&url, &manifest, &store.files()?, kek.as_ref(), ring.as_ref()).await?;
+    let files = store.files()?;
+    let mut report = compare(&url, &manifest, &files, kek.as_ref(), ring.as_ref(), &left_out).await?;
+    if allow_missing_files {
+        let list = left_out.iter().map(|(key, fault)| {
+            json!({"blob": key, "fault": fault.name(), "documents": documents.get(key).cloned().unwrap_or_default()})
+        });
+        report["blobs"]["left_out"] = list.collect();
+    }
     let head = &manifest["audit_chain"];
     let hash = head["hash"]
         .as_str()
@@ -1839,7 +2060,7 @@ pub async fn verify_restore(settings: &Settings, archive: &Path) -> Result<Value
         if let Some(r) = &ring {
             load_keys(&target, r, None).await?;
         }
-        compare(&target, &manifest, &files, kek.as_ref(), ring.as_ref()).await
+        compare(&target, &manifest, &files, kek.as_ref(), ring.as_ref(), &LeftOut::new()).await
     }
     .await;
     let dropped = drop_scratch(&mut live_conn, &scratch).await;

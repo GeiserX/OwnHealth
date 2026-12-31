@@ -1,10 +1,15 @@
 //! Profile enumeration and the resolver for its token-bound identity citations.
 
-use chrono::NaiveDate;
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use ownhealth_core::Error;
 use ownhealth_core::access::{self, Permission};
 use ownhealth_core::text::untrusted;
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 
+use super::wearables::newest_day;
 use super::{Answer, Call, ToolResult, ToolSpec, source};
 use crate::gate;
 use crate::redact;
@@ -99,41 +104,87 @@ fn identity(call: &Call<'_>, perm: &Permission) -> ToolResult<Map<String, Value>
     Ok(row)
 }
 
-async fn freshness(call: &mut Call<'_>, perm: &Permission) -> ToolResult<Map<String, Value>> {
-    let mut result = Map::new();
-    let cutoff = call.as_of.at_utc();
-    for (key, category, scope) in [
+/// How many results are read at a time to find the newest one the caller may see.
+const RESULT_BATCH: usize = 100;
+
+/// Where the date goes, the category, its scope, and the results read: their date and source.
+type ResultBatch = (usize, &'static str, &'static str, Vec<(NaiveDate, String)>);
+
+/// The date of the newest lab and vital result the caller may see, up to `until`, for each of the two
+/// whose scope the caller has. A result with a sensitive label the caller may not read never counts, and
+/// neither does one whose source is hidden from the caller (issue 627).
+pub(crate) async fn newest_results(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    until: Option<DateTime<Utc>>,
+) -> Result<Vec<(&'static str, Option<NaiveDate>)>, Error> {
+    let kinds = [
         ("labs", "laboratory", "read:labs"),
         ("vitals", "vital-signs", "read:vitals"),
-    ] {
+    ];
+    let mut found: Vec<(&'static str, Option<NaiveDate>)> = Vec::new();
+    let mut open = Vec::new();
+    for (key, category, scope) in kinds {
         if perm.has(scope) {
-            let date: Option<NaiveDate> = sqlx::query_scalar(
-                "select max(effective_at)::date from observation \
+            open.push((found.len(), category, scope));
+            found.push((key, None));
+        }
+    }
+    if open.is_empty() {
+        return Ok(found);
+    }
+    // the majority of the profile's own household: a call that lists profiles has none of its own
+    let majority = access::majority(&mut *conn, perm.profile.household_id).await?;
+    let policy = gate::genome_gate(perm, access::today(), majority);
+    let mut offset = 0usize;
+    while !open.is_empty() {
+        let mut batches: Vec<ResultBatch> = Vec::new();
+        for (at, category, scope) in open {
+            let rows = sqlx::query_as(
+                "select effective_at::date, src_id from observation \
                  where profile_id = $1 and category = $2 and status = 'current' \
-                   and recorded_at <= $3 and effective_at <= $3 \
-                   and ($4 or cardinality(sensitivity) = 0)",
+                   and ($3::timestamptz is null or (recorded_at <= $3 and effective_at <= $3)) \
+                   and ($4 or cardinality(sensitivity) = 0) \
+                 order by effective_at desc, id limit $5 offset $6",
             )
             .bind(perm.profile.id)
             .bind(category)
-            .bind(cutoff)
+            .bind(until)
             .bind(perm.may_read_sensitive(scope))
-            .fetch_one(&mut *call.conn)
+            .bind(RESULT_BATCH as i64)
+            .bind(offset as i64)
+            .fetch_all(&mut *conn)
             .await?;
-            if let Some(date) = date {
-                result.insert(key.into(), date_value(call, date));
+            batches.push((at, category, scope, rows));
+        }
+        // both kinds in one check: the gate reads many tables, whatever the number of sources
+        let sources: BTreeSet<&String> = batches.iter().flat_map(|b| b.3.iter().map(|(_, src)| src)).collect();
+        let sources: Vec<String> = sources.into_iter().cloned().collect();
+        let hidden = gate::hidden_reasons_for(&mut *conn, perm, policy, &sources, true, until).await?;
+        open = Vec::new();
+        for (at, category, scope, rows) in batches {
+            let newest = rows.iter().find(|(_, src)| !hidden.contains_key(src));
+            if let Some((date, _)) = newest {
+                found[at].1 = Some(*date);
+            } else if rows.len() == RESULT_BATCH {
+                open.push((at, category, scope));
             }
+        }
+        offset += RESULT_BATCH;
+    }
+    Ok(found)
+}
+
+async fn freshness(call: &mut Call<'_>, perm: &Permission) -> ToolResult<Map<String, Value>> {
+    let mut result = Map::new();
+    let cutoff = call.as_of.at_utc();
+    for (key, date) in newest_results(&mut *call.conn, perm, cutoff).await? {
+        if let Some(date) = date {
+            result.insert(key.into(), date_value(call, date));
         }
     }
     if perm.has("read:wearables") {
-        let date: Option<NaiveDate> = sqlx::query_scalar(
-            "select max(r.t)::date from wearable_rollup r join wearable_source s on s.id = r.source_id \
-             where r.profile_id = $1 and s.provider = any($2) and r.t <= $3",
-        )
-        .bind(perm.profile.id)
-        .bind(ownhealth_core::providers::served_providers())
-        .bind(cutoff)
-        .fetch_one(&mut *call.conn)
-        .await?;
+        let date = newest_day(&mut *call.conn, perm, cutoff).await?;
         if let Some(date) = date {
             result.insert("wearables".into(), date_value(call, date));
         }

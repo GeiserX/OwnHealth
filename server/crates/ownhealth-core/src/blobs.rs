@@ -118,6 +118,12 @@ impl BlobOwner {
             BlobOwner::Reference => None,
         }
     }
+
+    /// The id this owner's files stand under in [`RestoreLosses`]: the profile, the item, or the nil
+    /// id for a file nobody owns.
+    pub fn loss_id(self) -> Uuid {
+        self.slot().map_or(Uuid::nil(), Slot::id)
+    }
 }
 
 /// A blob as a file on local disk, for readers that need a path (SQLite, zip). The path is good
@@ -3424,8 +3430,8 @@ fn restore_part_path(target: &Path, key: &str) -> PathBuf {
     target.with_file_name(format!(".{}.part", key.replace('/', "-")))
 }
 
-/// Profile references a restore could not recover. The file lives outside `TREE_PARTS`, so
-/// only the omissions in the manifest travel with an archive.
+/// References a restore could not recover, by [`BlobOwner::loss_id`]. The file lives outside
+/// `TREE_PARTS`, so only the omissions in the manifest travel with an archive.
 pub type RestoreLosses = BTreeMap<Uuid, BTreeSet<String>>;
 
 const RESTORE_LOSSES: &str = ".restore-losses.json";

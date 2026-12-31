@@ -1201,6 +1201,7 @@ impl Services for Fakes {
         conn: &'a mut PgConnection,
         profile_id: Uuid,
         as_of: NaiveDate,
+        _left_out: &'a ownhealth_rules::DaysLeftOut,
     ) -> BoxFuture<'a, Result<Value>> {
         let mode = self.state_mode();
         Box::pin(async move {
@@ -1542,8 +1543,9 @@ impl Services for RealWords {
         conn: &'a mut PgConnection,
         profile_id: Uuid,
         as_of: NaiveDate,
+        left_out: &'a ownhealth_rules::DaysLeftOut,
     ) -> BoxFuture<'a, Result<Value>> {
-        Lanes.build_state(conn, profile_id, as_of)
+        Lanes.build_state(conn, profile_id, as_of, left_out)
     }
     fn render(
         &self,

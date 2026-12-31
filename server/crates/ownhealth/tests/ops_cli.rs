@@ -114,6 +114,77 @@ async fn cli_restore_can_go_on_without_the_keys_a_stale_keyring_lacks() -> R {
     Ok(())
 }
 
+/// Remove one file of a backup and change another: their keys.
+fn lose_two_files(archive: &Path) -> anyhow::Result<[String; 2]> {
+    let mut files = ownhealth_core::blobs::tree_files(&archive.join("blobs"))?.into_iter();
+    let ((gone, gone_path), (changed, path)) = files.next().zip(files.next()).expect("two files in the backup");
+    std::fs::remove_file(gone_path)?;
+    let mut bytes = std::fs::read(&path)?;
+    bytes.push(b'x');
+    std::fs::remove_file(&path)?; // stored read-only
+    std::fs::write(&path, bytes)?;
+    Ok([gone, changed])
+}
+
+const INCOMPLETE: &str = "This restore is incomplete, because you chose --allow-missing-files. Missing files: 1. \
+                          Damaged files: 1. None of them was put in place. The lines above name them, and so does \
+                          blobs.left_out in the report.";
+
+/// `restore` names every lost file and the flag, and loads nothing. `restore --allow-missing-files`
+/// loads the rest, keeps stdout to the report, and ends by naming each lost file with its documents and
+/// saying that the restore is incomplete.
+#[tokio::test]
+async fn cli_restore_can_go_on_without_the_files_a_backup_lost() -> R {
+    let dir = tempfile::tempdir()?;
+    let (_db, s) = seeded(dir.path()).await?;
+    let archive = dir.path().join("backup");
+    let out = ownhealth(&s, &["backup", &archive.display().to_string()])?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let lost = lose_two_files(&archive)?;
+    let fresh_db = TestDb::empty().await?;
+    let mut fresh = fresh_db.settings(&dir.path().join("fresh"))?;
+    fresh.secrets_key = s.secrets_key.clone();
+    fresh.keyring_dir = Some(s.keyring_path());
+    let refused = ownhealth(&fresh, &["restore", &archive.display().to_string()])?;
+    assert_eq!(refused.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(lost.iter().all(|key| said.contains(key)), "{said}");
+    assert!(said.contains("--allow-missing-files"), "{said}");
+    let done = ownhealth(
+        &fresh,
+        &["restore", "--allow-missing-files", &archive.display().to_string()],
+    )?;
+    let said = String::from_utf8_lossy(&done.stderr);
+    assert_eq!(done.status.code(), Some(0), "{said}");
+    let report: Value = serde_json::from_slice(&done.stdout)?;
+    let files = report["blobs"]["left_out"].as_array().cloned().unwrap_or_default();
+    let listed: Vec<&str> = files.iter().filter_map(|f| f["blob"].as_str()).collect();
+    assert_eq!(listed, lost, "{report:#}");
+    let mut end = Vec::new();
+    for (file, fault) in files.iter().zip(["missing", "damaged"]) {
+        assert_eq!(file["fault"], fault, "{report:#}");
+        let ids: Vec<&str> = file["documents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let documents = if ids.is_empty() {
+            String::new()
+        } else {
+            format!(", document {}", ids.join(", "))
+        };
+        end.push(format!(
+            "left out, {fault}: blob {}{documents}",
+            file["blob"].as_str().unwrap_or_default()
+        ));
+    }
+    end.push(INCOMPLETE.to_string());
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines[lines.len().saturating_sub(3)..], end, "{said}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn cli_verify_restore_exits_non_zero_on_a_mismatch() -> R {
     let dir = tempfile::tempdir()?;
@@ -738,6 +809,38 @@ async fn restore_sh_can_go_on_without_the_keys_a_stale_keyring_lacks() -> R {
     assert!(restored.status.success(), "{}", text(&restored));
     let report: Value = serde_json::from_slice(&restored.stdout)?;
     assert_eq!(report["keys"]["missing"], serde_json::json!([lost]), "{report:#}");
+    Ok(())
+}
+
+/// restore.sh with OWNHEALTH_ALLOW_MISSING_FILES=1 restores a snapshot that lost files, and its retry
+/// line names the option.
+#[tokio::test]
+async fn restore_sh_can_go_on_without_the_files_a_snapshot_lost() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let (_db, s) = seeded(tmp.path()).await?;
+    let env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    let staging = tmp.path().join("staging");
+    ownhealth_ops::backup(&s, &staging).await?;
+    lose_two_files(&staging)?;
+    snapshot(&restic, &env, &staging, &[])?;
+    let fresh_db = TestDb::empty().await?;
+    let mut fresh = fresh_db.settings(&tmp.path().join("fresh"))?;
+    fresh.secrets_key = s.secrets_key.clone();
+    fresh.keyring_dir = Some(s.keyring_path());
+    let mut env = env_for(&fresh, tmp.path());
+    let refused = script("restore.sh", &env)?;
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    env.vars.push(("OWNHEALTH_ALLOW_MISSING_FILES".into(), "1".into()));
+    let restored = script("restore.sh", &env)?;
+    assert!(restored.status.success(), "{}", text(&restored));
+    let said = String::from_utf8_lossy(&restored.stderr);
+    assert!(said.lines().any(|l| l == INCOMPLETE), "{said}");
+    assert!(
+        said.contains("OWNHEALTH_ALLOW_MISSING_FILES=1 ./deploy/restic/restore.sh"),
+        "{said}"
+    );
     Ok(())
 }
 

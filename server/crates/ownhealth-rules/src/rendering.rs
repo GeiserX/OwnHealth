@@ -120,7 +120,7 @@ fn has_items(body: &Value, key: &str) -> bool {
 
 /// The groups of the state body's pending and corrected rows. An unmapped one names the lab of its
 /// report (`name@labnorte`).
-fn named_groups(body: &Value) -> impl Iterator<Item = &str> {
+pub fn named_groups(body: &Value) -> impl Iterator<Item = &str> {
     ["pending", "corrections"]
         .into_iter()
         .flat_map(|key| list(body, key))

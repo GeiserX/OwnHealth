@@ -11,7 +11,8 @@ use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use ownhealth_core::access::Permission;
 use ownhealth_core::issuer::{
-    self, DocIssuer, GroupsShown, document_issuers, groups_named, groups_shown_at, is_group_name, shown_groups_at,
+    self, DocIssuer, GroupsShown, HiddenSources, document_issuers, groups_named_without, groups_shown_at,
+    is_group_name, shown_groups_at,
 };
 use ownhealth_core::observations::{Observation, ObservationQuery, closed_observations, list_observations};
 use ownhealth_core::pyjson::{py_date, py_num};
@@ -24,9 +25,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::wearables::add_day_sources;
+use super::wearables::{Cite, add_day_sources};
 use super::{Answer, Call, ToolResult, ToolSpec, end_of_day, parse_iso_date, start_of_day};
 use crate::envelope::{ToolError, z_time};
+use crate::gate::{self, Why, Withheld};
 
 const FLAGGED: [&str; 5] = ["L", "H", "LL", "HH", "A"];
 pub const MAX_POINTS: usize = 120;
@@ -556,41 +558,71 @@ impl<'a> ObservationChoice<'a> {
     }
 }
 
-enum WithheldReason {
-    ByScope(String),
-    Sensitive,
-}
-
 /// The profile's in-window rows in the requested categories, split by what this reader may see
-/// BEFORE any query matching, fallback priority, choice building, or counting.
+/// BEFORE any query matching, fallback priority, choice building, or counting. A row whose source
+/// the reader may not see is not visible either: the finished answer leaves its point out, so nothing
+/// may be computed from it.
 struct CandidateSet {
     visible: Vec<Observation>,
-    withheld: Vec<(Observation, WithheldReason)>,
+    withheld: Vec<(Observation, Why)>,
 }
 
 async fn visible_candidates(call: &mut Call<'_>, window: Days, categories: &[&str]) -> ToolResult<CandidateSet> {
-    let known = known_rows(call, window).await?;
+    let mut known = known_rows(call, window).await?;
+    known.retain(|r| categories.contains(&obs_category(&r.category)));
+    let hidden = hidden_sources(call, &known).await?;
     let perm = call.perm()?.clone();
     let closed = closed_observations(&mut *call.conn, &known, |scope| perm.may_read_sensitive(scope)).await?;
     let mut visible = Vec::new();
     let mut withheld = Vec::new();
     for r in known {
-        let cat = obs_category(&r.category);
-        if !categories.contains(&cat) {
+        let source = hidden.get(&r.src_id);
+        // not even counted: a count would say that the result exists
+        if source == Some(&Why::Foreign) {
             continue;
         }
-        let scope = category_scope(cat);
+        let scope = category_scope(obs_category(&r.category));
         if !call.has(scope) {
-            withheld.push((r, WithheldReason::ByScope(crate::gate::scope_label(scope))));
+            withheld.push((r, Why::Scope(gate::scope_label(scope))));
             continue;
         }
         if closed.contains(&r.id) {
-            withheld.push((r, WithheldReason::Sensitive));
+            withheld.push((r, Why::Sensitive));
+            continue;
+        }
+        if let Some(why) = source {
+            withheld.push((r, why.clone()));
             continue;
         }
         visible.push(r);
     }
     Ok(CandidateSet { visible, withheld })
+}
+
+/// Why the reader may not see the source of each row, by the gate that the finished answer applies.
+async fn hidden_sources(call: &mut Call<'_>, rows: &[Observation]) -> ToolResult<HashMap<String, Why>> {
+    let ids: BTreeSet<&String> = rows.iter().map(|r| &r.src_id).collect();
+    let ids: Vec<String> = ids.into_iter().cloned().collect();
+    let (perm, policy, at) = (call.perm()?.clone(), call.gate()?, call.withdrawn_at());
+    let v2 = super::v2_call(super::spec(&call.tool), &call.args);
+    Ok(gate::hidden_reasons_for(&mut *call.conn, &perm, policy, &ids, v2, at).await?)
+}
+
+/// What each of `sources` this caller may not see still counts for in the name of a lab group.
+async fn unnamed_sources(call: &mut Call<'_>, sources: &[String]) -> ToolResult<HiddenSources> {
+    let (perm, policy, at) = (call.perm()?.clone(), call.gate()?, call.withdrawn_at());
+    let v2 = super::v2_call(super::spec(&call.tool), &call.args);
+    Ok(gate::unnamed_sources(&mut *call.conn, &perm, policy, sources, v2, at).await?)
+}
+
+/// [`unnamed_sources`] of everything behind `groups`.
+pub(super) async fn unnamed_behind<'a>(
+    call: &mut Call<'_>,
+    groups: impl IntoIterator<Item = &'a str>,
+) -> ToolResult<HiddenSources> {
+    let perm = call.perm()?.clone();
+    let sources = issuer::sources_of_groups(&mut *call.conn, &perm, perm.profile.id, groups).await?;
+    unnamed_sources(call, &sources).await
 }
 
 /// One visibility-first observation query: builds the reader's visible candidate set for `window`
@@ -664,7 +696,10 @@ async fn query_observations(
             };
             // a printed name that holds an `@` (`Pulse @ rest`) is no group: it is looked up by name
             let named = if is_group_name(trimmed) {
-                groups_named(&mut *call.conn, &perm, pid, trimmed, call.as_of.at_utc(), visible_cat).await?
+                let sources = issuer::sources_named(&mut *call.conn, pid, trimmed).await?;
+                let hidden = unnamed_sources(call, &sources).await?;
+                let as_of = call.as_of.at_utc();
+                groups_named_without(&mut *call.conn, &perm, pid, trimmed, as_of, &hidden, visible_cat).await?
             } else {
                 None
             };
@@ -732,9 +767,8 @@ async fn query_observations(
         .filter(|r| visible_groups.contains(&r.alias_group))
         .collect();
 
-    let mut sensitive = 0i64;
-    let mut by_scope: BTreeSet<String> = BTreeSet::new();
-    for (r, reason) in candidates.withheld {
+    let mut withheld = Withheld::default();
+    for (r, why) in candidates.withheld {
         let matches = match &withheld_match {
             WithheldMatch::None => false,
             WithheldMatch::Loinc(code) => {
@@ -755,14 +789,7 @@ async fn query_observations(
             }
         };
         if matches {
-            match reason {
-                WithheldReason::ByScope(label) => {
-                    by_scope.insert(label);
-                }
-                WithheldReason::Sensitive => {
-                    sensitive += 1;
-                }
-            }
+            withheld.record(&why);
         }
     }
 
@@ -770,7 +797,7 @@ async fn query_observations(
         Resolution { method, vocabulary },
         Visible {
             rows,
-            withheld: json!({"sensitive": sensitive, "by_scope": by_scope, "minor_rule": 0}),
+            withheld: Value::Object(withheld.as_map()),
         },
     ))
 }
@@ -779,7 +806,7 @@ async fn query_observations(
 struct Visible {
     rows: Vec<Observation>,
     /// `{sensitive, by_scope, minor_rule}`: rows of the query in the window the caller's scopes or
-    /// sensitivity keep back. Counted, never shown, and never read as absence.
+    /// sensitivity keep back, on the row or on its source. Counted, never shown, and never read as absence.
     withheld: Value,
 }
 
@@ -793,8 +820,13 @@ impl Visible {
 
 /// `data.resolved` from the rows the caller sees: their groups (each as the caller may see it) and
 /// their codes, plus the group the vocabulary names. A code or group only a withheld, retracted or
-/// later row holds never shows.
-async fn resolved_of(call: &mut Call<'_>, res: &Resolution, rows: &[Observation]) -> ToolResult<Map<String, Value>> {
+/// later row holds never shows. `hidden` is [`unnamed_behind`] the groups of the rows.
+async fn resolved_of(
+    call: &mut Call<'_>,
+    res: &Resolution,
+    rows: &[Observation],
+    hidden: &HiddenSources,
+) -> ToolResult<Map<String, Value>> {
     let pid = call.profile_id()?;
     let mut list: BTreeSet<String> = rows.iter().map(|r| r.alias_group.clone()).collect();
     list.extend(res.vocabulary.iter().cloned());
@@ -806,7 +838,7 @@ async fn resolved_of(call: &mut Call<'_>, res: &Resolution, rows: &[Observation]
         .collect();
     // the lab part of an unmapped group shows only with the scope of every report behind it
     let perm = call.perm()?.clone();
-    let shown = groups_shown_at(&mut *call.conn, &perm, pid, &list, call.as_of.at_utc()).await?;
+    let shown = groups_shown_at(&mut *call.conn, &perm, pid, &list, call.as_of.at_utc(), hidden).await?;
     // two groups whose labs are hidden read the same: list it once, or the answer counts the labs
     let shown: BTreeSet<String> = shown.into_values().collect();
     Ok(Map::from_iter([
@@ -820,16 +852,6 @@ async fn resolved_of(call: &mut Call<'_>, res: &Resolution, rows: &[Observation]
 /// (`name@lab_a`, `name@lab_b`) is one series, and two analytes one name matched are two.
 fn analyte_of(group: &str) -> &str {
     group.split('@').next().unwrap_or(group)
-}
-
-async fn wearable_src(call: &mut Call<'_>) -> ToolResult<Option<String>> {
-    let pid = call.profile_id()?;
-    Ok(sqlx::query_scalar(
-        "select id from src where profile_id = $1 and kind = 'apple_health' order by created_at desc limit 1",
-    )
-    .bind(pid)
-    .fetch_optional(&mut *call.conn)
-    .await?)
 }
 
 /// The wearable metric key a name or code asks for: the slug itself, or `glucose_cgm` for the CGM
@@ -850,15 +872,23 @@ fn glucose_by_name(name: &str) -> bool {
     matches!(slug_of(name).as_str(), "glucose" | "glucosa")
 }
 
+/// The wearable metric `name` asks for, when the profile has it. A metric with only days the caller may
+/// not see is not one it has: the name then reads as it would without them (issue 609).
 async fn wearable_metric(call: &mut Call<'_>, name: &str) -> ToolResult<Option<String>> {
     let pid = call.profile_id()?;
-    Ok(
+    let metric: Option<String> =
         sqlx::query_scalar("select metric from wearable_rollup where profile_id = $1 and metric = $2 limit 1")
             .bind(pid)
             .bind(wearable_key(name))
             .fetch_optional(&mut *call.conn)
-            .await?,
-    )
+            .await?;
+    let Some(metric) = metric else {
+        return Ok(None);
+    };
+    let cite = Cite::read(call, pid).await?;
+    let every_day = rollup_bounds(None, NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or(NaiveDate::MAX));
+    let hidden = cite.only_hidden_days(call, pid, &metric, every_day).await?;
+    Ok((!hidden).then_some(metric))
 }
 
 #[derive(Debug, Clone)]
@@ -873,10 +903,12 @@ struct Day {
 }
 
 struct Rollups {
+    /// Only days whose every source the caller may see.
     days: Vec<Day>,
     /// Matching days in the window before summary mode slices to the latest day.
     total_days: usize,
-    vendor_terms: usize,
+    /// What was left out: the provider policy's days, and the days that rest on a withheld source.
+    withheld: Withheld,
 }
 
 fn rollup_bounds(since: Option<NaiveDate>, until: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
@@ -895,7 +927,7 @@ async fn has_wearable_day_in_window(
 ) -> ToolResult<bool> {
     let pid = call.profile_id()?;
     let (since_t, until_t) = rollup_bounds(since, until);
-    Ok(sqlx::query_scalar(
+    let found: bool = sqlx::query_scalar(
         "select exists(select 1 from wearable_rollup \
          where profile_id = $1 and metric = $2 and bucket = 'day' and t >= $3 and t <= $4)",
     )
@@ -904,14 +936,22 @@ async fn has_wearable_day_in_window(
     .bind(since_t)
     .bind(until_t)
     .fetch_one(&mut *call.conn)
-    .await?)
+    .await?;
+    if !found {
+        return Ok(false);
+    }
+    let cite = Cite::read(call, pid).await?;
+    Ok(!cite.only_hidden_days(call, pid, metric, (since_t, until_t)).await?)
 }
 
 /// Daily rollups of one metric, newest first, one source per day: the best source that has the day
 /// (source_priority, then the default order), as the REST summary picks them. An HRV series is one
 /// source's, and the source it left out goes in `limitations`. Only providers the provider policy
 /// serves (`ownhealth_core::providers`): the days a withheld provider holds are counted in
-/// `vendor_terms` (`withheld.vendor_terms`) and said in `limitations`, never shown or named.
+/// `withheld.vendor_terms` and said in `limitations`, never shown or named.
+///
+/// A day that rests on a source the caller may not see is left out before a source is chosen
+/// (`Cite::series`), so no reader computes with it. `latest_only` returns the newest of the other days.
 async fn rollups(
     call: &mut Call<'_>,
     metric: &str,
@@ -922,16 +962,11 @@ async fn rollups(
 ) -> ToolResult<Rollups> {
     let pid = call.profile_id()?;
     let (since_t, until_t) = rollup_bounds(since, until);
-    let series = ownhealth_ingest_structured::wearables::points_and_left_out(
-        &mut *call.conn,
-        pid,
-        metric,
-        since_t,
-        until_t,
-        "day",
-        ownhealth_ingest_structured::wearables::Reader::Shared,
-    )
-    .await?;
+    let cite = Cite::read(call, pid).await?;
+    let mut withheld = Withheld::default();
+    let series = cite
+        .series(call, pid, metric, (since_t, until_t), &mut withheld)
+        .await?;
     if series.withheld > 0 {
         limitations.push(json!(ownhealth_ingest_structured::wearables::VENDOR_TERMS_SENTENCE));
     }
@@ -944,30 +979,15 @@ async fn rollups(
             "left_out": names.iter().map(|n| wrap(Some(n), "fhir_note")).collect::<Vec<_>>(),
         }));
     }
-    let vendor_terms = series.withheld;
     let total_days = series.points.len();
     let points = if latest_only {
         // Resolve citations only for the day the brief observation search returns.
-        &series.points[series.points.len().saturating_sub(1)..]
+        &series.points[total_days.saturating_sub(1)..]
     } else {
         &series.points
     };
-    let apple: HashSet<i16> = sqlx::query_scalar::<_, i16>(
-        "select id from wearable_source where profile_id = $1 and provider = 'apple_health'",
-    )
-    .bind(pid)
-    .fetch_all(&mut *call.conn)
-    .await?
-    .into_iter()
-    .collect();
-    let apple_src = if points.iter().any(|p| apple.contains(&p.source_id)) {
-        wearable_src(call).await?
-    } else {
-        None
-    };
     // Each Apple Health day cites the imports that brought it, falling back to the newest import.
-    let mut produced =
-        ownhealth_ingest_structured::wearables::day_sources(&mut *call.conn, pid, metric, points, &apple).await?;
+    let produced = cite.days(call, pid, metric, points).await?;
     let days = points
         .iter()
         .rev()
@@ -977,19 +997,13 @@ async fn rollups(
             v_min: p.min,
             v_max: p.max,
             v_day: p.value,
-            srcs: if apple.contains(&p.source_id) {
-                produced
-                    .remove(&(p.source_id, p.t))
-                    .unwrap_or_else(|| apple_src.iter().cloned().collect())
-            } else {
-                Vec::new()
-            },
+            srcs: cite.sources(&produced, p).to_vec(),
         })
         .collect();
     Ok(Rollups {
         days,
         total_days,
-        vendor_terms,
+        withheld,
     })
 }
 
@@ -1014,15 +1028,11 @@ fn wearable_snapshot_limit(call: &Call<'_>, limitations: &mut Vec<Value>) {
     }
 }
 
-/// `withheld.vendor_terms`: days a withheld provider holds, set only when there are some, so an answer
-/// without them keeps the shape it always had.
-fn add_vendor_terms(withheld: &mut Value, days: usize) {
-    if days > 0
-        && let Some(w) = withheld.as_object_mut()
-    {
-        let before = w.get("vendor_terms").and_then(Value::as_u64).unwrap_or(0);
-        w.insert("vendor_terms".into(), json!(before + days as u64));
-    }
+/// Add what the wearable days left out to an answer's `withheld`.
+fn add_withheld(withheld: &mut Value, days: &Withheld) {
+    let mut sum = days.clone();
+    sum.merge(Some(withheld));
+    *withheld = Value::Object(sum.as_map());
 }
 
 /// The metric's unit (`count`, `/min`, `min`, `ms`, `%` ...), null when the metric is unknown.
@@ -1076,7 +1086,8 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
 
     let (resolution, visible) =
         query_observations(call, window, query.as_deref(), loinc.as_deref(), &categories).await?;
-    let mut resolved = resolved_of(call, &resolution, &visible.rows).await?;
+    let hidden = unnamed_behind(call, visible.rows.iter().map(|r| r.alias_group.as_str())).await?;
+    let mut resolved = resolved_of(call, &resolution, &visible.rows, &hidden).await?;
     let withheld_rows = visible.any_withheld();
     let Visible { mut rows, mut withheld } = visible;
     let flagged_only = call.args.get("flagged_only").and_then(Value::as_bool).unwrap_or(false);
@@ -1101,6 +1112,7 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
         pid,
         rows.iter().map(|r| r.alias_group.as_str()),
         as_of,
+        &hidden,
     )
     .await?;
     if !full {
@@ -1185,12 +1197,12 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
                 let Rollups {
                     days,
                     total_days,
-                    vendor_terms,
+                    withheld: held,
                 } = rollups(call, &metric, window.from, until, !full, &mut limitations).await?;
                 if !days.is_empty() {
                     wearable_snapshot_limit(call, &mut limitations);
                 }
-                add_vendor_terms(&mut withheld, vendor_terms);
+                add_withheld(&mut withheld, &held);
                 if flagged_only {
                     // a wearable day carries no flag: flagged_only leaves it out, and says so
                     unflagged += total_days;
@@ -1265,6 +1277,7 @@ pub async fn search_observations(call: &mut Call<'_>) -> ToolResult<Answer> {
     // an empty answer says why: withheld results and results flagged_only left out were measured,
     // so only a window where nothing matched at all is not measured
     let withheld_any = withheld_rows
+        || withheld["sensitive"].as_i64().unwrap_or(0) > 0
         || withheld.get("vendor_terms").and_then(Value::as_u64).unwrap_or(0) > 0
         || withheld["by_scope"].as_array().is_some_and(|a| !a.is_empty());
     let empty = results.is_empty();
@@ -1637,7 +1650,9 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             )
             .into());
         }
-        let Rollups { days, vendor_terms, .. } = rollups(call, &metric, since, until, false, &mut limitations).await?;
+        let Rollups {
+            days, withheld: held, ..
+        } = rollups(call, &metric, since, until, false, &mut limitations).await?;
         if !days.is_empty() {
             wearable_snapshot_limit(call, &mut limitations);
         }
@@ -1710,8 +1725,8 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
         if !call.has("read:records") {
             w["by_scope"] = json!(["records"]);
         }
-        add_vendor_terms(&mut w, vendor_terms);
-        withheld = Some(w).filter(|w| w.as_object().is_some_and(|m| !m.is_empty()));
+        add_withheld(&mut w, &held);
+        withheld = Some(w);
     } else {
         let (res, visible) = match lab_series {
             Some(series) => series,
@@ -1724,7 +1739,8 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
             let Visible { rows, withheld } = visible;
             return Ok(ambiguous_trend(&rows, withheld));
         }
-        let resolved = resolved_of(call, &res, &visible.rows).await?;
+        let hidden = unnamed_behind(call, visible.rows.iter().map(|r| r.alias_group.as_str())).await?;
+        let resolved = resolved_of(call, &res, &visible.rows, &hidden).await?;
         let withheld_rows = visible.any_withheld();
         let Visible {
             mut rows,
@@ -1958,8 +1974,8 @@ pub async fn get_trend(call: &mut Call<'_>) -> ToolResult<Answer> {
                 // the lab part of an unmapped group shows only with the scope of every report behind it
                 let perm = call.perm()?.clone();
                 let as_of = call.as_of.at_utc();
-                let shown =
-                    groups_shown_at(&mut *call.conn, &perm, perm.profile.id, std::slice::from_ref(g), as_of).await?;
+                let one = std::slice::from_ref(g);
+                let shown = groups_shown_at(&mut *call.conn, &perm, perm.profile.id, one, as_of, &hidden).await?;
                 json!(shown.get(g).cloned().unwrap_or_else(|| issuer::group_without_issuer(g)))
             }
             None => Value::Null,

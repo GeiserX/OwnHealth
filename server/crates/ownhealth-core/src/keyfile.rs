@@ -625,19 +625,25 @@ pub async fn rewrite(conn: &mut PgConnection, settings: &Settings) -> Result<Key
 }
 
 /// Restoring an older dump can bring a tombstoned profile's records back. Keep its accepted losses
-/// until the profile row actually goes, including on a second delete.
+/// until the profile row actually goes, including on a second delete. The losses of an item without a
+/// profile go with its row in the same way. The nil id stands for files nobody owns and stays.
 async fn prune_restore_losses(conn: &mut PgConnection, settings: &Settings) -> Result<(), KeyError> {
     let mut losses = crate::blobs::read_restore_losses(settings).map_err(|e| KeyError::new(e.to_string()))?;
     if losses.is_empty() {
         return Ok(());
     }
-    let ids: Vec<_> = losses.keys().copied().collect();
-    let present: Vec<Uuid> = sqlx::query_scalar("select id from profile where id = any($1)")
-        .bind(&ids)
-        .fetch_all(conn)
-        .await?;
+    let ids: Vec<_> = losses.keys().copied().filter(|id| !id.is_nil()).collect();
+    let present: Vec<Uuid> = sqlx::query_scalar(
+        "select id from profile where id = any($1) \
+         union select id from document where id = any($1) \
+         union select id from quarantine_item where id = any($1) \
+         union select id from family_ancestor_document where id = any($1)",
+    )
+    .bind(&ids)
+    .fetch_all(conn)
+    .await?;
     if present.len() < ids.len() {
-        losses.retain(|id, _| present.contains(id));
+        losses.retain(|id, _| id.is_nil() || present.contains(id));
         crate::blobs::write_restore_losses(settings, &losses).map_err(|e| KeyError(e.to_string(), Full::find(&e)))?;
     }
     Ok(())

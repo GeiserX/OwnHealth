@@ -5,7 +5,7 @@
 //! end of the `as_of` day, minus rows tagged sensitive (they are counted, never evaluated). For a minor,
 //! the genome gate keeps adult-onset, sensitive and carrier findings out.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use ownhealth_core::access::{Profile, get_profile, majority};
@@ -592,6 +592,13 @@ async fn load_points(
 }
 
 pub(crate) type Day = (NaiveDate, Option<f64>, Option<f64>);
+/// Wearable days a reader may not see: metric, source and day bucket. An agent's answer is evaluated as if the
+/// profile never had them (issue 616). Empty for a person's pages, the exports and the backups.
+pub type DaysLeftOut = HashSet<(String, i16, DateTime<Utc>)>;
+
+/// The daily rollups the state reads: this many days up to `as_of`.
+pub(crate) const STATE_WEARABLE_DAYS: i64 = 90;
+
 type RollupRow = (String, i16, DateTime<Utc>, Option<f32>, Option<f32>);
 type BySource = Vec<(i16, Vec<Day>)>;
 
@@ -605,12 +612,13 @@ pub(crate) async fn wearables(
     as_of: NaiveDate,
     metrics: &[String],
     days: i64,
+    left_out: &DaysLeftOut,
 ) -> Result<HashMap<String, (i16, Vec<Day>)>> {
     if metrics.is_empty() {
         return Ok(HashMap::new());
     }
     let cut = day_end(as_of);
-    let rows: Vec<RollupRow> = sqlx::query_as(
+    let mut rows: Vec<RollupRow> = sqlx::query_as(
         "select r.metric, r.source_id, r.t, r.v_avg, r.v_sum from wearable_rollup r \
          join wearable_source ws on ws.id = r.source_id and ws.provider = any($5) \
          where r.profile_id = $1 and r.bucket = 'day' and r.metric = any($2) and r.t < $3 and r.t >= $4 \
@@ -623,6 +631,10 @@ pub(crate) async fn wearables(
     .bind(ownhealth_core::providers::served_providers())
     .fetch_all(&mut *conn)
     .await?;
+    // before a source is chosen: a day left out never decides which device a value comes from
+    if !left_out.is_empty() {
+        rows.retain(|r| !left_out.contains(&(r.0.clone(), r.1, r.2)));
+    }
     let prio: HashMap<String, Vec<i16>> =
         sqlx::query_as::<_, (String, Vec<i16>)>("select metric, source_ids from source_priority where profile_id = $1")
             .bind(profile_id)
@@ -1082,7 +1094,30 @@ pub(crate) async fn evaluate_for_backup(
     as_of: NaiveDate,
     pack: &Pack,
 ) -> Result<Evaluation> {
-    evaluate_as(conn, profile_id, as_of, pack, None, None, None, None, true).await
+    evaluate_as(
+        conn,
+        profile_id,
+        as_of,
+        pack,
+        None,
+        None,
+        None,
+        None,
+        true,
+        &DaysLeftOut::new(),
+    )
+    .await
+}
+
+/// [`evaluate`] as if the profile never had the wearable days in `left_out`.
+pub(crate) async fn evaluate_without(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+    left_out: &DaysLeftOut,
+) -> Result<Evaluation> {
+    evaluate_as(conn, profile_id, as_of, pack, None, None, None, None, false, left_out).await
 }
 
 /// [`evaluate`] seeing only the readings up to and including `through`, when given, and restricted
@@ -1100,7 +1135,16 @@ pub async fn evaluate_through(
     categories: Option<&[&str]>,
 ) -> Result<Evaluation> {
     evaluate_as(
-        conn, profile_id, as_of, pack, known_at, only_group, through, categories, false,
+        conn,
+        profile_id,
+        as_of,
+        pack,
+        known_at,
+        only_group,
+        through,
+        categories,
+        false,
+        &DaysLeftOut::new(),
     )
     .await
 }
@@ -1116,6 +1160,7 @@ async fn evaluate_as(
     through: Option<Cutoff>,
     categories: Option<&[&str]>,
     for_backup: bool,
+    left_out: &DaysLeftOut,
 ) -> Result<Evaluation> {
     let profile = get_profile(&mut *conn, profile_id)
         .await?
@@ -1163,7 +1208,7 @@ async fn evaluate_as(
         .flat_map(|s| s.markers.iter().map(System::marker_key))
         .collect();
     let wdays = if only_group.is_none() {
-        wearables(&mut *conn, profile_id, as_of, &metrics, 90).await?
+        wearables(&mut *conn, profile_id, as_of, &metrics, STATE_WEARABLE_DAYS, left_out).await?
     } else {
         HashMap::new()
     };

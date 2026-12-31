@@ -51,6 +51,10 @@ enum Cmd {
         /// profiles whose key the keyring holds. The report lists the others under `keys.missing`.
         #[arg(long)]
         allow_missing_keys: bool,
+        /// Go on when files of the backup are missing or damaged: load every record and the files that
+        /// are left. The report lists the others under `blobs.left_out`. The restore is then incomplete.
+        #[arg(long)]
+        allow_missing_files: bool,
     },
     /// Restore a backup into a scratch database, compare with its manifest, drop it. Needs
     /// OWNHEALTH_DATABASE_URL and pg_restore 17.
@@ -180,6 +184,33 @@ fn report(r: &serde_json::Value) -> anyhow::Result<ExitCode> {
     })
 }
 
+/// The end of a restore that left files out: one line for each file, then the plain sentence. It names a
+/// file by its key and its document ids alone, because it ends up in logs. On stderr, because stdout
+/// carries only the report.
+fn incomplete(r: &serde_json::Value) -> Option<String> {
+    let files = r["blobs"]["left_out"].as_array().filter(|files| !files.is_empty())?;
+    let missing = files.iter().filter(|f| f["fault"] == "missing").count();
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let mut lines = String::new();
+    for f in files {
+        let ids: Vec<String> = f["documents"].as_array().into_iter().flatten().map(text).collect();
+        let documents = match ids.is_empty() {
+            true => String::new(),
+            false => format!(", document {}", ids.join(", ")),
+        };
+        lines += &format!(
+            "left out, {}: blob {}{documents}\n",
+            text(&f["fault"]),
+            text(&f["blob"])
+        );
+    }
+    Some(format!(
+        "{lines}This restore is incomplete, because you chose --allow-missing-files. Missing files: {missing}. Damaged \
+         files: {}. None of them was put in place. The lines above name them, and so does blobs.left_out in the report.",
+        files.len() - missing
+    ))
+}
+
 async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
     ownhealth::register_lanes();
     let settings = Settings::from_env()?;
@@ -211,7 +242,19 @@ async fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Restore {
             path,
             allow_missing_keys,
-        } => report(&ownhealth_ops::restore_with(&settings, &path, allow_missing_keys).await?),
+            allow_missing_files,
+        } => {
+            let options = ownhealth_ops::RestoreOptions {
+                allow_missing_keys,
+                allow_missing_files,
+            };
+            let result = ownhealth_ops::restore_with_options(&settings, &path, options).await?;
+            let code = report(&result)?;
+            if let Some(text) = incomplete(&result) {
+                eprintln!("{text}");
+            }
+            Ok(code)
+        }
         Cmd::VerifyRestore { path } => report(&ownhealth_ops::verify_restore(&settings, &path).await?),
         Cmd::Healthcheck => Ok(match healthcheck(settings.port).await {
             Ok(()) => ExitCode::SUCCESS,

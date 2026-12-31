@@ -1,5 +1,5 @@
 //! Connector pulls (connectors.md 6.2, "One bundle per pull"). Each pulled resource is looked up in
-//! `source_item` as `<type>/<id>@<versionId or sha>`, so a pull that comes again imports nothing, even
+//! `source_item` by type, id, version and content, so a pull that comes again imports nothing, even
 //! after a person dismissed what the first one queued, and a new version is imported once. Resource
 //! types we do not project become one `fhir_unmapped_summary` item per pull and type, with their count.
 //! A file import keeps one item per resource.
@@ -23,10 +23,12 @@ use ownhealth_core::health_log::RECORD_KIND_SYSTEM;
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{JobContext, drain};
 use ownhealth_core::net::Egress;
-use ownhealth_core::records::list_records;
+use ownhealth_core::records::{list_records, retract_record};
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
 use ownhealth_core::sources::{NewSource, create_source};
-use ownhealth_ingest_structured::fhir::{PullSummary, import_fhir, import_pull, mark_imported, pull_key};
+use ownhealth_ingest_structured::fhir::{
+    PullSummary, import_fhir, import_pull, import_pull_within, mark_imported, pull_key,
+};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -242,7 +244,10 @@ async fn a_pull_that_comes_again_adds_nothing_after_a_person_dismissed_its_items
             .fetch_all(&mut *tx)
             .await?;
     assert_eq!(ledger.len(), 5, "{ledger:?}");
-    assert!(ledger.contains(&"Condition/htn@1".to_string()), "{ledger:?}");
+    assert!(
+        ledger.iter().any(|k| k.starts_with("Condition/htn@1!sha-")),
+        "{ledger:?}"
+    );
     assert!(
         ledger.contains(&"ExplanationOfBenefit/eob-001@1".to_string()),
         "{ledger:?}"
@@ -617,6 +622,667 @@ async fn a_real_pull_twice_over_http_imports_once() -> R {
             pair("fhir_unmapped_summary", "ExplanationOfBenefit")
         ]
     );
+    Ok(())
+}
+
+/// Issue 694: the server corrects a record and keeps its versionId. The correction is imported once, and a record that
+/// the server only stamped again stays a duplicate.
+#[tokio::test]
+async fn i694_a_change_under_the_same_version_is_imported_once() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let first = htn("1", "2015-03");
+    let mut stamped = first.clone();
+    stamped["meta"]["lastUpdated"] = json!("2026-02-01T00:00:00Z");
+    stamped["meta"]["source"] = json!("#reload");
+    let corrected = htn("1", "2014-11");
+    for (page, resource, new, accepted, queued) in [
+        ("a", &first, 1, 1, 0),
+        ("b", &stamped, 0, 0, 0),
+        ("c", &corrected, 1, 0, 1),
+    ] {
+        let (_, got) = pull(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            source,
+            &searchset(page, vec![resource.clone()]),
+        )
+        .await?;
+        assert_eq!(
+            (got.new, got.duplicate, got.summary.accepted, got.summary.queued),
+            (new, 1 - new, accepted, queued),
+            "pull {page}: {got:?}"
+        );
+    }
+    // it waits as a change of the stored one
+    let held = open_items(&mut tx, p).await?;
+    assert_eq!(kinds(&held), [pair("fhir_unmapped", "Condition")]);
+    assert!(held[0].reasons.iter().any(|r| r == "conflict"), "{:?}", held[0].reasons);
+    review::dismiss(&mut tx, held[0].id, fam.user("alex"), Some("keep mine")).await?;
+    let (_, again) = pull(&mut tx, &env.blobs, &fam, source, &searchset("d", vec![corrected])).await?;
+    assert_eq!((again.new, again.duplicate), (0, 1), "{again:?}");
+    assert!(open_items(&mut tx, p).await?.is_empty());
+    assert_eq!(conditions(&mut tx, p).await?, 1);
+    Ok(())
+}
+
+/// The keys that a source's ledger holds, sorted.
+async fn ledger_keys(conn: &mut PgConnection, source: Uuid) -> anyhow::Result<Vec<String>> {
+    let mut keys: Vec<String> = sqlx::query_scalar("select external_id from source_item where source_id = $1")
+        .bind(source)
+        .fetch_all(conn)
+        .await?;
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+/// The ledger as versions before issue 694 wrote it: a key with a versionId says nothing of the content.
+async fn as_before_the_update(conn: &mut PgConnection, source: Uuid) -> R {
+    sqlx::query(
+        "update source_item set external_id = regexp_replace(external_id, '!sha-[0-9a-f]{16}', '') where source_id = $1",
+    )
+    .bind(source)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Issue 694: what came in before the update does not come in again: a fact, a dismissed item, a type with no table, a
+/// panel, a medicine named by reference and a pregnancy. Each key then names the content, as a new one does.
+#[tokio::test]
+async fn i694_a_record_from_before_the_update_does_not_come_in_twice() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let resources = || {
+        vec![
+            htn("1", "2015-03"),
+            back_pain(),
+            eob(1),
+            bp("1"),
+            prescription(),
+            medicine(),
+            pregnancy(),
+        ]
+    };
+    let (_, first) = pull(&mut tx, &env.blobs, &fam, source, &searchset("a", resources())).await?;
+    assert_eq!((first.new, first.duplicate, first.context), (6, 0, 2), "{first:?}");
+    for item in open_items(&mut tx, p).await? {
+        review::dismiss(&mut tx, item.id, fam.user("alex"), Some("seen")).await?;
+    }
+    let keys = ledger_keys(&mut tx, source).await?;
+    as_before_the_update(&mut tx, source).await?;
+    let old = ledger_keys(&mut tx, source).await?;
+    assert!(old.contains(&"Condition/htn@1".to_string()), "{old:?}");
+    assert!(
+        old.contains(&"EpisodeOfCare/preg-1@1#projection".to_string()),
+        "{old:?}"
+    );
+    assert!(old.iter().all(|key| !key.contains('!')), "{old:?}");
+
+    for page in ["b", "c"] {
+        let (_, again) = pull(&mut tx, &env.blobs, &fam, source, &searchset(page, resources())).await?;
+        assert_eq!((again.new, again.duplicate), (0, 6), "pull {page}: {again:?}");
+        assert_eq!((again.summary.accepted, again.summary.queued), (0, 0), "pull {page}");
+        assert!(open_items(&mut tx, p).await?.is_empty(), "pull {page}");
+        assert_eq!(ledger_keys(&mut tx, source).await?, keys, "pull {page}");
+    }
+    Ok(())
+}
+
+/// Issue 694: a correction that the old key hid comes in with the first pull after the update. The pull that brought
+/// the record is still stored, and shows that its content was another one.
+#[tokio::test]
+async fn i694_a_change_that_an_old_key_hid_comes_in_after_the_update() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let before = || vec![htn("1", "2015-03"), bp("1")];
+    pull(&mut tx, &env.blobs, &fam, source, &searchset("a", before())).await?;
+    for item in open_items(&mut tx, p).await? {
+        review::dismiss(&mut tx, item.id, fam.user("alex"), Some("seen")).await?;
+    }
+    as_before_the_update(&mut tx, source).await?;
+
+    let now = || vec![htn("1", "2014-11"), bp("1")];
+    let (_, after) = pull(&mut tx, &env.blobs, &fam, source, &searchset("b", now())).await?;
+    assert_eq!(
+        (after.new, after.duplicate, after.summary.queued),
+        (1, 1, 1),
+        "{after:?}"
+    );
+    assert_eq!(
+        kinds(&open_items(&mut tx, p).await?),
+        [pair("fhir_unmapped", "Condition")]
+    );
+    let (_, again) = pull(&mut tx, &env.blobs, &fam, source, &searchset("c", now())).await?;
+    assert_eq!((again.new, again.duplicate), (0, 2), "{again:?}");
+    Ok(())
+}
+
+/// Issue 694: when the file of the earlier pull cannot be read, nothing tells whether the record changed. The old key
+/// counts as it did, and stays as it is.
+#[tokio::test]
+async fn i694_an_old_key_counts_when_its_pull_cannot_be_read() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let bytes = searchset("a", vec![htn("1", "2015-03")]);
+    pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    as_before_the_update(&mut tx, source).await?;
+    let owner = BlobOwner::Profile(fam.profile("alex"));
+    assert!(env.blobs.delete(owner, &sha256_of(&bytes))?);
+
+    let (_, got) = pull(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("b", vec![htn("1", "2014-11")]),
+    )
+    .await?;
+    assert_eq!((got.new, got.duplicate, got.summary.queued), (0, 1, 0), "{got:?}");
+    assert_eq!(ledger_keys(&mut tx, source).await?, ["Condition/htn@1"]);
+    Ok(())
+}
+
+/// Issue 694: one run reads a limited number of bytes of earlier pulls. An old key that it does not reach counts as it
+/// did, and the next run reads on: each of three pulls that brought one record is read in a run of its own.
+#[tokio::test]
+async fn i694_a_run_reads_a_limited_part_of_the_earlier_pulls() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let resources = [htn("1", "2015-03"), back_pain(), bp("1")];
+    for (page, resource) in ["a", "b", "c"].into_iter().zip(&resources) {
+        let (_, got) = pull(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            source,
+            &searchset(page, vec![resource.clone()]),
+        )
+        .await?;
+        assert_eq!(got.new, 1, "pull {page}: {got:?}");
+    }
+    let keys = ledger_keys(&mut tx, source).await?;
+    as_before_the_update(&mut tx, source).await?;
+
+    // the panel has a key for each of its two parts, and one file for both
+    for (page, renamed) in [("d", 1), ("e", 2), ("f", 4)] {
+        let doc = store_pull(&mut tx, &env.blobs, &fam, source, &searchset(page, resources.to_vec())).await?;
+        let got = import_pull_within(&mut tx, &env.blobs, source, doc, 1).await?;
+        assert_eq!((got.new, got.duplicate), (0, 3), "pull {page}: {got:?}");
+        let now = ledger_keys(&mut tx, source).await?;
+        let with_content = now.iter().filter(|key| key.contains('!')).count();
+        assert_eq!(with_content, renamed, "pull {page}: {now:?}");
+    }
+    assert_eq!(ledger_keys(&mut tx, source).await?, keys);
+    Ok(())
+}
+
+/// Issue 694: a record that changes at every answer does not keep the run at its old file. The old key gets the content
+/// that its file shows, so the next run reads the file behind it and finds the correction there.
+#[tokio::test]
+async fn i694_a_record_that_always_changes_does_not_hold_up_the_earlier_pulls() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    for (page, resource) in [("a", htn("1", "2015-03")), ("b", back_pain())] {
+        pull(&mut tx, &env.blobs, &fam, source, &searchset(page, vec![resource])).await?;
+    }
+    let keys = ledger_keys(&mut tx, source).await?;
+    as_before_the_update(&mut tx, source).await?;
+
+    let mut corrected = back_pain();
+    corrected["recordedDate"] = json!("2026-02-10");
+    let mut runs = vec![];
+    for (page, onset) in [("c", "2014-11"), ("d", "2014-12")] {
+        for item in open_items(&mut tx, p).await? {
+            review::dismiss(&mut tx, item.id, fam.user("alex"), Some("seen")).await?;
+        }
+        let bytes = searchset(page, vec![htn("1", onset), corrected.clone()]);
+        let doc = store_pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+        let got = import_pull_within(&mut tx, &env.blobs, source, doc, 1).await?;
+        runs.push((got.new, got.duplicate, got.summary.queued));
+    }
+    // the first run reads the file of the hypertension, the second one the file of the back pain
+    assert_eq!(runs, [(1, 1, 1), (2, 0, 2)], "(new, duplicate, queued) of each run");
+    let refs: Vec<Value> = open_items(&mut tx, p)
+        .await?
+        .into_iter()
+        .map(|item| item.payload["src"]["import_ref"].clone())
+        .collect();
+    assert!(refs.contains(&json!("d/Condition/lumbar")), "{refs:?}");
+    // each old key names the content of its own file
+    let now = ledger_keys(&mut tx, source).await?;
+    assert!(keys.iter().all(|key| now.contains(key)), "{keys:?} in {now:?}");
+    assert!(now.iter().all(|key| key.contains('!')), "{now:?}");
+    Ok(())
+}
+
+/// Issue 694: the app shows nothing of a type with no table, so a change of its content under the same versionId brings
+/// nothing to review. A server can put a link that expires into each answer.
+#[tokio::test]
+async fn i694_a_type_with_no_table_is_known_by_its_version_alone() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let letter = |link: &str| {
+        json!({"resourceType": "DocumentReference", "id": "letter-1", "meta": {"versionId": "1"}, "status": "current",
+               "subject": {"reference": "Patient/alex-rivera"},
+               "content": [{"attachment": {"contentType": "application/pdf",
+                                           "url": format!("https://files.labnorte.example/letter-1?until={link}")}}]})
+    };
+    let (_, first) = pull(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("a", vec![letter("monday")]),
+    )
+    .await?;
+    assert_eq!((first.new, first.summary.queued), (1, 1), "{first:?}");
+    let held = open_items(&mut tx, p).await?;
+    assert_eq!(kinds(&held), [pair("fhir_unmapped_summary", "DocumentReference")]);
+    review::dismiss(&mut tx, held[0].id, fam.user("alex"), Some("seen")).await?;
+
+    let (_, again) = pull(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("b", vec![letter("tuesday")]),
+    )
+    .await?;
+    assert_eq!(
+        (again.new, again.duplicate, again.summary.queued),
+        (0, 1, 0),
+        "{again:?}"
+    );
+    assert!(open_items(&mut tx, p).await?.is_empty());
+    assert_eq!(ledger_keys(&mut tx, source).await?, ["DocumentReference/letter-1@1"]);
+    Ok(())
+}
+
+/// Issue 694: a second correction under the same versionId is asked after a no to the first one, and names the stored
+/// version. Neither of the two is asked again.
+#[tokio::test]
+async fn i694_a_second_change_is_asked_after_a_no_to_the_first() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    pull(
+        &mut tx,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("a", vec![htn("1", "2015-03")]),
+    )
+    .await?;
+    let stored: Uuid = sqlx::query_scalar("select id from condition where profile_id = $1")
+        .bind(p)
+        .fetch_one(&mut *tx)
+        .await?;
+    for (page, onset) in [("b", "2014-11"), ("c", "2014-08")] {
+        let (_, got) = pull(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            source,
+            &searchset(page, vec![htn("1", onset)]),
+        )
+        .await?;
+        assert_eq!(
+            (got.new, got.duplicate, got.summary.queued),
+            (1, 0, 1),
+            "change {page}: {got:?}"
+        );
+        let held = open_items(&mut tx, p).await?;
+        assert_eq!(kinds(&held), [pair("fhir_unmapped", "Condition")], "change {page}");
+        assert!(
+            held[0].reasons.iter().any(|r| r == "conflict"),
+            "change {page}: {:?}",
+            held[0].reasons
+        );
+        assert_eq!(
+            held[0].payload["supersedes"],
+            json!(stored.to_string()),
+            "change {page}"
+        );
+        assert_eq!(
+            held[0].payload["record"]["fhir"]["onsetDateTime"], onset,
+            "change {page}"
+        );
+        review::dismiss(&mut tx, held[0].id, fam.user("alex"), Some("keep mine")).await?;
+    }
+    for (page, onset) in [("d", "2014-08"), ("e", "2014-11")] {
+        let (_, got) = pull(
+            &mut tx,
+            &env.blobs,
+            &fam,
+            source,
+            &searchset(page, vec![htn("1", onset)]),
+        )
+        .await?;
+        assert_eq!(
+            (got.new, got.duplicate, got.summary.queued),
+            (0, 1, 0),
+            "again {page}: {got:?}"
+        );
+    }
+    assert!(open_items(&mut tx, p).await?.is_empty());
+    assert_eq!(conditions(&mut tx, p).await?, 1);
+    Ok(())
+}
+
+const LABEL: &str = "mental_health";
+
+/// A stored version: its kind, its id, the version before it and its sensitive labels.
+type Stored = (String, Uuid, Option<Uuid>, Vec<String>);
+
+/// The conditions and medicines that a reader of the profile sees.
+async fn on_file(conn: &mut PgConnection, profile: Uuid) -> anyhow::Result<Vec<Stored>> {
+    Ok(sqlx::query_as(
+        "select 'condition'::text as kind, id, supersedes, sensitivity from condition \
+         where profile_id = $1 and status in ('current', 'provisional') \
+         union all select 'medication'::text, id, supersedes, sensitivity from medication_statement \
+         where profile_id = $1 and status in ('current', 'provisional') order by kind",
+    )
+    .bind(profile)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Approve the change that waits for each of `earlier`, the medicine with `decision`: kind and id of the new versions.
+async fn approve_changes(
+    conn: &mut PgConnection,
+    fam: &Family,
+    earlier: &[Stored],
+    decision: Option<&Value>,
+) -> anyhow::Result<Vec<(String, Uuid)>> {
+    let items = open_items(&mut *conn, fam.profile("alex")).await?;
+    assert_eq!(items.len(), earlier.len(), "one change for each");
+    let mut stored = vec![];
+    for (item, (kind, id, ..)) in items.iter().zip(earlier) {
+        assert_eq!(item.payload["record_kind"], json!(kind));
+        assert_eq!(item.payload["supersedes"], json!(id.to_string()), "{kind}");
+        let edits = decision.filter(|_| kind == "medication");
+        let ids = review::accept(&mut *conn, item.id, fam.user("alex"), edits)
+            .await
+            .expect("the approval of a change");
+        assert_eq!(ids.len(), 1, "{kind}");
+        stored.push((kind.clone(), ids[0]));
+    }
+    Ok(stored)
+}
+
+/// A server corrects a condition and a medicine twice under the same versionId, and the person approves both times. The
+/// second correction comes after the first one, which has a label and, for the medicine, a decision. `withdrawn`: the
+/// person withdrew the first one, and its file is on another profile since.
+async fn corrected_twice_and_approved(withdrawn: bool) -> R {
+    type Decision = (Option<String>, Option<String>, Option<String>);
+    let env = Env::new().await?;
+    ownhealth_auth::household::register();
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let sent = |onset: &str, written: &str| {
+        let mut order = prescription();
+        order["authoredOn"] = json!(written);
+        vec![htn("1", onset), order, medicine()]
+    };
+    let bytes = searchset("a", sent("2015-03", "2026-01-10"));
+    let (_, got) = pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    assert_eq!((got.new, got.summary.accepted), (2, 2), "{got:?}");
+    let imported = on_file(&mut tx, p).await?;
+
+    let bytes = searchset("b", sent("2014-11", "2026-01-11"));
+    let (file, got) = pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    assert_eq!((got.new, got.summary.queued), (2, 2), "first correction: {got:?}");
+    let stopped = json!({"decision": "stop", "decision_reason": "synthetic side effect", "decision_on": "2026-03-02"});
+    approve_changes(&mut tx, &fam, &imported, Some(&stopped)).await?;
+    // a stored version is never changed otherwise: a trigger refuses it
+    sqlx::raw_sql("set local session_replication_role = replica")
+        .execute(&mut *tx)
+        .await?;
+    for label in [
+        "update condition set sensitivity = array[$2] where profile_id = $1 and status = 'current'",
+        "update medication_statement set sensitivity = array[$2] where profile_id = $1 and status = 'current'",
+    ] {
+        sqlx::query(label).bind(p).bind(LABEL).execute(&mut *tx).await?;
+    }
+    sqlx::raw_sql("set local session_replication_role = origin")
+        .execute(&mut *tx)
+        .await?;
+    let first = on_file(&mut tx, p).await?;
+    if withdrawn {
+        for (kind, id, ..) in &first {
+            retract_record(&mut tx, kind, *id, "entered by mistake").await?;
+        }
+        assert!(on_file(&mut tx, p).await?.is_empty(), "both are withdrawn");
+        // the move locks both profiles before the file, so it has a transaction of its own, as in the app
+        tx.commit().await?;
+        let mut moving = env.tx().await?;
+        let (lucia, user) = (fam.profile("lucia"), fam.user("alex"));
+        ownhealth_ingest_pdf::assign_document_as_system(&mut moving, &env.blobs, file, lucia, user, None).await?;
+        moving.commit().await?;
+        tx = env.tx().await?;
+        let on: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+            .bind(file)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(on, Some(lucia), "the file moved");
+    }
+
+    let bytes = searchset("c", sent("2014-08", "2026-01-12"));
+    let (_, got) = pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    assert_eq!((got.new, got.summary.queued), (2, 2), "second correction: {got:?}");
+    let second = approve_changes(&mut tx, &fam, &first, None).await?;
+    let expected: Vec<Stored> = second
+        .iter()
+        .zip(&first)
+        .map(|((kind, id), (_, before, ..))| (kind.clone(), *id, Some(*before), vec![LABEL.to_string()]))
+        .collect();
+    assert_eq!(on_file(&mut tx, p).await?, expected, "the approved versions");
+    let dates: (Option<String>, Option<String>) = sqlx::query_as(
+        "select (select onset::text from condition where id = $1), \
+         (select started::text from medication_statement where id = $2)",
+    )
+    .bind(second[0].1)
+    .bind(second[1].1)
+    .fetch_one(&mut *tx)
+    .await?;
+    let [onset, started] = ["2014-08-01", "2026-01-12"].map(|day| Some(day.to_string()));
+    assert_eq!(dates, (onset, started), "the corrected dates");
+    let decision: Decision =
+        sqlx::query_as("select decision, decision_reason, decision_on::text from medication_statement where id = $1")
+            .bind(second[1].1)
+            .fetch_one(&mut *tx)
+            .await?;
+    let [code, reason, day] = ["stop", "synthetic side effect", "2026-03-02"].map(|text| Some(text.to_string()));
+    assert_eq!(decision, (code, reason, day), "the decision on the medicine");
+
+    let bytes = searchset("d", sent("2014-08", "2026-01-12"));
+    let (_, got) = pull(&mut tx, &env.blobs, &fam, source, &bytes).await?;
+    assert_eq!(
+        (got.new, got.duplicate, got.summary.queued),
+        (0, 2, 0),
+        "again: {got:?}"
+    );
+    Ok(())
+}
+
+/// Issue 694: an approved correction under the same versionId comes after the stored version, keeps its labels, and a
+/// medicine keeps the decision that the person recorded.
+#[tokio::test]
+async fn i694_an_approved_change_keeps_the_labels_and_the_decision() -> R {
+    corrected_twice_and_approved(false).await
+}
+
+/// Issue 694: the same when the person withdrew the stored version and its file moved to another profile.
+#[tokio::test]
+async fn i694_an_approved_change_comes_after_the_withdrawn_one_whose_file_moved() -> R {
+    corrected_twice_and_approved(true).await
+}
+
+/// Issue 694: an old key can have more behind the version: the medicine that an order names, or a part of a panel. A
+/// change that such a key hid comes in with the first pull after the update too.
+#[tokio::test]
+async fn i694_a_change_that_an_old_key_of_an_order_or_a_panel_hid_comes_in() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let before = searchset("a", vec![prescription(), medicine(), bp("1")]);
+    let (_, first) = pull(&mut tx, &env.blobs, &fam, source, &before).await?;
+    assert_eq!(
+        (first.new, first.summary.accepted, first.summary.queued),
+        (2, 1, 2),
+        "{first:?}"
+    );
+    for item in open_items(&mut tx, p).await? {
+        review::dismiss(&mut tx, item.id, fam.user("alex"), Some("seen")).await?;
+    }
+    as_before_the_update(&mut tx, source).await?;
+    let old = ledger_keys(&mut tx, source).await?;
+    assert!(old.len() == 3 && old.iter().all(|key| !key.contains('!')), "{old:?}");
+
+    // the order names the same medicine, and only one part of the panel has another value
+    let (mut order, mut panel) = (prescription(), bp("1"));
+    order["authoredOn"] = json!("2026-01-11");
+    panel["component"][1]["valueQuantity"]["value"] = json!(84);
+    let now = || vec![order.clone(), medicine(), panel.clone()];
+    let (_, after) = pull(&mut tx, &env.blobs, &fam, source, &searchset("b", now())).await?;
+    assert_eq!(
+        (after.new, after.duplicate, after.summary.queued),
+        (2, 0, 3),
+        "{after:?}"
+    );
+    let changed: Vec<String> = open_items(&mut tx, p)
+        .await?
+        .iter()
+        .filter_map(|item| item.payload["src"]["import_ref"].as_str().map(str::to_string))
+        .collect();
+    for part in ["b/MedicationRequest/rx-1", "b/Observation/bp-1#component1"] {
+        assert!(
+            changed.iter().any(|reference| reference == part),
+            "{part} in {changed:?}"
+        );
+    }
+    let keys = ledger_keys(&mut tx, source).await?;
+    assert!(keys.len() == 6 && keys.iter().all(|key| key.contains('!')), "{keys:?}");
+    let (_, again) = pull(&mut tx, &env.blobs, &fam, source, &searchset("c", now())).await?;
+    assert_eq!(
+        (again.new, again.duplicate, again.summary.queued),
+        (0, 2, 0),
+        "{again:?}"
+    );
+    Ok(())
+}
+
+/// Issue 694: a type with no table whose server sends no versionId is known by its content, as before: a changed one is
+/// one more item to read, and its key names the content once.
+#[tokio::test]
+async fn i694_a_type_with_no_table_and_no_version_is_known_by_its_content() -> R {
+    let env = Env::new().await?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut tx, &fam, "alex").await?;
+    let mut done = care_plan();
+    done["status"] = json!("completed");
+    for (page, plan, new) in [
+        ("a", care_plan(), 1),
+        ("b", care_plan(), 0),
+        ("c", done.clone(), 1),
+        ("d", done, 0),
+    ] {
+        let (_, got) = pull(&mut tx, &env.blobs, &fam, source, &searchset(page, vec![plan])).await?;
+        assert_eq!(
+            (got.new, got.duplicate, got.summary.queued),
+            (new, 1 - new, new),
+            "pull {page}: {got:?}"
+        );
+        for item in open_items(&mut tx, p).await? {
+            review::dismiss(&mut tx, item.id, fam.user("alex"), Some("seen")).await?;
+        }
+    }
+    let keys = ledger_keys(&mut tx, source).await?;
+    let one = "CarePlan/cp-1@sha-".len() + 16;
+    assert!(keys.len() == 2 && keys.iter().all(|key| key.len() == one), "{keys:?}");
+    Ok(())
+}
+
+/// Issue 694: a pull that fails after it gave an old key its content leaves the old key, so the next pull still finds
+/// the change.
+#[tokio::test]
+async fn i694_a_pull_that_fails_leaves_the_old_key() -> R {
+    let env = Env::new().await?;
+    let mut c = env.db.pool.acquire().await?;
+    let fam = family(&mut c).await?;
+    let p = fam.profile("alex");
+    let source = smart_source(&mut c, &fam, "alex").await?;
+    pull(
+        &mut c,
+        &env.blobs,
+        &fam,
+        source,
+        &searchset("a", vec![htn("1", "2015-03")]),
+    )
+    .await?;
+    as_before_the_update(&mut c, source).await?;
+    // the summary of the claims is written at the end of the pull, after the key of the condition
+    sqlx::raw_sql(
+        "create function fail_summary() returns trigger language plpgsql as $$ begin \
+         if new.kind = 'fhir_unmapped_summary' then raise exception 'summary refused'; end if; return new; end $$; \
+         create trigger fail_summary before insert on review_item for each row execute function fail_summary();",
+    )
+    .execute(&mut *c)
+    .await?;
+    let now = || vec![htn("1", "2014-11"), eob(1)];
+    let failed = pull(&mut c, &env.blobs, &fam, source, &searchset("b", now())).await;
+    let failed = format!("{:#}", failed.expect_err("a pull that cannot write the summary"));
+    assert!(failed.contains("summary refused"), "{failed}");
+    sqlx::raw_sql("drop trigger fail_summary on review_item; drop function fail_summary();")
+        .execute(&mut *c)
+        .await?;
+    assert_eq!(
+        ledger_keys(&mut c, source).await?,
+        ["Condition/htn@1"],
+        "after the failure"
+    );
+    assert!(
+        open_items(&mut c, p).await?.is_empty(),
+        "nothing of the failed pull stays"
+    );
+
+    let (_, got) = pull(&mut c, &env.blobs, &fam, source, &searchset("c", now())).await?;
+    assert_eq!((got.new, got.duplicate, got.summary.queued), (2, 0, 2), "{got:?}");
+    let keys = ledger_keys(&mut c, source).await?;
+    let named = keys
+        .iter()
+        .filter(|key| key.starts_with("Condition/htn@1!sha-"))
+        .count();
+    assert_eq!(named, 2, "the old content and the new one: {keys:?}");
     Ok(())
 }
 

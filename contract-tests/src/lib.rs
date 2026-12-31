@@ -15,6 +15,7 @@
 //! demo profiles the shape tests read stay as the seed left them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use reqwest::Method;
@@ -283,23 +284,21 @@ impl Client {
         Ok(r.json)
     }
 
-    /// Poll `/api/jobs?ids=` until every job is done or dead (`job_ended`); returns the job rows.
+    /// Poll `/api/jobs?ids=` until every job is done or dead, for 60 s at most (`wait_ended`); returns the job rows.
     pub async fn wait_jobs(&self, ids: &[i64]) -> anyhow::Result<Vec<Value>> {
         let q: Vec<String> = ids.iter().map(i64::to_string).collect();
-        let mut last = Vec::new();
-        for _ in 0..240 {
-            let r = self
-                .get(&format!("/api/jobs?ids={}", q.join(",")))
-                .await?
-                .expect(200)?;
-            let jobs = r.json["jobs"].as_array().cloned().unwrap_or_default();
-            if jobs.len() == ids.len() && jobs.iter().all(job_ended) {
-                return Ok(jobs);
-            }
-            last = jobs;
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        bail!("jobs did not finish in 60 s: {}", job_states(ids, &last))
+        let path = format!("/api/jobs?ids={}", q.join(","));
+        let ask = async || {
+            let r = self.get(&path).await?.expect(200)?;
+            anyhow::Ok(r.json["jobs"].as_array().cloned().unwrap_or_default())
+        };
+        wait_ended(
+            ids,
+            Duration::from_secs(60),
+            Duration::from_millis(250),
+            ask,
+        )
+        .await
     }
 
     /// Upload and wait for the import jobs; returns (upload answer, finished jobs).
@@ -854,6 +853,31 @@ pub fn psql(sql: &str) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+/// Ask for the rows of the jobs `ids` until each one has ended (`job_ended`), with a `pause` between two questions.
+/// When that takes longer than `limit`, the error holds the last rows.
+async fn wait_ended(
+    ids: &[i64],
+    limit: Duration,
+    pause: Duration,
+    ask: impl AsyncFn() -> anyhow::Result<Vec<Value>>,
+) -> anyhow::Result<Vec<Value>> {
+    let start = Instant::now();
+    loop {
+        let jobs = ask().await?;
+        if jobs.len() == ids.len() && jobs.iter().all(job_ended) {
+            return Ok(jobs);
+        }
+        if start.elapsed() >= limit {
+            let states = job_states(ids, &jobs);
+            bail!(
+                "jobs did not finish in {limit:?}: {states}. The last rows: {}",
+                json!(jobs)
+            );
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Whether a job of `/api/jobs` has ended. `failed` is no end: the server records the failure first, and then makes
 /// the job `dead` and files its review item, or `done` when its import was saved after all.
 fn job_ended(job: &Value) -> bool {
@@ -935,5 +959,44 @@ mod tests {
             job_states(&[7, 8, 9], &jobs),
             "7 done, 8 failed, 9 not listed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_stays_failed_is_an_error_with_its_last_rows() {
+        let asked = std::cell::Cell::new(0);
+        let ask = async || {
+            asked.set(asked.get() + 1);
+            anyhow::Ok(vec![
+                json!({"id": 7, "state": "done"}),
+                json!({"answer": asked.get(), "id": 8, "last_error": "made-up fault", "state": "failed"}),
+            ])
+        };
+        let limit = Duration::from_millis(20);
+        let said = match wait_ended(&[7, 8], limit, Duration::from_millis(1), ask).await {
+            Ok(jobs) => panic!("the wait ended with {jobs:?}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            said.starts_with("jobs did not finish in 20ms: 7 done, 8 failed. "),
+            "{said}"
+        );
+        let last = format!("\"answer\":{},", asked.get());
+        assert!(
+            said.contains("made-up fault") && said.contains(&last),
+            "the last rows are not in the message: {said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_is_waited_for_until_it_is_dead() -> anyhow::Result<()> {
+        let asked = std::cell::Cell::new(0);
+        let ask = async || {
+            asked.set(asked.get() + 1);
+            let state = if asked.get() < 3 { "failed" } else { "dead" };
+            anyhow::Ok(vec![json!({"id": 8, "state": state})])
+        };
+        let jobs = wait_ended(&[8], Duration::from_secs(60), Duration::from_millis(1), ask).await?;
+        assert_eq!((jobs[0]["state"].as_str(), asked.get()), (Some("dead"), 3));
+        Ok(())
     }
 }

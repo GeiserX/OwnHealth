@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
+use ownhealth_core::issuer::HiddenSources;
 use ownhealth_core::lifecycle::closed_versions;
 use ownhealth_core::records::KINDS;
 use serde_json::{Map, Value, json};
@@ -543,6 +544,28 @@ pub(crate) async fn hidden_reasons_for(
     Ok(out)
 }
 
+/// Of `src_ids`, the ones hidden from the caller, by what they still count for in the name of a lab group
+/// (issue 627). One that lacks a scope can only hide the lab: the answer says that scope withholds results,
+/// and a lab the caller may not see must stay hidden. One that lacks a scope and is also sensitive is hidden
+/// for the scope, the first reason found, and counts the same way. Any other counts as if it were not there.
+pub(crate) async fn unnamed_sources(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    src_ids: &[String],
+    v2: bool,
+    at: Option<DateTime<Utc>>,
+) -> Result<HiddenSources> {
+    let mut out = HiddenSources::default();
+    for (id, why) in hidden_reasons_for(conn, perm, policy, src_ids, v2, at).await? {
+        match why {
+            Why::Scope(_) | Why::PrivateRecordScope => out.withheld.push(id),
+            Why::Sensitive | Why::Minor | Why::Foreign => out.ignored.push(id),
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) async fn hidden_v2_reasons(
     conn: &mut PgConnection,
     perm: &Permission,
@@ -630,28 +653,47 @@ pub async fn hidden_record_sources(
     hidden_v2_record_sources(conn, perm, policy, src_ids).await
 }
 
-fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>, v2: bool) -> Option<&'h Why> {
+/// Why the fact cites a source the caller may not see: its own `src`, the one its drug
+/// guidance comes from (`guidance_src`), or one it rests on (`based_on`).
+fn cites<'h>(node: &Value, hidden: &'h HashMap<String, Why>) -> Option<&'h Why> {
     let node = node.as_object()?;
-    let cited = |field| {
-        node.get(field)
-            .and_then(|refs| src_values(refs).into_iter().find_map(|id| hidden.get(&id)))
-    };
     // the drug guidance of a finding can come from another source than the finding
-    cited("src")
-        .or_else(|| cited("guidance_src"))
-        .or_else(|| if v2 { cited("based_on") } else { None })
+    let cited = ["src", "guidance_src", "based_on"];
+    why_hidden(
+        cited
+            .into_iter()
+            .filter_map(|field| node.get(field))
+            .flat_map(src_values),
+        hidden,
+    )
 }
 
-fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: bool) -> Value {
+/// Why a fact that rests on all of `srcs` is hidden, if one of them is. A foreign source wins over every
+/// other reason: the fact is then not counted, because a count would say that it exists.
+pub(crate) fn why_hidden<S: AsRef<str>>(
+    srcs: impl IntoIterator<Item = S>,
+    hidden: &HashMap<String, Why>,
+) -> Option<&Why> {
+    let mut first = None;
+    for why in srcs.into_iter().filter_map(|src| hidden.get(src.as_ref())) {
+        if *why == Why::Foreign {
+            return Some(why);
+        }
+        first = first.or(Some(why));
+    }
+    first
+}
+
+fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
     match node {
         Value::Array(items) => {
             let mut out = Vec::new();
             for item in items {
-                if let Some(why) = cites(item, hidden, v2) {
+                if let Some(why) = cites(item, hidden) {
                     withheld.record(why);
                     continue;
                 }
-                out.push(go(item, hidden, withheld, v2));
+                out.push(go(item, hidden, withheld));
             }
             Value::Array(out)
         }
@@ -659,13 +701,13 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: 
             let mut out = Map::new();
             for (k, v) in m {
                 if !v.is_array()
-                    && let Some(why) = cites(v, hidden, v2)
+                    && let Some(why) = cites(v, hidden)
                 {
                     withheld.record(why);
                     out.insert(k.clone(), Value::Null);
                     continue;
                 }
-                out.insert(k.clone(), go(v, hidden, withheld, v2));
+                out.insert(k.clone(), go(v, hidden, withheld));
             }
             Value::Object(out)
         }
@@ -673,20 +715,13 @@ fn go(node: &Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld, v2: 
     }
 }
 
-/// A copy without the facts that cite a hidden src. List items are removed; a dict field that is
-/// itself such a fact becomes null.
+/// A copy without the facts that cite a hidden source ([`cites`]). List items are removed; a dict field that
+/// is itself such a fact becomes null.
 pub fn prune(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
     if hidden.is_empty() {
         return obj;
     }
-    go(&obj, hidden, withheld, false)
-}
-
-pub(crate) fn prune_v2(obj: Value, hidden: &HashMap<String, Why>, withheld: &mut Withheld) -> Value {
-    if hidden.is_empty() {
-        return obj;
-    }
-    go(&obj, hidden, withheld, true)
+    go(&obj, hidden, withheld)
 }
 
 /// The page still waits for extraction: an open pending_document item lists it (or lists no pages).
@@ -841,12 +876,48 @@ mod tests {
     fn a_finding_with_guidance_from_a_hidden_source_is_withheld() {
         let hidden = HashMap::from([("src_b".to_string(), Why::Sensitive)]);
         let finding = |guidance_src: Value| json!({"src": "src_a", "guidance_src": guidance_src});
-        for cut in [prune, prune_v2] {
+        let mut withheld = Withheld::default();
+        let all = [finding(json!("src_b")), finding(json!("src_c")), finding(Value::Null)];
+        let left = prune(json!({"findings": all}), &hidden, &mut withheld);
+        assert_eq!(left, json!({"findings": all[1..]}));
+        assert_eq!(withheld.sensitive, 1);
+    }
+
+    #[test]
+    fn a_fact_that_rests_on_an_earlier_hidden_source_is_withheld() {
+        let hidden = HashMap::from([("src_b".to_string(), Why::Sensitive)]);
+        let day = |based_on: Value| json!({"src": "src_a", "based_on": based_on});
+        let mut withheld = Withheld::default();
+        let all = [day(json!(["src_c", "src_b"])), day(json!(["src_c"])), day(Value::Null)];
+        let left = prune(json!({"items": all}), &hidden, &mut withheld);
+        assert_eq!(left, json!({"items": all[1..]}));
+        assert_eq!(withheld.sensitive, 1);
+    }
+
+    #[test]
+    fn a_foreign_source_in_any_field_is_not_counted() {
+        let hidden = HashMap::from([
+            ("src_b".to_string(), Why::Sensitive),
+            ("src_x".to_string(), Why::Foreign),
+        ]);
+        for field in ["guidance_src", "based_on"] {
+            let mut fact = json!({"src": "src_b"});
+            fact[field] = json!("src_x");
             let mut withheld = Withheld::default();
-            let all = [finding(json!("src_b")), finding(json!("src_c")), finding(Value::Null)];
-            let left = cut(json!({"findings": all}), &hidden, &mut withheld);
-            assert_eq!(left, json!({"findings": all[1..]}));
-            assert_eq!(withheld.sensitive, 1);
+            assert_eq!(prune(json!([fact]), &hidden, &mut withheld), json!([]), "{field}");
+            assert_eq!(withheld, Withheld::default(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_source_withholds_a_fact_in_each_field_that_cites_it() {
+        let hidden = HashMap::from([("src_b".to_string(), Why::Sensitive)]);
+        for field in ["src", "guidance_src", "based_on"] {
+            let mut fact = json!({"src": "src_a"});
+            fact[field] = json!(["src_b"]);
+            let mut withheld = Withheld::default();
+            assert_eq!(prune(json!([fact]), &hidden, &mut withheld), json!([]), "{field}");
+            assert_eq!(withheld.sensitive, 1, "{field}");
         }
     }
 }

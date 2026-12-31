@@ -3,7 +3,9 @@
 # and a new data volume, with the app not started yet. The profile keys come from keyring.json in the
 # keyring folder, which is not in the snapshot; without it, or when it lacks a key of the snapshot,
 # nothing is loaded. OWNHEALTH_ALLOW_MISSING_KEYS=1 loads every record anyway, and the files only of
-# the profiles whose key the keyring holds (deploy/README.md "Restore"). Afterwards it checks every
+# the profiles whose key the keyring holds (deploy/README.md "Restore"). Nothing is loaded either when a
+# file of the snapshot is missing or damaged. OWNHEALTH_ALLOW_MISSING_FILES=1 loads everything else and
+# says at the end that the restore is incomplete. Afterwards it checks every
 # profile's state_hash against the manifest and exits 1 on any difference. `docker compose up -d`
 # afterwards runs the admin service, which grants the app role its rows on the restored tables. Steps:
 # deploy/README.md "Restore".
@@ -15,7 +17,15 @@ set -eu
 . "$(dirname "$0")/common.sh"
 RUN=${OWNHEALTH_RUN-docker compose run --rm -T admin}
 FLAGS=
-if [ "${OWNHEALTH_ALLOW_MISSING_KEYS:-}" = 1 ]; then FLAGS=--allow-missing-keys; fi
+CHOSEN=
+if [ "${OWNHEALTH_ALLOW_MISSING_KEYS:-}" = 1 ]; then
+  FLAGS=--allow-missing-keys
+  CHOSEN='OWNHEALTH_ALLOW_MISSING_KEYS=1 '
+fi
+if [ "${OWNHEALTH_ALLOW_MISSING_FILES:-}" = 1 ]; then
+  FLAGS="$FLAGS --allow-missing-files"
+  CHOSEN="${CHOSEN}OWNHEALTH_ALLOW_MISSING_FILES=1 "
+fi
 
 # The dump carries the app role's grants, so the role must exist before pg_restore loads them.
 # compose.yaml mounts app-role.sh into the admin container; elsewhere (OWNHEALTH_RUN="") it is skipped.
@@ -41,7 +51,7 @@ esac
 # A retry from a new shell must reach the same Compose project.
 AGAIN=${COMPOSE_PROJECT_NAME:+COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME }
 START=$AGAIN
-if [ -n "$FLAGS" ]; then AGAIN="${AGAIN}OWNHEALTH_ALLOW_MISSING_KEYS=1 "; fi
+AGAIN=$AGAIN$CHOSEN
 log "restoring snapshot $ID; to retry this restore, run it again with the same id: ${AGAIN}./deploy/restic/restore.sh $ID"
 # Its own run folder, like restore-test.sh, so a restore test that runs meanwhile leaves it alone.
 HERE="$SCRATCH/run-$(date +%s)-$$"

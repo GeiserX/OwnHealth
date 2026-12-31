@@ -197,6 +197,26 @@ async fn a_source_the_caller_may_not_see_makes_no_day_partial() -> R {
     Ok(())
 }
 
+/// The day of a source the caller may not see gives way to the other source's day, and nothing names it.
+#[tokio::test]
+async fn a_hidden_day_gives_way_to_the_other_source_and_is_not_named() -> R {
+    let w = world().await?;
+    watch_and_phone(&w).await?;
+    w.exec("update src set document_detached = true where id = 'src_partial_watch'")
+        .await?;
+    for env in answers(&w).await? {
+        let item = &env["data"]["items"][0];
+        assert_eq!(
+            (&item["value"], &item["src"]),
+            (&json!(80.0), &json!(PHONE_EXPORT)),
+            "{env}"
+        );
+        assert!(item.get("partial_day").is_none(), "{env}");
+        assert!(!explains(&env) && !dumps(&env).contains("Apple Watch"), "{env}");
+    }
+    Ok(())
+}
+
 /// Neither does a vendor whose terms keep its data from agents.
 #[tokio::test]
 async fn a_withheld_vendor_makes_no_day_partial() -> R {

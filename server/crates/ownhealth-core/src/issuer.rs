@@ -314,6 +314,22 @@ pub fn group_without_issuer(group: &str) -> String {
     }
 }
 
+/// The sources of a group's rows that the reader may not see, by what they still count for in the
+/// group's name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HiddenSources {
+    /// Count as if their rows were not there.
+    pub ignored: Vec<String>,
+    /// Can only hide the lab: their documents add their scope, and never stand in for the document
+    /// that no other row has.
+    pub withheld: Vec<String>,
+}
+
+/// Whether `reader` sees the lab of a group that needs `needs`: the one check behind every name.
+fn lab_shown(reader: &impl Reader, needs: &[&'static str]) -> bool {
+    reader.names_issuers() && needs.iter().all(|s| reader.may(s))
+}
+
 /// Alias groups of profile `profile_id` as `reader` may see them, by group: the one rule for the
 /// lab part of a group, on a row ([`shown_groups`]), in an answer that names groups and when a
 /// reader names one ([`groups_named`]). The lab part of a group shows only when the reader may see
@@ -325,21 +341,87 @@ pub async fn groups_shown(
     profile_id: Uuid,
     groups: &[String],
 ) -> Result<BTreeMap<String, String>> {
-    groups_shown_at(conn, reader, profile_id, groups, None).await
+    groups_shown_at(conn, reader, profile_id, groups, None, &HiddenSources::default()).await
 }
 
 /// [`groups_shown`] as the store stood at `as_of`: only rows recorded by then count, so every page
 /// of an answer pinned to one moment shows (and folds) its groups the same way, whatever was
 /// imported between pages. A row recorded later is not returned on those pages either. None judges
-/// by every row.
+/// by every row. The rows of the sources `hidden` count as [`HiddenSources`] says; the caller finds
+/// them among [`sources_of_groups`].
 pub async fn groups_shown_at(
     conn: &mut PgConnection,
     reader: &impl Reader,
     profile_id: Uuid,
     groups: &[String],
     as_of: Option<DateTime<Utc>>,
+    hidden: &HiddenSources,
 ) -> Result<BTreeMap<String, String>> {
-    groups_shown_with(conn, reader, profile_id, groups, as_of, None).await
+    groups_shown_with(conn, reader, profile_id, groups, as_of, None, hidden).await
+}
+
+/// The sources of every row in those of `groups` that name a lab, for the `hidden` of
+/// [`groups_shown_at`]. Empty when no row can change how `reader` sees them: a reader shown no
+/// issuers never sees the lab, and one who may read lab reports and every document behind the groups
+/// always does.
+pub async fn sources_of_groups<'a>(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    groups: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>> {
+    let with_lab: BTreeSet<&str> = groups.into_iter().filter(|g| names_issuer(g)).collect();
+    if with_lab.is_empty() || !reader.names_issuers() {
+        return Ok(Vec::new());
+    }
+    let with_lab: Vec<&str> = with_lab.into_iter().collect();
+    if reader.may(NO_DOCUMENT_SCOPE) {
+        let types: Vec<(Option<String>, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select distinct d.doc_type, {CGM_SQL} from observation o join document d on d.id = o.document_id \
+             where o.profile_id = $1 and o.alias_group = any($2)"
+        )))
+        .bind(profile_id)
+        .bind(&with_lab)
+        .fetch_all(&mut *conn)
+        .await?;
+        let needs: Vec<&'static str> = types.iter().map(|(t, cgm)| scope_for(t.as_deref(), *cgm)).collect();
+        if lab_shown(reader, &needs) {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(
+        sqlx::query_scalar("select distinct src_id from observation where profile_id = $1 and alias_group = any($2)")
+            .bind(profile_id)
+            .bind(&with_lab)
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// The sources of every row in the groups that `named` can stand for, for the `hidden` of
+/// [`groups_named_without`]. Never cut short as [`sources_of_groups`] is: they also decide whether a group has
+/// a row the reader may read, whoever sees its lab.
+pub async fn sources_named(conn: &mut PgConnection, profile_id: Uuid, named: &str) -> Result<Vec<String>> {
+    let Some(pattern) = named_pattern(named) else {
+        return Ok(Vec::new());
+    };
+    Ok(
+        sqlx::query_scalar("select distinct src_id from observation where profile_id = $1 and alias_group like $2")
+            .bind(profile_id)
+            .bind(pattern)
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// The LIKE pattern of the groups that `named` can stand for. None for a group with no lab part.
+fn named_pattern(named: &str) -> Option<String> {
+    // the name is matched as written
+    let like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    match named.strip_suffix(&format!("@{NO_ISSUER_SLUG}")) {
+        Some(name) => Some(format!("{}@%", like(name))),
+        None => names_issuer(named).then(|| like(named)),
+    }
 }
 
 /// The rule behind [`groups_shown_at`]. `held` is the scope of a document whose row still waits in
@@ -351,37 +433,46 @@ async fn groups_shown_with(
     groups: &[String],
     as_of: Option<DateTime<Utc>>,
     held: Option<&'static str>,
+    hidden: &HiddenSources,
 ) -> Result<BTreeMap<String, String>> {
     let mut out: BTreeMap<String, String> = groups.iter().map(|g| (g.clone(), g.clone())).collect();
     let with_lab: Vec<&String> = groups.iter().filter(|g| names_issuer(g)).collect();
     if with_lab.is_empty() {
         return Ok(out);
     }
-    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(AssertSqlSafe(format!(
-        "select distinct o.alias_group, d.doc_type, {CGM_SQL} from observation o \
+    let rows: Vec<(String, Option<String>, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select distinct o.alias_group, d.doc_type, {CGM_SQL}, o.src_id = any($5) from observation o \
          join document d on d.id = o.document_id where o.profile_id = $1 and o.alias_group = any($2) \
-         and (cast($3 as timestamptz) is null or o.recorded_at <= cast($3 as timestamptz))"
+         and (cast($3 as timestamptz) is null or o.recorded_at <= cast($3 as timestamptz)) \
+         and o.src_id <> all($4)"
     )))
     .bind(profile_id)
     .bind(&with_lab)
     .bind(as_of)
+    .bind(&hidden.ignored)
+    .bind(&hidden.withheld)
     .fetch_all(conn)
     .await?;
     let mut scopes: BTreeMap<&str, Vec<&'static str>> = with_lab.iter().map(|g| (g.as_str(), Vec::new())).collect();
-    for (group, doc_type, cgm) in &rows {
+    // the groups with a document behind a row that is not withheld
+    let mut documented: BTreeSet<&str> = BTreeSet::new();
+    for (group, doc_type, cgm, withheld) in &rows {
         if let Some(s) = scopes.get_mut(group.as_str()) {
             s.push(scope_for(doc_type.as_deref(), *cgm));
+            if !withheld {
+                documented.insert(group.as_str());
+            }
         }
     }
     for (group, mut needs) in scopes {
         needs.extend(held);
-        if needs.is_empty() {
+        if held.is_none() && !documented.contains(group) {
             needs.push(NO_DOCUMENT_SCOPE);
         }
         needs.sort_unstable();
         needs.dedup();
         // every scope is asked first: a group that stays hidden records no read
-        if reader.names_issuers() && needs.iter().all(|s| reader.may(s)) {
+        if lab_shown(reader, &needs) {
             needs.iter().for_each(|s| reader.record(s));
         } else {
             out.insert(group.to_string(), group_without_issuer(group));
@@ -398,7 +489,7 @@ pub async fn shown_groups<'a>(
     profile_id: Uuid,
     groups: impl IntoIterator<Item = &'a str>,
 ) -> Result<GroupsShown> {
-    shown_groups_at(conn, reader, profile_id, groups, None).await
+    shown_groups_at(conn, reader, profile_id, groups, None, &HiddenSources::default()).await
 }
 
 /// The group of a fact a review item holds, read from the document of `held`: shown as the accepted
@@ -414,7 +505,16 @@ pub async fn held_group(
     let groups = [group.to_owned()];
     let scope = held.map(DocIssuer::scope);
     Ok(GroupsShown(
-        groups_shown_with(conn, reader, profile_id, &groups, None, scope).await?,
+        groups_shown_with(
+            conn,
+            reader,
+            profile_id,
+            &groups,
+            None,
+            scope,
+            &HiddenSources::default(),
+        )
+        .await?,
     ))
 }
 
@@ -425,6 +525,7 @@ pub async fn shown_groups_at<'a>(
     profile_id: Uuid,
     groups: impl IntoIterator<Item = &'a str>,
     as_of: Option<DateTime<Utc>>,
+    hidden: &HiddenSources,
 ) -> Result<GroupsShown> {
     let groups: Vec<String> = groups
         .into_iter()
@@ -433,7 +534,7 @@ pub async fn shown_groups_at<'a>(
         .into_iter()
         .collect();
     Ok(GroupsShown(
-        groups_shown_at(conn, reader, profile_id, &groups, as_of).await?,
+        groups_shown_at(conn, reader, profile_id, &groups, as_of, hidden).await?,
     ))
 }
 
@@ -457,21 +558,32 @@ pub async fn groups_named(
     as_of: Option<DateTime<Utc>>,
     visible: impl Fn(&str, bool) -> bool,
 ) -> Result<Option<Vec<String>>> {
-    // a LIKE pattern: the name is matched as written
-    let like = |s: &str| s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let pattern = match named.strip_suffix(&format!("@{NO_ISSUER_SLUG}")) {
-        Some(name) => format!("{}@%", like(name)),
-        None if names_issuer(named) => like(named),
-        None => return Ok(None),
+    let hidden = HiddenSources::default();
+    groups_named_without(conn, reader, profile_id, named, as_of, &hidden, visible).await
+}
+
+/// [`groups_named`], with the rows of the sources `hidden` counted as in [`groups_shown_at`].
+pub async fn groups_named_without(
+    conn: &mut PgConnection,
+    reader: &impl Reader,
+    profile_id: Uuid,
+    named: &str,
+    as_of: Option<DateTime<Utc>>,
+    hidden: &HiddenSources,
+    visible: impl Fn(&str, bool) -> bool,
+) -> Result<Option<Vec<String>>> {
+    let Some(pattern) = named_pattern(named) else {
+        return Ok(None);
     };
     let rows: Vec<(String, String, bool)> = sqlx::query_as(AssertSqlSafe(format!(
         "select distinct alias_group, category, sensitivity <> '{{}}' from observation \
-         where profile_id = $1 and alias_group like $2 and {}",
+         where profile_id = $1 and alias_group like $2 and src_id <> all($4) and {}",
         crate::lifecycle::visible_sql("", "$3")
     )))
     .bind(profile_id)
     .bind(pattern)
     .bind(as_of)
+    .bind(&hidden.ignored)
     .fetch_all(&mut *conn)
     .await?;
     let candidates: Vec<String> = rows
@@ -481,7 +593,7 @@ pub async fn groups_named(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let seen = groups_shown_at(conn, &Quiet(reader), profile_id, &candidates, as_of).await?;
+    let seen = groups_shown_at(conn, &Quiet(reader), profile_id, &candidates, as_of, hidden).await?;
     Ok(Some(
         seen.into_iter().filter(|(_, s)| s == named).map(|(g, _)| g).collect(),
     ))
