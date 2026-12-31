@@ -1575,9 +1575,9 @@ pub async fn hold_request_files(
     hold_files(conn, household, profile, shas, until).await
 }
 
-/// Keeps the files that the import of an upload stores beside it until its rows commit: a file lands before
-/// the row that names it, and an import that stops after that leaves the file to nobody else. The import of a
-/// stored document takes none: it stores no other file, or its next run writes the same ones.
+/// Keeps the files that an import stores beside its upload until its rows commit: a file lands before the row that
+/// names it, and an import that stops after that leaves the file to nobody else. The import of a stored document
+/// takes one too when it stores such files, as an Apple Health export's recordings: no later run is sure to come.
 #[must_use = "end it after every outcome of the import"]
 pub struct ImportHold<'a> {
     pool: &'a sqlx::PgPool,

@@ -8601,15 +8601,27 @@ async fn told_of_an_import(a: &App, job: i64, document: Uuid) -> anyhow::Result<
 }
 
 /// Who opens every profile reads how many entries were skipped: `by_job` in the job, and `by_document` in the document
-/// and in the document list. The two differ once the document was read a second time.
+/// and in the document list. The two differ once the document was read a second time. The number of entries that were
+/// read stays the same.
 async fn assert_shows_the_breakdown(a: &App, job: i64, document: Uuid, by_job: i64, by_document: i64) -> R {
     let [result, one, row] = told_of_an_import(a, job, document).await?;
+    let read = |told: &Value| -> Option<i64> {
+        ["accepted", "queued", "skipped"]
+            .iter()
+            .map(|count| told[*count].as_i64())
+            .sum()
+    };
     for (place, told, skipped) in [
         ("the job", &result, by_job),
         ("the document", &one["import"], by_document),
         ("the document list", &row["import"], by_document),
     ] {
         assert!(told["accepted"].is_i64() && told["queued"].is_i64(), "{place}: {told}");
+        assert_eq!(
+            read(told),
+            read(&result),
+            "{place} counts other entries: {told} {result}"
+        );
         assert_eq!(told["skipped"], json!(skipped), "{place}: {told}");
         let reason = (skipped > 0).then_some(skipped);
         assert_eq!(told["reasons"]["duplicate"].as_i64(), reason, "{place}: {told}");
@@ -8819,10 +8831,12 @@ async fn assert_tells_of_no_earlier_file(
                 "{kind}: {place}, while the reading waits"
             );
             let apple = &shown["flags"]["apple_health"];
-            let counts = (&apple["total"], apple.get("samples"), apple.get("duplicates"));
+            // the details count the samples and the clinical records apart
+            let read = apple["total"].as_i64().zip(apple["clinical_records"].as_i64());
+            let read = read.map(|(samples, records)| samples + records);
             assert_eq!(
-                counts,
-                (&json!(total), None, None),
+                (read, apple.get("samples"), apple.get("duplicates")),
+                (Some(total), None, None),
                 "{kind}: {place}, while the reading waits"
             );
         }
@@ -8864,6 +8878,90 @@ async fn i631_a_fhir_import_tells_nothing_of_a_file_that_left_the_profile() -> R
     .await
 }
 
+/// What the import of `sent` tells Alex, who may not open every file, and its stored counts (accepted, queued, skipped).
+/// `earlier` is an entry that another file brought before, and whether a person withdrew it since.
+async fn told_after_a_withdrawal(
+    sent: &str,
+    earlier: Option<(&str, bool)>,
+) -> anyhow::Result<(Vec<String>, (i64, i64, i64))> {
+    ownhealth_ingest_structured::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    sqlx::query("update profile set display_name = 'Isabella Jones', birth_date = '2005-05-01' where id = $1")
+        .bind(alex)
+        .execute(&a.rt.pool)
+        .await?;
+    let import = async |filename: &str, bytes: &str| -> anyhow::Result<i64> {
+        let files = [(filename, bytes.as_bytes())];
+        let (s, v) = a.upload("alex", &[("profile", "alex")], &files).await?;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let kinds = ["import.fhir_bundle".to_string()];
+        ownhealth_core::jobs::drain(&a.rt.job_context(), "core", 5, Some(&kinds)).await?;
+        v["items"][0]["job_id"]
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("no job: {v}"))
+    };
+    if let Some((bytes, withdrawn)) = earlier {
+        import("earlier.json", bytes).await?;
+        let stored: Uuid = sqlx::query_scalar("select id from condition where profile_id = $1 and status = 'current'")
+            .bind(alex)
+            .fetch_one(&a.rt.pool)
+            .await?;
+        if withdrawn {
+            let mut c = a.conn().await?;
+            ownhealth_core::records::retract_record(&mut c, "condition", stored, "entered by mistake").await?;
+        }
+    }
+    let job = import("later.json", sent).await?;
+    let (document, accepted, queued, skipped): (Uuid, i64, i64, i64) = sqlx::query_as(
+        "select (result->>'document_id')::uuid, (result->>'accepted')::bigint, (result->>'queued')::bigint, \
+         (result->>'skipped')::bigint from job where id = $1 and state = 'done'",
+    )
+    .bind(job)
+    .fetch_one(&a.rt.pool)
+    .await?;
+    let told = told_of_an_import(&a, job, document).await?;
+    assert!(told[0]["total"].is_i64(), "{told:?}");
+    let told: anyhow::Result<Vec<String>> = told.iter().map(ids_and_instants_normalized).collect();
+    Ok((told?, (accepted, queued, skipped)))
+}
+
+/// Issue 684: a file reads the same to who may not open every file, whether its entry is new, on file or withdrawn by
+/// a person: one total, and no reason that tells the three apart.
+#[tokio::test]
+async fn i684_an_import_tells_nothing_of_a_withdrawn_entry() -> R {
+    let bundle = |onset: &str| {
+        json!({"resourceType": "Bundle", "type": "collection", "entry": [
+            {"resource": {"resourceType": "Patient", "id": "alex",
+                "identifier": [{"system": "urn:example:records", "value": "synthetic-684"}],
+                "name": [{"text": "Isabella Jones"}], "birthDate": "2005-05-01"}},
+            {"resource": {"resourceType": "Condition", "id": "asthma",
+                "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+                "verificationStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-ver-status", "code": "confirmed"}]},
+                "code": {"coding": [{"system": "http://snomed.info/sct", "code": "195967001", "display": "Asthma"}]},
+                "subject": {"reference": "Patient/alex"}, "onsetDateTime": onset}},
+        ]})
+    };
+    let first = bundle("2019-04").to_string();
+    // the same entry in a file of its own
+    let mut again = bundle("2019-04");
+    again["id"] = json!("again");
+    for (sent, met) in [(again, (0, 0, 1)), (bundle("2019-05"), (0, 1, 0))] {
+        let sent = sent.to_string();
+        let (new, counts) = told_after_a_withdrawal(&sent, None).await?;
+        assert_eq!(counts, (1, 0, 0), "positive control: a new entry is stored");
+        for withdrawn in [false, true] {
+            let (told, counts) = told_after_a_withdrawal(&sent, Some((first.as_str(), withdrawn))).await?;
+            assert_eq!(counts, met, "withdrawn: {withdrawn}: the stored counts");
+            assert_eq!(
+                told, new,
+                "withdrawn: {withdrawn}: the import tells of the earlier entry"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn i631_a_ccda_import_tells_nothing_of_a_file_that_left_the_profile() -> R {
     let path =
@@ -8874,27 +8972,51 @@ async fn i631_a_ccda_import_tells_nothing_of_a_file_that_left_the_profile() -> R
     assert_tells_of_no_earlier_file(ownhealth_ingest_structured::ccda::JOB, "hp.xml", &earlier, &later, None).await
 }
 
+/// An Apple Health export of `days` days and these clinical records, for the person of [`told_of_a_structured_import`].
+fn apple_health_export(days: i64, clinical: &[Value]) -> anyhow::Result<Vec<u8>> {
+    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let spec = ExportSpec {
+        days,
+        birth_date: chrono::NaiveDate::from_ymd_opt(2005, 5, 1).unwrap_or_default(),
+        clinical: clinical.to_vec(),
+        ..ExportSpec::default()
+    };
+    write_export_to(&mut buf, &spec)?;
+    Ok(buf.into_inner())
+}
+
 /// The later export holds the days of the earlier one and two more. Its import stores 73 samples and skips 108. When the
 /// earlier export leaves, the second reading stores those 108 and skips the 73.
 #[tokio::test]
 async fn i631_an_apple_health_import_tells_nothing_of_a_file_that_left_the_profile() -> R {
-    use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, write_export_to};
-    let export = |days: i64| -> anyhow::Result<Vec<u8>> {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let spec = ExportSpec {
-            days,
-            birth_date: chrono::NaiveDate::from_ymd_opt(2005, 5, 1).unwrap_or_default(),
-            ..ExportSpec::default()
-        };
-        write_export_to(&mut buf, &spec)?;
-        Ok(buf.into_inner())
-    };
     assert_tells_of_no_earlier_file(
         "import.apple_health",
         "export.zip",
-        &export(3)?,
-        &export(5)?,
+        &apple_health_export(3, &[])?,
+        &apple_health_export(5, &[])?,
         Some((108, 73)),
+    )
+    .await
+}
+
+/// The same exports with clinical records: two that both hold, and one that only the later export has. The second
+/// reading counts all three again, so the document keeps the total of 184 entries that its import had. The import skips
+/// the two shared records with the 108 samples. The second reading skips the third one with the 73.
+#[tokio::test]
+async fn i685_the_total_of_an_apple_health_export_stays_when_it_is_read_again() -> R {
+    let shared = ownhealth_ingest_structured::apple_health::synthetic::demo_clinical("Alex");
+    let mut later = shared.clone();
+    let mut result = shared[0].clone();
+    result["id"] = json!("ah-alex-ferritin-july");
+    result["effectiveDateTime"] = json!("2026-07-02T08:15:00+02:00");
+    later.push(result);
+    assert_tells_of_no_earlier_file(
+        "import.apple_health",
+        "export.zip",
+        &apple_health_export(3, &shared)?,
+        &apple_health_export(5, &later)?,
+        Some((110, 74)),
     )
     .await
 }
@@ -10622,6 +10744,84 @@ async fn an_update_shows_only_to_who_may_read_the_record_it_replaces() -> R {
         .await?;
     let (opened, _) = alex_opens(&a, &records, &ids).await?;
     assert_eq!(opened, ordinary, "an update without its file tells of a record");
+    Ok(())
+}
+
+/// Issue 684: an update of an entry that a person withdrew names that entry. The question shows only to a reviewer
+/// who may read the withdrawn one, though the update itself carries no label.
+#[tokio::test]
+async fn an_update_of_a_withdrawn_entry_shows_only_to_who_may_read_that_entry() -> R {
+    use ownhealth_core::family::{self, MemberIn};
+    use ownhealth_core::observations::retract_observation;
+    use ownhealth_core::provenance::{SrcIn, SrcRef};
+    use ownhealth_core::records::{RecordIn, RecordOptions, add_record, retract_record};
+    let a = app().await?;
+    let carmen = a.family.profile("carmen");
+    let mut c = a.conn().await?;
+    let (doc, _) = lab_document(&mut c, &a, "carmen").await?;
+    let (mut hidden, mut ordinary) = (Vec::new(), Vec::new());
+    for (labels, day) in [
+        (vec!["mental_health".to_string()], "2026-05-05"),
+        (Vec::new(), "2026-05-06"),
+    ] {
+        let mut input = SrcIn::manual(None);
+        input.profile_id = Some(carmen);
+        let src = SrcRef::New(input);
+        let reason = "entered by mistake";
+        let condition = json!({"profile_id": carmen, "text": "Synthetic", "sensitivity": labels});
+        let condition = RecordIn::from_json("condition", condition)?;
+        let condition = add_record(&mut c, &condition, &src, RecordOptions::new("person"))
+            .await?
+            .id;
+        retract_record(&mut c, "condition", condition, reason).await?;
+        let mut member = MemberIn::new(carmen, "MGRMTH");
+        member.display_name = Some("Synthetic relative".into());
+        member.sensitivity = labels.clone();
+        let relative = family::add(&mut c, &member, &src, "person", None, None).await?.id;
+        family::retract(&mut c, relative, reason).await?;
+        let result = accepted_result(&mut c, carmen, ("Ferritina", "87.65"), day, !labels.is_empty()).await?;
+        retract_observation(&mut c, result, reason).await?;
+        for (kind, payload) in [
+            (
+                "fhir_unmapped",
+                json!({"projection": "record", "record_kind": "condition", "supersedes": condition,
+                       "record": {"profile_id": carmen, "text": "Synthetic update"}}),
+            ),
+            (
+                "fhir_unmapped",
+                json!({"projection": "family_member", "supersedes": relative,
+                       "member": {"profile_id": carmen, "relationship": "MGRMTH", "sensitivity": []}}),
+            ),
+            (
+                "candidate_row",
+                json!({"supersedes": result, "observation": lane_i::obs(carmen, "97", json!({})), "checks": []}),
+            ),
+        ] {
+            let item = ReviewItemIn {
+                household_id: Some(a.family.household_id),
+                profile_id: Some(carmen),
+                document_id: Some(doc),
+                kind: kind.into(),
+                payload,
+                ..ReviewItemIn::default()
+            };
+            let id = create_item(&mut c, &item).await?;
+            if labels.is_empty() { &mut ordinary } else { &mut hidden }.push(id);
+        }
+    }
+    drop(c);
+    let ids = [hidden, ordinary.clone()].concat();
+    let records = ["read:summary", "read:labs", "read:records"];
+    let (opened, open) = alex_opens(&a, &records, &ids).await?;
+    assert_eq!(
+        opened, ordinary,
+        "a question tells of an entry the reviewer may not read"
+    );
+    assert_eq!(open, json!(3), "the open total follows");
+    let all = [&records[..], &["read:sensitive"]].concat();
+    let (opened, open) = alex_opens(&a, &all, &ids).await?;
+    assert_eq!(opened, ids);
+    assert_eq!(open, json!(6));
     Ok(())
 }
 

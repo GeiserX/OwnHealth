@@ -1374,7 +1374,8 @@ pub async fn supersede(
 }
 
 /// An update of a relative from its source. The new version keeps the link and the sensitive labels of the old one and
-/// adds its own labels (`lifecycle::labels_kept`). Only a correction by a person takes a label off.
+/// adds its own labels (`lifecycle::labels_kept`). Only a correction by a person takes a label off. When the old
+/// version was withdrawn, it stays withdrawn and the new one comes after it, without its link and its documents.
 pub async fn supersede_from_source(
     conn: &mut PgConnection,
     old_id: Uuid,
@@ -1399,6 +1400,16 @@ async fn replace(
 ) -> Result<Committed> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     crate::access::lock_profile_for_update(&mut tx, new.profile_id).await?;
+    if keep_labels
+        && let Some((last, labels)) = lifecycle::last_withdrawn(&mut tx, TABLE, old_id, new.profile_id).await?
+        && !is_shared(&mut tx, last).await?
+    {
+        let mut member = new.clone();
+        member.sensitivity = lifecycle::labels_added(labels, &new.sensitivity);
+        let committed = add(&mut tx, &member, src, accepted_by, Some(last), None).await?;
+        tx.commit().await?;
+        return Ok(committed);
+    }
     let old = lifecycle::lock_current(&mut tx, TABLE, old_id).await?;
     if old.get("profile_id").and_then(Value::as_str) != Some(new.profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle(
@@ -1525,13 +1536,19 @@ pub async fn retract(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> 
     Ok(())
 }
 
+/// Whether `member_id` is the link of its profile to a shared relative.
+async fn is_shared(conn: &mut PgConnection, member_id: Uuid) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("select ancestor_id is not null from family_member where id = $1")
+            .bind(member_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or(false),
+    )
+}
+
 async fn withdraw_member(conn: &mut PgConnection, member_id: Uuid, reason: &str) -> Result<()> {
-    let shared: bool = sqlx::query_scalar("select ancestor_id is not null from family_member where id = $1")
-        .bind(member_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .unwrap_or(false);
-    if shared {
+    if is_shared(&mut *conn, member_id).await? {
         // An explicit unlink of a shared endpoint: files cannot publish on it again until a person
         // links it again (docs/design/shared-ancestor-sources.md, section 5.7).
         let reason = reason.trim();

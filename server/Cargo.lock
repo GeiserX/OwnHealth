@@ -4159,6 +4159,7 @@ dependencies = [
  "proc-macro2",
  "regex",
  "reqwest",
+ "rusqlite",
  "rust_decimal",
  "rustix 1.1.6",
  "rxing",

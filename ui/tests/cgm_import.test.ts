@@ -212,3 +212,22 @@ test('an import says how many Low and High marks have no usable time', () => {
 	assert.deepEqual(line(1), [{ key: 'i2_cgm_markers_untimed', n: 1 }]);
 	assert.deepEqual(line(0), []);
 });
+
+// issue 682: who may not open every file of the household gets the total alone
+const { readings: _new, duplicates: _known, again: _again, ...aboutTheFile } = clarity.cgm_csv;
+
+test('a CGM result with its total alone never says that no reading came in', () => {
+	const told = { document_id: 'd1', total: 10, reasons: clarity.reasons, cgm_csv: aboutTheFile };
+	assert.deepEqual(cgmLines(told), cgmLines(clarity)?.slice(1));
+	assert.equal(cgmLines({ ...clarity, accepted: 0 })?.[0].key, 'i2_cgm_imported');
+});
+
+test('a CGM document without a count of its readings still names its sensors and its time zone', () => {
+	assert.deepEqual(cgmDoc({ import: { total: 10, reasons: {} }, cgm_csv: { ...aboutTheFile, timezone: 'Europe/Madrid' } }), {
+		vendor: 'dexcom_clarity',
+		lines: [
+			{ key: 'i2_cgm_devices', n: 1, vars: { names: 'Dexcom G7' } },
+			{ key: 'i2_cgm_tz', vars: { tz: 'Europe/Madrid' } }
+		]
+	});
+});

@@ -7,6 +7,7 @@ use common::*;
 use ownhealth_core::access::*;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::import_total::opens_every_file;
+use ownhealth_core::observations::{CATEGORIES, category_scope};
 use ownhealth_core::testing::TestDb;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -52,6 +53,7 @@ async fn every_file_of_every_profile_must_open() -> R {
     for (left_out, expected) in [
         ("read:records", false),
         ("read:labs", false),
+        ("read:vitals", false),
         ("read:wearables", false),
         ("read:sensitive", false),
         // these imports compare nothing with a genome file, and no file needs the last one
@@ -71,6 +73,25 @@ async fn every_file_of_every_profile_must_open() -> R {
     assert!(breakdown(&mut conn, &alex).await?);
     revoke_grant(&mut conn, family.user("alex"), family.profile("lucia")).await?;
     assert!(!breakdown(&mut conn, &alex).await?, "a profile without a grant");
+    Ok(())
+}
+
+/// Every category a result can have, also one that is added later: without the right to it on one profile, a reader
+/// gets the total alone.
+#[tokio::test]
+async fn every_category_of_a_result_must_be_open() -> R {
+    let db = TestDb::new().await?;
+    let mut conn = db.pool.acquire().await?;
+    let (family, alex) = alex_opens_everything(&mut conn).await?;
+    let mut told = Vec::new();
+    for category in CATEGORIES {
+        let rest = without(&[category_scope(category)]);
+        grant(&mut conn, &family, "carmen", "caregiver", &rest).await?;
+        if breakdown(&mut conn, &alex).await? {
+            told.push(category);
+        }
+    }
+    assert!(told.is_empty(), "the breakdown shows without the right to {told:?}");
     Ok(())
 }
 
@@ -119,7 +140,13 @@ async fn a_token_counts_by_its_own_profiles_and_scopes() -> R {
         ..alex.clone()
     };
     assert!(breakdown(&mut conn, &token(all_scopes(), every.clone())).await?);
-    for scope in ["read:records", "read:labs", "read:wearables", "read:sensitive"] {
+    for scope in [
+        "read:records",
+        "read:labs",
+        "read:vitals",
+        "read:wearables",
+        "read:sensitive",
+    ] {
         let narrow = token(without(&[scope]), every.clone());
         assert!(!breakdown(&mut conn, &narrow).await?, "a token without {scope}");
     }

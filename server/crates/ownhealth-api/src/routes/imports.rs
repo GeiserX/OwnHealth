@@ -737,8 +737,8 @@ async fn earlier_files(conn: &mut PgConnection, documents: &[Uuid]) -> R<HashMap
 ///   document does not exist yet shows its filename and error with read:records on its profile.
 /// - a genome import: as it is, but for a minor its result names the document only, and its error names no
 ///   single fact ([`withhold_genome_details`]).
-/// - how many entries a structured job found in an earlier file: only to who may open every file of the household.
-///   Anyone else gets the total alone ([`import_total`]).
+/// - how many entries a structured job or a [`WEARABLE_JOBS`] job found in an earlier file: only to who may open every
+///   file of the household. Anyone else gets the total alone ([`import_total`]).
 /// - the matches a PDF job counts with an earlier file: only to who may open that one
 ///   ([`earlier_files`]). An import from before the runs named their job, that overlapped another one of the same
 ///   document, shows no result to anyone ([`without_their_run`]).
@@ -860,6 +860,8 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
             JobReader::Scope(scope) if wearable => {
                 if !permission.is_some_and(|p| p.has(scope)) {
                     withhold(j);
+                } else if !breakdown {
+                    j["result"] = import_total::total_alone(j["kind"].as_str(), &j["result"]);
                 }
             }
             JobReader::Scope(scope) if dicom => {
@@ -900,7 +902,7 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
                             j["result"] = Value::Null;
                         } else if structured {
                             if !breakdown {
-                                j["result"] = import_total::total_alone(&j["result"]);
+                                j["result"] = import_total::total_alone(j["kind"].as_str(), &j["result"]);
                             }
                         } else if let Some(Some(d)) = doc
                             && tells_of_matches(&j["result"])

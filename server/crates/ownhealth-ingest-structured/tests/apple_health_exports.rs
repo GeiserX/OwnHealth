@@ -1,6 +1,6 @@
-//! Several Apple Health exports of one person (#683). The first one stores what they share, so when it
-//! leaves the profile the others are read again and the profile keeps every reading they hold. What a
-//! person withdrew, corrected or dismissed stays as they left it.
+//! Several Apple Health exports of one person (#683, #685). The first one stores what they share, so when it
+//! leaves the profile the others are read again and the profile keeps every reading and clinical record they
+//! hold. What a person withdrew, corrected or dismissed stays as they left it.
 //!
 //! All data is made up.
 
@@ -9,17 +9,17 @@ mod common;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 
-use common::{Env, R, ZIP, correct_identity, family, store_doc};
-use ownhealth_core::blobs::{BlobOwner, REMOVE_UPLOAD_JOB, queue_removal};
+use common::{Env, R, ZIP, backend, correct_identity, family, store_doc};
+use ownhealth_core::blobs::{BlobOwner, HOLD_JOB, REMOVE_UPLOAD_JOB, queue_removal, sha256_of};
 use ownhealth_core::demo::Family;
 use ownhealth_core::documents::{
-    DROP_MOVED_JOB, LEFT_WITH_EXPORT, RETRACTED_WITH_DOCUMENT, StoredFile, dispatch_upload,
+    DROP_MOVED_JOB, LEFT_WITH_EXPORT, RETRACTED_WITH_DOCUMENT, StoredFile, dispatch_upload, document_is_sensitive,
 };
 use ownhealth_core::jobs::{self, JobContext, JobError};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, supersede_record};
-use ownhealth_ingest_structured::apple_health::import_apple_health;
 use ownhealth_ingest_structured::apple_health::synthetic::{ExportSpec, demo_clinical, ecg_csv};
+use ownhealth_ingest_structured::apple_health::{BirthDates, confirm_birth_date, import_apple_health};
 use ownhealth_ingest_structured::retract::retract_document_facts_as_system;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -232,6 +232,105 @@ impl Case {
         Ok(sqlx::query_scalar("select id from document where doc_type = 'ecg'")
             .fetch_one(&self.env.db.pool)
             .await?)
+    }
+
+    /// The imported versions in a table of clinical records: status and the export that brought it.
+    async fn versions(&self, table: &str, slug: &str) -> anyhow::Result<Vec<(String, Uuid)>> {
+        let sql = format!(
+            "select f.status, s.document_id from {table} f join src s on s.id = f.src_id \
+             where f.profile_id = $1 and s.document_id is not null order by f.status, s.document_id"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(self.fam.profile(slug))
+            .fetch_all(&self.env.db.pool)
+            .await?)
+    }
+
+    /// The one version of a table that a reader of Alex's profile sees.
+    async fn on_file(&self, table: &str) -> anyhow::Result<Uuid> {
+        let sql =
+            format!("select id from {table} where profile_id = $1 and status in ('current', 'provisional') limit 2");
+        let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(self.fam.profile("alex"))
+            .fetch_all(&self.env.db.pool)
+            .await?;
+        let [id] = ids[..] else {
+            anyhow::bail!("{table}: {} on file", ids.len());
+        };
+        Ok(id)
+    }
+
+    /// A person corrects the medicine by hand.
+    async fn correct_medicine(&self, name: &str) -> R {
+        let (alex, old) = (self.fam.profile("alex"), self.on_file("medication_statement").await?);
+        let corrected = RecordIn::from_json("medication", json!({"profile_id": alex, "name": name}))?;
+        let by_hand = SrcIn {
+            profile_id: Some(alex),
+            ..SrcIn::manual(Some(self.fam.user("alex")))
+        };
+        let mut conn = self.env.db.pool.acquire().await?;
+        let src = SrcRef::New(by_hand);
+        supersede_record(&mut conn, old, &corrected, &src, "person", "typing error").await?;
+        Ok(())
+    }
+
+    /// The names of the medicines on Alex's profile.
+    async fn medicines(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "select name from medication_statement where profile_id = $1 and status in ('current', 'provisional')",
+        )
+        .bind(self.fam.profile("alex"))
+        .fetch_all(&self.env.db.pool)
+        .await?)
+    }
+
+    /// The labels of the one version of a table that is on Alex's profile, and the export that brought it.
+    async fn labels(&self, table: &str) -> anyhow::Result<(Vec<String>, Uuid)> {
+        let sql =
+            format!("select f.sensitivity, s.document_id from {table} f join src s on s.id = f.src_id where f.id = $1");
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(self.on_file(table).await?)
+            .fetch_one(&self.env.db.pool)
+            .await?)
+    }
+
+    /// Whether the file of a document needs the right to sensitive records.
+    async fn closed(&self, doc: Uuid) -> anyhow::Result<bool> {
+        let mut conn = self.env.db.pool.acquire().await?;
+        Ok(document_is_sensitive(&mut conn, doc).await?)
+    }
+
+    /// A person approves everything that waits.
+    async fn approve(&self) -> R {
+        let mut tx = self.env.tx().await?;
+        let waiting: Vec<Uuid> = sqlx::query_scalar("select id from review_item where status = 'open'")
+            .fetch_all(&mut *tx)
+            .await?;
+        for item in waiting {
+            ownhealth_core::review::accept(&mut tx, item, self.fam.user("alex"), None).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Alex's hospital sent `old`, and then `new`, which a person approved. The export with `old` leaves, and then the
+    /// first one with `new`, which is the source of the record. A second export that holds `new` names the birth date
+    /// `born`. It is read again. The two exports with `new`.
+    async fn newer_version_left(&self, old: &Value, new: &Value, born: Option<&str>) -> anyhow::Result<(Uuid, Uuid)> {
+        let sender = patient_of("urn:synthetic-hospital");
+        let sent = |hour: u32, record: &Value, born| export(&[hour], &[sender.clone(), record.clone()], &[], born);
+        let oldest = self.import("oldest.zip", &sent(7, old, None)?).await?;
+        self.approve().await?;
+        let first = self.import("first.zip", &sent(8, new, BORN)?).await?;
+        assert_eq!(self.open_items().await?, 1, "the newer version waits");
+        self.approve().await?;
+        self.leave(oldest, Leaves::Withdrawn).await?;
+        self.run().await?;
+        let later = self.import("later.zip", &sent(9, new, born)?).await?;
+        assert_eq!(self.open_items().await?, 0, "the later export brings nothing new");
+        self.leave(first, Leaves::Withdrawn).await?;
+        self.run().await?;
+        Ok((first, later))
     }
 
     async fn flags(&self, doc: Uuid) -> anyhow::Result<Value> {
@@ -619,7 +718,7 @@ async fn an_export_that_leaves_during_a_second_reading_causes_one_more() -> R {
 
 /// Case 12. A second reading that failed for good left the export without its import mark, and one review item
 /// says so. The export is read again when another one leaves, and when the person sends the same file again. Both
-/// ways it is a second reading: the clinical result that left with the first export stays withdrawn.
+/// ways it is a second reading: the clinical result that left with the first export comes back.
 #[tokio::test]
 async fn an_export_whose_second_reading_failed_is_read_at_the_next_chance() -> R {
     for sent_again in [false, true] {
@@ -668,11 +767,11 @@ async fn failed_second_reading(c: &Case, sent_again: bool) -> R {
     c.run().await?;
     assert_eq!(c.readings("alex").await?, held, "sent again: {sent_again}");
     assert!(c.flags(last).await?.get("import").is_some());
-    let results: Vec<String> = sqlx::query_scalar("select status from observation where profile_id = $1")
-        .bind(c.fam.profile("alex"))
-        .fetch_all(&c.env.db.pool)
-        .await?;
-    assert_eq!(results, ["retracted"], "sent again: {sent_again}");
+    assert_eq!(
+        c.versions("observation", "alex").await?,
+        [("current".to_string(), last), ("retracted".to_string(), first)],
+        "sent again: {sent_again}"
+    );
     Ok(())
 }
 
@@ -698,7 +797,8 @@ async fn the_second_reading_says_what_it_did_and_leaves_the_first_result() -> R 
     c.run().await?;
     let after = c.flags(later).await?;
     assert_eq!(after["import"]["accepted"], json!(1), "{after}");
-    assert_eq!(after["import"]["reasons"], json!({"duplicate": 1}), "{after}");
+    // the reading and the two clinical records: the number of entries read does not tell what was on file
+    assert_eq!(after["import"]["reasons"], json!({"duplicate": 3}), "{after}");
     let held = |f: &Value| {
         (
             f["apple_health"]["clinical_records"].clone(),
@@ -867,5 +967,601 @@ async fn an_ecg_that_left_without_the_mark_stays_withdrawn() -> R {
     c.run().await?;
     assert_eq!(c.readings("alex").await?, [(8, later), (9, later)]);
     assert_eq!(c.ecgs("alex").await?, [("retracted".to_string(), first.to_string())]);
+    Ok(())
+}
+
+/// Case 18. The first import of a stored export, after a move or after its owner confirmed a birth date that is one
+/// day off, stores the ECG file and then fails. No document names the file, so the next clean-up removes it. The
+/// next run stores it again.
+#[tokio::test]
+async fn a_stored_export_whose_import_fails_leaves_no_ecg_file_behind() -> R {
+    for moved in [true, false] {
+        let c = Case::new().await?;
+        let pool = &c.env.db.pool;
+        let born = (!moved).then_some("1979-05-13");
+        let doc = c.import("export.zip", &export(&[8], &[], &[1], born)?).await?;
+        let slug = if moved {
+            c.leave(doc, Leaves::Moved).await?;
+            "lucia"
+        } else {
+            let mut tx = c.env.tx().await?;
+            let item: Uuid =
+                sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+                    .bind(doc)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let item = ownhealth_core::review::get_item(&mut tx, item)
+                .await?
+                .expect("birth date item");
+            let shown = BirthDates {
+                export: "1979-05-13".parse()?,
+                profile: "1979-05-14".parse()?,
+            };
+            confirm_birth_date(&mut tx, &item, c.fam.user("alex"), shown).await?;
+            tx.commit().await?;
+            "alex"
+        };
+        let owner = BlobOwner::Profile(c.fam.profile(slug));
+        let ecg = sha256_of(ecg_csv(&ExportSpec::default(), 1).as_bytes());
+        assert!(
+            !c.env.blobs.exists(owner, &ecg),
+            "moved {moved}: the file came too early"
+        );
+
+        // the import's last write to the export fails, after the ECG was stored
+        sqlx::raw_sql(
+            "create function no_space() returns trigger language plpgsql as $$ begin \
+             raise exception 'x' using errcode = 'disk_full'; end $$; \
+             create trigger no_space before update on document for each row \
+             when (new.flags ? 'apple_health') execute function no_space()",
+        )
+        .execute(pool)
+        .await?;
+        c.run().await?;
+        assert!(
+            c.env.blobs.exists(owner, &ecg),
+            "moved {moved}: the failure came too early"
+        );
+        let ecgs = "select count(*) from document where profile_id = $1 and doc_type = 'ecg'";
+        let named: i64 = sqlx::query_scalar(ecgs)
+            .bind(c.fam.profile(slug))
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(named, 0, "moved {moved}: the import did not roll back");
+        let removals = [HOLD_JOB, REMOVE_UPLOAD_JOB].map(str::to_string);
+        jobs::drain(&c.ctx, "core", 20, Some(&removals)).await?;
+        assert!(!c.env.blobs.exists(owner, &ecg), "moved {moved}: the ECG file stayed");
+
+        sqlx::query("drop trigger no_space on document").execute(pool).await?;
+        sqlx::query("update job set run_after = now() where kind = $1 and state = 'queued'")
+            .bind(JOB)
+            .execute(pool)
+            .await?;
+        c.run().await?;
+        jobs::drain(&c.ctx, "core", 20, Some(&removals)).await?;
+        assert_eq!(c.ecgs(slug).await?, [("active".to_string(), doc.to_string())]);
+        assert!(
+            c.env.blobs.exists(owner, &ecg),
+            "moved {moved}: the finished import lost its ECG"
+        );
+    }
+    Ok(())
+}
+
+/// Case 19. An export moves away after the job of its second reading read the file, and before that job's
+/// transaction. The job holds the ECG for the old profile only, so it stores nothing on the new one. The import that
+/// the move queued does.
+#[tokio::test]
+async fn a_second_reading_leaves_an_export_that_moved_meanwhile_to_its_own_import() -> R {
+    let c = Case::new().await?;
+    let pool = &c.env.db.pool;
+    let first = c.import("first.zip", &export(&[8], &[], &[1], None)?).await?;
+    let later = c.import("later.zip", &export(&[8, 9], &[], &[1], None)?).await?;
+    c.leave(first, Leaves::Withdrawn).await?;
+    let job = c.claim().await?;
+    // the import's transaction starts with the job's row, after it read the file
+    let mut gate = c.env.tx().await?;
+    sqlx::query("select 1 from job where id = $1 for update")
+        .bind(job.id)
+        .execute(&mut *gate)
+        .await?;
+    let holder = backend(&mut gate).await?;
+    let handler = jobs::handler_for(JOB).expect("import handler");
+    let reading = tokio::spawn(handler(c.ctx.clone(), job.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let waits = "select exists (select 1 from pg_stat_activity where datname = current_database() \
+                     and wait_event_type = 'Lock' and $1 = any(pg_blocking_pids(pid)))";
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .bind(holder)
+            .fetch_one(pool)
+            .await?
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    c.leave(later, Leaves::Moved).await?;
+    gate.commit().await?;
+    let answer = reading.await??.expect("an answer");
+    assert_eq!(answer["reasons"]["not_assigned_or_retracted"], json!(1), "{answer}");
+    assert!(c.readings("lucia").await?.is_empty());
+    c.run().await?;
+    assert_eq!(c.readings("lucia").await?, [(8, later), (9, later)]);
+    assert_eq!(c.ecgs("lucia").await?, [("active".to_string(), later.to_string())]);
+    Ok(())
+}
+
+/// A condition with the given year of onset, as a hospital sends it.
+fn asthma(onset: &str) -> Value {
+    json!({"resourceType": "Condition", "id": "ah-alex-asthma",
+        "clinicalStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]},
+        "verificationStatus": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-ver-status", "code": "confirmed"}]},
+        "code": {"coding": [{"system": "http://snomed.info/sct", "code": "195967001", "display": "Asthma"}]},
+        "onsetDateTime": onset})
+}
+
+/// Alex as the hospital `system` names them. It says who sent the records of an export.
+fn patient_of(system: &str) -> Value {
+    json!({"resourceType": "Patient", "id": "p1", "identifier": [{"system": system, "value": "synthetic-alex"}]})
+}
+
+/// The clinical records that the exports below share: a result, a medicine, a condition and a relative.
+fn shared_records() -> Vec<Value> {
+    let mut clinical = demo_clinical("Alex");
+    clinical.push(asthma("2019-04"));
+    clinical.push(
+        json!({"resourceType": "FamilyMemberHistory", "id": "ah-alex-mother", "status": "completed",
+        "name": "Synthetic Mother",
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "MTH"}]},
+        "condition": [{"code": {"text": "Hay fever"}}]}),
+    );
+    clinical
+}
+
+/// Case 20, issue 685. Two exports share clinical records and no reading. When the first one leaves, each record
+/// stays and names the later export. When the first one moves, the other profile has the records too.
+#[tokio::test]
+async fn i685_a_clinical_record_stays_when_a_later_export_holds_it() -> R {
+    for how in [Leaves::Withdrawn, Leaves::Moved] {
+        let c = Case::new().await?;
+        if how == Leaves::Moved {
+            // the export fits the other profile too: its birth date was the wrong one
+            let mut conn = c.env.db.pool.acquire().await?;
+            correct_identity(&mut conn, c.fam.profile("lucia"), "female", "1979-05-14").await?;
+        }
+        let first = c
+            .import("first.zip", &export(&[], &shared_records(), &[], BORN)?)
+            .await?;
+        let later = c
+            .import("later.zip", &export(&[9], &shared_records(), &[], BORN)?)
+            .await?;
+        let tables = ["observation", "medication_statement", "condition", "family_member"];
+        for table in tables {
+            let stored = c.versions(table, "alex").await?;
+            assert_eq!(stored, [("current".to_string(), first)], "{how:?}: {table}");
+        }
+        c.leave(first, how).await?;
+        c.run().await?;
+        let mut wrong = Vec::new();
+        for table in tables {
+            let stored = c.versions(table, "alex").await?;
+            if stored != [("current".to_string(), later), ("retracted".to_string(), first)] {
+                wrong.push(format!("{table}: {stored:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{how:?}: the later export is {later}: {wrong:#?}");
+        assert_eq!(c.open_items().await?, 0, "{how:?}: nobody is asked");
+        if how == Leaves::Moved {
+            for table in ["observation", "medication_statement", "condition"] {
+                let stored = c.versions(table, "lucia").await?;
+                assert_eq!(stored, [("current".to_string(), first)], "{table}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Case 21. A person withdrew one shared record, corrected another and dismissed a third. All stay so when the first
+/// export leaves, while the record that nobody touched stays on file.
+#[tokio::test]
+async fn i685_what_a_person_decided_about_a_shared_record_stays() -> R {
+    let c = Case::new().await?;
+    let mut clinical = shared_records();
+    clinical.push(
+        json!({"resourceType": "CarePlan", "id": "ah-alex-plan", "status": "active", "intent": "plan",
+        "subject": {"reference": "Patient/1"}, "title": "Made-up plan"}),
+    );
+    let first = c.import("first.zip", &export(&[8], &clinical, &[], BORN)?).await?;
+    let later = c.import("later.zip", &export(&[8, 9], &clinical, &[], BORN)?).await?;
+    let mut conn = c.env.db.pool.acquire().await?;
+    let result = c.on_file("observation").await?;
+    ownhealth_core::lifecycle::retract(&mut conn, "observation", result, "not my result").await?;
+    c.correct_medicine("Cetirizine 5 mg tablet").await?;
+    // no export says who sent it, so each one asks about the plan
+    let plans: Vec<Uuid> = sqlx::query_scalar("select id from review_item where status = 'open'")
+        .fetch_all(&mut *conn)
+        .await?;
+    assert_eq!(plans.len(), 2);
+    for plan in plans {
+        ownhealth_core::review::dismiss(&mut conn, plan, c.fam.user("alex"), Some("not needed")).await?;
+    }
+    drop(conn);
+
+    c.leave(first, Leaves::Withdrawn).await?;
+    c.run().await?;
+    assert_eq!(c.readings("alex").await?, [(8, later), (9, later)], "it was read again");
+    assert_eq!(
+        c.versions("observation", "alex").await?,
+        [("retracted".to_string(), first)]
+    );
+    assert_eq!(c.medicines().await?, ["Cetirizine 5 mg tablet"]);
+    assert_eq!(c.open_items().await?, 0, "the dismissed item came back");
+    assert_eq!(
+        c.versions("condition", "alex").await?,
+        [("current".to_string(), later), ("retracted".to_string(), first)]
+    );
+    Ok(())
+}
+
+/// Case 22. A record came back once, and only then a person corrected or withdrew it. The version that left with the
+/// first export does not come back a second time when another export leaves.
+#[tokio::test]
+async fn i685_a_record_that_came_back_follows_what_the_person_did_since() -> R {
+    let c = Case::new().await?;
+    let first = c
+        .import("first.zip", &export(&[8], &shared_records(), &[], BORN)?)
+        .await?;
+    let later = c
+        .import("later.zip", &export(&[8, 9], &shared_records(), &[], BORN)?)
+        .await?;
+    c.leave(first, Leaves::Withdrawn).await?;
+    c.run().await?;
+    c.correct_medicine("Cetirizine 5 mg tablet").await?;
+    let condition = c.on_file("condition").await?;
+    let mut conn = c.env.db.pool.acquire().await?;
+    ownhealth_core::records::retract_record(&mut conn, "condition", condition, "entered by mistake").await?;
+    drop(conn);
+    let last = c.import("last.zip", &export(&[8, 9, 10], &[], &[], None)?).await?;
+    let relative = c.on_file("family_member").await?;
+
+    c.leave(last, Leaves::Withdrawn).await?;
+    c.run().await?;
+    assert_eq!(c.queued_again(later).await?, 2, "it was read twice more");
+    assert_eq!(c.medicines().await?, ["Cetirizine 5 mg tablet"]);
+    let gone = "retracted".to_string();
+    let mut both = [(gone.clone(), first), (gone, later)];
+    both.sort();
+    assert_eq!(c.versions("condition", "alex").await?, both);
+    assert_eq!(
+        c.on_file("family_member").await?,
+        relative,
+        "one that is on file stays as it is"
+    );
+    assert_eq!(c.open_items().await?, 0);
+    Ok(())
+}
+
+/// Case 23. The later export holds a changed version, and the person said no to it. It does not come in when the
+/// first export leaves, and nobody is asked again.
+#[tokio::test]
+async fn i685_a_changed_version_that_the_person_declined_stays_out() -> R {
+    let c = Case::new().await?;
+    // both exports name the same sender, so the second version is a change of the first
+    let sender = patient_of("urn:synthetic-hospital");
+    let first = c
+        .import(
+            "first.zip",
+            &export(&[8], &[sender.clone(), asthma("2019-04")], &[], BORN)?,
+        )
+        .await?;
+    let later = c
+        .import("later.zip", &export(&[8, 9], &[sender, asthma("2018-01")], &[], BORN)?)
+        .await?;
+    let mut conn = c.env.db.pool.acquire().await?;
+    let asked: Uuid = sqlx::query_scalar("select id from review_item where document_id = $1 and status = 'open'")
+        .bind(later)
+        .fetch_one(&mut *conn)
+        .await?;
+    ownhealth_core::review::dismiss(&mut conn, asked, c.fam.user("alex"), Some("the first one is right")).await?;
+    drop(conn);
+    c.leave(first, Leaves::Withdrawn).await?;
+    c.run().await?;
+    assert_eq!(c.readings("alex").await?, [(8, later), (9, later)], "it was read again");
+    assert_eq!(
+        c.versions("condition", "alex").await?,
+        [("retracted".to_string(), first)]
+    );
+    assert_eq!(c.open_items().await?, 0);
+    Ok(())
+}
+
+/// Case 24. Two exports without a birth date hold one record, and a person accepted it from the first. When that one
+/// leaves, the record waits for the person again: nothing says that the later export is theirs.
+#[tokio::test]
+async fn i685_a_record_from_an_export_without_a_birth_date_waits_for_the_person() -> R {
+    let c = Case::new().await?;
+    let first = c
+        .import("first.zip", &export(&[8], &[asthma("2019-04")], &[], None)?)
+        .await?;
+    let waiting = "select id, document_id from review_item where status = 'open'";
+    let (asked, _): (Uuid, Uuid) = sqlx::query_as(waiting).fetch_one(&c.env.db.pool).await?;
+    let mut tx = c.env.tx().await?;
+    ownhealth_core::review::accept(&mut tx, asked, c.fam.user("alex"), None).await?;
+    tx.commit().await?;
+    let later = c
+        .import("later.zip", &export(&[8, 9], &[asthma("2019-04")], &[], None)?)
+        .await?;
+    assert_eq!(c.versions("condition", "alex").await?, [("current".to_string(), first)]);
+    assert_eq!(c.open_items().await?, 0);
+    c.leave(first, Leaves::Withdrawn).await?;
+    c.run().await?;
+    assert_eq!(
+        c.versions("condition", "alex").await?,
+        [("retracted".to_string(), first)]
+    );
+    let asks: Vec<(Uuid, Uuid)> = sqlx::query_as(waiting).fetch_all(&c.env.db.pool).await?;
+    assert_eq!(asks.iter().map(|(_, doc)| *doc).collect::<Vec<_>>(), [later]);
+    Ok(())
+}
+
+/// Case 25. Three exports without a birth date hold one record. When the first one leaves, the two others are read
+/// again, and the person is asked once. After a no, a further second reading does not ask again.
+#[tokio::test]
+async fn i685_a_question_about_a_record_that_left_is_asked_once() -> R {
+    let c = Case::new().await?;
+    let clinical = [asthma("2019-04")];
+    let first = c.import("first.zip", &export(&[8], &clinical, &[], None)?).await?;
+    let asked = "select id from review_item where status = 'open'";
+    let mut conn = c.env.db.pool.acquire().await?;
+    let item: Uuid = sqlx::query_scalar(asked).fetch_one(&mut *conn).await?;
+    ownhealth_core::review::accept(&mut conn, item, c.fam.user("alex"), None).await?;
+    let later = c.import("later.zip", &export(&[8, 9], &clinical, &[], None)?).await?;
+    let last = c.import("last.zip", &export(&[8, 10], &clinical, &[], None)?).await?;
+    let other = c.import("other.zip", &export(&[11], &[], &[], None)?).await?;
+    assert_eq!(c.open_items().await?, 0);
+
+    c.leave(first, Leaves::Withdrawn).await?;
+    c.run().await?;
+    assert_eq!(c.open_items().await?, 1, "one question for the two exports");
+    let item: Uuid = sqlx::query_scalar(asked).fetch_one(&mut *conn).await?;
+    ownhealth_core::review::dismiss(&mut conn, item, c.fam.user("alex"), Some("not mine")).await?;
+    drop(conn);
+
+    c.leave(other, Leaves::Withdrawn).await?;
+    c.run().await?;
+    for export in [later, last] {
+        assert_eq!(c.queued_again(export).await?, 2, "it was read twice more");
+    }
+    assert_eq!(c.open_items().await?, 0, "the declined item came back");
+    assert_eq!(
+        c.versions("condition", "alex").await?,
+        [("retracted".to_string(), first)]
+    );
+    Ok(())
+}
+
+/// Case 26. The profile had no birth date when the exports came, so nothing matched them to the person. A birth date
+/// that the profile got since, and that is not the one in the export, does not make its records the person's.
+#[tokio::test]
+async fn i685_an_export_that_was_never_matched_still_asks() -> R {
+    let c = Case::new().await?;
+    let clinical = [asthma("2019-04")];
+    let mut conn = c.env.db.pool.acquire().await?;
+    sqlx::query("update profile set birth_date = null where id = $1")
+        .bind(c.fam.profile("alex"))
+        .execute(&mut *conn)
+        .await?;
+    let first = c.import("first.zip", &export(&[8], &clinical, &[], BORN)?).await?;
+    let waiting = "select id, document_id from review_item where status = 'open'";
+    let (item, _): (Uuid, Uuid) = sqlx::query_as(waiting).fetch_one(&mut *conn).await?;
+    ownhealth_core::review::accept(&mut conn, item, c.fam.user("alex"), None).await?;
+    let later = c.import("later.zip", &export(&[8, 9], &clinical, &[], BORN)?).await?;
+    correct_identity(&mut conn, c.fam.profile("alex"), "male", "1980-01-01").await?;
+
+    c.leave(first, Leaves::Withdrawn).await?;
+    c.run().await?;
+    assert_eq!(
+        c.versions("condition", "alex").await?,
+        [("retracted".to_string(), first)]
+    );
+    let asks: Vec<(Uuid, Uuid)> = sqlx::query_as(waiting).fetch_all(&mut *conn).await?;
+    assert_eq!(asks.iter().map(|(_, doc)| *doc).collect::<Vec<_>>(), [later]);
+    Ok(())
+}
+
+/// Case 27. The first export left, and another hospital sent the same record before the later export was read again.
+/// The record is on file then, and it is not stored twice.
+#[tokio::test]
+async fn i685_a_record_that_another_sender_brought_meanwhile_is_stored_once() -> R {
+    let c = Case::new().await?;
+    let sent = [patient_of("urn:synthetic-hospital"), asthma("2019-04")];
+    let first = c.import("first.zip", &export(&[8], &sent, &[], BORN)?).await?;
+    let later = c.import("later.zip", &export(&[8, 9], &sent, &[], BORN)?).await?;
+    c.leave(first, Leaves::Withdrawn).await?;
+    let elsewhere = [patient_of("urn:synthetic-clinic"), asthma("2019-04")];
+    let third = c.import("third.zip", &export(&[10], &elsewhere, &[], BORN)?).await?;
+    c.run().await?;
+    assert_eq!(c.readings("alex").await?, [(8, later), (9, later), (10, third)]);
+    assert_eq!(
+        c.versions("condition", "alex").await?,
+        [("current".to_string(), third), ("retracted".to_string(), first)]
+    );
+    assert_eq!(c.open_items().await?, 0);
+    Ok(())
+}
+
+/// Case 28. A dose is an entry of the health log. It still leaves with the first export (issue 649), and nobody is
+/// asked about it.
+#[tokio::test]
+async fn i685_a_health_log_entry_still_leaves_with_the_first_export() -> R {
+    let c = Case::new().await?;
+    let dose = [
+        json!({"resourceType": "MedicationAdministration", "id": "ah-alex-dose", "status": "completed",
+        "medicationCodeableConcept": {"text": "Synthetic course"}, "effectiveDateTime": "2026-03-02T08:00:00Z"}),
+    ];
+    let first = c.import("first.zip", &export(&[8], &dose, &[], BORN)?).await?;
+    let later = c.import("later.zip", &export(&[8, 9], &dose, &[], BORN)?).await?;
+    assert_eq!(
+        c.versions("dose_event", "alex").await?,
+        [("current".to_string(), first)]
+    );
+    c.leave(first, Leaves::Withdrawn).await?;
+    c.run().await?;
+    assert_eq!(c.readings("alex").await?, [(8, later), (9, later)], "it was read again");
+    assert_eq!(
+        c.versions("dose_event", "alex").await?,
+        [("retracted".to_string(), first)]
+    );
+    assert_eq!(c.open_items().await?, 0);
+    Ok(())
+}
+
+/// Case 29. Two later exports hold the record, and only one of them was matched to the person. The other one is read
+/// first and asks. Its question does not keep the matched export from bringing the record back.
+#[tokio::test]
+async fn i685_a_question_of_an_unmatched_export_does_not_hold_back_a_matched_one() -> R {
+    let c = Case::new().await?;
+    let clinical = [asthma("2019-04")];
+    let first = c.import("first.zip", &export(&[8], &clinical, &[], BORN)?).await?;
+    let unmatched = c
+        .import("unmatched.zip", &export(&[8, 9], &clinical, &[], None)?)
+        .await?;
+    let later = c.import("later.zip", &export(&[8, 10], &clinical, &[], BORN)?).await?;
+    assert_eq!(c.open_items().await?, 0);
+    c.leave(first, Leaves::Withdrawn).await?;
+    let mut waiting = [c.claim().await?, c.claim().await?];
+    waiting.sort_by_key(|job| job.payload["document_id"] != json!(unmatched.to_string()));
+    for job in &waiting {
+        c.work(job).await?;
+        jobs::complete(&c.env.db.pool, job, &c.ctx.worker_id, None).await?;
+        assert_eq!(c.open_items().await?, 1, "the export without a birth date asks");
+    }
+    assert_eq!(
+        c.versions("condition", "alex").await?,
+        [("current".to_string(), later), ("retracted".to_string(), first)]
+    );
+    Ok(())
+}
+
+/// `resource` as its source labels it.
+fn labelled(mut resource: Value) -> Value {
+    resource["meta"] =
+        json!({"security": [{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "PSY"}]});
+    resource
+}
+
+/// The result, the condition and the relative of the cases below, each with its table, in an older and a newer
+/// version.
+fn result_versions() -> (&'static str, Value, Value) {
+    let new = demo_clinical("Alex")[0].clone();
+    let mut old = new.clone();
+    old["valueQuantity"]["value"] = json!(61);
+    ("observation", old, new)
+}
+
+fn condition_versions() -> (&'static str, Value, Value) {
+    ("condition", asthma("2018-01"), asthma("2019-04"))
+}
+
+fn relative_versions() -> (&'static str, Value, Value) {
+    let new = json!({"resourceType": "FamilyMemberHistory", "id": "ah-alex-aunt", "status": "completed",
+        "name": "Synthetic Aunt", "deceasedBoolean": true, "patient": {"reference": "Patient/p1"},
+        "relationship": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v3-RoleCode", "code": "MAUNT"}]},
+        "condition": [{"code": {"text": "Hay fever"}}]});
+    let mut old = new.clone();
+    old["condition"][0]["code"]["text"] = json!("Asthma");
+    ("family_member", old, new)
+}
+
+/// The older version came with a label and the newer one did not. The record that comes back keeps the label, and the
+/// file it names now is closed like it.
+async fn comes_back_with_its_label((table, old, new): (&str, Value, Value)) -> R {
+    let c = Case::new().await?;
+    let (_, later) = c.newer_version_left(&labelled(old), &new, BORN).await?;
+    assert_eq!(c.labels(table).await?, (vec!["mental_health".to_string()], later));
+    assert!(c.closed(later).await?);
+    assert_eq!(c.open_items().await?, 0);
+    Ok(())
+}
+
+/// Case 30.
+#[tokio::test]
+async fn i685_a_result_that_comes_back_keeps_its_labels() -> R {
+    comes_back_with_its_label(result_versions()).await
+}
+
+/// Case 31.
+#[tokio::test]
+async fn i685_a_record_that_comes_back_keeps_its_labels() -> R {
+    comes_back_with_its_label(condition_versions()).await
+}
+
+/// Case 32.
+#[tokio::test]
+async fn i685_a_relative_that_comes_back_keeps_its_labels() -> R {
+    comes_back_with_its_label(relative_versions()).await
+}
+
+/// Case 33. The relative carries the tag of a shared relative. With a label it stays on the profile it was on.
+#[tokio::test]
+async fn i685_a_tagged_relative_that_comes_back_keeps_its_labels() -> R {
+    let (table, mut old, mut new) = relative_versions();
+    old = labelled(old);
+    for version in [&mut old, &mut new] {
+        version["meta"]["tag"] = json!([{"system": "urn:ownhealth:shared-ancestor", "code": "synthetic-aunt"}]);
+    }
+    let c = Case::new().await?;
+    let (_, later) = c.newer_version_left(&old, &new, BORN).await?;
+    let shared: i64 = sqlx::query_scalar("select count(*) from family_ancestor")
+        .fetch_one(&c.env.db.pool)
+        .await?;
+    assert_eq!(shared, 0);
+    assert_eq!(c.labels(table).await?, (vec!["mental_health".to_string()], later));
+    Ok(())
+}
+
+/// Case 34. Nothing matched the later export to the person. The item that waits has the label, so it and its file are
+/// closed like the record was, and what the person approves keeps it.
+#[tokio::test]
+async fn i685_an_item_for_a_record_that_left_keeps_its_labels() -> R {
+    for (table, old, new) in [result_versions(), condition_versions(), relative_versions()] {
+        let c = Case::new().await?;
+        let (_, later) = c.newer_version_left(&labelled(old), &new, None).await?;
+        let waiting: Vec<(Uuid, bool)> = sqlx::query_as(
+            "select document_id, oh_held_is_sensitive(coalesce(payload->'observation', payload->'record', \
+             payload->'member')) from review_item where status = 'open'",
+        )
+        .fetch_all(&c.env.db.pool)
+        .await?;
+        assert_eq!(waiting, [(later, true)], "{table}");
+        assert!(c.closed(later).await?, "{table}");
+        c.approve().await?;
+        assert_eq!(
+            c.labels(table).await?,
+            (vec!["mental_health".to_string()], later),
+            "{table}"
+        );
+    }
+    Ok(())
+}
+
+/// Case 35. Only the older version of a relative says that it is restricted. The newer one, which kept that, leaves
+/// with its export.
+#[tokio::test]
+async fn i685_a_relative_restricted_by_an_older_version_does_not_come_back() -> R {
+    let (table, mut old, new) = relative_versions();
+    old["meta"] = json!({"tag": [{"system": "urn:ownhealth:sensitivity", "code": "restricted"}]});
+    let c = Case::new().await?;
+    let (first, later) = c.newer_version_left(&old, &new, BORN).await?;
+    let restricted: Vec<bool> = sqlx::query_scalar("select restricted from family_member where profile_id = $1")
+        .bind(c.fam.profile("alex"))
+        .fetch_all(&c.env.db.pool)
+        .await?;
+    assert_eq!(restricted, [true, true]);
+    let left = c.versions(table, "alex").await?;
+    assert_eq!(left[0], ("retracted".to_string(), first));
+    assert_eq!(c.queued_again(later).await?, 1, "it was read again");
+    assert_eq!(c.open_items().await?, 0);
     Ok(())
 }

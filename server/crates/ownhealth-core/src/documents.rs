@@ -109,9 +109,9 @@ pub fn stored_mime(kind: &str) -> Option<&'static str> {
 /// import writes: Gadgetbridge (samples adopted with `Conflict::Adopt`), the LibreView and Clarity
 /// CSV exports (one job for both; readings kept by the first file with `Conflict::Keep`), Garmin,
 /// Strava and Fitbit Takeout account exports (readings kept by the first export, from the readings
-/// document each one stores) and Apple Health exports (readings and ECGs kept by the first export). The
-/// other active exports of one of these kinds on the same profile are its peers: a retraction locks them
-/// with the export (`review_locks::DocumentState::peers`).
+/// document each one stores) and Apple Health exports (readings, ECGs and clinical records kept by the first
+/// export). The other active exports of one of these kinds on the same profile are its peers: a retraction locks
+/// them with the export (`review_locks::DocumentState::peers`).
 pub const REIMPORTED_EXPORTS: [(&str, &str); 6] = [
     ("apple_health_zip", "apple_health"),
     ("gadgetbridge_db", "gadgetbridge"),
@@ -916,6 +916,10 @@ fn short_filename(f: Option<&str>) -> Option<String> {
 /// /api/documents/{id}/retract`). An imaging study with that reason comes back when a person who may
 /// change its profile uploads the document again ([`restore_studies`]).
 pub const RETRACTED_WITH_DOCUMENT: &str = "document retracted: ";
+
+/// The status reason of a row withdrawn because its document moved to another profile, and the decision reason of the
+/// review items the move closed.
+pub const MOVED_WITH_DOCUMENT: &str = "document moved to another profile";
 
 /// The flag of a document that left together with the export that brought it (an Apple Health export's ECG).
 /// Another export that holds the same file brings back only a document with this flag: the status reason cannot
@@ -1898,6 +1902,31 @@ pub async fn file_opens_anywhere(
         Err(Error::AccessDenied { .. }) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Whether an entry that `document_id` brought can be the version before one that the caller approves. For an entry on
+/// file: [`file_opens`]. For a `withdrawn` one also when its file is on another profile now, because the entry itself
+/// stayed here. Then the caller needs the scope of the file's type, and `read:sensitive` with it for a sensitive file,
+/// as before the file moved. A refusal is the answer of an entry that does not exist.
+pub async fn earlier_file_allows(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    document_id: Uuid,
+    withdrawn: bool,
+) -> Result<bool> {
+    if file_opens(&mut *conn, perm, document_id).await? {
+        return Ok(true);
+    }
+    if !withdrawn {
+        return Ok(false);
+    }
+    let Some((profile, scope)) = document_profile_scope(&mut *conn, document_id).await? else {
+        return Ok(false);
+    };
+    if profile == Some(perm.profile.id) || !perm.has(scope) {
+        return Ok(false);
+    }
+    Ok(perm.may_read_sensitive(scope) || !document_is_sensitive(conn, document_id).await?)
 }
 
 /// Among these documents, the ones the caller can open under the file route's permission rule.

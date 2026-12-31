@@ -1460,7 +1460,7 @@ pub async fn supersede_observation_with_precision(
 
 /// The labels of a result and those of the version it replaces, the old ones first. Nothing that replaces a
 /// result takes a label away: an amended report or an update from its source mostly comes without one.
-pub(crate) fn keep_labels(new: &mut ObservationIn, old: Vec<String>) {
+pub fn keep_labels(new: &mut ObservationIn, old: Vec<String>) {
     let added = std::mem::replace(&mut new.sensitivity, old);
     for label in added {
         if !new.sensitivity.contains(&label) {

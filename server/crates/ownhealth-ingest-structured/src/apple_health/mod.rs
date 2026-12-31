@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::get_profile;
-use ownhealth_core::blobs::{BlobOwner, BlobStore, Hold};
+use ownhealth_core::blobs::{BlobOwner, BlobStore, Hold, ImportHold};
 use ownhealth_core::documents::{LEFT_WITH_EXPORT, NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::lock_set::{RowMode, lock_document};
@@ -833,19 +833,74 @@ fn not_assigned_or_retracted(document_id: Uuid) -> ImportSummary {
     summary
 }
 
+/// A stored export as its job reads it before the import's transaction ([`read_stored_export`]).
+pub(crate) struct StoredExport {
+    /// The profile that had the export then.
+    profile_id: Uuid,
+    parsed: Result<ParsedExport>,
+}
+
+/// Read the stored export `document_id` before its import's transaction, and let `recordings` hold the files that
+/// the import stores beside it. The hold is committed on a connection of its own, so this comes before the
+/// transaction: an import never waits for a second connection. `None` when nothing is to read: the export is
+/// imported, gone, or not on `queued_profile`. The import looks again under its locks.
+pub(crate) async fn read_stored_export(
+    pool: &sqlx::PgPool,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    queued_profile: Option<Uuid>,
+    recordings: &mut ImportHold<'_>,
+) -> Result<Option<StoredExport>> {
+    let stored: Option<(Uuid, Uuid, String, Value)> = sqlx::query_as(
+        "select household_id, profile_id, encode(blob_sha256, 'hex'), flags from document \
+         where id = $1 and status = 'active' and profile_id is not null and ($2::uuid is null or profile_id = $2)",
+    )
+    .bind(document_id)
+    .bind(queued_profile)
+    .fetch_optional(pool)
+    .await?;
+    let Some((household, profile_id, sha, flags)) = stored else {
+        return Ok(None);
+    };
+    if imported(&flags).is_some() {
+        return Ok(None);
+    }
+    let parsed = parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await;
+    if let Ok(parsed) = &parsed {
+        recordings.cover(household, profile_id, &parsed.recordings()).await?;
+    }
+    Ok(Some(StoredExport { profile_id, parsed }))
+}
+
+/// Import the stored export `document_id` in the caller's transaction, without a hold: the files it stores stay on
+/// disk when the caller rolls back. A job uses [`import_stored_export`].
 pub async fn import_apple_health(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
 ) -> Result<ImportSummary> {
-    import_apple_health_for_profile(conn, blobs, document_id, None).await
+    import_document(conn, blobs, document_id, None, None).await
 }
 
-pub(crate) async fn import_apple_health_for_profile(
+/// The import that a job runs of a stored export: `read` is what [`read_stored_export`] gave, and `held` the hold
+/// it took.
+pub(crate) async fn import_stored_export(
     conn: &mut PgConnection,
     blobs: &BlobStore,
     document_id: Uuid,
     queued_profile: Option<Uuid>,
+    read: Option<StoredExport>,
+    held: Option<&Hold>,
+) -> Result<ImportSummary> {
+    import_document(conn, blobs, document_id, queued_profile, Some((read, held))).await
+}
+
+async fn import_document(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    document_id: Uuid,
+    queued_profile: Option<Uuid>,
+    job: Option<(Option<StoredExport>, Option<&Hold>)>,
 ) -> Result<ImportSummary> {
     let pre: Option<(Option<Uuid>, String, String, Value)> =
         sqlx::query_as("select profile_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1")
@@ -883,8 +938,18 @@ pub(crate) async fn import_apple_health_for_profile(
         // the mark is gone: let the locks go, because the file is read without them
         look.rollback().await?;
     }
+    let of_job = job.is_some();
     // Parse the ZIP before taking the profile lock so the lock covers only database writes.
-    let parsed = match parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await {
+    let (read, held) = match job {
+        Some((Some(read), held)) if read.profile_id == profile_id => (Some(read.parsed), held),
+        _ => (None, None),
+    };
+    let unheld = of_job && read.is_none();
+    let parsed = match read {
+        Some(parsed) => parsed,
+        None => parse_export(blobs, BlobOwner::Profile(profile_id), &sha).await,
+    };
+    let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(err) => {
             let cur: Option<(Option<Uuid>, String)> =
@@ -908,21 +973,33 @@ pub(crate) async fn import_apple_health_for_profile(
     if !locked {
         return Ok(not_assigned_or_retracted(document_id));
     }
-    import_apple_health_parsed(conn, blobs, document_id, profile_id, parsed, None).await
+    if unheld {
+        // Read here because the export changed after the job looked: no hold keeps its recordings. A second reading
+        // needs none. For a first one, the move or the upload that made the change queued a job of its own.
+        let read_before: Option<bool> = sqlx::query_scalar("select flags ? 'apple_health' from document where id = $1")
+            .bind(document_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if read_before != Some(true) {
+            return Ok(not_assigned_or_retracted(document_id));
+        }
+    }
+    import_apple_health_parsed(conn, blobs, document_id, profile_id, parsed, held).await
 }
 
 /// Apply a pre-parsed Apple Health export after the caller has acquired `profile_id`'s lock.
 /// Locks the ECG files the import will file, the documents the profile holds for them and the export's
 /// row in the lock order, then reads the row again, so a concurrent retraction, move, or duplicate
 /// import stops cleanly before writing, and filing an ECG waits for no lock while the row is held.
-/// `held` keeps the ECG files until the caller's transaction commits ([`ownhealth_core::blobs::ImportHold`]).
-/// The import of a stored document has none: a second reading writes only files that a retracted document of the
-/// profile still holds.
+/// `held` keeps the ECG files until the caller's transaction commits ([`ownhealth_core::blobs::ImportHold`]). Only a
+/// second reading does without one: it writes only files that a retracted document of the profile still holds. The
+/// first import of a stored export, after a move or a confirmed birth date, stores files that nothing else holds.
 ///
 /// An export that was imported before and lost its summary is read a second time, because another export left the
-/// profile and took the readings that both hold (`retract::reimport_kind`). That run stores readings and brings back
-/// ECGs that left with an export. It does not import clinical records again, which would bring back what a person
-/// withdrew, corrected or dismissed. It does not compare the birth date again: the file was matched to the person.
+/// profile and took what both hold (`retract::reimport_kind`). That run stores readings and brings back ECGs and
+/// clinical records that left with an export. A record that a person withdrew, corrected or dismissed stays as they
+/// left it ([`fhir::import_resources_again`]). It does not compare the birth date again: the first import did, and the
+/// document keeps what it found.
 pub(crate) async fn import_apple_health_parsed(
     conn: &mut PgConnection,
     blobs: &BlobStore,
@@ -944,13 +1021,14 @@ pub(crate) async fn import_apple_health_parsed(
             "the hold of the recordings ended before they were stored; the import runs again".into(),
         ));
     }
-    let locked: Option<(Option<Uuid>, Uuid, String, String, Value)> = sqlx::query_as(
-        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags from document where id = $1",
+    let locked: Option<(Option<Uuid>, Uuid, String, String, Value, bool)> = sqlx::query_as(
+        "select profile_id, household_id, status, encode(blob_sha256, 'hex'), flags, \
+         coalesce(identity_match = 'matched', false) from document where id = $1",
     )
     .bind(document_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((cur_profile_id, household_id, cur_status, sha, cur_flags)) = locked else {
+    let Some((cur_profile_id, household_id, cur_status, sha, cur_flags, was_matched)) = locked else {
         return Ok(not_assigned_or_retracted(document_id));
     };
     if cur_status != "active" || cur_profile_id != Some(locked_profile_id) {
@@ -1016,18 +1094,16 @@ pub(crate) async fn import_apple_health_parsed(
         summary.reasons.insert("duplicate".into(), staged - inserted);
     }
 
-    if !again && !parsed.entries.is_empty() {
+    if !parsed.entries.is_empty() {
         let key = format!("apple-{}", &sha[..12]);
-        let (s, _) = fhir::import_resources(
-            &mut *conn,
-            &parsed.entries,
-            &profile,
-            document_id,
-            &key,
-            identity,
-            "Apple Health",
-        )
-        .await?;
+        let (entries, label) = (&parsed.entries, "Apple Health");
+        let (s, _) = if again {
+            // what the first import found: a record from a file that it could not match waits for a person
+            let known = if was_matched { "matched" } else { "missing" };
+            fhir::import_resources_again(&mut *conn, entries, &profile, document_id, &key, Some(known), label).await?
+        } else {
+            fhir::import_resources(&mut *conn, entries, &profile, document_id, &key, identity, label).await?
+        };
         summary.accepted += s.accepted;
         summary.queued += s.queued;
         summary.skipped += s.skipped;

@@ -1,6 +1,8 @@
 // LibreView and Dexcom Clarity CSV exports through the upload panel (slice 28): what an export brought
-// shows under the file in each registry language, the same file again adds nothing, and the sensor
+// shows under the file in each registry language, the same file again reads the same, and the sensor
 // appears on the wearables screen. Synthetic exports for Lucía Rivera (fixtures/cgm).
+// Alex only views Sam's profile and may not open every file of the household, so no line counts the
+// readings: the server sends the total alone (issue 682).
 import { expect, test, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 
@@ -19,30 +21,28 @@ async function upload(page: Page, lang: 'en' | 'es', name: string) {
 	return page.getByRole('list', { name });
 }
 
-test('a Dexcom Clarity export shows what it brought, and the same file again adds nothing', async ({ page }) => {
+test('a Dexcom Clarity export says what is about the file, and the same file again reads the same', async ({ page }) => {
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(e.message));
-	let lines = await upload(page, 'en', 'clarity-en-mgdl.csv');
-	await expect(page.locator('section.up').getByText('Dexcom Clarity CSV', { exact: true })).toBeVisible();
-	await expect(lines.getByRole('listitem')).toHaveText(
-		[
-			'8 glucose readings imported',
-			"1 marked Low: below the sensor's range, so there is no number to store",
-			"1 marked High: above the sensor's range, so there is no number to store",
-			'2 rows that are not glucose readings (insulin, food, notes, calibrations) were left out',
-			'Times read in Europe/Madrid'
-		],
-		{ timeout: 60_000 }
-	);
-	lines = await upload(page, 'en', 'clarity-en-mgdl.csv');
-	await expect(lines.getByRole('listitem').first()).toHaveText('0 glucose readings imported', { timeout: 60_000 });
-	await expect(lines.getByRole('listitem').nth(1)).toHaveText('8 already stored: not added again');
+	// the second upload is the same file again: nothing tells that its readings were stored already
+	for (let sent = 0; sent < 2; sent++) {
+		const lines = await upload(page, 'en', 'clarity-en-mgdl.csv');
+		await expect(page.locator('section.up').getByText('Dexcom Clarity CSV', { exact: true })).toBeVisible();
+		await expect(lines.getByRole('listitem')).toHaveText(
+			[
+				"1 marked Low: below the sensor's range, so there is no number to store",
+				"1 marked High: above the sensor's range, so there is no number to store",
+				'2 rows that are not glucose readings (insulin, food, notes, calibrations) were left out',
+				'Times read in Europe/Madrid'
+			],
+			{ timeout: 60_000 }
+		);
+	}
 	// the document screen says what the export is and what it holds, after a reload too
 	await page.locator('section.up').getByRole('link', { name: 'clarity-en-mgdl.csv' }).first().click();
 	await page.reload();
 	await expect(page.getByText('A CGM export from Dexcom Clarity. Its glucose readings are on Wearables: it has no pages and no rows to review.')).toBeVisible();
 	await expect(page.getByRole('list', { name: 'CGM export' }).getByRole('listitem')).toHaveText([
-		'8 glucose readings from this file',
 		'Sensor: Dexcom G7',
 		'Times read in Europe/Madrid'
 	]);
@@ -58,7 +58,6 @@ test('a LibreView export in Spanish names the column it did not read', async ({ 
 	await expect(page.locator('section.up').getByText('CSV de LibreView', { exact: true })).toBeVisible();
 	await expect(lines.getByRole('listitem')).toHaveText(
 		[
-			'6 lecturas de glucosa importadas',
 			'1 columna sin leer: Glucosa del sensor adicional mg/dL',
 			'Horas leídas en Europe/Madrid'
 		],

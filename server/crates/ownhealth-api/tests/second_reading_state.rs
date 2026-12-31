@@ -239,9 +239,10 @@ async fn told(a: &App, doc: Uuid) -> anyhow::Result<([Value; 2], Value)> {
 }
 
 /// The second reading of an Apple Health export, for a reader who may not open every profile. The file says `queued` or
-/// `failed` and changes in nothing else but its missing summary. The job list never holds the job. So nothing tells why
-/// the file is read again, which file left, a count, or why the reading failed. The word goes when the reading ends, and
-/// after a failure when the same file is uploaded again, as the page says.
+/// `failed` and changes in nothing else but its missing summary. The job list never holds the job. So neither tells why
+/// the file is read again, which file left, a count, or why the reading failed. Who may review and may open the file
+/// reads the importer's error in the "Import failed" item. The word goes when the reading ends, and after a failure when
+/// the same file is uploaded again, as the page says.
 #[tokio::test]
 async fn a_second_reading_is_told_as_a_state_alone() -> R {
     use ownhealth_core::jobs::{self, JobError};

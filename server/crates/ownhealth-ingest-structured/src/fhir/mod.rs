@@ -33,10 +33,12 @@ use ownhealth_core::access::{Permission, Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
-    ImportSource, ResourceIdentity, Version, lock_versions, resource_versions, reviewed_version,
+    ImportSource, ResourceIdentity, Version, asked_after_withdrawal, left_with_its_file, lock_versions,
+    resource_versions, reviewed_version, withdrawn_versions,
 };
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::observations::{EffectiveTiming, ObservationIn};
+use ownhealth_core::lifecycle::labels_added;
+use ownhealth_core::observations::{EffectiveTiming, ObservationIn, keep_labels};
 use ownhealth_core::provenance::{SrcIn, SrcRef};
 use ownhealth_core::records::{RecordIn, RecordOptions, add_record, supersede_record_from_source};
 use ownhealth_core::review::{ReviewItem, ReviewItemIn, RouteFact, create_item, route_fact};
@@ -727,6 +729,7 @@ async fn import_pull_in(
             base: fhir_base.clone(),
             patient: granted_patient,
         },
+        false,
     )
     .await?;
     if tally.unprojected > 0 {
@@ -779,6 +782,37 @@ pub async fn import_resources(
         None,
         None,
         FamilyNs::File,
+        false,
+    )
+    .await?;
+    Ok((summary, identity))
+}
+
+/// [`import_resources`] for a file that was imported before and is read a second time, because another file left the
+/// profile. An entry comes back only if it left with that file and nothing happened to it since
+/// ([`left_with_its_file`]). Nobody is asked about the others.
+pub(crate) async fn import_resources_again(
+    conn: &mut PgConnection,
+    entries: &[Entry],
+    profile: &Profile,
+    document_id: Uuid,
+    bundle_key: &str,
+    identity: Option<&str>,
+    label: &str,
+) -> Result<(ImportSummary, String)> {
+    let (summary, identity, _) = import_with(
+        conn,
+        entries,
+        profile,
+        document_id,
+        bundle_key,
+        identity,
+        label,
+        0,
+        None,
+        None,
+        FamilyNs::File,
+        true,
     )
     .await?;
     Ok((summary, identity))
@@ -831,6 +865,7 @@ pub async fn import_read_ns(
         signer.as_deref(),
         None,
         ns,
+        false,
     )
     .await?;
     Ok((summary, identity))
@@ -870,6 +905,7 @@ pub(crate) async fn import_read_with_signer(
         signer,
         None,
         FamilyNs::File,
+        false,
     )
     .await?;
     Ok((summary, identity))
@@ -890,6 +926,7 @@ async fn import_with(
     signer: Option<&str>,
     pull: Option<Pull<'_>>,
     family_ns: FamilyNs,
+    again: bool,
 ) -> Result<(ImportSummary, String, Tally)> {
     if let Some(e) = entries
         .iter()
@@ -981,6 +1018,7 @@ async fn import_with(
         subject,
         caller_vouched,
         placed,
+        again,
     };
     // the file's sensitivity before any entry routes: a relative read from it is compared with
     // everything the file holds, not with the entries read before it (finding 12)
@@ -1217,6 +1255,8 @@ struct Run<'a> {
     caller_vouched: bool,
     /// A person placed the file on this profile ([`family::intake::mark_placed`]).
     placed: bool,
+    /// The file was imported before ([`import_resources_again`]).
+    again: bool,
 }
 
 /// Whose family history a relative is ([`Run::family_subject`]): the identity of its own subject
@@ -1258,9 +1298,13 @@ impl Run<'_> {
         }
     }
 
-    /// (skip, superseded candidate). Same JSON from the same issuer: skip. Changed at the same issuer: a
-    /// conflict check naming the version it would replace, even when another issuer already holds the
+    /// (skip, superseded candidate, sensitive labels to keep). Same JSON from the same issuer: skip. Changed at the
+    /// same issuer: a conflict check naming the version it would replace, even when another issuer already holds the
     /// new JSON. Same JSON only from another issuer: skip. Another issuer's id otherwise: a separate fact.
+    /// A second reading of a file brings back what left with another file, and nothing else. What comes back keeps the
+    /// labels it had.
+    /// What a person withdrew stays withdrawn: the same JSON is skipped, and a change of it waits, asked once. That
+    /// holds for the same issuer, and when one of the two is not known. Another issuer's copy is a separate fact.
     /// `medicine` is the (name, code) a medication read from the Medication it references: the stored
     /// JSON is the request alone, so a changed Medication behind an unchanged request is a change too.
     async fn dedupe(
@@ -1268,7 +1312,7 @@ impl Run<'_> {
         conn: &mut PgConnection,
         identity: &ResourceIdentity<'_>,
         checks: &mut Vec<Check>,
-    ) -> Result<(bool, Option<Uuid>)> {
+    ) -> Result<(bool, Option<Uuid>, Vec<String>)> {
         if self
             .source
             .pending(
@@ -1280,29 +1324,55 @@ impl Run<'_> {
             )
             .await?
         {
-            return Ok((true, None));
+            return Ok((true, None, Vec::new()));
+        }
+        if self.again {
+            let matched = self.identity == "matched";
+            let back = if self.reviewed_ingest {
+                None
+            } else {
+                left_with_its_file(conn, self.profile.id, &self.source, identity, matched).await?
+            };
+            return Ok((back.is_none(), None, back.unwrap_or_default()));
         }
         // An assistant-supplied bundle cannot use a candidate's payload to discover a
         // previous protected resource or its identifier.
         if self.reviewed_ingest {
-            return Ok((false, None));
+            return Ok((false, None, Vec::new()));
         }
         let existing = resource_versions(conn, self.profile.id, &self.source, identity, false).await?;
         // the issuer's own versions decide first: another issuer's copy never hides its update
         if existing.iter().any(|version| version.same_issuer && version.same_json) {
-            return Ok((true, None));
+            return Ok((true, None, Vec::new()));
         }
-        if let Some(version) = existing.iter().find(|version| version.same_issuer) {
-            checks.push(Check {
-                detail: Some("changed since import".into()),
-                ..Check::fail("upstream_version", "conflict")
-            });
-            return Ok((false, Some(version.id)));
+        let mut withdrawn = withdrawn_versions(conn, self.profile.id, &self.source, identity, false).await?;
+        withdrawn.retain(|version| !version.other_issuer);
+        if withdrawn.iter().any(|version| version.same_json) {
+            return Ok((true, None, Vec::new()));
         }
-        if existing.iter().any(|version| version.same_json) {
-            return Ok((true, None));
-        }
-        Ok((false, None))
+        // a later version of it is on file, or withdrawn itself
+        withdrawn.retain(|version| !version.replaced);
+        let earlier = if let Some(version) = existing.iter().find(|version| version.same_issuer) {
+            version.id
+        } else {
+            let asked = match withdrawn.iter().find(|version| version.same_issuer) {
+                Some(version) => version.id,
+                None if existing.iter().any(|version| version.same_json) => return Ok((true, None, Vec::new())),
+                None => match withdrawn.first() {
+                    Some(version) => version.id,
+                    None => return Ok((false, None, Vec::new())),
+                },
+            };
+            if asked_after_withdrawal(conn, self.profile.id, asked, identity).await? {
+                return Ok((true, None, Vec::new()));
+            }
+            asked
+        };
+        checks.push(Check {
+            detail: Some("changed since import".into()),
+            ..Check::fail("upstream_version", "conflict")
+        });
+        Ok((false, Some(earlier), Vec::new()))
     }
 
     /// A pull's resource of a type with no table: counted into its type's summary item
@@ -1582,11 +1652,13 @@ impl Run<'_> {
         let tail = format!("{}/{rid}", e.rtype());
         let reference = format!("{}/{tail}", self.bundle_key);
         let held = |here: bool| if here { Held::Here } else { Held::Elsewhere };
+        // a second reading asks nothing: the first one did
         if matches!(m, None | Some(Mapped::Unmapped(_)))
-            && self
-                .source
-                .pending(conn, self.profile.id, &tail, &e.resource, self.reviewed_ingest)
-                .await?
+            && (self.again
+                || self
+                    .source
+                    .pending(conn, self.profile.id, &tail, &e.resource, self.reviewed_ingest)
+                    .await?)
         {
             self.skipped("duplicate");
             return Ok(Held::Elsewhere);
@@ -1641,7 +1713,7 @@ impl Run<'_> {
     ) -> Result<bool> {
         let resource = &e.resource;
         let mut checks = row.checks.clone();
-        let (skip, previous) = self
+        let (skip, previous, labels) = self
             .dedupe(
                 conn,
                 &ResourceIdentity {
@@ -1663,6 +1735,7 @@ impl Run<'_> {
         let (mut obs, norm_checks) =
             normalize_observation(conn, self.profile, self.document_id, source, row, resource, None, false).await?;
         obs.report_key = self.report_keys.get(base_tail).cloned();
+        keep_labels(&mut obs, labels);
         let names: BTreeSet<String> = checks.iter().map(|c| c.name.clone()).collect();
         checks.extend(norm_checks.into_iter().filter(|check| {
             !names.contains(&check.name)
@@ -1710,7 +1783,7 @@ impl Run<'_> {
         let medicine = record_medicine(record, &e.resource);
         // Compare what review stores. Different invalid ends are equivalent if mapping drops both.
         let kept = record.common().fhir.as_ref().unwrap_or(&e.resource);
-        let (skip, previous) = self
+        let (skip, previous, labels) = self
             .dedupe(
                 conn,
                 &ResourceIdentity {
@@ -1726,8 +1799,10 @@ impl Run<'_> {
             self.skipped("duplicate");
             return Ok(false);
         }
+        let mut record = record.clone();
+        record.common_mut().sensitivity = labels_added(labels, &record.common().sensitivity);
         // A future Encounter marked as finished needs review before it can be saved.
-        if let RecordIn::Visit(visit) = record
+        if let RecordIn::Visit(visit) = &record
             && visit.needs_planned_status()
         {
             checks.push(Check::fail("period_start", "date_invalid"));
@@ -1742,14 +1817,14 @@ impl Run<'_> {
         let decision = auto_accept(1.0, &checks, allowance, &identity, DEFAULT_THRESHOLD);
         let src = self.src(reference, record.common().effective_at);
         if decision.auto {
-            add_record(conn, record, &SrcRef::New(src), RecordOptions::new("import")).await?;
+            add_record(conn, &record, &SrcRef::New(src), RecordOptions::new("import")).await?;
             self.summary.accepted += 1;
             return Ok(true);
         }
         let mut payload = json!({
             "projection": "record",
             "record_kind": record.kind(),
-            "record": record_json(record)?,
+            "record": record_json(&record)?,
             "src": serde_json::to_value(&src)?,
             "supersedes": previous.map(|p| p.to_string()),
             "checks": serde_json::to_value(&checks)?,
@@ -2174,7 +2249,7 @@ impl Run<'_> {
             resource: &e.resource,
             medicine: dose_identity(&e.resource, &fields),
         };
-        let (skip, previous) = self.dedupe(conn, &identity, &mut checks).await?;
+        let (skip, previous, _) = self.dedupe(conn, &identity, &mut checks).await?;
         if skip {
             self.skipped("duplicate");
             return Ok(false);
@@ -2345,7 +2420,7 @@ impl Run<'_> {
         // the mapper's own checks, before the version check adds its own: a failed one holds the
         // relative on the shared route too (#328 review round 15)
         let mapped = checks.clone();
-        let (skip, previous) = self
+        let (skip, previous, labels) = self
             .dedupe(
                 conn,
                 &ResourceIdentity {
@@ -2357,6 +2432,11 @@ impl Run<'_> {
                 &mut checks,
             )
             .await?;
+        // the first reading of the file filed this relative already, also for a shared ancestor
+        if self.again && skip {
+            self.skipped("duplicate");
+            return Ok(false);
+        }
         // the relative's own subject decides its identity and its stream, never the bundle's alone
         let subject = self.family_subject(e);
         // every relative read from a file is frozen as an observation, on the local path too
@@ -2374,8 +2454,9 @@ impl Run<'_> {
         )
         .await?;
         let src = self.src(reference, None);
-        // An assistant-supplied bundle holds every relative for review on the local path, as in v1.0.4.
-        let routed = if self.reviewed_ingest {
+        // An assistant-supplied bundle holds every relative for review on the local path, as in v1.0.4. One that comes
+        // back with labels was on this profile alone, and stays there: the shared path reads the resource, not them.
+        let routed = if self.reviewed_ingest || !labels.is_empty() {
             family::intake::Routed::Local { adopt: None }
         } else {
             family::intake::route(
@@ -2390,6 +2471,8 @@ impl Run<'_> {
             )
             .await?
         };
+        let mut member = member.clone();
+        member.sensitivity = labels_added(labels, &member.sensitivity);
         let adopt = match routed {
             family::intake::Routed::Local { adopt } => adopt,
             family::intake::Routed::Published { .. } => {
@@ -2418,7 +2501,7 @@ impl Run<'_> {
         let allowance = ownhealth_core::documents::extraction_allowance(self.reviewed_ingest, allowance);
         let decision = auto_accept(1.0, &checks, allowance, &subject.identity, DEFAULT_THRESHOLD);
         if decision.auto {
-            let added = family::add(&mut *conn, member, &SrcRef::New(src), "import", None, None).await?;
+            let added = family::add(&mut *conn, &member, &SrcRef::New(src), "import", None, None).await?;
             if let Some(ancestor) = adopt {
                 family::intake::suggest_adopt(conn, &obs, self.profile.id, added.id, ancestor).await?;
             }
@@ -2427,7 +2510,7 @@ impl Run<'_> {
         }
         let mut payload = json!({
             "projection": "family_member",
-            "member": serde_json::to_value(member)?,
+            "member": serde_json::to_value(&member)?,
             "src": serde_json::to_value(&src)?,
             "supersedes": previous.map(|p| p.to_string()),
             "checks": serde_json::to_value(&checks)?,
@@ -2606,7 +2689,7 @@ async fn held_version(
 }
 
 /// Follow only manual successors. A newer imported Encounter has its own upstream version
-/// and must get its own review decision.
+/// and must get its own review decision. A withdrawn visit is a target too: the update comes after it.
 async fn visit_correction_target(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -2626,7 +2709,7 @@ async fn visit_correction_target(
 
     // Filter the lineage's snapshot status so the lock returns the target even if its status
     // changed while we waited. A fresh snapshot can then see a newly committed manual successor.
-    let (target, sensitive, source) = loop {
+    let (target, sensitive, source, withdrawn) = loop {
         let targets: Vec<(Uuid, bool, Option<Uuid>, String)> = sqlx::query_as(
             "with recursive lineage(id, status) as (
                 select id, status from encounter where id = $1 and profile_id = $2
@@ -2638,7 +2721,7 @@ async fn visit_correction_target(
              )
              select e.id, cardinality(e.sensitivity) > 0, s.document_id, e.status
              from lineage l join encounter e on e.id = l.id join src s on s.id = e.src_id
-             where l.status in ('current', 'provisional') for update of e",
+             where l.status in ('current', 'provisional', 'retracted') for update of e",
         )
         .bind(saved)
         .bind(profile)
@@ -2649,7 +2732,8 @@ async fn visit_correction_target(
         };
         match status.as_str() {
             "superseded" => continue,
-            "current" | "provisional" => break (*target, *sensitive, *source),
+            "current" | "provisional" => break (*target, *sensitive, *source, false),
+            "retracted" => break (*target, *sensitive, *source, true),
             _ => return Err(conflict()),
         }
     };
@@ -2657,7 +2741,7 @@ async fn visit_correction_target(
         return Err(conflict());
     }
     if let Some(source) = source
-        && !ownhealth_core::documents::file_opens(conn, &permission, source).await?
+        && !ownhealth_core::documents::earlier_file_allows(conn, &permission, source, withdrawn).await?
     {
         return Err(conflict());
     }

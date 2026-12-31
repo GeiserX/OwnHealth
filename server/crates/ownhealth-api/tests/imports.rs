@@ -335,7 +335,9 @@ async fn cgm_job(a: &lane_i::App, slug: &str) -> anyhow::Result<i64> {
 async fn a_wearables_import_result_shows_only_to_members_who_may_read_wearables() -> R {
     let a = app().await?;
     let alex = a.family.profile("alex");
-    let result = json!({"accepted": 32, "fit": {"heart_rate_minutes": 30, "device": "OwnHealth Test Watch"}});
+    let result = json!({"accepted": 32, "queued": 0, "skipped": 2, "reasons": {"duplicate": 2}});
+    // neither of the two may open every file of the household, so they read the total alone (issue 682)
+    let told = json!({"total": 34, "reasons": {}});
     let mut ids = Vec::new();
     for kind in [
         "import.fit",
@@ -385,7 +387,7 @@ async fn a_wearables_import_result_shows_only_to_members_who_may_read_wearables(
             anyhow::Ok(())
         }
     };
-    // the owner, and sam while his grant on alex holds wearables: every result
+    // the owner, and sam with a grant on alex that holds wearables: every result
     grant(
         "update profile_grant set categories = array_append(array_remove(categories, 'read:wearables'), \
          'read:wearables') where user_id = $1 and profile_id = $2",
@@ -394,7 +396,7 @@ async fn a_wearables_import_result_shows_only_to_members_who_may_read_wearables(
     for who in ["alex", "sam"] {
         let (s, v) = a.get(who, &uri).await?;
         assert_eq!(s, StatusCode::OK, "{v}");
-        assert!(results(&v).iter().all(|(_, r)| *r == result), "{who}: {v}");
+        assert!(results(&v).iter().all(|(_, r)| *r == told), "{who}: {v}");
     }
     // without wearables, sam sees the jobs, and the wearables results are gone
     grant(
@@ -428,7 +430,7 @@ async fn a_wearables_import_result_shows_only_to_members_who_may_read_wearables(
             .all(|job| job["filename"] == "run.fit" && job["last_error"] == "prior retry error"),
         "{owner}"
     );
-    assert!(results(&owner).iter().all(|(_, r)| *r == result), "{owner}");
+    assert!(results(&owner).iter().all(|(_, r)| *r == told), "{owner}");
     Ok(())
 }
 
@@ -777,7 +779,11 @@ async fn a_cgm_import_result_reaches_only_those_who_may_read_wearables() -> R {
     assert!(by_id(carmen)["filename"].is_null(), "{v}");
     assert!(by_id(carmen)["result"].is_null(), "{v}");
     assert_eq!(by_id(lucia)["filename"], "clarity.csv", "{v}");
-    assert_eq!(by_id(lucia)["result"]["cgm_csv"]["readings"], json!(8), "{v}");
+    assert_eq!(
+        by_id(lucia)["result"]["cgm_csv"]["devices"],
+        json!(["Dexcom G7"]),
+        "{v}"
+    );
     // with read:wearables on carmen, the result is there
     let mut c = a.conn().await?;
     let cats = ownhealth_core::access::scope_set(["read:summary", "read:records", "read:wearables"]);
@@ -978,7 +984,7 @@ async fn a_cgm_export_is_a_wearables_document() -> R {
     assert!(listed(&v), "{v}");
     let (s, v) = a.get("sam", &format!("/documents/{doc}")).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["flags"]["cgm_csv"]["readings"], json!(1), "{v}");
+    assert_eq!(v["flags"]["cgm_csv"]["unit"], json!("mg/dL"), "{v}");
     let (s, _, body) = file_as(&a, "sam", doc).await?;
     assert_eq!((s, body.as_slice()), (StatusCode::OK, CLARITY));
     assert!(!elsewhere("sam").await?);
@@ -1345,7 +1351,7 @@ async fn a_document_with_cgm_flags_needs_read_wearables_whatever_its_type() -> R
     assert!(listed(&v), "{v}");
     let (s, v) = a.get("sam", &format!("/documents/{doc}")).await?;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["flags"]["cgm_csv"]["readings"], json!(1), "{v}");
+    assert_eq!(v["flags"]["cgm_csv"], json!({"vendor": "dexcom_clarity"}), "{v}");
     let (s, _, body) = file_as(&a, "sam", doc).await?;
     assert_eq!((s, body.as_slice()), (StatusCode::OK, CLARITY));
     Ok(())
@@ -1593,7 +1599,7 @@ async fn finished_wearable_job_read_is_audited(kind: &str) -> R {
     assert!(body["jobs"][0]["result"].is_null(), "{body}");
     assert_eq!(a.count(audit).await?, 0, "polling an unfinished job");
 
-    let result = json!({"accepted": 1});
+    let result = json!({"accepted": 1, "queued": 0, "skipped": 0, "reasons": {}});
     sqlx::query("update job set state = 'done', result = $2 where id = $1")
         .bind(job)
         .bind(&result)
@@ -1616,7 +1622,8 @@ async fn finished_wearable_job_read_is_audited(kind: &str) -> R {
 
     let (status, body) = a.get("alex", &uri).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["jobs"][0]["result"], result, "{body}");
+    // Alex may not open every file of the household (issue 682)
+    assert_eq!(body["jobs"][0]["result"], json!({"total": 1, "reasons": {}}), "{body}");
     let rows: Vec<(uuid::Uuid, Option<uuid::Uuid>, i32, Vec<String>)> = sqlx::query_as(
         "select actor_id, profile_id, rows_out, resource_ids from audit_event \
          where tool = 'GET /api/jobs' and action = 'read'",

@@ -496,18 +496,14 @@ async fn a_queued_visit_correction_follows_a_later_manual_edit() -> R {
         ));
         legacy.rollback().await?;
 
-        // A removed lineage must not turn a correction into a new visit.
+        // A withdrawn lineage does not turn a correction into a separate visit: it comes after the withdrawn one.
         let mut removed = tx.begin().await?;
         ownhealth_core::lifecycle::retract(&mut removed, "encounter", latest, "corrected in error").await?;
-        assert!(matches!(
-            review::accept(&mut removed, item, user, None).await,
-            Err(ownhealth_core::Error::Lifecycle(_))
-        ));
-        assert!(
-            list_records(&mut removed, "visit", profile, None, true)
-                .await?
-                .is_empty()
-        );
+        let stored = review::accept(&mut removed, item, user, None).await?;
+        let visits = list_records(&mut removed, "visit", profile, None, true).await?;
+        assert_eq!(visits.len(), 1, "{visits:?}");
+        assert_eq!(visits[0]["id"], json!(stored[0]));
+        assert_eq!(visits[0]["supersedes"], json!(latest));
         removed.rollback().await?;
     }
 
@@ -640,10 +636,11 @@ async fn an_approval_and_a_correction_of_one_visit_never_wait_for_each_other() -
     Ok(())
 }
 
-/// A withdrawal takes the stored visit alone, so an approval can wait for one. Once it commits, the visit that the
-/// approval would replace is gone: the approval is refused and stores nothing.
+/// A withdrawal takes the stored visit alone, so an approval can wait for one. Once it commits, the approval stores the
+/// update after the withdrawn visit, which stays withdrawn, as it does for a result (issue 684). A refusal would leave
+/// a question that nobody can answer with yes, and the open question holds back every later file of the visit.
 #[tokio::test]
-async fn visit_approval_is_refused_when_the_visit_is_withdrawn_while_it_waits() -> R {
+async fn visit_approval_follows_a_withdrawal_that_commits_while_it_waits() -> R {
     let env = Env::new().await?;
     let mut tx = env.tx().await?;
     let fam = family(&mut tx).await?;
@@ -666,18 +663,19 @@ async fn visit_approval_is_refused_when_the_visit_is_withdrawn_while_it_waits() 
         anyhow::Ok(())
     });
     withdrawn?;
-    let refused = approved
-        .expect_err("the approval replaced a withdrawn visit")
-        .to_string();
-    assert!(
-        refused.contains("the visit correction target is no longer available"),
-        "{refused}"
-    );
-    approving.rollback().await?;
+    let stored = approved?;
+    approving.commit().await?;
 
     let mut tx = env.tx().await?;
     let visits = list_records(&mut tx, "visit", profile, None, true).await?;
-    assert!(visits.is_empty(), "{visits:?}");
+    assert_eq!(visits.len(), 1, "{visits:?}");
+    assert_eq!(visits[0]["id"], json!(stored[0]));
+    assert_eq!(visits[0]["supersedes"], json!(saved));
+    let old: String = sqlx::query_scalar("select status from encounter where id = $1")
+        .bind(saved)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(old, "retracted");
     Ok(())
 }
 

@@ -350,7 +350,7 @@ async fn summary_for(conn: &mut PgConnection, caller: &Caller, summary: &ImportS
     Ok(if import_total::opens_every_file(conn, &perms).await? {
         stored
     } else {
-        import_total::total_alone(&stored)
+        import_total::total_alone(None, &stored)
     })
 }
 

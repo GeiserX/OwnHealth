@@ -152,6 +152,23 @@ for (const kind of ['fhir_bundle', 'ccda', 'apple_health'])
 		}
 	});
 
+// issue 682: a device's file too
+test('a device file with its total alone says how many readings were read, and keeps the rows left out', () => {
+	const files: [string, Record<string, unknown>, number][] = [
+		['fit', { fit: { activities: 1 } }, 0],
+		['cgm_csv', { cgm_csv: { vendor: 'libreview', devices: [], other_rows: 2 } }, 2],
+		['gadgetbridge', { gadgetbridge: { devices: ['Band'] } }, 0],
+		['garmin_zip', { garmin: { files_imported: 1, not_imported: [] } }, 0],
+		['strava_zip', { strava: { files_imported: 1, not_imported: [] } }, 0],
+		['fitbit_takeout', { fitbit_takeout: { files_imported: 1, not_imported: [], rows_left_out: 3 } }, 3]
+	];
+	for (const [kind, details, out] of files) {
+		const got = adds([row('a', job(1, kind, { ...total(43), ...details }), { doc: 'd1', open: 0 })]);
+		assert.deepEqual(got.entries, { total: 43, imported: 0, review: 0, skipped: 0, read: 43, out }, kind);
+		assert.deepEqual([got.rows[0].outcome, got.unknown], ['unseen', 0], kind);
+	}
+});
+
 test('files with a total alone and files with every count add up in one receipt', () => {
 	const got = adds([
 		row('a.json', job(1, 'fhir_bundle', total(43)), { doc: 'd1', open: 0 }),

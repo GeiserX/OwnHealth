@@ -36,7 +36,8 @@ export function fitLines(result: unknown, counts: typeof COUNTS | typeof DOC_COU
 	if (!d || typeof d !== 'object') return null;
 	const details = d as Record<string, unknown>;
 	const lines: FitLine[] = [{ key: 'i2_fit_activities', n: num(details.activities) }];
-	for (const [field, key] of counts) lines.push({ key, n: num(details[field]) });
+	// a count that the server left out (the total alone, issue 682) is not known, and never shown as 0
+	for (const [field, key] of counts) if (field in details) lines.push({ key, n: num(details[field]) });
 	const reasons = r.reasons && typeof r.reasons === 'object' ? (r.reasons as Record<string, unknown>) : {};
 	for (const k of FIT_REASONS) {
 		const n = num(reasons[k]);

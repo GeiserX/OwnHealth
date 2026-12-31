@@ -53,6 +53,11 @@ const AUDITED: &[(&str, &str)] = &[
         "ownhealth-core/src/lifecycle.rs",
         "select * from {t} where id = $1 for update",
     ),
+    // The version an update of a withdrawn fact comes after: the same tables, checked the same way.
+    (
+        "ownhealth-core/src/lifecycle.rs",
+        "select status, sensitivity from {t} where id = $1 and profile_id = $2 for update",
+    ),
     // The record a change replaces: observation or a `records::KINDS` table.
     (
         "ownhealth-mcp/src/tools/records/changes.rs",

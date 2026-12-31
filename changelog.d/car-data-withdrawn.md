@@ -1,0 +1,3 @@
+### Fixed
+
+- **A record that you withdrew stays withdrawn when its source sends it again.** A FHIR file that held the entry again stored it again. This happened to conditions, medicines, allergies, vaccines, procedures, visits, results and relatives, also when you had corrected the entry before you withdrew it. Now the import skips an entry that did not change. When the source changed the entry, the new version waits in Import & review, and you are asked once. If you approve it, OwnHealth stores it after the withdrawn version, with the sensitive labels of that version. If you decline it, the entry stays withdrawn. An entry that left because its file was removed or moved still comes back with another file that holds it.

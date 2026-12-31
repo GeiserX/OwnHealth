@@ -1282,32 +1282,6 @@ fn accept_candidate_boxed<'c>(
     Box::pin(accept_candidate(conn, item, user_id, edits, false, None))
 }
 
-/// The version that an update of the withdrawn result `old` comes after, and its labels: `old`, or the last of the
-/// updates accepted since when that one was withdrawn too. None when `old` was not withdrawn, or when one of those
-/// updates is on file: a result has one version on file.
-async fn last_withdrawn(conn: &mut PgConnection, old: Uuid, profile: Uuid) -> Result<Option<(Uuid, Vec<String>)>> {
-    let mut version = old;
-    loop {
-        // an insert of the next version waits for this lock, or it is over and the query below finds it
-        let row: Option<(String, Vec<String>)> =
-            sqlx::query_as("select status, sensitivity from observation where id = $1 and profile_id = $2 for update")
-                .bind(version)
-                .bind(profile)
-                .fetch_optional(&mut *conn)
-                .await?;
-        let next: Option<Uuid> = sqlx::query_scalar("select id from observation where supersedes = $1")
-            .bind(version)
-            .fetch_optional(&mut *conn)
-            .await?;
-        match (row, next) {
-            (Some((status, _)), _) if version == old && status != "retracted" => return Ok(None),
-            (Some(_), Some(next)) => version = next,
-            (Some((status, labels)), None) if status == "retracted" => return Ok(Some((version, labels))),
-            _ => return Ok(None),
-        }
-    }
-}
-
 /// The version that an update of the stored result `named` replaces, held until the request ends. It is the newest one
 /// when `named` was only derived again since the import and still reads the same (#651), or when it is `seen`, a
 /// version that the caller checked for its reader ([`OnCard`]). Otherwise it is `named` itself, which the write
@@ -1416,7 +1390,9 @@ async fn accept_candidate(
         match supersede_observation_with_options(&mut *conn, old, &obs, &src, "updated at the source", &options).await {
             Ok(c) => committed = Some(c),
             Err(e @ Error::Lifecycle(_)) => {
-                let Some((last, labels)) = last_withdrawn(&mut *conn, old, obs.profile_id).await? else {
+                let Some((last, labels)) =
+                    crate::lifecycle::last_withdrawn(&mut *conn, "observation", old, obs.profile_id).await?
+                else {
                     return Err(e);
                 };
                 crate::observations::keep_labels(&mut obs, labels);

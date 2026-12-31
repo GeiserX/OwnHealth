@@ -181,14 +181,51 @@ pub async fn closed_versions(
 /// The sensitive labels of a new version that comes from a source: first those of `old`, the version it replaces, then
 /// its own. Such an update mostly comes without the labels a person or an earlier export gave the fact.
 pub(crate) fn labels_kept(old: &Map<String, Value>, new: &[String]) -> Result<Vec<String>> {
-    let mut labels: Vec<String> =
-        serde_json::from_value(old["sensitivity"].clone()).map_err(|e| Error::Invalid(e.to_string()))?;
+    let labels = serde_json::from_value(old["sensitivity"].clone()).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(labels_added(labels, new))
+}
+
+/// `labels` and the ones of `new` that are not among them.
+pub fn labels_added(mut labels: Vec<String>, new: &[String]) -> Vec<String> {
     for label in new {
         if !labels.contains(label) {
             labels.push(label.clone());
         }
     }
-    Ok(labels)
+    labels
+}
+
+/// The version that an update of the withdrawn row `old` comes after, and its labels: `old`, or the last of the
+/// updates accepted since when that one was withdrawn too. None when `old` was not withdrawn, or when one of those
+/// updates is on file: a fact has one version on file.
+pub(crate) async fn last_withdrawn(
+    conn: &mut PgConnection,
+    table: &str,
+    old: Uuid,
+    profile: Uuid,
+) -> Result<Option<(Uuid, Vec<String>)>> {
+    let t = checked(table)?;
+    let mut version = old;
+    loop {
+        // an insert of the next version waits for this lock, or it is over and the query below finds it
+        let row: Option<(String, Vec<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+            "select status, sensitivity from {t} where id = $1 and profile_id = $2 for update"
+        )))
+        .bind(version)
+        .bind(profile)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let next: Option<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!("select id from {t} where supersedes = $1")))
+            .bind(version)
+            .fetch_optional(&mut *conn)
+            .await?;
+        match (row, next) {
+            (Some((status, _)), _) if version == old && status != "retracted" => return Ok(None),
+            (Some(_), Some(next)) => version = next,
+            (Some((status, labels)), None) if status == "retracted" => return Ok(Some((version, labels))),
+            _ => return Ok(None),
+        }
+    }
 }
 
 /// Every version of a fact, oldest first, following `supersedes` both ways.
