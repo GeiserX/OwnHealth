@@ -1906,7 +1906,8 @@ pub async fn file_opens_anywhere(
 
 /// Whether an entry that `document_id` brought can be the version before one that the caller approves. For an entry on
 /// file: [`file_opens`]. For a `withdrawn` one also when its file is on another profile now, because the entry itself
-/// stayed here. Then the scope of the file's type decides alone: nothing else of the file there is looked at.
+/// stayed here. Then the caller needs the scope of the file's type, and `read:sensitive` with it for a sensitive file,
+/// as before the file moved. A refusal is the answer of an entry that does not exist.
 pub async fn earlier_file_allows(
     conn: &mut PgConnection,
     perm: &crate::access::Permission,
@@ -1919,8 +1920,13 @@ pub async fn earlier_file_allows(
     if !withdrawn {
         return Ok(false);
     }
-    let place = document_profile_scope(conn, document_id).await?;
-    Ok(place.is_some_and(|(profile, scope)| profile != Some(perm.profile.id) && perm.has(scope)))
+    let Some((profile, scope)) = document_profile_scope(&mut *conn, document_id).await? else {
+        return Ok(false);
+    };
+    if profile == Some(perm.profile.id) || !perm.has(scope) {
+        return Ok(false);
+    }
+    Ok(perm.may_read_sensitive(scope) || !document_is_sensitive(conn, document_id).await?)
 }
 
 /// Among these documents, the ones the caller can open under the file route's permission rule.

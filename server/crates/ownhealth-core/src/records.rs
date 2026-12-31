@@ -974,7 +974,7 @@ async fn replace_record(
     lifecycle::mark_superseded(&mut tx, table, old_id, Some(reason)).await?;
     // the recorded decision follows the medicine to its new version, as the label photos below do
     let carried;
-    let new = if retain_decision {
+    let new = if retain_decision && matches!(new, RecordIn::Medication(_)) {
         let mut record = new.clone();
         keep_decision(&mut record, &old);
         carried = record;

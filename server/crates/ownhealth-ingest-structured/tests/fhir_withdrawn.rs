@@ -7,8 +7,11 @@ mod common;
 use std::slice::from_ref;
 
 use common::{Env, JSON, R, family, fhir_file, store_doc};
+use ownhealth_core::access::{all_scopes, set_grant};
 use ownhealth_core::demo::Family;
-use ownhealth_core::documents::{MOVED_WITH_DOCUMENT, RETRACTED_WITH_DOCUMENT, mark_reviewed_ingest};
+use ownhealth_core::documents::{
+    MOVED_WITH_DOCUMENT, RETRACTED_WITH_DOCUMENT, document_is_sensitive, mark_reviewed_ingest,
+};
 use ownhealth_core::family::{self, LinkChange, MemberIn};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{correct_observation, get_observation_for_profile, retract_observation};
@@ -585,16 +588,15 @@ async fn a_withdrawn_medicine_named_by_another_resource_stays_withdrawn() -> R {
     Ok(())
 }
 
-/// Import `sent` in a file that an assistant sent, and approve it. The new version comes after `withdrawn` and keeps its
-/// label, or what happened in its place.
-async fn approved_after(
+/// Import `sent` in a file that an assistant sent, and approve it as `user`. The new version.
+async fn approved(
     conn: &mut PgConnection,
     env: &Env,
     fam: &Family,
     table: &str,
     sent: &Value,
-    withdrawn: Uuid,
-) -> anyhow::Result<Result<(), String>> {
+    user: Uuid,
+) -> anyhow::Result<Uuid> {
     let data = file_of(ISSUER, "reviewed", from_ref(sent))?;
     let doc = store_doc(&mut *conn, &env.blobs, fam, "alex", &data, "export.json", JSON).await?;
     mark_reviewed_ingest(&mut *conn, doc).await?;
@@ -604,11 +606,27 @@ async fn approved_after(
         anyhow::bail!("{table}: {} waiting", items.len());
     };
     assert!(item.payload["supersedes"].is_null(), "{table}: the item tells of it");
-    let stored = review::accept(&mut *conn, item.id, fam.user("alex"), None).await?;
+    let stored = review::accept(&mut *conn, item.id, user, None).await?;
+    let [stored] = stored[..] else {
+        anyhow::bail!("{table}: {stored:?}");
+    };
+    Ok(stored)
+}
+
+/// [`approved`] as Alex. The new version comes after `withdrawn` and keeps its label, or what happened in its place.
+async fn approved_after(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &Family,
+    table: &str,
+    sent: &Value,
+    withdrawn: Uuid,
+) -> anyhow::Result<Result<(), String>> {
+    let stored = approved(&mut *conn, env, fam, table, sent, fam.user("alex")).await?;
     let now = shown(&mut *conn, fam, table).await?;
-    let labels = state(&mut *conn, table, stored[0]).await?.1;
+    let labels = state(&mut *conn, table, stored).await?.1;
     Ok(
-        if now == [(stored[0], Some(withdrawn))] && labels.iter().any(|label| label == LABEL) {
+        if now == [(stored, Some(withdrawn))] && labels.iter().any(|label| label == LABEL) {
             Ok(())
         } else {
             Err(format!("{table}: {now:?} shown, labels {labels:?}"))
@@ -706,6 +724,136 @@ async fn an_update_of_a_withdrawn_visit_can_be_approved_after_its_file_moved() -
         "the update comes after the withdrawn visit"
     );
     assert_eq!(state(&mut tx, table, stored[0]).await?.1, [LABEL], "its label");
+    Ok(())
+}
+
+/// Sam reviews Alex's records, with the right to the sensitive ones or without it.
+async fn sam_reviews(conn: &mut PgConnection, fam: &Family, sensitive: bool) -> anyhow::Result<Uuid> {
+    let (sam, all) = (fam.user("sam"), all_scopes());
+    // a caregiver reads the records and not the sensitive ones
+    let scopes = sensitive.then_some(&all);
+    let (alex, by) = (fam.profile("alex"), Some(fam.user("alex")));
+    set_grant(conn, sam, alex, "caregiver", scopes, by, None).await?;
+    Ok(sam)
+}
+
+/// A condition with a sensitive label. It makes the file that holds it sensitive.
+fn sensitive_condition() -> anyhow::Result<Value> {
+    let mut condition = resource("alex-rivera-htn")?;
+    condition["meta"]["security"] =
+        json!([{"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "HIV"}]);
+    Ok(condition)
+}
+
+/// A relative without a label can be restricted. A person withdrew it, and its file moved. An approval by a reviewer
+/// without the right to sensitive records stores a new relative, as if there was no earlier one. With the right the new
+/// one comes after it and stays restricted.
+#[tokio::test]
+async fn an_approval_tells_of_a_restricted_relative_only_who_may_read_it() -> R {
+    let env = Env::new().await?;
+    let mother = entries()?
+        .into_iter()
+        .find(|entry| matches!(entry.correction, Correction::Relative(_)));
+    let Entry { sent, correction, .. } = mother.expect("a relative");
+    let table = correction.table()?;
+    let mut marked = sent.clone();
+    family::mark_restricted(&mut marked);
+    for sensitive in [false, true] {
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let (file, withdrawn) = imported(&mut tx, &env, &fam, from_ref(&marked), table).await?;
+        withdraw(&mut tx, withdrawn, &correction).await?;
+        moved_to_lucia(&mut tx, &env, &fam, file).await?;
+        let user = sam_reviews(&mut tx, &fam, sensitive).await?;
+        let stored = approved(&mut tx, &env, &fam, table, &sent, user).await?;
+        let now = shown(&mut tx, &fam, table).await?;
+        let labels = state(&mut tx, table, stored).await?.1;
+        let restricted: bool = sqlx::query_scalar("select restricted from family_member where id = $1")
+            .bind(stored)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(
+            (now, labels, restricted),
+            (vec![(stored, sensitive.then_some(withdrawn))], Vec::new(), sensitive),
+            "may read it {sensitive}"
+        );
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
+/// The same for an entry without a label whose file is sensitive because of another entry in it.
+#[tokio::test]
+async fn an_approval_tells_of_an_entry_of_a_sensitive_file_only_who_may_read_it() -> R {
+    let env = Env::new().await?;
+    let correction = Correction::Record("allergy", "substance", "Penicillin, corrected");
+    let table = correction.table()?;
+    let sent = [resource("alex-rivera-pen")?, sensitive_condition()?];
+    for sensitive in [false, true] {
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let (file, withdrawn) = imported(&mut tx, &env, &fam, &sent, table).await?;
+        withdraw(&mut tx, withdrawn, &correction).await?;
+        moved_to_lucia(&mut tx, &env, &fam, file).await?;
+        assert!(document_is_sensitive(&mut tx, file).await?, "the file is sensitive");
+        assert!(
+            state(&mut tx, table, withdrawn).await?.1.is_empty(),
+            "the entry has no label"
+        );
+        let user = sam_reviews(&mut tx, &fam, sensitive).await?;
+        let stored = approved(&mut tx, &env, &fam, table, &sent[0], user).await?;
+        assert_eq!(
+            shown(&mut tx, &fam, table).await?,
+            [(stored, sensitive.then_some(withdrawn))],
+            "may read it {sensitive}"
+        );
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
+/// The same for an update of a visit from a sensitive file. Without the right the refusal is the one of a visit that
+/// does not exist.
+#[tokio::test]
+async fn an_update_of_a_visit_of_a_sensitive_file_is_refused_as_if_there_was_none() -> R {
+    let env = Env::new().await?;
+    let visit = entries()?
+        .into_iter()
+        .find(|entry| matches!(entry.correction, Correction::Record("visit", ..)));
+    let Entry {
+        sent,
+        update,
+        correction,
+    } = visit.expect("a visit");
+    let table = correction.table()?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let sent = [sent, sensitive_condition()?];
+    let (file, withdrawn) = imported(&mut tx, &env, &fam, &sent, table).await?;
+    withdraw(&mut tx, withdrawn, &correction).await?;
+    let item = asked(&mut tx, &env, &fam, table, ("update", from_ref(&update)), withdrawn)
+        .await?
+        .expect("the update waits");
+    moved_to_lucia(&mut tx, &env, &fam, file).await?;
+    assert!(document_is_sensitive(&mut tx, file).await?, "the file is sensitive");
+    let user = sam_reviews(&mut tx, &fam, false).await?;
+    let mut refused = Vec::new();
+    for target in [Uuid::new_v4(), withdrawn] {
+        sqlx::query(
+            "update review_item set payload = jsonb_set(payload, '{supersedes}', to_jsonb($2::text)) where id = $1",
+        )
+        .bind(item)
+        .bind(target.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let answer = review::accept(&mut tx, item, user, None).await;
+        refused.push(answer.map_err(|e| format!("{e:?}")));
+    }
+    assert!(refused[0].is_err(), "a visit that does not exist: {refused:?}");
+    assert_eq!(refused[1], refused[0], "the visit of the sensitive file");
+    let user = sam_reviews(&mut tx, &fam, true).await?;
+    let stored = review::accept(&mut tx, item, user, None).await?;
+    assert_eq!(shown(&mut tx, &fam, table).await?, [(stored[0], Some(withdrawn))]);
     Ok(())
 }
 
