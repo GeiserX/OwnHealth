@@ -904,6 +904,21 @@ pub async fn supersede_record_with_decision(
     replace_record(conn, old_id, new, src, accepted_by, reason, retain_decision, false).await
 }
 
+/// A new version of a medicine that says nothing of the decision (a source update, a correction from a form without
+/// it) keeps the one that the person recorded on the version `old`.
+fn keep_decision(new: &mut RecordIn, old: &Map<String, Value>) {
+    let RecordIn::Medication(m) = new else {
+        return;
+    };
+    if m.decision.is_some() || m.decision_reason.is_some() || m.decision_on.is_some() {
+        return;
+    }
+    let text = |k: &str| old.get(k).and_then(Value::as_str).map(str::to_string);
+    m.decision = text("decision");
+    m.decision_reason = text("decision_reason");
+    m.decision_on = text("decision_on").and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok());
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn replace_record(
     conn: &mut PgConnection,
@@ -931,6 +946,16 @@ async fn replace_record(
     {
         let mut record = new.clone();
         record.common_mut().sensitivity = lifecycle::labels_added(labels, &new.common().sensitivity);
+        if retain_decision && matches!(record, RecordIn::Medication(_)) {
+            let old: sqlx::types::Json<Map<String, Value>> = sqlx::query_scalar(
+                "select jsonb_build_object('decision', decision, 'decision_reason', decision_reason, \
+                 'decision_on', decision_on) from medication_statement where id = $1",
+            )
+            .bind(last)
+            .fetch_one(&mut *tx)
+            .await?;
+            keep_decision(&mut record, &old);
+        }
         let options = RecordOptions {
             accepted_by,
             status: "current",
@@ -947,22 +972,15 @@ async fn replace_record(
         ));
     }
     lifecycle::mark_superseded(&mut tx, table, old_id, Some(reason)).await?;
-    // A new version that says nothing of the decision (a source update, a correction from a form
-    // without it) keeps the person's recorded decision, as the label photos below do.
+    // the recorded decision follows the medicine to its new version, as the label photos below do
     let carried;
-    let new = match new {
-        RecordIn::Medication(m)
-            if retain_decision && m.decision.is_none() && m.decision_reason.is_none() && m.decision_on.is_none() =>
-        {
-            let text = |k: &str| old.get(k).and_then(Value::as_str).map(str::to_string);
-            let mut m = m.clone();
-            m.decision = text("decision");
-            m.decision_reason = text("decision_reason");
-            m.decision_on = text("decision_on").and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok());
-            carried = RecordIn::Medication(m);
-            &carried
-        }
-        other => other,
+    let new = if retain_decision {
+        let mut record = new.clone();
+        keep_decision(&mut record, &old);
+        carried = record;
+        &carried
+    } else {
+        new
     };
     let labelled;
     let new = if keep_labels {

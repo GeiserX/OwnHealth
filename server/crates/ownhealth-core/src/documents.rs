@@ -1904,6 +1904,25 @@ pub async fn file_opens_anywhere(
     }
 }
 
+/// Whether an entry that `document_id` brought can be the version before one that the caller approves. For an entry on
+/// file: [`file_opens`]. For a `withdrawn` one also when its file is on another profile now, because the entry itself
+/// stayed here. Then the scope of the file's type decides alone: nothing else of the file there is looked at.
+pub async fn earlier_file_allows(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    document_id: Uuid,
+    withdrawn: bool,
+) -> Result<bool> {
+    if file_opens(&mut *conn, perm, document_id).await? {
+        return Ok(true);
+    }
+    if !withdrawn {
+        return Ok(false);
+    }
+    let place = document_profile_scope(conn, document_id).await?;
+    Ok(place.is_some_and(|(profile, scope)| profile != Some(perm.profile.id) && perm.has(scope)))
+}
+
 /// Among these documents, the ones the caller can open under the file route's permission rule.
 pub async fn files_open(
     conn: &mut PgConnection,

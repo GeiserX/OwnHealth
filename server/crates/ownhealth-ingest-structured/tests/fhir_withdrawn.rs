@@ -585,6 +585,50 @@ async fn a_withdrawn_medicine_named_by_another_resource_stays_withdrawn() -> R {
     Ok(())
 }
 
+/// Import `sent` in a file that an assistant sent, and approve it. The new version comes after `withdrawn` and keeps its
+/// label, or what happened in its place.
+async fn approved_after(
+    conn: &mut PgConnection,
+    env: &Env,
+    fam: &Family,
+    table: &str,
+    sent: &Value,
+    withdrawn: Uuid,
+) -> anyhow::Result<Result<(), String>> {
+    let data = file_of(ISSUER, "reviewed", from_ref(sent))?;
+    let doc = store_doc(&mut *conn, &env.blobs, fam, "alex", &data, "export.json", JSON).await?;
+    mark_reviewed_ingest(&mut *conn, doc).await?;
+    import_fhir(&mut *conn, &env.blobs, doc).await?;
+    let items = waiting(&mut *conn, doc).await?;
+    let [item] = &items[..] else {
+        anyhow::bail!("{table}: {} waiting", items.len());
+    };
+    assert!(item.payload["supersedes"].is_null(), "{table}: the item tells of it");
+    let stored = review::accept(&mut *conn, item.id, fam.user("alex"), None).await?;
+    let now = shown(&mut *conn, fam, table).await?;
+    let labels = state(&mut *conn, table, stored[0]).await?.1;
+    Ok(
+        if now == [(stored[0], Some(withdrawn))] && labels.iter().any(|label| label == LABEL) {
+            Ok(())
+        } else {
+            Err(format!("{table}: {now:?} shown, labels {labels:?}"))
+        },
+    )
+}
+
+/// Move `file` to Lucía's profile. An entry of it that a person withdrew before stays on Alex's.
+async fn moved_to_lucia(conn: &mut PgConnection, env: &Env, fam: &Family, file: Uuid) -> R {
+    let lucia = fam.profile("lucia");
+    ownhealth_ingest_pdf::assign_document_as_system(&mut *conn, &env.blobs, file, lucia, fam.user("alex"), None)
+        .await?;
+    let on: Option<Uuid> = sqlx::query_scalar("select profile_id from document where id = $1")
+        .bind(file)
+        .fetch_one(conn)
+        .await?;
+    assert_eq!(on, Some(lucia), "the file moved");
+    Ok(())
+}
+
 /// Every entry of a file that an assistant sent waits for a person, and the import tells nothing of what is stored. The
 /// approval finds the withdrawn version, also when nothing says who issued it: the new one comes after it and keeps its
 /// label.
@@ -602,27 +646,117 @@ async fn an_approved_entry_of_a_reviewed_file_comes_after_the_withdrawn_one() ->
                 let reason = format!("{RETRACTED_WITH_DOCUMENT}synthetic wrong file");
                 retract_document_facts_as_system(&mut tx, file, &reason).await?;
             }
-            let data = file_of(ISSUER, "reviewed", from_ref(&sent))?;
-            let doc = store_doc(&mut tx, &env.blobs, &fam, "alex", &data, "export.json", JSON).await?;
-            mark_reviewed_ingest(&mut tx, doc).await?;
-            import_fhir(&mut tx, &env.blobs, doc).await?;
-            let items = waiting(&mut tx, doc).await?;
-            let [item] = &items[..] else {
-                anyhow::bail!("{table}: {} waiting", items.len());
-            };
-            assert!(item.payload["supersedes"].is_null(), "{table}: the item tells of it");
-            let stored = review::accept(&mut tx, item.id, fam.user("alex"), None).await?;
-            let now = shown(&mut tx, &fam, table).await?;
-            let labels = state(&mut tx, table, stored[0]).await?.1;
-            if now != [(stored[0], Some(withdrawn))] || !labels.iter().any(|label| label == LABEL) {
-                wrong.push(format!(
-                    "{table}, file left {file_left}: {now:?} shown, labels {labels:?}"
-                ));
+            if let Err(what) = approved_after(&mut tx, &env, &fam, table, &sent, withdrawn).await? {
+                wrong.push(format!("file left {file_left}, {what}"));
             }
             tx.rollback().await?;
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// The same when the file of the withdrawn entry is on another profile now: the entry stayed, and its label counts.
+#[tokio::test]
+async fn an_approved_entry_comes_after_the_withdrawn_one_whose_file_moved() -> R {
+    let env = Env::new().await?;
+    let mut wrong: Vec<String> = Vec::new();
+    for Entry { sent, correction, .. } in entries()? {
+        let table = correction.table()?;
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let (file, withdrawn) = imported_and_withdrawn(&mut tx, &env, &fam, from_ref(&sent), &correction).await?;
+        moved_to_lucia(&mut tx, &env, &fam, file).await?;
+        wrong.extend(
+            approved_after(&mut tx, &env, &fam, table, &sent, withdrawn)
+                .await?
+                .err(),
+        );
+        tx.rollback().await?;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// An update of a withdrawn visit waits, and then the file of that visit moves to another profile. The person can still
+/// approve the update.
+#[tokio::test]
+async fn an_update_of_a_withdrawn_visit_can_be_approved_after_its_file_moved() -> R {
+    let env = Env::new().await?;
+    let visit = entries()?
+        .into_iter()
+        .find(|entry| matches!(entry.correction, Correction::Record("visit", ..)));
+    let Entry {
+        sent,
+        update,
+        correction,
+    } = visit.expect("a visit");
+    let table = correction.table()?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (file, withdrawn) = imported_and_withdrawn(&mut tx, &env, &fam, from_ref(&sent), &correction).await?;
+    let item = asked(&mut tx, &env, &fam, table, ("update", from_ref(&update)), withdrawn)
+        .await?
+        .expect("the update waits");
+    moved_to_lucia(&mut tx, &env, &fam, file).await?;
+    let stored = review::accept(&mut tx, item, fam.user("alex"), None).await?;
+    assert_eq!(
+        shown(&mut tx, &fam, table).await?,
+        [(stored[0], Some(withdrawn))],
+        "the update comes after the withdrawn visit"
+    );
+    assert_eq!(state(&mut tx, table, stored[0]).await?.1, [LABEL], "its label");
+    Ok(())
+}
+
+/// A person decided to stop a medicine and then withdrew it. An update that they approve keeps the decision, its reason
+/// and its day, unless they approve it with another decision.
+#[tokio::test]
+async fn an_update_of_a_withdrawn_medicine_keeps_the_decision() -> R {
+    type Decision = (Option<String>, Option<String>, Option<String>);
+    let env = Env::new().await?;
+    let medicine = entries()?
+        .into_iter()
+        .find(|entry| matches!(entry.correction, Correction::Record("medication", ..)));
+    let Entry {
+        sent,
+        update,
+        correction,
+    } = medicine.expect("a medicine");
+    let table = correction.table()?;
+    let stopped = json!({"decision": "stop", "decision_reason": "synthetic side effect", "decision_on": "2026-03-02"});
+    for (edits, expected) in [
+        (None, [Some("stop"), Some("synthetic side effect"), Some("2026-03-02")]),
+        (Some(json!({"decision": "keep"})), [Some("keep"), None, None]),
+    ] {
+        let mut tx = env.tx().await?;
+        let fam = family(&mut tx).await?;
+        let (alex, user) = (fam.profile("alex"), fam.user("alex"));
+        let (_, first) = imported(&mut tx, &env, &fam, from_ref(&sent), table).await?;
+        let row = list_records(&mut tx, "medication", alex, None, true).await?;
+        let patch = stopped.as_object().expect("fields");
+        let record = prepare_record_patch("medication", alex, row.first(), patch)?;
+        let src = SrcRef::New(SrcIn::manual(Some(user)));
+        let decided =
+            supersede_record_with_decision(&mut tx, first, &record, &src, "person", "decision recorded", false)
+                .await?
+                .id;
+        withdraw(&mut tx, decided, &correction).await?;
+        let item = asked(&mut tx, &env, &fam, table, ("update", from_ref(&update)), decided)
+            .await?
+            .expect("the update waits");
+        let stored = review::accept(&mut tx, item, user, edits.as_ref()).await?;
+        assert_eq!(shown(&mut tx, &fam, table).await?, [(stored[0], Some(decided))]);
+        let decision: Decision = sqlx::query_as(
+            "select decision, decision_reason, decision_on::text from medication_statement where id = $1",
+        )
+        .bind(stored[0])
+        .fetch_one(&mut *tx)
+        .await?;
+        let [code, reason, day] = expected.map(|text| text.map(str::to_owned));
+        assert_eq!(decision, (code, reason, day), "approved with {edits:?}");
+        tx.rollback().await?;
+    }
     Ok(())
 }
 

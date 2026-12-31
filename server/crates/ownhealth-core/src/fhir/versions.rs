@@ -721,7 +721,7 @@ pub async fn reviewed_version(
             continue;
         }
         if let Some(source) = candidate.source.document_id
-            && !crate::documents::file_opens(conn, &permission, source).await?
+            && !crate::documents::earlier_file_allows(conn, &permission, source, n >= live).await?
         {
             continue;
         }

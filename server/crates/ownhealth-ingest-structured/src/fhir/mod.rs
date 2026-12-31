@@ -2709,7 +2709,7 @@ async fn visit_correction_target(
 
     // Filter the lineage's snapshot status so the lock returns the target even if its status
     // changed while we waited. A fresh snapshot can then see a newly committed manual successor.
-    let (target, sensitive, source) = loop {
+    let (target, sensitive, source, withdrawn) = loop {
         let targets: Vec<(Uuid, bool, Option<Uuid>, String)> = sqlx::query_as(
             "with recursive lineage(id, status) as (
                 select id, status from encounter where id = $1 and profile_id = $2
@@ -2732,7 +2732,8 @@ async fn visit_correction_target(
         };
         match status.as_str() {
             "superseded" => continue,
-            "current" | "provisional" | "retracted" => break (*target, *sensitive, *source),
+            "current" | "provisional" => break (*target, *sensitive, *source, false),
+            "retracted" => break (*target, *sensitive, *source, true),
             _ => return Err(conflict()),
         }
     };
@@ -2740,7 +2741,7 @@ async fn visit_correction_target(
         return Err(conflict());
     }
     if let Some(source) = source
-        && !ownhealth_core::documents::file_opens(conn, &permission, source).await?
+        && !ownhealth_core::documents::earlier_file_allows(conn, &permission, source, withdrawn).await?
     {
         return Err(conflict());
     }
