@@ -2,9 +2,11 @@ import { expect, test } from '@playwright/test';
 
 test('Fitbit Takeout imports both layouts and explains an unsupported ZIP in English and Spanish', async ({ page }) => {
 	const files = ['legacy.zip', 'google-data.zip', 'unrecognized.zip'];
+	// the second round sends the same files again. Alex only views Sam's profile and may not open every file of the
+	// household, so both tell the total alone, and not that the readings were stored already (issue 682)
 	for (const [lang, upload, label, readings, refusal] of [
-		['en', 'Upload', 'Fitbit Takeout', '4 readings added', 'This ZIP has no supported Fitbit export files.'],
-		['es', 'Subir', 'Exportación de Fitbit', 'Nada nuevo: las 4 mediciones ya estaban', 'Este ZIP no contiene archivos de Fitbit compatibles.']
+		['en', 'Upload', 'Fitbit Takeout', 'Entries read: 4', 'This ZIP has no supported Fitbit export files.'],
+		['es', 'Subir', 'Exportación de Fitbit', 'Entradas leídas: 4', 'Este ZIP no contiene archivos de Fitbit compatibles.']
 	]) {
 		await page.goto('/import-review');
 		await page.locator('header .lpick > button').click();
@@ -15,7 +17,7 @@ test('Fitbit Takeout imports both layouts and explains an unsupported ZIP in Eng
 		if ((await open.getAttribute('aria-expanded')) !== 'true') await open.click();
 		const panel = page.locator('section.up');
 		await panel.locator('input[type=file]').first().setInputFiles(files.map((file) => `../fixtures/fitbit/${file}`));
-		await expect(panel.getByText(readings, { exact: true })).toHaveCount(2, { timeout: 60_000 });
+		await expect(panel.locator('.rc-line').getByText(readings, { exact: true })).toHaveCount(2, { timeout: 60_000 });
 		await expect(panel.getByText(label, { exact: true })).toHaveCount(3);
 		await expect(panel.getByText(refusal, { exact: true })).toBeVisible();
 		for (const file of files.slice(0, 2)) {

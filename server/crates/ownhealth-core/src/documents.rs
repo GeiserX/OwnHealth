@@ -109,9 +109,9 @@ pub fn stored_mime(kind: &str) -> Option<&'static str> {
 /// import writes: Gadgetbridge (samples adopted with `Conflict::Adopt`), the LibreView and Clarity
 /// CSV exports (one job for both; readings kept by the first file with `Conflict::Keep`), Garmin,
 /// Strava and Fitbit Takeout account exports (readings kept by the first export, from the readings
-/// document each one stores) and Apple Health exports (readings and ECGs kept by the first export). The
-/// other active exports of one of these kinds on the same profile are its peers: a retraction locks them
-/// with the export (`review_locks::DocumentState::peers`).
+/// document each one stores) and Apple Health exports (readings, ECGs and clinical records kept by the first
+/// export). The other active exports of one of these kinds on the same profile are its peers: a retraction locks
+/// them with the export (`review_locks::DocumentState::peers`).
 pub const REIMPORTED_EXPORTS: [(&str, &str); 6] = [
     ("apple_health_zip", "apple_health"),
     ("gadgetbridge_db", "gadgetbridge"),
@@ -916,6 +916,10 @@ fn short_filename(f: Option<&str>) -> Option<String> {
 /// /api/documents/{id}/retract`). An imaging study with that reason comes back when a person who may
 /// change its profile uploads the document again ([`restore_studies`]).
 pub const RETRACTED_WITH_DOCUMENT: &str = "document retracted: ";
+
+/// The status reason of a row withdrawn because its document moved to another profile, and the decision reason of the
+/// review items the move closed.
+pub const MOVED_WITH_DOCUMENT: &str = "document moved to another profile";
 
 /// The flag of a document that left together with the export that brought it (an Apple Health export's ECG).
 /// Another export that holds the same file brings back only a document with this flag: the status reason cannot

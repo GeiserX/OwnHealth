@@ -3,7 +3,7 @@
 //
 // An import job's result holds three counters (server ownhealth-core ingest.rs, ImportSummary): `accepted`,
 // `queued` (review items made) and `skipped`. Their sum is the total the server reports. A reader who may not open
-// every file of the household gets `total` in their place for a FHIR, C-CDA or Apple Health file (import_total.rs):
+// every file of the household gets `total` in their place, except for a PDF (import_total.rs):
 // the receipt then says how many entries were read, and never what became of them.
 // A result without usable counters has a total that is not known, and the receipt says so. A file is
 // "imported" only when its finished job proves it: `accepted` is above zero. An item the import made for a person,
@@ -122,7 +122,7 @@ export function entriesOf(job: JobInfo | undefined): Entries | null {
 	const r = job.result;
 	if (r.accepted === undefined && isCount(r.total)) {
 		if (NOT_A_COUNT.some((code) => reason(job, code) > 0)) return null;
-		return { total: r.total, imported: 0, review: 0, skipped: 0, read: r.total, out: 0 };
+		return { total: r.total, imported: 0, review: 0, skipped: 0, read: r.total, out: leftOut(r) };
 	}
 	// a device export with no readings at all is answered without `queued`: those imports queue nothing
 	const queued = r.queued === undefined && isActivityExportJob(job.kind) ? 0 : r.queued;
@@ -135,9 +135,13 @@ export function entriesOf(job: JobInfo | undefined): Entries | null {
 	// a job of its own reads the scanned pages: the other pages keep their count, and a scan alone has none, as a
 	// file that only waits for a person has none
 	if (total === 0 && (asked > 0 || reason(job, 'ocr_queued') > 0)) return null;
+	return { total, imported: r.accepted, review, skipped: r.skipped, read: 0, out: leftOut(r) };
+}
+
+/** The rows a result names as left out of its counters. */
+function leftOut(r: NonNullable<JobInfo['result']>): number {
 	const other = (r.cgm_csv as { other_rows?: unknown } | undefined)?.other_rows;
-	const out = isCount(other) ? other : (exportSummary(r)?.rows_left_out ?? 0);
-	return { total, imported: r.accepted, review, skipped: r.skipped, read: 0, out };
+	return isCount(other) ? other : (exportSummary(r)?.rows_left_out ?? 0);
 }
 
 /** Genome facts are in when the job took some (server ownhealth-genome ingest.rs, `summary.accepted`). */

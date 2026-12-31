@@ -454,20 +454,30 @@ async fn run_apple_health_job(
     }
     if py::truthy(job.payload.get("document_id")) {
         let doc = uuid_field(&job.payload, "document_id")?;
-        let mut tx = ctx.pool.begin().await?;
         let queued_profile = job
             .payload
             .get("profile_id")
             .map(|_| uuid_field(&job.payload, "profile_id"))
             .transpose()?;
+        let read = crate::apple_health::read_stored_export(&ctx.pool, &ctx.blobs, doc, queued_profile, recordings)
+            .await
+            .map_err(map_apple_health_err)?;
+        let mut tx = ctx.pool.begin().await?;
         if let Some(done) = lock_apple_health_job(&mut tx, job).await? {
             return Ok(Some(done));
         }
         let mut apply = tx.begin().await?;
-        let result = crate::apple_health::import_apple_health_for_profile(&mut apply, &ctx.blobs, doc, queued_profile)
-            .await
-            .map(|summary| summary.to_value())
-            .map_err(map_apple_health_err);
+        let result = crate::apple_health::import_stored_export(
+            &mut apply,
+            &ctx.blobs,
+            doc,
+            queued_profile,
+            read,
+            recordings.held(),
+        )
+        .await
+        .map(|summary| summary.to_value())
+        .map_err(map_apple_health_err);
         if result.is_ok() {
             apply.commit().await?;
         } else {

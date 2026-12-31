@@ -68,8 +68,9 @@ export function isActivityExportJob(kind: string | undefined): boolean {
 
 /** A mixed database has no safe profile for its readings. A hidden result gives no reason. */
 export function mixedGadgetbridge(result: unknown): boolean {
-	const summary = result as { accepted?: unknown; reasons?: { several_people?: unknown } } | null;
-	return summary?.accepted === 0 && typeof summary.reasons?.several_people === 'number';
+	const summary = result as { accepted?: unknown; total?: unknown; reasons?: { several_people?: unknown } } | null;
+	const nothingNew = summary?.accepted === 0 || (summary?.accepted === undefined && typeof summary?.total === 'number');
+	return nothingNew && typeof summary?.reasons?.several_people === 'number';
 }
 
 /** A finished import that read no file of readings: its pill says so instead of "Imported". */

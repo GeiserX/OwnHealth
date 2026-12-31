@@ -1,11 +1,13 @@
 //! Identity and version resolution for FHIR imports and review decisions.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, types::Json};
 use uuid::Uuid;
 
 use crate::access::{Principal, lock_own_permission};
+use crate::documents::{MOVED_WITH_DOCUMENT, RETRACTED_WITH_DOCUMENT};
 use crate::error::{Error, Result};
 use crate::review::ReviewItem;
 
@@ -102,24 +104,36 @@ impl ImportSource {
         }
     }
 
-    fn same_issuer(&self, stored: &StoredSource) -> bool {
-        let same_document = stored.document_id == Some(self.document_id);
-        let patient = self
-            .issuer
+    fn patient(&self) -> Option<&str> {
+        self.issuer
             .as_ref()
-            .map_or(self.legacy_issuer.as_deref(), |i| i.patient.as_deref());
+            .map_or(self.legacy_issuer.as_deref(), |i| i.patient.as_deref())
+    }
+
+    fn stored_patient<'a>(&self, stored: &'a StoredSource) -> Option<&'a str> {
         if self.signer().is_none() {
-            return same_document || patient.is_some_and(|p| stored.legacy_issuer.as_deref() == Some(p));
+            return stored.legacy_issuer.as_deref();
         }
         // A verified replay can recover a legacy card's own patient key. It applies to that
         // card's hash, while unsigned imports and legacy decisions keep the document flag.
-        let stored_patient = stored
+        stored
             .issuer
             .as_ref()
             .filter(|i| stored.bundle_key.is_some() || i.signer.as_deref() == self.signer())
-            .map_or(stored.legacy_issuer.as_deref(), |i| i.patient.as_deref());
-        same_document && self.bundle_key == stored.issuer_bundle_key
-            || patient.is_some_and(|p| stored_patient == Some(p))
+            .map_or(stored.legacy_issuer.as_deref(), |i| i.patient.as_deref())
+    }
+
+    fn same_issuer(&self, stored: &StoredSource) -> bool {
+        let same_document = stored.document_id == Some(self.document_id);
+        same_document && (self.signer().is_none() || self.bundle_key == stored.issuer_bundle_key)
+            || self
+                .patient()
+                .is_some_and(|patient| self.stored_patient(stored) == Some(patient))
+    }
+
+    /// Whether both issuers are known and differ. A file that left no longer says who issued it.
+    fn other_issuer(&self, stored: &StoredSource) -> bool {
+        !self.same_issuer(stored) && self.patient().is_some() && self.stored_patient(stored).is_some()
     }
 
     fn matches_reference(&self, stored: &StoredSource, tail: &str, resource: &Value) -> bool {
@@ -262,18 +276,52 @@ pub fn observation_tail<'a>(
     Some(format!("Observation/{last}").into())
 }
 
+/// SQL for whether the reason in `column` says that the file left, not that a person decided about this row or
+/// item. A retraction gives its rows the reason typed for the file after a fixed start, and its review items the
+/// fixed part alone.
+fn left_with_file(column: &str) -> String {
+    let retracted = RETRACTED_WITH_DOCUMENT.trim_end_matches([':', ' ']);
+    format!(
+        "(coalesce({column}, '') in ('{MOVED_WITH_DOCUMENT}', '{retracted}')
+          or starts_with(coalesce({column}, ''), '{RETRACTED_WITH_DOCUMENT}'))"
+    )
+}
+
 #[derive(sqlx::FromRow)]
 pub struct ResourceVersion {
     pub id: Uuid,
     pub same_json: bool,
-    /// Withdrawn, by a person or with its file. Only a health log entry is still found then.
+    /// Withdrawn. [`resource_versions`] finds a health log entry then too, whoever withdrew it, and
+    /// [`withdrawn_versions`] finds what a person withdrew.
     retracted: bool,
+    /// A version that was withdrawn, and that a later one follows. An update cannot come after it.
+    pub replaced: bool,
     #[sqlx(skip)]
     pub same_issuer: bool,
+    /// Known to come from another issuer. Neither this nor `same_issuer` when one of the two is not known.
+    #[sqlx(skip)]
+    pub other_issuer: bool,
+    /// A reader sees it.
+    on_file: bool,
+    /// When it was withdrawn because its file left. Only [`left_with_its_file`] asks.
+    left_at: Option<DateTime<Utc>>,
     #[sqlx(flatten)]
     source: StoredSource,
-    sensitive: bool,
+    labels: Vec<String>,
+    /// A relative under the generic restriction ([`crate::family::RESTRICTED`]).
+    restricted: bool,
     category: Option<String>,
+}
+
+/// Which of the stored versions of a resource to find.
+#[derive(Clone, Copy, PartialEq)]
+enum Find {
+    /// The ones that a reader sees, and of a health log entry the withdrawn ones too.
+    OnFile,
+    /// The ones that a person withdrew.
+    Withdrawn,
+    /// Every one, also the ones that a later version replaced.
+    Any,
 }
 
 pub async fn resource_versions(
@@ -283,7 +331,128 @@ pub async fn resource_versions(
     identity: &ResourceIdentity<'_>,
     lock: bool,
 ) -> Result<Vec<ResourceVersion>> {
+    stored_versions(conn, profile_id, incoming, identity, lock, Find::OnFile).await
+}
+
+/// The stored versions of a result, a record or a relative that a person withdrew, newest first. A corrected one
+/// counts as the version it was imported as. A row that left with its file is not among them: it comes back with a
+/// file that holds it. None for a health log entry, which [`resource_versions`] finds.
+pub async fn withdrawn_versions(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    incoming: &ImportSource,
+    identity: &ResourceIdentity<'_>,
+    lock: bool,
+) -> Result<Vec<ResourceVersion>> {
+    if crate::health_log::kind_for_table(identity.table).is_some() {
+        return Ok(Vec::new());
+    }
+    stored_versions(conn, profile_id, incoming, identity, lock, Find::Withdrawn).await
+}
+
+/// The sensitive labels of this very resource, if it was on file until its file left and nothing happened to it since:
+/// its newest stored version is the same, and left with its file. The version that comes back keeps them, because the
+/// resource itself may come without the ones an earlier version had. None when a person withdrew or corrected it, when
+/// it or a later version is on file, and when it was never stored. A version known to come from another issuer does
+/// not count, unless it is on file and the same. None for a health log entry, whose withdrawal counts for good
+/// ([`resource_versions`]).
+///
+/// None also for a relative whose generic restriction the resource itself does not carry. The row would store the
+/// resource with the mark, and the next export would then look changed.
+///
+/// None also when a review item asks about this very resource, or when a person declined it after it left. For a file
+/// that is known to be the person's (`matched`), an item from a file that was not does not count: the question, and
+/// a no to it, can be about whose the file is.
+pub async fn left_with_its_file(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    incoming: &ImportSource,
+    identity: &ResourceIdentity<'_>,
+    matched: bool,
+) -> Result<Option<Vec<String>>> {
+    if crate::health_log::kind_for_table(identity.table).is_some() {
+        return Ok(None);
+    }
+    let versions = stored_versions(conn, profile_id, incoming, identity, false, Find::Any).await?;
+    if versions
+        .iter()
+        .any(|version| version.on_file && (version.same_json || !version.other_issuer))
+    {
+        return Ok(None);
+    }
+    let newest = versions.into_iter().find(|version| !version.other_issuer);
+    let Some((left_at, labels)) = newest
+        .filter(|version| version.same_json && (!version.restricted || crate::family::restricted(identity.resource)))
+        .and_then(|version| Some((version.left_at?, version.labels)))
+    else {
+        return Ok(None);
+    };
+    let sql = format!(
+        "select exists (select 1 from review_item where profile_id = $1 and kind in ('candidate_row', 'fhir_unmapped')
+            and payload->'src'->>'import_ref' like $2
+            and coalesce(payload->'observation', payload->'record', payload->'member')->'fhir' = $3
+            and ($4::text is null
+                 or payload->'record'->>'name' = $4 and payload->'record'->>'code' is not distinct from $5::text)
+            and (status = 'open' or status in ('dismissed', 'rejected') and decided_at > $6 and not {})
+            and not ($7 and reasons && array['identity_mismatch', 'identity_missing']))",
+        left_with_file("decision_reason")
+    );
+    let (name, code) = identity.medicine.unzip();
+    let asked: bool = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(reference_pattern(identity.tail))
+        .bind(identity.resource)
+        .bind(name)
+        .bind(code.flatten())
+        .bind(left_at)
+        .bind(matched)
+        .fetch_one(conn)
+        .await?;
+    Ok((!asked).then_some(labels))
+}
+
+/// Whether a person was asked already to store exactly this resource after the version `withdrawn`: the question is
+/// open, or they declined it. An item that closed because its file left was not answered, and one from a file whose
+/// patient did not match may have been declined for that alone.
+pub async fn asked_after_withdrawal(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    withdrawn: Uuid,
+    identity: &ResourceIdentity<'_>,
+) -> Result<bool> {
+    let closed_with_file = left_with_file("decision_reason");
+    let same_medicine = if identity.medicine.is_some() {
+        " and payload->'record'->>'name' = $4 and payload->'record'->>'code' is not distinct from $5"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "select exists (select 1 from review_item where profile_id = $1 and kind in ('candidate_row', 'fhir_unmapped')
+            and payload->>'supersedes' = $2
+            and coalesce(payload->'observation', payload->'record', payload->'member')->'fhir' = $3{same_medicine}
+            and (status = 'open' or status in ('dismissed', 'rejected') and not {closed_with_file}
+                 and not reasons && array['identity_mismatch', 'identity_missing']))"
+    );
+    let mut query = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(profile_id)
+        .bind(withdrawn.to_string())
+        .bind(identity.resource);
+    if let Some((name, code)) = identity.medicine {
+        query = query.bind(name).bind(code);
+    }
+    Ok(query.fetch_one(conn).await?)
+}
+
+async fn stored_versions(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    incoming: &ImportSource,
+    identity: &ResourceIdentity<'_>,
+    lock: bool,
+    find: Find,
+) -> Result<Vec<ResourceVersion>> {
     let table = identity.table;
+    let withdrawn = find == Find::Withdrawn;
     let category = if table == "observation" {
         "f.category"
     } else if table == crate::family::TABLE
@@ -297,6 +466,10 @@ pub async fn resource_versions(
     let log = crate::health_log::kind_for_table(table);
     let same_medicine = if identity.medicine.is_some() && table == "dose_event" {
         " and coalesce(received.data->>'medicine', upstream.medicine) = $4 and $5::text is null"
+    } else if identity.medicine.is_some() && withdrawn {
+        " and coalesce(received.data->>'name', upstream.name) = $4
+          and (case when received.data->>'name' is not null then received.data->>'code' else upstream.code end)
+              is not distinct from $5"
     } else if identity.medicine.is_some() {
         " and coalesce(received.data->>'name', f.name) = $4
           and (case when received.data->>'name' is not null then received.data->>'code' else f.code end)
@@ -312,9 +485,20 @@ pub async fn resource_versions(
         ""
     };
     // A manual visit or health log edit keeps its own source. The nearest imported ancestor supplies the
-    // upstream identity and received content, while the current row remains the correction target.
-    let upstream = if table == "encounter" || log.is_some() {
-        let medicine = if table == "dose_event" { ", origin.medicine" } else { "" };
+    // upstream identity and received content, while the current row remains the correction target. The same holds
+    // for a row that was corrected and then withdrawn.
+    let upstream = if table == "encounter" || log.is_some() || withdrawn {
+        let medicine = match table {
+            "dose_event" => ", origin.medicine",
+            "medication_statement" => ", origin.name, origin.code",
+            _ => "",
+        };
+        // the one its source sent, as below
+        let fhir = if table == "observation" {
+            "coalesce(origin.source_fhir, origin.fhir) as fhir"
+        } else {
+            "l.fhir"
+        };
         format!(
             "join lateral (
             with recursive lineage(id, src_id, fhir, supersedes) as (
@@ -325,7 +509,7 @@ pub async fn resource_versions(
                 join {table} p on p.id = l.supersedes
                 where previous.kind <> 'fhir_import' and p.profile_id = $1 and p.status = 'superseded'
             )
-            select l.id, l.src_id, l.fhir{medicine} from lineage l join src proof on proof.id = l.src_id
+            select l.id, l.src_id, {fhir}{medicine} from lineage l join src proof on proof.id = l.src_id
             join {table} origin on origin.id = l.id
             where proof.kind = 'fhir_import'
          ) upstream on true"
@@ -338,18 +522,45 @@ pub async fn resource_versions(
         "cross join lateral (select f.id, f.src_id, f.fhir) upstream".to_string()
     };
     let labels = log.map_or_else(|| "f.sensitivity".into(), |spec| spec.sensitivity_sql("f"));
-    let statuses = if log.is_some() {
-        "'current', 'provisional', 'retracted'"
+    let restricted = if table == crate::family::TABLE {
+        "f.restricted"
     } else {
-        "'current', 'provisional'"
+        "false"
+    };
+    let known = if withdrawn {
+        // the app always stores a reason: a row without one does not say that a person withdrew it
+        format!(
+            "f.status = 'retracted' and coalesce(f.status_reason, '') <> '' and not {}",
+            left_with_file("f.status_reason")
+        )
+    } else if find == Find::Any {
+        "true".to_string()
+    } else if log.is_some() {
+        "f.status in ('current', 'provisional', 'retracted')".to_string()
+    } else {
+        "f.status in ('current', 'provisional')".to_string()
+    };
+    let replaced = if withdrawn {
+        format!("exists (select 1 from {table} n where n.supersedes = f.id)")
+    } else {
+        "false".to_string()
+    };
+    let left_at = if find == Find::Any {
+        format!(
+            "case when f.status = 'retracted' and {} then coalesce(f.superseded_at, f.recorded_at) end",
+            left_with_file("f.status_reason")
+        )
+    } else {
+        "null::timestamptz".to_string()
     };
     // An accepted review item keeps the received version even if approval rewrote the FHIR.
     let sql = format!(
         "select f.id, coalesce(coalesce(nullif(received.data->'fhir', 'null'::jsonb), upstream.fhir) = $3
                   {same_medicine}, false) as same_json,
-         f.status = 'retracted' as retracted,
+         f.status = 'retracted' as retracted, {replaced} as replaced,
+         f.status in ('current', 'provisional') as on_file, {left_at} as left_at,
          {SOURCE_COLUMNS},
-         cardinality({labels}) > 0 as sensitive, {category} as category
+         {labels} as labels, {restricted} as restricted, {category} as category
          from {table} f {upstream} join src s on s.id = upstream.src_id left join document d on d.id = s.document_id
          {SOURCE_ISSUER_JOINS}
          left join lateral (
@@ -360,7 +571,7 @@ pub async fn resource_versions(
               and r.payload->'src'->>'import_ref' = s.import_ref and upstream.id = any(r.result_ids)
             limit 1
          ) received on true
-         where f.profile_id = $1 and s.kind = 'fhir_import' and f.status in ({statuses})
+         where f.profile_id = $1 and s.kind = 'fhir_import' and {known}
             and s.import_ref like $2{shared_fence}
          order by f.recorded_at desc, f.id{row_lock}"
     );
@@ -378,6 +589,7 @@ pub async fn resource_versions(
             return false;
         }
         candidate.same_issuer = incoming.same_issuer(stored);
+        candidate.other_issuer = incoming.other_issuer(stored);
         true
     });
     Ok(candidates)
@@ -459,8 +671,12 @@ pub(crate) async fn reviewed_candidates(conn: &mut PgConnection, item: &ReviewIt
     let Some(incoming) = reviewed_source(&mut *conn, item, &identity).await? else {
         return Ok(Vec::new());
     };
-    let versions = resource_versions(conn, profile_id, &incoming, &identity, false).await?;
-    Ok(versions.into_iter().filter(|v| v.same_issuer).map(|v| v.id).collect())
+    let mut versions = resource_versions(&mut *conn, profile_id, &incoming, &identity, false).await?;
+    versions.retain(|version| version.same_issuer);
+    let mut withdrawn = withdrawn_versions(conn, profile_id, &incoming, &identity, false).await?;
+    withdrawn.retain(|version| !version.other_issuer);
+    versions.extend(withdrawn);
+    Ok(versions.into_iter().map(|version| version.id).collect())
 }
 
 /// Resolve identity only at review time and only against versions the reviewer can read.
@@ -482,18 +698,26 @@ pub async fn reviewed_version(
         return Ok(Version::New);
     };
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
-    let candidates = resource_versions(conn, profile_id, &incoming, identity, true).await?;
+    let mut candidates = resource_versions(conn, profile_id, &incoming, identity, true).await?;
+    let live = candidates.len();
+    let withdrawn = withdrawn_versions(conn, profile_id, &incoming, identity, true).await?;
+    candidates.extend(withdrawn.into_iter().filter(|version| !version.replaced));
     let mut exact = Vec::new();
     let mut reexports = Vec::new();
-    for candidate in candidates {
-        if !candidate.same_issuer {
+    for (n, candidate) in candidates.into_iter().enumerate() {
+        // one the person withdrew counts only when none on file does
+        if n == live && !(exact.is_empty() && reexports.is_empty()) {
+            break;
+        }
+        // a withdrawn one also when nothing says who issued it, as an import asks
+        if !candidate.same_issuer && (n < live || candidate.other_issuer) {
             continue;
         }
         let scope = candidate
             .category
             .as_deref()
             .map_or("read:records", crate::observations::category_scope);
-        if !permission.has(scope) || candidate.sensitive && !permission.may_read_sensitive(scope) {
+        if !permission.has(scope) || !candidate.labels.is_empty() && !permission.may_read_sensitive(scope) {
             continue;
         }
         if let Some(source) = candidate.source.document_id

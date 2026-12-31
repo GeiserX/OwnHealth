@@ -391,7 +391,7 @@ impl RecordIn {
         }
     }
 
-    fn common_mut(&mut self) -> &mut Common {
+    pub fn common_mut(&mut self) -> &mut Common {
         match self {
             RecordIn::Condition(r) => &mut r.common,
             RecordIn::Medication(r) => &mut r.common,
@@ -877,7 +877,8 @@ pub async fn supersede_record(
 }
 
 /// An update of a record from its source. The new version keeps the sensitive labels of the old one and adds its own
-/// (`lifecycle::labels_kept`). Only a correction by a person takes a label off.
+/// (`lifecycle::labels_kept`). Only a correction by a person takes a label off. When the old version was withdrawn, it
+/// stays withdrawn and the new one comes after it: the person who approves the update decides that.
 pub async fn supersede_record_from_source(
     conn: &mut PgConnection,
     old_id: Uuid,
@@ -925,6 +926,20 @@ async fn replace_record(
     // The writer lock comes before the row lock, as an archive batch takes them: the other way round
     // the two wait for each other until the server aborts one.
     crate::lock_set::lock_record_writers(&mut tx, new.common().profile_id, &[table]).await?;
+    if keep_labels
+        && let Some((last, labels)) = lifecycle::last_withdrawn(&mut tx, table, old_id, new.common().profile_id).await?
+    {
+        let mut record = new.clone();
+        record.common_mut().sensitivity = lifecycle::labels_added(labels, &new.common().sensitivity);
+        let options = RecordOptions {
+            accepted_by,
+            status: "current",
+            supersedes: Some(last),
+        };
+        let committed = add_record(&mut tx, &record, src, options).await?;
+        tx.commit().await?;
+        return Ok(committed);
+    }
     let old = lifecycle::lock_current(&mut tx, table, old_id).await?;
     if old.get("profile_id").and_then(Value::as_str) != Some(new.common().profile_id.to_string().as_str()) {
         return Err(Error::Lifecycle(

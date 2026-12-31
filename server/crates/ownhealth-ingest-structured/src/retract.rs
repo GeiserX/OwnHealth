@@ -13,8 +13,8 @@
 //! Samples another still-active export also holds belong to whichever export brought them first
 //! (Apple Health, CGM and Garmin exports) or last (Gadgetbridge, whose exports are cumulative); they
 //! leave with that one. A retracted Gadgetbridge, CGM, Garmin or Apple Health export queues the profile's
-//! other active exports of its kind for import again, so what they hold comes back. An ECG that two Apple
-//! Health exports hold does too; their clinical records are not read again.
+//! other active exports of its kind for import again, so what they hold comes back. An ECG or a
+//! clinical record that two Apple Health exports hold does too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -375,9 +375,18 @@ pub fn retract_locked_document_facts<'c>(
         .bind(document_id)
         .execute(&mut *conn)
         .await?;
-        // an ECG that left with an Apple Health export can be in another one that shares no reading with it
         if !gone.is_empty() || !children.is_empty() {
             reimport_cumulative(&mut *conn, document_id, &state.peers).await?;
+        } else if !observations.is_empty() || !records.is_empty() {
+            // another Apple Health export can hold these records and share no reading with this one
+            reimport_kind(
+                &mut *conn,
+                document_id,
+                "apple_health_zip",
+                "apple_health",
+                &state.peers,
+            )
+            .await?;
         }
         Ok(json!({
             "observations": observations,
@@ -400,8 +409,8 @@ async fn reimport_cumulative(conn: &mut PgConnection, document_id: Uuid, peers: 
 
 /// Queue the profile's other active exports of `kind` (those whose flags hold `flag`) for import again,
 /// with their import summary cleared. A CGM export also calls it when its own readings are replaced.
-/// A CGM export keeps `cgm_csv` from its first import on, and an Apple Health export `apple_health`, so one
-/// whose last run again died (its summary still cleared) is queued too; the others need their summary. Only
+/// An export keeps `flag` from its first import on, so one whose last run again died (its summary still
+/// cleared) is queued too. A file without `flag` was never read as such an export and stays as it is. Only
 /// exports among `peers` change: the caller locked those with the document, before its row
 /// (`review_locks::DocumentState::peers`, `review_locks::lock_export_import`).
 pub async fn reimport_kind(
@@ -419,8 +428,7 @@ pub async fn reimport_kind(
     let others: Vec<Uuid> = sqlx::query_scalar(
         "update document o set flags = o.flags - 'import' from document d where d.id = $1 and d.mime = $2 \
          and o.mime = $2 and o.profile_id = d.profile_id and o.id <> d.id and o.status = 'active' \
-         and o.flags ? $3 and (o.flags ? 'import' or $3 in ('cgm_csv', 'apple_health')) \
-         and o.id = any($4) returning o.id",
+         and o.flags ? $3 and o.id = any($4) returning o.id",
     )
     .bind(document_id)
     .bind(mime)

@@ -101,3 +101,11 @@ test('a mixed Gadgetbridge database never shows as imported, even on retry', () 
 	assert.equal(exportNothing({ ...job, result: null }), false);
 	assert.equal(exportNothing({ ...job, result: { accepted: 0, reasons: { duplicate: 14 } } }), false);
 });
+
+// issue 682: who may not open every file of the household gets the total alone
+test('a mixed Gadgetbridge database with its total alone never shows as imported', () => {
+	const job = (result: unknown) => ({ kind: 'import.gadgetbridge', state: 'done', result });
+	assert.equal(exportNothing(job({ total: 14, reasons: { several_people: 14 } })), true);
+	assert.equal(exportNothing(job({ total: 14, reasons: {} })), false);
+	assert.equal(exportNothing(job({ reasons: { several_people: 14 } })), false, 'neither a count nor a total');
+});

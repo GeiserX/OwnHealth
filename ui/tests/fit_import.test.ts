@@ -199,3 +199,13 @@ test('a finished import.fit upload links to the document its job made, nothing e
 		assert.equal(fitDocId(j), undefined, JSON.stringify(j));
 	}
 });
+
+// issue 682: who may not open every file of the household gets the total alone
+test('a FIT result or document without the counts of its readings leaves those lines out, and says no 0', () => {
+	const fit = { activities: 1, device: 'OwnHealth Test Watch', gps_left_out: true };
+	const lines = [{ key: 'i2_fit_activities', n: 1 }, { key: 'i2_fit_device', vars: { device: 'OwnHealth Test Watch' } }, { key: 'i2_fit_gps' }];
+	assert.deepEqual(fitLines({ document_id: 'd1', total: 32, reasons: {}, fit }), lines);
+	assert.deepEqual(fitDocLines({ import: { total: 32, reasons: {} }, fit }), lines);
+	// a count of 0 that the server did send still shows
+	assert.ok(fitLines({ ...run, fit: { ...run.fit, energy: 0 } })?.some((l) => l.key === 'i2_fit_energy' && l.n === 0));
+});

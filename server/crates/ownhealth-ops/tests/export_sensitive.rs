@@ -2265,13 +2265,15 @@ async fn i619_a_device_file_follows_the_later_version_of_its_note() -> R {
 
 /// The breakdown of an import tells how much of the file was in an earlier one, which may be on another profile by now
 /// (issue 631). For a caller who may not open every file, the row of the document holds the total alone. Every other
-/// entry of the archive stays the same, so what an import reads back does too, and a device's file keeps its counts.
+/// entry of the archive stays the same, so what an import reads back does too. A device's file follows the same rule
+/// (issue 682).
 #[tokio::test]
 async fn i631_an_archive_without_the_breakdown_holds_the_total_and_differs_in_nothing_else() -> R {
     let e = Env::new().await?;
     let mut c = e.db.pool.acquire().await?;
     let import = json!({"accepted": 1, "queued": 2, "skipped": 40, "reasons": {"duplicate": 40, "unmapped": 2}});
-    let flags = json!({"import": import, "apple_health": {"samples": 5, "duplicates": 7, "metrics": ["steps"]}});
+    let flags = json!({"import": import, "apple_health": {"samples": 5, "duplicates": 7, "metrics": ["steps"]},
+        "fit": {"activities": 1, "heart_rate_minutes": 30, "device": "Watch"}});
     let mut files = Vec::new();
     for (name, mime) in [
         ("bundle.json", Some("application/fhir+json")),
@@ -2308,8 +2310,13 @@ async fn i631_an_archive_without_the_breakdown_holds_the_total_and_differs_in_no
     let total = json!({
         "import": {"total": 43, "reasons": {}},
         "apple_health": {"total": 12, "metrics": ["steps"]},
+        "fit": {"activities": 1, "device": "Watch"},
     });
-    assert_eq!(told(&limited)?, [total, flags], "the archive without the breakdown");
+    assert_eq!(
+        told(&limited)?,
+        [total.clone(), total],
+        "the archive without the breakdown"
+    );
     let changed = difference(&full, &limited);
     assert!(
         changed.len() == 1 && changed[0].starts_with("ownhealth/document.ndjson: "),

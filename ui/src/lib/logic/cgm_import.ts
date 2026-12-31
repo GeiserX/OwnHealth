@@ -32,7 +32,8 @@ export function cgmLines(result: unknown): CgmLine[] | null {
 	if (!d || typeof d !== 'object') return null;
 	const details = d as Record<string, unknown>;
 	const reasons = r.reasons && typeof r.reasons === 'object' ? (r.reasons as Record<string, unknown>) : {};
-	const lines: CgmLine[] = [{ key: 'i2_cgm_imported', n: num(r.accepted) }];
+	// the total alone (issue 682) does not tell how many readings are new: the receipt says how many were read
+	const lines: CgmLine[] = 'accepted' in r ? [{ key: 'i2_cgm_imported', n: num(r.accepted) }] : [];
 	for (const k of CGM_REASONS) {
 		const n = num(reasons[k]);
 		if (n > 0) lines.push({ key: 'i2_cgm_r_' + k, n });
@@ -83,9 +84,10 @@ export function cgmDoc(flags: unknown): CgmDoc | null {
 	const c = d as Record<string, unknown>;
 	const vendor = typeof c.vendor === 'string' ? c.vendor : '';
 	// without read:wearables the server sends the vendor only
-	if (!('held' in c) && !('readings' in c)) return { vendor, lines: null };
+	if (!('held' in c) && !('readings' in c) && !('devices' in c)) return { vendor, lines: null };
 	const devices = Array.isArray(c.devices) ? c.devices.filter((x): x is string => typeof x === 'string') : [];
-	const lines: CgmLine[] = [{ key: 'i2_cgm_held', n: num('held' in c ? c.held : c.readings) }];
+	// who may not open every file of the household gets no count of the readings (issue 682)
+	const lines: CgmLine[] = 'held' in c || 'readings' in c ? [{ key: 'i2_cgm_held', n: num('held' in c ? c.held : c.readings) }] : [];
 	if (devices.length) lines.push({ key: 'i2_cgm_devices', n: devices.length, vars: { names: devices.join(', ') } });
 	lines.push(zoneLine(c.timezone));
 	return { vendor, lines };

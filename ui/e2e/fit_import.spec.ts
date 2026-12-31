@@ -1,8 +1,10 @@
 // FIT activity files through the upload panel (slice 29): what a run brought shows under the file in each
-// registry language, with the note that its route was not stored; the same file again adds nothing; a
+// registry language, with the note that its route was not stored; the same file again reads the same; a
 // ride's distance is left out; a cut file and a course are refused with our sentence; and the watch is a
 // device on the wearables screen. The files are synthetic, written by the server tests' FIT writer
 // (fixtures/fit, checked against it by ownhealth-devices tests/fit.rs).
+// Alex only views Sam's profile and may not open every file of the household, so no line counts the
+// readings: the server sends the total alone (issue 682).
 import { expect, test, type Page } from '@playwright/test';
 
 // screenshots go to the run's own output folder (e2e/test-results), never into ui/
@@ -21,7 +23,7 @@ async function upload(page: Page, lang: keyof typeof UPLOAD, name: string) {
 	return page.locator('section.up tr', { hasText: name });
 }
 
-test('a run shows what it brought and that its route was left out, and the same file again adds nothing', async ({ page }) => {
+test('a run shows what it brought and that its route was left out, and the same file again reads the same', async ({ page }) => {
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(e.message));
 	await upload(page, 'en', 'lucia-run-gps.fit');
@@ -30,14 +32,13 @@ test('a run shows what it brought and that its route was left out, and the same 
 	await expect(lines).toHaveText(
 		[
 			'1 activity read',
-			'30 minutes of heart rate imported',
-			'1 walking or running distance imported',
-			'1 activity energy total imported',
 			'Device: OwnHealth Test Watch',
 			'The route (GPS positions) in the file was not stored'
 		],
 		{ timeout: 60_000 }
 	);
+	const total = page.locator('section.up .rc-line').getByText('Entries read: 32', { exact: true });
+	await expect(total).toBeVisible();
 	await shot(page, 'fit-run-en.png');
 	// the finished upload opens its document; after a reload (panel closed) the document itself still says
 	// what the file holds and that the route is gone
@@ -48,9 +49,6 @@ test('a run shows what it brought and that its route was left out, and the same 
 	await expect(page.getByRole('list', { name: 'lucia-run-gps.fit' }).getByRole('listitem')).toHaveText(
 		[
 			'1 activity read',
-			'30 minutes of heart rate in this file',
-			'1 walking or running distance in this file',
-			'1 activity energy total in this file',
 			'Device: OwnHealth Test Watch',
 			'The route (GPS positions) in the file was not stored'
 		],
@@ -58,24 +56,24 @@ test('a run shows what it brought and that its route was left out, and the same 
 	);
 	await shot(page, 'fit-document-en.png');
 	await upload(page, 'en', 'lucia-run-gps.fit');
-	const again = page.locator('section.up').getByRole('list', { name: 'lucia-run-gps.fit' }).getByRole('listitem');
-	await expect(again.nth(1)).toHaveText('0 minutes of heart rate imported', { timeout: 60_000 });
-	await expect(again.nth(4)).toHaveText('32 already stored: not added again');
+	// nothing tells that its readings were stored already
+	await expect(lines).toHaveText(
+		['1 activity read', 'Device: OwnHealth Test Watch', 'The route (GPS positions) in the file was not stored'],
+		{ timeout: 60_000 }
+	);
+	await expect(total).toBeVisible();
 	// the watch is one of Lucía's devices, named by the file
 	await page.goto('/wearables?lang=en');
 	await expect(page.getByText('OwnHealth Test Watch').first()).toBeVisible();
 	expect(errors).toEqual([]);
 });
 
-test('a gzipped ride in Spanish brings heart rate and energy, and says why its distance is left out', async ({ page }) => {
+test('a gzipped ride in Spanish is read, and says why its distance is left out', async ({ page }) => {
 	await upload(page, 'es', 'lucia-ride.fit.gz');
 	await expect(page.locator('section.up').getByText('Actividad FIT (gzip)', { exact: true })).toBeVisible();
 	await expect(page.getByRole('list', { name: 'lucia-ride.fit.gz' }).getByRole('listitem')).toHaveText(
 		[
 			'1 actividad leída',
-			'20 minutos de frecuencia cardiaca importados',
-			'0 distancias caminando o corriendo importadas',
-			'1 total de energía de actividad importado',
 			'1 distancia de otro deporte (ciclismo, natación…) sin guardar: la distancia de Wearables es caminando y corriendo',
 			'Dispositivo: OwnHealth Test Watch'
 		],

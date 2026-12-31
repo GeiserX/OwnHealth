@@ -1,0 +1,3 @@
+### Fixed
+
+- **Withdrawing or moving an Apple Health export no longer takes clinical records that another export also holds (#685).** OwnHealth stores a result, medicine, condition or relative that two exports share once, with the export that came first. When that export left the profile, the record left with it. Now it stays, and names the export that still holds it. It keeps its sensitive labels. A record that you withdrew, corrected or dismissed stays as you left it, and so does one that has a newer version. A record from an export that the first import could not match to your birth date waits for your review again, once. Entries of the health log still leave with the first export (#649).

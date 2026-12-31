@@ -56,6 +56,8 @@ image.workspace = true
 # signs the SMART Health Cards a test link carries
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 proc-macro2 = "1"
+# writes the Gadgetbridge database of the device import tests
+rusqlite.workspace = true
 rxing.workspace = true
 # lowers the open-file limit of the batch upload test (`tests/imports_open_files.rs`)
 rustix = { workspace = true, features = ["process"] }

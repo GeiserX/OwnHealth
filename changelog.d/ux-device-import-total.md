@@ -1,0 +1,3 @@
+### Security
+
+- **The import of a device's file no longer tells how many of its readings were already in an earlier file (#682).** This covers FIT, LibreView and Dexcom Clarity, Gadgetbridge, Garmin, Strava and Fitbit files. It follows the rule of #631 for the other imports: the full counts show only to a person who manages a profile and may open every file of the household. Everyone else reads how many readings the file has, with everything that is about the file itself: its devices, its time zone, the files and rows that were left out, and the reasons. This applies to older imports too, on the upload receipt, in the job list, on the document and in `ownhealth/document.ndjson` of an exported archive.

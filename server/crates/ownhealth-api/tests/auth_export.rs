@@ -192,7 +192,7 @@ async fn export_zip() -> R {
 }
 
 /// The document rows of an archive hold the breakdown of an import only when the caller may open every file of the
-/// household (issue 631). Alex manages this profile in both cases.
+/// household (issue 631), and every kind of result in it. Alex manages this profile in all three cases.
 #[tokio::test]
 async fn i631_the_export_holds_the_breakdown_of_an_import_only_for_who_opens_every_file() -> R {
     let env = Env::new(true).await?;
@@ -205,10 +205,18 @@ async fn i631_the_export_holds_the_breakdown_of_an_import_only_for_who_opens_eve
         .await?;
     assert_eq!(changed.rows_affected(), 1);
     let every = ownhealth_core::access::all_scopes();
-    for (full, told) in [(false, json!({"total": 43, "reasons": {}})), (true, import)] {
+    let mut no_vitals = every.clone();
+    assert!(no_vitals.remove("read:vitals"));
+    let total = json!({"total": 43, "reasons": {}});
+    for (case, carmens, told) in [
+        ("the family's own grants", None, &total),
+        ("every right but vital signs of Carmen", Some(&no_vitals), &total),
+        ("every right", Some(&every), &import),
+    ] {
         let mut c = env.pool().acquire().await?;
-        for (slug, role) in [("sam", "viewer"), ("carmen", "caregiver")] {
-            let (alex, categories) = (env.user("alex"), full.then_some(&every));
+        let sams = carmens.map(|_| &every);
+        for (slug, role, categories) in [("sam", "viewer", sams), ("carmen", "caregiver", carmens)] {
+            let alex = env.user("alex");
             ownhealth_core::access::set_grant(&mut c, alex, env.profile(slug), role, categories, None, None).await?;
         }
         drop(c);
@@ -218,7 +226,7 @@ async fn i631_the_export_holds_the_breakdown_of_an_import_only_for_who_opens_eve
         let z = unzip(&r.bytes)?;
         let rows = z.get("ownhealth/document.ndjson").map_or(&[][..], Vec::as_slice);
         let row: Value = serde_json::from_slice(rows)?;
-        assert_eq!(row["flags"]["import"], told, "opens every file: {full}");
+        assert_eq!(&row["flags"]["import"], told, "{case}");
     }
     Ok(())
 }

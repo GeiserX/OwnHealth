@@ -2013,7 +2013,13 @@ pub async fn assign_locked_document(
     .fetch_all(&mut *conn)
     .await?;
     for item_id in open {
-        dismiss(&mut *conn, item_id, user_id, Some("document moved to another profile")).await?;
+        dismiss(
+            &mut *conn,
+            item_id,
+            user_id,
+            Some(ownhealth_core::documents::MOVED_WITH_DOCUMENT),
+        )
+        .await?;
     }
     if doc.doc_type.as_deref() == Some("genomics") {
         return Err(Error::Review(
@@ -2027,7 +2033,7 @@ pub async fn assign_locked_document(
     retract_locked_document_facts(
         &mut *conn,
         document_id,
-        "document moved to another profile",
+        ownhealth_core::documents::MOVED_WITH_DOCUMENT,
         locked,
         can_touch_cycle,
         WithdrawOp::Move,
