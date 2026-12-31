@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::SecondsFormat;
-use ownhealth_genome::clinvar::{DatasetComparison, list_dataset_comparisons};
+use ownhealth_genome::clinvar::{DatasetComparison, list_dataset_comparisons, one_line_each};
 use ownhealth_genome::forms::is_release;
 use serde_json::{Map, Value, json};
 use sqlx::AssertSqlSafe;
@@ -59,6 +59,8 @@ pub fn data_schema() -> Value {
             "last_compared_release": {"type": "string"},
             "state": {"enum": ["awaiting_comparison", "compared", "failed", "unsupported"]},
             "basis": {"enum": ["vcf", "facts_only"]},
+            "starts_release": {"type": "string"},
+            "starts_next": {"type": "boolean"},
             "src": v2::src_schema(),
         },
         "additionalProperties": false,
@@ -120,6 +122,8 @@ struct EventRow {
     new: sqlx::types::Json<Value>,
     release_from: Option<String>,
     release_to: String,
+    alerted: bool,
+    fact_id: Option<String>,
     assay: String,
     src_id: String,
     verification_status: Option<String>,
@@ -146,6 +150,12 @@ fn dataset_view(dataset: &DatasetComparison, handle: &str) -> Value {
     }
     if let Some(basis) = &dataset.basis {
         row.insert("basis".into(), json!(basis));
+    }
+    if let Some(release) = dataset.starts_release {
+        row.insert("starts_release".into(), json!(release.to_string()));
+    }
+    if dataset.starts_next {
+        row.insert("starts_next".into(), json!(true));
     }
     Value::Object(row)
 }
@@ -241,7 +251,8 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
     let cutoff = call.as_of.at_utc();
     let secret = call.rt.settings.secret_key.clone();
 
-    let raw_datasets = list_dataset_comparisons(&mut *call.conn, profile_id).await?;
+    let gate = call.gate()?;
+    let raw_datasets = list_dataset_comparisons(&mut *call.conn, profile_id, gate.minor).await?;
     let mut dataset_rows = Vec::with_capacity(raw_datasets.len());
     let mut dataset_backing = HashMap::new();
     for dataset in raw_datasets {
@@ -310,13 +321,13 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
                 .and_then(|handle| dataset_backing.get(handle).copied())
         })
         .collect();
-    let rows = if visible_dataset_ids.is_empty() {
+    let mut rows = if visible_dataset_ids.is_empty() {
         Vec::new()
     } else {
         let on_file = ownhealth_genome::withdrawal::on_file(&mut *call.conn).await?;
         sqlx::query_as::<_, EventRow>(AssertSqlSafe(format!(
             "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, \
-             e.old, e.new, e.release_from, e.release_to, d.assay, d.src_id, f.verification_status \
+             e.old, e.new, e.release_from, e.release_to, e.alerted, e.fact_id, d.assay, d.src_id, f.verification_status \
              from genome_event e \
              join genome_dataset d on d.id = e.dataset_id and d.profile_id = e.profile_id \
              left join lateral ( \
@@ -330,8 +341,9 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
                  limit 1 \
              ) f on true \
              where e.profile_id = $1 and ($2::timestamptz is null or e.created_at <= $2) and e.dataset_id = any($3) \
-             and not {}",
-            ownhealth_genome::withdrawal::withdrawn_event_sql("e", "$2", on_file)
+             and not {} and not {}",
+            ownhealth_genome::withdrawal::withdrawn_event_sql("e", "$2", on_file, gate.minor),
+            ownhealth_genome::clinvar::other_reader_sql("e", gate.minor)
         )))
         .bind(profile_id)
         .bind(cutoff)
@@ -339,8 +351,12 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
         .fetch_all(&mut *call.conn)
         .await?
     };
+    rows.retain(|row| !(gate.minor && (row.sensitive || row.adult_onset || row.carrier)));
+    one_line_each(&mut rows, |row| {
+        let of = (row.dataset_id, row.variation_id, row.release_to.clone());
+        (of, (!row.alerted, row.fact_id.clone(), row.id))
+    });
 
-    let gate = call.gate()?;
     let from_release_str = from_release.map(|date| date.to_string());
     let mut event_rows = Vec::with_capacity(rows.len());
     let mut event_backing = HashMap::new();
@@ -348,9 +364,6 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
     // never depend on it and cannot reveal when a withheld event happened.
     let mut before_bound = HashSet::new();
     for row in rows {
-        if gate.minor && (row.sensitive || row.adult_onset || row.carrier) {
-            continue;
-        }
         if row.sensitive && !gate.include_sensitive {
             withheld.sensitive += 1;
             continue;

@@ -5,6 +5,7 @@
 	import { Loader } from '#lib/components/pages1/util.svelte';
 	import { day } from '#lib/components/pages2/fmt';
 	import { i18n, t } from '#lib/i18n/index.svelte';
+	import { comparisonStart } from '#lib/logic/genome';
 	import GenomeHistory from './GenomeEvents.svelte';
 	import words from './comparison-words.json';
 
@@ -17,6 +18,8 @@
 		last_compared_release: string | null;
 		state: 'awaiting_comparison' | 'compared' | 'failed' | 'unsupported';
 		basis: 'vcf' | 'facts_only' | null;
+		starts_release?: string | null;
+		starts_next?: boolean;
 		src: string;
 	}
 
@@ -76,6 +79,7 @@
 		{:else}
 			<ul class="rows">
 				{#each datasets as d (d.id)}
+					{@const start = comparisonStart(d)}
 					<li>
 						<div class="head">
 							<b>{d.assay.toUpperCase()}</b>
@@ -98,6 +102,12 @@
 						{/if}
 						{#if d.state === 'compared' && d.last_compared_release && !changes.has(`${d.id}/${d.last_compared_release}`)}
 							<div class="meta muted">{copy.no_visible_changes}</div>
+						{/if}
+						{#if start}
+							<div class="meta">{copy[start].replace('{release}', d.starts_release ? day(d.starts_release) : '')}</div>
+						{/if}
+						{#if d.state === 'failed' || d.state === 'unsupported'}
+							<div class="meta">{copy[d.state === 'failed' ? 'failed_help' : 'unsupported_help']}</div>
 						{/if}
 					</li>
 				{/each}

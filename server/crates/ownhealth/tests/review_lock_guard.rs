@@ -201,6 +201,7 @@ const ADVISORY_KEYS: &[&str] = &[
     "ownhealth.blob_copy",
     "ownhealth.mail_move",
     "ownhealth.blob_plain",
+    "ownhealth.clinvar_alerts:",
 ];
 
 /// Where the scan reads Rust: each crate's library and binaries, and its examples.

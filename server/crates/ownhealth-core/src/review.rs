@@ -1859,6 +1859,9 @@ pub struct ItemQuery {
     /// a batch at a time seeks past the last row it read, so a row closed in between moves no open row
     /// out of reach, as a raw offset would.
     pub after: Option<(DateTime<Utc>, Uuid)>,
+    /// The profiles that the minor rule applies to now. The guardians of such a person have their own ClinVar alerts
+    /// (`clinvar_alert`), and the list leaves out the ones of the other reader. None: the alerts of both.
+    pub minors: Option<Vec<Uuid>>,
 }
 
 impl Default for ItemQuery {
@@ -1872,6 +1875,7 @@ impl Default for ItemQuery {
             limit: 100,
             offset: 0,
             after: None,
+            minors: None,
         }
     }
 }
@@ -1899,6 +1903,8 @@ pub async fn list_items_with_kind_profiles(
          and (kind <> all($8::text[]) or exists (select 1 from unnest($9::text[], $10::uuid[]) as a(kind, profile_id) \
            where a.kind = review_item.kind and a.profile_id = review_item.profile_id)) \
          and ($11::timestamptz is null or (created_at, id) > ($11, $12)) \
+         and ($13::uuid[] is null or kind <> 'genome_reinterpretation' or coalesce(profile_id = any($13), false) = \
+           exists (select 1 from clinvar_alert a where a.item_id = review_item.id and a.minor)) \
          order by created_at, id limit $6 offset $7",
     )
     .bind(q.household_id)
@@ -1913,6 +1919,7 @@ pub async fn list_items_with_kind_profiles(
     .bind(allowed_profiles)
     .bind(q.after.map(|(at, _)| at))
     .bind(q.after.map(|(_, id)| id))
+    .bind(&q.minors)
     .fetch_all(conn)
     .await?)
 }

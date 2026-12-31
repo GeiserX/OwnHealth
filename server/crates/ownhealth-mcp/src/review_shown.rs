@@ -10,7 +10,7 @@ use ownhealth_core::Result;
 use ownhealth_core::access::Permission;
 use ownhealth_core::cycle_reach::ReviewBatch;
 use ownhealth_core::review::{self, ItemQuery, ReviewItem};
-use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown};
+use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown, leave_out_hidden_alerts, minors_among};
 use serde_json::{Map, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -525,15 +525,20 @@ pub async fn shown_per_document(
     if !perm.can("review") || documents.is_empty() {
         return Ok(shown);
     }
-    let items: Vec<ReviewItem> = sqlx::query_as(
+    let minors = minors_among(&mut *conn, &[perm.profile.id]).await?;
+    let mut items: Vec<ReviewItem> = sqlx::query_as(
         "select * from review_item where status = 'open' and document_id = any($1) and household_id = $2 \
-         and (profile_id = $3 or profile_id is null)",
+         and (profile_id = $3 or profile_id is null) and (kind <> $4 or $5 = \
+           exists (select 1 from clinvar_alert a where a.item_id = review_item.id and a.minor))",
     )
     .bind(documents)
     .bind(perm.profile.household_id)
     .bind(perm.profile.id)
+    .bind(ALERT_KIND)
+    .bind(!minors.is_empty())
     .fetch_all(&mut *conn)
     .await?;
+    leave_out_hidden_alerts(&mut *conn, &mut items, &minors).await?;
     decided.batch = ReviewBatch::read(&mut *conn, &items).await?;
     for i in &items {
         let show = match i.profile_id {
@@ -581,15 +586,25 @@ impl<'k> Scan<'k> {
         }
     }
 
-    /// The next batch; empty once the queue has no more rows.
+    /// The next batch; empty once the queue has no more rows. A ClinVar alert that this reader does not have is not in
+    /// it: the query leaves out the ones of the other reader, and one more query for the batch the ones whose change
+    /// does not show to a minor's guardians now.
     pub async fn next(&mut self, conn: &mut PgConnection) -> Result<Vec<ReviewItem>> {
-        if self.done {
-            return Ok(Vec::new());
+        if self.query.minors.is_none() {
+            let persons = self.query.profile_ids.as_deref().unwrap_or_default();
+            self.query.minors = Some(minors_among(&mut *conn, persons).await?);
         }
-        let batch = review::list_items_with_kind_profiles(conn, &self.query, self.kinds).await?;
-        self.done = (batch.len() as i64) < SCAN_BATCH;
-        self.query.after = batch.last().map(|i| (i.created_at, i.id));
-        Ok(batch)
+        let minors = self.query.minors.clone().unwrap_or_default();
+        while !self.done {
+            let mut batch = review::list_items_with_kind_profiles(&mut *conn, &self.query, self.kinds).await?;
+            self.done = (batch.len() as i64) < SCAN_BATCH;
+            self.query.after = batch.last().map(|i| (i.created_at, i.id));
+            leave_out_hidden_alerts(&mut *conn, &mut batch, &minors).await?;
+            if !batch.is_empty() {
+                return Ok(batch);
+            }
+        }
+        Ok(Vec::new())
     }
 }
 

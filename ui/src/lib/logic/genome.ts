@@ -381,6 +381,15 @@ export function releaseParts(dbVersions: Record<string, string>, clinvarNow: str
 	return clinvarNow && !('clinvar' in dbVersions) ? [...parts, `ClinVar ${clinvarNow}`] : parts;
 }
 
+/**
+ * The line of a genome whose ClinVar changes are compared anew for a minor's guardians after an upgrade: before the
+ * first release that is compared, and with its day from then on.
+ */
+export function comparisonStart(d: { starts_next?: boolean; starts_release?: string | null }): 'starts_next' | 'starts' | null {
+	if (d.starts_next) return 'starts_next';
+	return d.starts_release ? 'starts' : null;
+}
+
 /** The withdrawal draft once a submission ends: the submitted draft closes, a draft opened meanwhile
  * (another finding, another profile) stays open. Drafts are compared by identity. */
 export function draftAfterSubmit<D>(current: D | null, submitted: D): D | null {

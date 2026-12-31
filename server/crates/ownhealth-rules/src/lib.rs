@@ -283,10 +283,11 @@ pub fn wearable_reads(as_of: NaiveDate) -> Result<(Vec<String>, DateTime<Utc>, D
     Ok((metrics, until - chrono::Duration::days(days), until))
 }
 
-/// The hash of a profile's state for a backup's manifest. It is taken from the state as every release before
-/// #561 built it, so a backup from an older release still verifies. For a minor that state counts the findings
-/// the minor rule keeps back, so its hash differs from the `state_hash` that a guardian and an agent see. Only
-/// the backup, and the check of one, may call this. The state it stores is the one that shows.
+/// The hash of a profile's state for a backup's manifest. It counts the findings that the minor rule keeps back
+/// as every release before #561 did, so that count changes no hash of an older backup. Any other change of the
+/// rules can change one, and the check of that backup then reports the profile. For a minor this hash differs
+/// from the `state_hash` that a guardian and an agent see. Only the backup, and the check of one, may call this.
+/// The state it stores is the one that shows.
 pub async fn backup_hash(conn: &mut PgConnection, profile_id: Uuid, as_of: NaiveDate) -> Result<String> {
     build_state(&mut *conn, profile_id, as_of, None).await?;
     let pack = load_pack()?;

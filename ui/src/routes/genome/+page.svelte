@@ -12,6 +12,7 @@
 	import ConfirmRow from '#lib/components/ConfirmRow.svelte';
 	import CoupleCarrierCard from '#lib/components/CoupleCarrierCard.svelte';
 	import GenomeComparisons from './GenomeComparisons.svelte';
+	import comparisonWords from './comparison-words.json';
 	import { ApiError } from '#lib/api/core';
 	import { focusOnOpen } from '#lib/actions/focusOnOpen';
 	import HlaFileText from '#lib/components/HlaFileText.svelte';
@@ -436,6 +437,7 @@
 			</tbody>
 		</table>
 		</div>
+		<div class="note" style="margin-top:6px">{comparisonWords[i18n.lang].list_rating}</div>
 		{#if g.locked.length || g.withheld.minor_rule}
 			<!-- Outside the scrolling table, so the reveal button and its question stay on screen at any width. -->
 			<div class="locks">

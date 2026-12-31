@@ -297,7 +297,13 @@ async fn a_change_without_a_site_stays_withheld_after_its_finding_is_withdrawn()
     )
     .await?;
     // No event of this version, and no site on file for the older one.
-    for table in ["genome_event", "clinvar_carried", "clinvar_withdrawn_baseline"] {
+    for table in [
+        "genome_event",
+        "clinvar_carried",
+        "clinvar_withdrawn_baseline",
+        "clinvar_finding_baseline",
+        "clinvar_finding_state",
+    ] {
         sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
             .execute(&mut *c)
             .await?;

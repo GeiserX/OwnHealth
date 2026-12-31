@@ -1,11 +1,13 @@
 // The Genome screen's PGx gene grid and its chip note, in both languages.
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
+import { comparisonStart, dataSize, datasetsWithFiles } from '../src/lib/logic/genome.ts';
 import assert from 'node:assert/strict';
 import { findingTexts, groupHla, hlaMoreInOwnGenome, hlaResult, hlaTyping } from '../src/lib/logic/genome.ts';
+import { ca } from '../src/lib/i18n/ca.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
-import { LANGS } from '../src/lib/i18n/tables.ts';
+import type { Lang } from '../src/lib/i18n/langs.ts';
+import { LANGS, tableOf } from '../src/lib/i18n/tables.ts';
 import { COVERAGE_REASONS, draftAfterSubmit, genomeEmpty, gridCall, limitLines, rawGenomeFile, resultCell, svNote, type GridRow } from '../src/lib/logic/genome.ts';
 
 const tr = (lang: 'en' | 'es') => (k: string) => (dict[lang] as Record<string, string>)[k] ?? k;
@@ -326,6 +328,47 @@ test('an HLA row keeps confirmation warnings, all evidence levels, and every dru
 	assert.deepEqual(first.drugs, ['allopurinol'], 'the first finding drug list is not mutated');
 });
 
+test('the ClinVar status says from when a genome is compared anew, and what to do for one that cannot be compared', () => {
+	const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+	const words = JSON.parse(read('../src/routes/genome/comparison-words.json')) as Record<string, Record<string, string>>;
+	assert.deepEqual(Object.keys(words).sort(), LANGS.map((l) => l.code).sort());
+	// after an upgrade, the older alerts are not shown, and until when
+	const hidden: Record<string, [RegExp, RegExp]> = {
+		en: [/^ClinVar alerts from before the upgrade are not shown now\./, /until a ClinVar release has been compared\./],
+		es: [/^Ahora no se muestran los avisos de ClinVar anteriores a la actualización\./, /hasta que se compare una versión de ClinVar\./],
+		ca: [/^Ara no es mostren els avisos de ClinVar anteriors a l'actualització\./, /fins que es compari una versió de ClinVar\./],
+		de: [/^ClinVar-Hinweise aus der Zeit vor dem Upgrade werden jetzt nicht angezeigt\./, /bis eine ClinVar-Version verglichen wurde\./],
+		fr: [/^Les alertes ClinVar d'avant la mise à jour ne sont pas affichées pour le moment\./, /jusqu'à ce qu'une version de ClinVar soit comparée\./],
+		it: [/^Gli avvisi di ClinVar precedenti all'aggiornamento ora non sono mostrati\./, /fino a quando non viene confrontata una versione di ClinVar\./],
+		pt: [/^Os alertas do ClinVar anteriores à atualização não são mostrados agora\./, /até ser comparada uma versão do ClinVar\./]
+	};
+	for (const [lang, w] of Object.entries(words)) {
+		// the one thing that the notice names is the day of the release
+		assert.deepEqual(w.starts.match(/\{\w+\}|\d/g), ['{release}'], lang);
+		// before that release there is no day and no number, and the line of the list says the same for every genome
+		for (const key of ['starts_next', 'list_rating']) {
+			assert.match(w[key], /ClinVar/, `${lang} ${key}`);
+			assert.doesNotMatch(w[key], /[{}\d]/, `${lang} ${key}`);
+		}
+		for (const said of hidden[lang]) assert.match(w.starts_next, said, lang);
+		// if no release arrives, the line names the switch and the file, by the names that Settings has for them
+		const table = tableOf(lang as Lang) as Record<string, string>;
+		for (const key of ['i2_settings', 'gen_cv_set_t']) {
+			assert.ok(w.starts_next.toLowerCase().includes(table[key].toLowerCase()), `${lang} ${key}`);
+		}
+		assert.match(w.starts_next, /internet/i, lang);
+		assert.match(w.failed_help, /VCF/, lang);
+		assert.match(w.unsupported_help, /GRCh38/, lang);
+	}
+	const page = read('../src/routes/genome/GenomeComparisons.svelte');
+	for (const key of ['copy[start]', "'failed_help'", "'unsupported_help'"]) assert.ok(page.includes(key), key);
+	assert.ok(read('../src/routes/genome/+page.svelte').includes('comparisonWords[i18n.lang].list_rating'));
+	assert.equal(comparisonStart({ starts_next: true, starts_release: null }), 'starts_next');
+	assert.equal(comparisonStart({ starts_next: false, starts_release: '2026-10-08' }), 'starts');
+	// a person of age, and a genome that no older app compared
+	assert.equal(comparisonStart({ starts_next: false, starts_release: null }), null);
+});
+
 test('an HLA row keeps a non-null stale warning from any grouped marker and stays unstale when all are current', () => {
 	const staleInfo = { finding_version: '2024-01', current_version: '2026-01' };
 	const fresh = {
@@ -364,6 +407,8 @@ test('an HLA row keeps a non-null stale warning from any grouped marker and stay
 test('a minor reads the same words in a gene box whether or not a call is kept back', () => {
 	const box = row({ status: 'not_assessed', coverage: { state: 'assessed', reason: null } });
 	assert.equal(gridCall(box, en, true), 'no result shown');
+	assert.equal(gridCall(box, es, true), 'ningún resultado mostrado');
+	assert.equal(gridCall(box, (k) => ca[k] ?? k, true), 'cap resultat mostrat');
 	assert.equal(gridCall(box, en), 'assessed · no call in the file');
 	// the note names no number, gene or category
 	for (const lang of ['en', 'es'] as const) assert.doesNotMatch((dict[lang] as Record<string, string>).i2_minor_rule, /\{/);

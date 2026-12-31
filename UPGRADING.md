@@ -44,6 +44,37 @@ If the restore stops with an error, the app stays down. Fix what the error names
 
 If the `wearables` profile is on, or was on before, `down -v` also deletes the Open Wearables database: it lives in the same `ownhealth-pg` volume, and no backup holds it. After the restore, connect each vendor again as the restore steps under [Wearables](deploy/README.md#wearables) say.
 
+## ClinVar changes of a minor
+
+After the upgrade to the version that includes migration `1929_clinvar_finding_baseline`, the ClinVar changes that the guardians of a minor read are compared anew. Older ClinVar alerts of children are no longer listed, and current differences are reported again once. The ClinVar check is due right after the upgrade and does it by itself, so there is no step for you.
+
+- ClinVar alerts from before the upgrade are not shown to the guardians. This lasts until a ClinVar release has been compared. The Genome page says so with each genome that was compared before, whether or not there are older alerts. After that release it shows the date.
+- People and agents without access to genome data also stop seeing older ClinVar alerts of a minor until a release has been compared. The app does not tell them.
+- If no release arrives, an owner or guardian in this household can switch on the ClinVar weekly check in Settings. A server without internet also needs the path of a ClinVar file there.
+- Whoever runs the server can also compare a file once with `ownhealth clinvar-diff <file>`, also while the check is switched off.
+- Until a release has been compared, the list of findings shows the ClinVar rating of the genome file, as always.
+- An alert that you dismissed before can come back once. Dismiss it again if you know it.
+- The older alerts stay stored. The person has them once they are of age.
+
+Nothing starts anew for a person of age. They can get an alert for an older downgrade right after the upgrade.
+
+## Restore test after the upgrade
+
+After the upgrade to the version that includes migration `1929_clinvar_finding_baseline`, take a new backup and run the restore test on it once:
+
+```sh
+./deploy/restic/backup.sh
+./deploy/restic/restore-test.sh
+```
+
+On a quickstart install, write the new backup as under [Every upgrade](#every-upgrade), then check it:
+
+```sh
+docker compose run --rm -T -v "$PWD/backups:/backups" admin ownhealth verify-restore "/backups/<folder>"
+```
+
+This test must pass. On a backup from before the upgrade it can fail with a different `state_hash` for a person who takes a medicine that a genome result matters for, when the genome file or a rule of your own writes "metaboliser". Do not take that for granted: [When only a `state_hash` differs](deploy/README.md#when-only-a-state_hash-differs) says how to tell it from damage.
+
 ## Re-deriving age and sex reference bands
 
 `normalize.rederive` may now re-pick age- or sex-banded reference limits from `printed_ref_range` when a profile's demographic details or an observation's date match a different band, saving the new `ref_low`, `ref_high`, and `ref_applies` as a new version that supersedes the row and recording those fields in the `rederive_diff` review item. Band selection never rewrites received FHIR bounds (`fhir_import`) or hand-typed bounds; the scale and text rules below can still drop typed bounds. If no band matches because the sex or birth date is unknown, or a numeric result meets a band with no numbers, the stored numeric bounds are kept and the value is judged against them. Bounds that belong only to a sex or an age the profile is known not to have are kept too, but judge nothing. Rederive still derives `interpretation` again from the bounds it keeps, so it can differ from the flag the source sent: a received FHIR result of `18` with bounds `10–20` and flag `H` becomes `N`. The flag as received stays unchanged in `printed_flag`. FHIR results imported from now on store the precision and UTC offset the source sent, so they are judged and shown on their local date. Results imported before keep the unspecified precision and their UTC date.

@@ -282,7 +282,15 @@ async fn put_settings(State(rt): State<Runtime>, SessionCaller(p): SessionCaller
         ));
     }
     step_up(&mut tx, &p).await?;
+    // it can make a person of age a minor again: the ClinVar alerts of their guardians follow in the same transaction
+    let persons = ownhealth_genome::clinvar::persons_with_genome(&mut tx, household_id).await?;
+    for &person in &persons {
+        ownhealth_genome::withdrawal::lock_person(&mut tx, person).await?;
+    }
     household::set_majority(&mut tx, household_id, years).await?;
+    for &person in &persons {
+        ownhealth_genome::clinvar::settle_alerts(&mut tx, person).await?;
+    }
     audit(
         &mut tx,
         &p,
