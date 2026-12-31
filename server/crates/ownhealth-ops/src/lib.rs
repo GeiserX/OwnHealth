@@ -31,8 +31,8 @@ pub mod summary_pdf;
 pub mod visit_questions_pdf;
 
 pub use backup::{
-    MANIFEST_SCHEMA, audit_status, audit_status_checks, audit_status_shared, backup, restore, restore_with,
-    verify_restore,
+    MANIFEST_SCHEMA, RestoreOptions, audit_status, audit_status_checks, audit_status_shared, backup, restore,
+    restore_with, restore_with_options, verify_restore,
 };
 pub use demo_base::{demo_label_png, seed_base, seed_family, seed_supplements};
 pub use seal::seal_legacy;

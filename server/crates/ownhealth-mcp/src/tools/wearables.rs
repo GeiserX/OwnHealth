@@ -7,16 +7,21 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use ownhealth_core::Error;
+use ownhealth_core::access::Permission;
 use ownhealth_core::derived_wearables as dw;
 use ownhealth_core::pyjson::py_date;
 use ownhealth_core::text::untrusted;
 use ownhealth_ingest_structured::partial_days as pd;
 use ownhealth_ingest_structured::py::round as py_round;
 use ownhealth_ingest_structured::wearables as w;
+use ownhealth_rules::DaysLeftOut;
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{Answer, Call, Keyset, ToolResult, ToolSpec, visible_v2_rows};
+use crate::gate::{self, GenomeGate, Why, Withheld};
 use crate::v2_contract as v2;
 
 pub static SPEC: ToolSpec = ToolSpec {
@@ -169,32 +174,137 @@ pub(super) fn add_day_sources(item: &mut Map<String, Value>, srcs: &[String]) {
 /// Where an item's day came from. Apple Health days cite the newest contributing import in src
 /// and any other contributing imports in based_on. Days with no import keep the newest export as
 /// their citation. Other providers have no source row to cite.
-struct Cite {
+pub(super) struct Cite {
     apple: HashSet<i16>,
     src: Option<String>,
+    /// The profile's Apple Health imports the caller may not see, and why.
+    hidden: HashMap<String, Why>,
 }
 
 impl Cite {
-    async fn read(call: &mut Call<'_>, pid: Uuid) -> ToolResult<Cite> {
+    pub(super) async fn read(call: &mut Call<'_>, pid: Uuid) -> ToolResult<Cite> {
+        let perm = call.perm()?.clone();
+        let policy = call.gate()?;
+        let at = call.withdrawn_at();
+        Ok(Cite::of(&mut *call.conn, pid, &perm, policy, at).await?)
+    }
+
+    async fn of(
+        conn: &mut PgConnection,
+        pid: Uuid,
+        perm: &Permission,
+        policy: GenomeGate,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Cite, Error> {
         let apple: HashSet<i16> = sqlx::query_scalar::<_, i16>(
             "select id from wearable_source where profile_id = $1 and provider = 'apple_health'",
         )
         .bind(pid)
-        .fetch_all(&mut *call.conn)
+        .fetch_all(&mut *conn)
         .await?
         .into_iter()
         .collect();
-        let src: Option<String> = sqlx::query_scalar(
-            "select id from src where profile_id = $1 and kind = 'apple_health' order by created_at desc limit 1",
+        // newest first; an import whose document is gone is cited only as the newest one
+        let imports: Vec<(String, bool)> = sqlx::query_as(
+            "select id, document_id is not null from src where profile_id = $1 and kind = 'apple_health' \
+             order by created_at desc",
         )
         .bind(pid)
-        .fetch_optional(&mut *call.conn)
+        .fetch_all(&mut *conn)
         .await?;
-        Ok(Cite { apple, src })
+        let src = imports.first().map(|i| i.0.clone());
+        let citable: Vec<String> = imports
+            .into_iter()
+            .enumerate()
+            .filter_map(|(at, (id, has_document))| (at == 0 || has_document).then_some(id))
+            .collect();
+        let hidden = gate::hidden_v2_reasons(conn, perm, policy, &citable, None, at).await?;
+        Ok(Cite { apple, src, hidden })
+    }
+
+    /// One metric's daily series, chosen only from days the caller may see. A day that rests on a hidden
+    /// import is dropped before the source is chosen and before anything is computed: a mean, a count or
+    /// the choice of a device would otherwise give away what it holds (issue 609). `withheld` counts each
+    /// day left out once.
+    pub(super) async fn series(
+        &self,
+        call: &mut Call<'_>,
+        pid: Uuid,
+        metric: &str,
+        window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+        withheld: &mut Withheld,
+    ) -> ToolResult<w::Series> {
+        let mut found = w::candidates(
+            &mut *call.conn,
+            pid,
+            metric,
+            window.0,
+            window.1,
+            "day",
+            w::Reader::Shared,
+        )
+        .await?;
+        if !self.hidden.is_empty() {
+            let points = found.points();
+            let hidden = self.hidden_points(&mut *call.conn, pid, metric, &points).await?;
+            let mut counted = HashSet::new();
+            for pt in &points {
+                // a foreign day takes no turn: the same date of another device is still counted
+                if let Some(why) = hidden.get(&(pt.source_id, pt.t))
+                    && *why != Why::Foreign
+                    && counted.insert(pt.t)
+                {
+                    withheld.record(why);
+                }
+            }
+            found.retain(|source, t| !hidden.contains_key(&(source, t)));
+        }
+        let series = found.choose(&mut *call.conn).await?;
+        withheld.vendor_terms += i64::try_from(series.withheld).unwrap_or(i64::MAX);
+        Ok(series)
+    }
+
+    /// Whether every day of `metric` in the window rests on a hidden import and no count in `withheld`
+    /// may say so. An answer then reads as if the profile had no such day.
+    pub(super) async fn only_hidden_days(
+        &self,
+        call: &mut Call<'_>,
+        pid: Uuid,
+        metric: &str,
+        window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+    ) -> ToolResult<bool> {
+        if self.hidden.is_empty() {
+            return Ok(false);
+        }
+        let mut withheld = Withheld::default();
+        let series = self.series(call, pid, metric, window, &mut withheld).await?;
+        Ok(series.points.is_empty() && withheld == Withheld::default())
+    }
+
+    /// The points of `points` that rest on a hidden import, and why. Every answer an agent gets leaves its
+    /// hidden wearable days out by this rule.
+    async fn hidden_points(
+        &self,
+        conn: &mut PgConnection,
+        pid: Uuid,
+        metric: &str,
+        points: &[w::Point],
+    ) -> Result<HashMap<(i16, chrono::DateTime<chrono::Utc>), Why>, Error> {
+        if self.hidden.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let days = w::day_sources(conn, pid, metric, points, &self.apple).await?;
+        Ok(points
+            .iter()
+            .filter_map(|pt| {
+                let why = gate::why_hidden(self.sources(&days, pt), &self.hidden)?;
+                Some(((pt.source_id, pt.t), why.clone()))
+            })
+            .collect())
     }
 
     /// The imports each Apple Health point of `points` came from (`w::day_sources`).
-    async fn days(
+    pub(super) async fn days(
         &self,
         call: &mut Call<'_>,
         pid: Uuid,
@@ -204,23 +314,140 @@ impl Cite {
         Ok(w::day_sources(&mut *call.conn, pid, metric, points, &self.apple).await?)
     }
 
-    fn add_to(
-        &self,
-        item: &mut Map<String, Value>,
-        days: &HashMap<(i16, chrono::DateTime<chrono::Utc>), Vec<String>>,
+    /// The imports a point cites, oldest first: none for a provider without a source row.
+    pub(super) fn sources<'a>(
+        &'a self,
+        days: &'a HashMap<(i16, chrono::DateTime<chrono::Utc>), Vec<String>>,
         pt: &w::Point,
-    ) {
-        if self.apple.contains(&pt.source_id) {
-            let srcs = days
-                .get(&(pt.source_id, pt.t))
-                .filter(|srcs| !srcs.is_empty())
-                .map_or(self.src.as_slice(), Vec::as_slice);
-            add_day_sources(item, srcs);
+    ) -> &'a [String] {
+        if !self.apple.contains(&pt.source_id) {
+            return &[];
         }
+        days.get(&(pt.source_id, pt.t))
+            .filter(|srcs| !srcs.is_empty())
+            .map_or(self.src.as_slice(), Vec::as_slice)
     }
 }
 
-/// What one metric's window read found, with the provider policy applied.
+/// The newest day, and the metric and the source of each day that began before its midnight in UTC.
+type NewestDay = (
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<Vec<String>>,
+    Option<Vec<i16>>,
+);
+
+/// The date of the newest wearable day the caller may see, up to `until`. Providers the provider policy
+/// withholds never count, and neither does a day that rests on a hidden import (issue 612).
+pub(crate) async fn newest_day(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<chrono::NaiveDate>, Error> {
+    let pid = perm.profile.id;
+    // the majority of the profile's own household: a call that lists profiles has none of its own
+    let majority = ownhealth_core::access::majority(&mut *conn, perm.profile.household_id).await?;
+    let policy = gate::genome_gate(perm, ownhealth_core::access::today(), majority);
+    let cite = Cite::of(&mut *conn, pid, perm, policy, until).await?;
+    let hidden: Vec<String> = cite.hidden.keys().cloned().collect();
+    // the day buckets: an hour's bucket is in UTC and can be on another date than the person's day. A day is
+    // stored as its date at midnight UTC. East of Greenwich it began up to 14 hours before that: such a day
+    // counts when it had begun at `until` by the person's clock, which is the one of the sample nearest to `until`.
+    // Such days are all one date, and the two lists name the metric and the source of each.
+    // With a hidden import, `visible_clocks` gives the clocks of the Apple Health sources. Without one nothing about
+    // the imports is read
+    let clocks = match until {
+        Some(until) if !hidden.is_empty() => {
+            w::visible_clocks(&mut *conn, pid, until, &cite.apple, &hidden, cite.src.as_deref()).await?
+        }
+        _ => Vec::new(),
+    };
+    let clock_metrics: Vec<String> = clocks.iter().map(|c| c.0.clone()).collect();
+    let clock_sources: Vec<i16> = clocks.iter().map(|c| c.1).collect();
+    let clock_minutes: Vec<i16> = clocks.iter().map(|c| c.2).collect();
+    let (newest, metrics, sources): NewestDay = sqlx::query_as(
+        "select max(r.t), array_agg(r.metric) filter (where r.t > $3), array_agg(r.source_id) filter (where r.t > $3) \
+         from wearable_rollup r join wearable_source s on s.id = r.source_id \
+         where r.profile_id = $1 and r.bucket = 'day' and s.provider = any($2) \
+         and ($3::timestamptz is null or r.t <= $3 or (r.t <= $3 + interval '14 hours' and r.t <= $3 \
+           + make_interval(mins => coalesce(case when $4 and s.provider = 'apple_health' \
+           then (select c.minutes from unnest($5::text[], $6::smallint[], $7::smallint[]) c(metric, source_id, minutes) \
+             where c.metric = r.metric and c.source_id = r.source_id) \
+           else (select w.tz_offset_min from wearable_sample w \
+             where w.profile_id = r.profile_id and w.metric = r.metric and w.source_id = r.source_id \
+             and w.t > $3 - interval '2 days' and w.t < r.t + interval '36 hours' \
+             order by abs(extract(epoch from w.t - $3)), w.t limit 1) end, 0))))",
+    )
+    .bind(pid)
+    .bind(ownhealth_core::providers::served_providers())
+    .bind(until)
+    .bind(!hidden.is_empty())
+    .bind(&clock_metrics)
+    .bind(&clock_sources)
+    .bind(&clock_minutes)
+    .fetch_one(&mut *conn)
+    .await?;
+    let Some(newest) = newest.map(|t| t.date_naive()) else {
+        return Ok(None);
+    };
+    if cite.hidden.is_empty() {
+        return Ok(Some(newest));
+    }
+    // each source by its own clock: a hidden one must not let in a day that another source had not begun
+    let begun: HashSet<(String, i16)> = metrics
+        .into_iter()
+        .flatten()
+        .zip(sources.into_iter().flatten())
+        .collect();
+    let first = w::day_start(chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap_or(newest));
+    let last = w::day_start(newest);
+    let mut seen: Option<chrono::DateTime<chrono::Utc>> = None;
+    for metric in w::metrics_present(&mut *conn, pid).await? {
+        let mut points = w::candidates(&mut *conn, pid, &metric, first, last, "day", w::Reader::Shared)
+            .await?
+            .points();
+        // only a later day than the one found so far needs its sources read
+        points.retain(|pt| {
+            seen.is_none_or(|t| pt.t > t)
+                && (until.is_none_or(|u| pt.t <= u) || begun.contains(&(metric.clone(), pt.source_id)))
+        });
+        let hidden = cite.hidden_points(&mut *conn, pid, &metric, &points).await?;
+        let visible = points
+            .iter()
+            .filter(|pt| !hidden.contains_key(&(pt.source_id, pt.t)))
+            .map(|pt| pt.t)
+            .max();
+        seen = seen.max(visible);
+    }
+    Ok(seen.map(|t| t.date_naive()))
+}
+
+/// The wearable days the rules and the calculators must leave out for this caller on `as_of`: those that rest
+/// on a hidden import (issue 616). Empty when no import is hidden.
+pub(crate) async fn days_left_out(
+    conn: &mut PgConnection,
+    perm: &Permission,
+    policy: GenomeGate,
+    as_of: chrono::NaiveDate,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<DaysLeftOut, Error> {
+    let pid = perm.profile.id;
+    let cite = Cite::of(&mut *conn, pid, perm, policy, at).await?;
+    let mut out = DaysLeftOut::new();
+    if cite.hidden.is_empty() {
+        return Ok(out);
+    }
+    let (metrics, since, until) = ownhealth_rules::wearable_reads(as_of)?;
+    for metric in metrics {
+        let points = w::candidates(&mut *conn, pid, &metric, since, until, "day", w::Reader::Shared)
+            .await?
+            .points();
+        let hidden = cite.hidden_points(&mut *conn, pid, &metric, &points).await?;
+        out.extend(hidden.into_keys().map(|(source, t)| (metric.clone(), source, t)));
+    }
+    Ok(out)
+}
+
+/// What one metric's window read found, with the provider policy and the source gate applied.
 struct Read {
     series: w::Series,
     limitations: Vec<Value>,
@@ -229,11 +456,12 @@ struct Read {
 async fn read_metric(
     call: &mut Call<'_>,
     pid: Uuid,
+    cite: &Cite,
     metric: &str,
-    since: chrono::DateTime<chrono::Utc>,
-    until: chrono::DateTime<chrono::Utc>,
+    window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+    withheld: &mut Withheld,
 ) -> ToolResult<Read> {
-    let series = w::points_and_left_out(&mut *call.conn, pid, metric, since, until, "day", w::Reader::Shared).await?;
+    let series = cite.series(call, pid, metric, window, withheld).await?;
     let mut limitations = Vec::new();
     // device names come from imports: wrapped, never in the sentence (as search_observations does)
     if let Some((shown, names)) = w::left_out_names(&series) {
@@ -274,13 +502,7 @@ async fn visible_others(
                 ("source_id".into(), json!(pt.source_id)),
                 ("date".into(), json!(py_date(&pt.t.date_naive()))),
             ]);
-            if cite.apple.contains(&pt.source_id) {
-                let srcs = produced
-                    .get(&(pt.source_id, pt.t))
-                    .filter(|srcs| !srcs.is_empty())
-                    .map_or(cite.src.as_slice(), Vec::as_slice);
-                add_day_sources(&mut day, srcs);
-            }
+            add_day_sources(&mut day, cite.sources(&produced, pt));
             Value::Object(day)
         })
         .collect();
@@ -500,15 +722,14 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
     let cite = Cite::read(call, pid).await?;
 
     let mut limitations: Vec<Value> = Vec::new();
-    let mut withheld_days = 0usize;
+    let mut held = Withheld::default();
     let mut items: Vec<Value> = Vec::new();
     // the point behind each item, by metric and date
     let mut chosen: HashMap<(String, String), w::Point> = HashMap::new();
     match view.as_str() {
         "series" => {
             let m = metric.clone().unwrap_or_default();
-            let read = read_metric(call, pid, &m, since, until).await?;
-            withheld_days += read.series.withheld;
+            let read = read_metric(call, pid, &cite, &m, (since, until), &mut held).await?;
             limitations.extend(read.limitations);
             let produced = cite.days(call, pid, &m, &read.series.points).await?;
             for pt in read.series.points.iter().rev() {
@@ -522,7 +743,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                 if let Some(u) = unit(&m) {
                     item.insert("unit".into(), json!(u));
                 }
-                cite.add_to(&mut item, &produced, pt);
+                add_day_sources(&mut item, cite.sources(&produced, pt));
                 items.push(Value::Object(item));
             }
         }
@@ -533,8 +754,7 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
             };
             metrics.sort();
             for m in &metrics {
-                let read = read_metric(call, pid, m, since, until).await?;
-                withheld_days += read.series.withheld;
+                let read = read_metric(call, pid, &cite, m, (since, until), &mut held).await?;
                 limitations.extend(read.limitations);
                 let Some(newest) = read.series.points.last() else {
                     continue;
@@ -555,18 +775,18 @@ pub async fn get_wearables(call: &mut Call<'_>) -> ToolResult<Answer> {
                 if let Some(u) = unit(m) {
                     item.insert("unit".into(), json!(u));
                 }
-                cite.add_to(&mut item, &produced, newest);
+                add_day_sources(&mut item, cite.sources(&produced, newest));
                 items.push(Value::Object(item));
             }
         }
     }
-    if withheld_days > 0 {
+    if held.vendor_terms > 0 {
         limitations.push(json!(w::VENDOR_TERMS_SENTENCE));
     }
 
     // visibility first, then filtering and paging (the v2 read policy)
     let (mut rows, mut withheld) = visible_v2_rows(call, items).await?;
-    withheld.vendor_terms += withheld_days as i64;
+    withheld.merge(Some(&Value::Object(held.as_map())));
     rows.retain(|row| {
         let (when, m) = sort_key(row);
         after

@@ -165,6 +165,9 @@ keys::check_all; keys::shred_pending(conn, &[item])
 // backup. pg_dump runs with --exclude-table-data=profile_key; backup rewrites it, a profile delete
 // rewrites it at once (and the blobs.unlink retry); restore and verify-restore load profile_key from it
 // (ownhealth_ops::restore_with(settings, archive, allow_missing_keys): `--allow-missing-keys`)
+// restore_with_options(settings, archive, RestoreOptions { allow_missing_keys, allow_missing_files }):
+// `--allow-missing-files` leaves out the missing and damaged files of a backup, lists them under
+// blobs.left_out, and records them as accepted omissions by BlobOwner::loss_id
 keyfile::rewrite(conn, &settings) -> KeyringFile   // live keys in, shredded keys out, unknown profiles kept
 keyfile::read(path) / ::write(dir, &KeyringFile) / ::path(&settings) / ::check_folder(&settings)
 // secrets: a profile's connector refresh token is sealed under its DEK (store_profile_secret,
@@ -257,7 +260,7 @@ Each crate's `src/lib.rs` documents them. The shapes:
 | | `pages::OpenPdf::open(blobs, owner, sha) -> Result<OpenPdf>`; `render_png(page_no, scale)`, `render_rgb(page_no, scale) -> Result<(Vec<u8>, u32, u32)>`: one open for several pages (blocking) | ocr |
 | | `ground_value(conn, blobs, document_id, page_no, name, value) -> Result<Option<[f64; 4]>>` | F |
 | ingest-structured (C) | `fhir::import_fhir`, `apple_health::import_apple_health` `-> Result<ImportSummary>` | jobs |
-| | `fhir::import_pull(conn, blobs, source_id, document_id) -> Result<PullSummary>`: a connector's stored bundle; `source_item` keyed `<type>/<id>@<versionId or sha>` (the sha leaves out `meta.lastUpdated`, `versionId`, `source`), an Observation keyed row by row (`#component<n>`), a medicine named by reference keyed with its Medication's sha (or `unresolved`), one `fhir_unmapped_summary` per type with no table; `flags.unprojected` and `flags.sensitive` (any entry labelled or mapped sensitive, read before the ledger skips it) make the bundle sensitive. The caller owns the transaction and runs one pull per source at a time (the `source.poll` dedupe key) | connector pollers |
+| | `fhir::import_pull(conn, blobs, source_id, document_id) -> Result<PullSummary>`: a connector's stored bundle; `source_item` keyed `<type>/<id>@<versionId>!<sha>`, or `@<sha>` with no version; a type with no table keeps `<type>/<id>@<versionId>`, or `@<sha>` with no version (the sha leaves out `meta.lastUpdated`, `versionId`, `source`), an Observation keyed row by row (`#component<n>`), a medicine named by reference keyed with its Medication's sha (or `unresolved`), one `fhir_unmapped_summary` per type with no table; `flags.unprojected` and `flags.sensitive` (any entry labelled or mapped sensitive, read before the ledger skips it) make the bundle sensitive. The caller owns the transaction and runs one pull per source at a time (the `source.poll` dedupe key) | connector pollers |
 | | `apple_health::rebuild_rollups(conn, profile, metric) -> Result<i64>` | H |
 | | `manual::add_manual_observation(conn, &ManualObservation) -> Result<Committed>` | I |
 | | `wearables::series(conn, profile, metric, since, until, resolution) -> Result<Value>`; `metric_info(key)` | E, I |
@@ -523,7 +526,7 @@ arrive(conn, &BlobStore, &Arrival) -> Result<Arrived>
 enqueue_ocr(conn, document_id, pages: &[i32], why) -> Result<Option<i64>>   // queue "ocr", job "ocr.document"
 set_ocr_state(conn, document_id, "not_needed"|"pending"|"queued"|"running"|"done"|"failed"|"off")
 
-// core::dedup: level 0 seen_item/record_item (pulls: pulled_before/record_pulled/forget_pulled_by);
+// core::dedup: level 0 seen_item/record_item (pulls: pulled_before/pulled_by/record_pulled/rename_pulled/forget_pulled_by);
 //   level 1 existing_document; level 2 below; level 3 match
 simhash64(text) -> Option<u64>; phash64(gray, w, h) -> Option<u64>; hamming(a, b)
 store_page_fingerprint(conn, document_id, page_no, phash, simhash)

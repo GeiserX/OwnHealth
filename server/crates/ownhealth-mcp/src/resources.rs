@@ -32,10 +32,13 @@ use uuid::Uuid;
 
 use crate::egress::{Admission, Egress, Sealed};
 use crate::envelope::{ToolError, collect_src_ids, count_facts, dumps, py_float, query_hash, z_time};
+use crate::gate;
 use crate::limits::{self, Limits, Usage};
 use crate::redact;
 use crate::services::Services;
-use crate::tools::{AsOf, Call, Fail, Meta, current_cutoff, finish, parse_as_of, token_event};
+use crate::tools::profiles::newest_results;
+use crate::tools::wearables::{days_left_out, newest_day};
+use crate::tools::{AsOf, Call, Fail, Meta, current_cutoff, finish, majority_of, parse_as_of, token_event};
 use crate::v2_contract;
 
 pub const MINUTE: u64 = 60_000;
@@ -241,32 +244,11 @@ async fn profiles(conn: &mut PgConnection, principal: &Principal, secret: &str) 
         }
         let p = &perm.profile;
         let mut fresh = Map::new();
-        for (label, cat, scope) in [
-            ("labs", "laboratory", "read:labs"),
-            ("vitals", "vital-signs", "read:vitals"),
-        ] {
-            if perm.has(scope) {
-                let d: Option<NaiveDate> = sqlx::query_scalar(
-                    "select max(effective_at)::date from observation where profile_id = $1 and category = $2 \
-                     and status = 'current'",
-                )
-                .bind(p.id)
-                .bind(cat)
-                .fetch_one(&mut *conn)
-                .await?;
-                fresh.insert(label.into(), json!(d.map(|d| py_date(&d))));
-            }
+        for (label, date) in newest_results(&mut *conn, &perm, None).await? {
+            fresh.insert(label.into(), json!(date.map(|d| py_date(&d))));
         }
         if perm.has("read:wearables") {
-            // the newest day an agent may read: providers the provider policy withholds never count
-            let d: Option<NaiveDate> = sqlx::query_scalar(
-                "select max(r.t)::date from wearable_rollup r join wearable_source ws on ws.id = r.source_id \
-                 where r.profile_id = $1 and ws.provider = any($2)",
-            )
-            .bind(p.id)
-            .bind(ownhealth_core::providers::served_providers())
-            .fetch_one(&mut *conn)
-            .await?;
+            let d = newest_day(&mut *conn, &perm, None).await?;
             fresh.insert("wearables".into(), json!(d.map(|d| py_date(&d))));
         }
         let mut scopes: Vec<&String> = perm.scopes.iter().collect();
@@ -517,7 +499,11 @@ async fn read_in(
             // relative before the words are filled in, as every tool answer does
             let as_of = ownhealth_core::access::today();
             // the risk results read conditions, medicines and vitals only under their own scopes
-            let doc = ownhealth_rules::calc::document_for(&mut *conn, perm.profile.id, as_of, &perm.scopes).await?;
+            let majority = majority_of(&mut *conn, Some(&perm)).await?;
+            let policy = gate::genome_gate(&perm, as_of, majority);
+            let left_out = days_left_out(&mut *conn, &perm, policy, as_of, None).await?;
+            let (pid, scopes) = (perm.profile.id, &perm.scopes);
+            let doc = ownhealth_rules::calc::document_without(&mut *conn, pid, as_of, scopes, &left_out).await?;
             let mode = redact::stricter(&principal.identity_mode, None);
             let lang = if principal.lang == "en" { "en" } else { "es" };
             content = egress.personal(ownhealth_rules::calc::render(

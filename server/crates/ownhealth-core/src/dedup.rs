@@ -2,7 +2,7 @@
 //!
 //! 0. **Source item**: the source's own id for an item (Message-ID, Paperless id, folder path, size
 //!    and mtime) was seen already: nothing is stored again ([`seen_item`], [`record_item`]). A
-//!    connector pull keys each resource it brought, `<type>/<id>@<versionId or sha>`, and imports only
+//!    connector pull keys each resource it brought by its type, id, version and content, and imports only
 //!    the ones its source did not send before ([`pulled_before`], [`record_pulled`]).
 //! 1. **File hash**: the same bytes for the same profile are one document with one more
 //!    `document_source` row (`documents::create_document` does it; [`existing_document`] asks).
@@ -104,15 +104,40 @@ pub async fn pulled_before(
     external_id: &str,
     profile_id: Uuid,
 ) -> Result<bool> {
+    Ok(pulled_by(conn, source_id, external_id, profile_id).await?.is_some())
+}
+
+/// The pull that brought this item, if it still holds it ([`pulled_before`]).
+pub async fn pulled_by(
+    conn: &mut PgConnection,
+    source_id: Uuid,
+    external_id: &str,
+    profile_id: Uuid,
+) -> Result<Option<Uuid>> {
     Ok(sqlx::query_scalar(
-        "select exists (select 1 from source_item i join document d on d.id = i.document_id \
-         where i.source_id = $1 and i.external_id = $2 and d.status = 'active' and d.profile_id = $3)",
+        "select d.id from source_item i join document d on d.id = i.document_id \
+         where i.source_id = $1 and i.external_id = $2 and d.status = 'active' and d.profile_id = $3",
     )
     .bind(source_id)
     .bind(external_id)
     .bind(profile_id)
-    .fetch_one(conn)
+    .fetch_optional(conn)
     .await?)
+}
+
+/// Give a pulled item its new key. The row keeps the pull it names and the file it holds. Nothing changes when the
+/// source has a row with the new key already.
+pub async fn rename_pulled(conn: &mut PgConnection, source_id: Uuid, old: &str, new: &str) -> Result<()> {
+    sqlx::query(
+        "update source_item set external_id = $3 where source_id = $1 and external_id = $2 \
+         and not exists (select 1 from source_item where source_id = $1 and external_id = $3)",
+    )
+    .bind(source_id)
+    .bind(old)
+    .bind(new)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Remember a pulled item and the pull that brought it. An item that comes back (its earlier pull was

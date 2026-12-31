@@ -37,6 +37,8 @@ use uuid::Uuid;
 
 use super::prevent::{self, Outcome};
 use super::score2::{self, Scale};
+use crate::engine::DaysLeftOut;
+
 use super::{Calc, Data, Draw, Obs, Person, Refusal, Sex, input_json, item, refused, units};
 use crate::cited::CitedError;
 use crate::engine::{day_end, iso};
@@ -457,7 +459,9 @@ pub struct Facts {
 
 /// SBP: an office reading counts for 12 months; the wearable mean covers the last 30 days.
 const OFFICE_DAYS: i64 = 365;
-const WEARABLE_DAYS: i64 = 30;
+pub(crate) const WEARABLE_DAYS: i64 = 30;
+/// The wearable metric behind that mean.
+pub(crate) const SBP: &str = "bp_systolic";
 
 /// Read the facts of one profile on `as_of`, only from the sources `scopes` may read.
 pub async fn facts(
@@ -467,6 +471,20 @@ pub async fn facts(
     country: Option<&str>,
     as_of: NaiveDate,
     scopes: &Scopes,
+) -> Result<Facts> {
+    let nothing = DaysLeftOut::new();
+    facts_without(conn, cv, profile_id, country, as_of, scopes, &nothing).await
+}
+
+/// [`facts`] as if the profile never had the wearable days in `left_out`.
+pub(crate) async fn facts_without(
+    conn: &mut PgConnection,
+    cv: &CvData,
+    profile_id: Uuid,
+    country: Option<&str>,
+    as_of: NaiveDate,
+    scopes: &Scopes,
+    left_out: &DaysLeftOut,
 ) -> Result<Facts> {
     let mut out = Facts {
         country: country.map(str::trim).filter(|c| !c.is_empty()).map(str::to_string),
@@ -527,11 +545,10 @@ pub async fn facts(
         }
     }
     if out.sbp.is_none() && scopes.contains("read:wearables") {
-        let metrics = vec!["bp_systolic".to_string()];
-        if let Some((source, days)) = crate::engine::wearables(&mut *conn, profile_id, as_of, &metrics, WEARABLE_DAYS)
-            .await?
-            .remove("bp_systolic")
-        {
+        let metrics = vec![SBP.to_string()];
+        let mut read =
+            crate::engine::wearables(&mut *conn, profile_id, as_of, &metrics, WEARABLE_DAYS, left_out).await?;
+        if let Some((source, days)) = read.remove(SBP) {
             let since = as_of - Duration::days(WEARABLE_DAYS - 1);
             let vals: Vec<(NaiveDate, Decimal)> = days
                 .iter()

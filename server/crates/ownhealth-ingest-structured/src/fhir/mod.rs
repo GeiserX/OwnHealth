@@ -16,8 +16,8 @@
 //!   review with reason `conflict`, and accepting it supersedes the old version. "The same resource"
 //!   means the same type/id from the same issuer (`issuer_key`).
 //! - A connector pull ([`import_pull`]) first asks the source's `source_item` ledger, keyed
-//!   `<type>/<id>@<versionId or sha>` (and the Medication's sha for a medicine named only by
-//!   reference), and skips what the source sent before; its unmapped resources become one
+//!   by type, id, version and content ([`LedgerKey`]; and the Medication's sha for a medicine named
+//!   only by reference), and skips what the source sent before; its unmapped resources become one
 //!   `fhir_unmapped_summary` item per type (connectors.md 6.2).
 
 pub mod mapping;
@@ -531,10 +531,10 @@ pub(crate) fn content_sha(r: &Value) -> String {
     json_sha(&r)
 }
 
-/// The `source_item` key of a pulled resource: `<type>/<id>@<versionId>`, or `@sha-<16 hex>` of its
-/// content ([`content_sha`]: the JSON without `meta.lastUpdated`, `meta.versionId` and `meta.source`)
-/// when the server sends no version. A changed resource is a new item either way; a restamped one is
-/// not.
+/// A pulled resource by the version its server gives it: `<type>/<id>@<versionId>`, or `@sha-<16 hex>` of
+/// its content ([`content_sha`]: the JSON without `meta.lastUpdated`, `meta.versionId` and `meta.source`)
+/// when the server sends no version. One run holds each version once (`smart.rs`). The ledger does not
+/// trust the version alone: a server can change a resource and keep its `versionId` ([`LedgerKey`]).
 pub fn pull_key(r: &Value) -> String {
     let version = r
         .get("meta")
@@ -546,10 +546,91 @@ pub fn pull_key(r: &Value) -> String {
     format!("{}/{id}@{version}", py::py_str(r.get("resourceType")))
 }
 
+/// The `source_item` key of a pulled resource: [`pull_key`] with the content behind a `versionId`,
+/// `<type>/<id>@<versionId>!sha-<16 hex>`. A changed resource is a new item, whatever its version says; a
+/// restamped one is not. A resource of a type with no table keeps [`pull_key`]: the app shows nothing of its
+/// content, so a change has nothing to correct, and a link that expires would ask again at every pull.
+struct LedgerKey {
+    now: String,
+    /// The key that versions before issue 694 stored: no content behind the `versionId`. None when `now` is
+    /// the same: the server sends no version, or the type has no table.
+    before: Option<String>,
+    /// [`pull_key`] and [`content_sha`] of the resource, to compare it with what an earlier pull brought.
+    version: String,
+    content: String,
+}
+
+impl LedgerKey {
+    fn of(r: &Value, has_table: bool) -> LedgerKey {
+        let (version, content) = (pull_key(r), content_sha(r));
+        let versioned = has_table && !version.ends_with(&format!("@{content}"));
+        LedgerKey {
+            now: if versioned {
+                format!("{version}!{content}")
+            } else {
+                version.clone()
+            },
+            before: versioned.then(|| version.clone()),
+            version,
+            content,
+        }
+    }
+
+    /// The same resource with `more` behind its key: a row of it, or what the mapping read besides it.
+    fn and(&self, more: &str) -> LedgerKey {
+        LedgerKey {
+            now: format!("{}{more}", self.now),
+            before: self.before.as_ref().map(|key| format!("{key}{more}")),
+            version: self.version.clone(),
+            content: self.content.clone(),
+        }
+    }
+}
+
+/// How many bytes of earlier pulls one run reads for keys from before issue 694: as many as a run of the larger
+/// connector brings. The file that passes the limit is still read, and the next run reads on from there.
+const EARLIER_BYTES: usize = crate::smart::RUN_BYTES;
+
+/// The content of each resource that the pull `document` brought, by [`pull_key`]. The first copy counts, as in
+/// its import. Empty when the stored file cannot be read, and when no `room` is left for it in this run.
+async fn brought_by(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    profile_id: Uuid,
+    document: Uuid,
+    room: &mut usize,
+) -> Result<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    if *room == 0 {
+        return Ok(out);
+    }
+    let (sha, mime, filename): (String, String, Option<String>) =
+        sqlx::query_as("select encode(blob_sha256, 'hex'), mime, filename from document where id = $1")
+            .bind(document)
+            .fetch_one(conn)
+            .await?;
+    let Ok(bytes) = blobs.get_bytes(BlobOwner::Profile(profile_id), &sha) else {
+        return Ok(out);
+    };
+    *room = room.saturating_sub(bytes.len());
+    if let Ok(file) = read(&bytes, is_ndjson(&mime, filename.as_deref())) {
+        for e in &file.entries {
+            out.entry(pull_key(&e.resource))
+                .or_insert_with(|| content_sha(&e.resource));
+        }
+    }
+    Ok(out)
+}
+
 /// The connector run a [`Run`] imports for: its source, its bundle and the unmapped resources it
 /// groups.
 struct Pull<'a> {
     source_id: Uuid,
+    blobs: &'a BlobStore,
+    /// What earlier pulls brought ([`brought_by`]), read for a key from before issue 694 only
+    earlier: HashMap<Uuid, HashMap<String, String>>,
+    /// How many bytes of them this run may still read ([`EARLIER_BYTES`])
+    room: usize,
     kind: &'a str,
     label: &'a str,
     sha: &'a str,
@@ -594,7 +675,7 @@ enum Held {
 /// A bundle a connector pulled for the profile of its source, already stored as that profile's
 /// document (bytes first). The import is the file one, with these differences:
 ///
-/// - Each resource is looked up in `source_item` as [`pull_key`] first. One this source sent before,
+/// - Each resource is looked up in `source_item` as [`LedgerKey`] first. One this source sent before,
 ///   in a pull that still holds it, is skipped as a duplicate, so the next pull never brings back what
 ///   a person dismissed, and a new version is imported once. The ledger names this pull only for what
 ///   it holds: a resource that a fact or an open item of another import holds is left out, and comes
@@ -602,7 +683,8 @@ enum Held {
 ///   of a panel follows that rule on its own. A medicine named only by `medicationReference` is
 ///   keyed with the Medication it points at, so a pull that first brings that Medication imports it
 ///   once. A mapped pregnancy uses a separate projection receipt so a pre-upgrade receipt
-///   for the raw EpisodeOfCare does not suppress it.
+///   for the raw EpisodeOfCare does not suppress it. A key from before issue 694 names no content: the
+///   stored file of the pull it names says whether the resource changed. If not, the key gets the content.
 /// - Resources of a type with no table become one `fhir_unmapped_summary` item per type, with their
 ///   count, the bundle as its document and a sample of their refs, in place of one item each. Their
 ///   ledger rows are written after that item. A mapped type that does not project (an Observation
@@ -627,6 +709,17 @@ pub async fn import_pull(
     import_pull_with_identity(conn, blobs, source_id, document_id, None).await
 }
 
+/// [`import_pull`] with the limit on the bytes of earlier pulls given.
+pub async fn import_pull_within(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    source_id: Uuid,
+    document_id: Uuid,
+    earlier_bytes: usize,
+) -> Result<PullSummary> {
+    import_pull_tx(conn, blobs, source_id, document_id, None, earlier_bytes).await
+}
+
 /// A SMART caller can supply its verified match after locking and checking the profile. The pull runs
 /// in a transaction of its own: a savepoint under the caller's, a transaction under a bare connection,
 /// so a write that fails leaves nothing of the pull behind.
@@ -637,9 +730,20 @@ pub(crate) async fn import_pull_with_identity(
     document_id: Uuid,
     identity: Option<&str>,
 ) -> Result<PullSummary> {
+    import_pull_tx(conn, blobs, source_id, document_id, identity, EARLIER_BYTES).await
+}
+
+async fn import_pull_tx(
+    conn: &mut PgConnection,
+    blobs: &BlobStore,
+    source_id: Uuid,
+    document_id: Uuid,
+    identity: Option<&str>,
+    earlier_bytes: usize,
+) -> Result<PullSummary> {
     use sqlx::Connection as _;
     let mut tx = conn.begin().await?;
-    match import_pull_in(&mut tx, blobs, source_id, document_id, identity).await {
+    match import_pull_in(&mut tx, blobs, source_id, document_id, identity, earlier_bytes).await {
         Ok(summary) => {
             tx.commit().await?;
             Ok(summary)
@@ -657,6 +761,7 @@ async fn import_pull_in(
     source_id: Uuid,
     document_id: Uuid,
     identity: Option<&str>,
+    earlier_bytes: usize,
 ) -> Result<PullSummary> {
     let (profile_id, sha, mime, filename, flags): (Option<Uuid>, String, String, Option<String>, Value) =
         sqlx::query_as(
@@ -708,6 +813,9 @@ async fn import_pull_in(
     let fhir_base = issuer.as_deref().and_then(crate::smart::fhir_base);
     let pull = Pull {
         source_id,
+        blobs,
+        earlier: HashMap::new(),
+        room: earlier_bytes,
         kind: &kind,
         label: &label,
         sha: &sha,
@@ -1525,19 +1633,19 @@ impl Run<'_> {
         let grouped = self
             .pull
             .as_ref()
-            .is_some_and(|p| p.unmapped.get(rtype).is_some_and(|g| g.keys.contains(&key)));
-        if grouped || ownhealth_core::dedup::pulled_before(&mut *conn, source_id, &key, self.profile.id).await? {
+            .is_some_and(|p| p.unmapped.get(rtype).is_some_and(|g| g.keys.contains(&key.now)));
+        if grouped || self.sent_before(&mut *conn, &key).await? {
             self.tally.duplicate += 1;
             self.skipped("duplicate");
             return Ok(());
         }
-        match self.import_one(&mut *conn, e, m, &key).await? {
+        match self.import_one(&mut *conn, e, m, &key.now).await? {
             Held::Here => {
                 self.tally.new += 1;
                 ownhealth_core::dedup::record_pulled(
                     &mut *conn,
                     source_id,
-                    &key,
+                    &key.now,
                     &sha,
                     self.document_id,
                     self.profile.id,
@@ -1550,6 +1658,45 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Whether the source sent this item before, in a pull that still holds it. A key from before issue 694 does not
+    /// say with which content, but the file of the pull that it names does. The key gets the content of that file,
+    /// whichever it is, so it never needs the file again and the next run gets further. Other content than now: the
+    /// item is new. When the file does not tell, or this run has read enough of them ([`EARLIER_BYTES`]), the key
+    /// counts as it is. The file of an imported pull always tells, unless a later version reads it more strictly:
+    /// then each run reads that file again.
+    async fn sent_before(&mut self, conn: &mut PgConnection, key: &LedgerKey) -> Result<bool> {
+        use ownhealth_core::dedup::{pulled_before, pulled_by, rename_pulled};
+        use std::collections::hash_map::Entry;
+        let Some(pull) = self.pull.as_mut() else {
+            return Ok(false);
+        };
+        let (source_id, profile_id) = (pull.source_id, self.profile.id);
+        if pulled_before(&mut *conn, source_id, &key.now, profile_id).await? {
+            return Ok(true);
+        }
+        let Some(before) = &key.before else {
+            return Ok(false);
+        };
+        let Some(document) = pulled_by(&mut *conn, source_id, before, profile_id).await? else {
+            return Ok(false);
+        };
+        let brought = match pull.earlier.entry(document) {
+            Entry::Occupied(read) => read.into_mut(),
+            Entry::Vacant(unread) => {
+                unread.insert(brought_by(&mut *conn, pull.blobs, profile_id, document, &mut pull.room).await?)
+            }
+        };
+        match brought.get(&key.version) {
+            Some(content) => {
+                let suffix = before.strip_prefix(key.version.as_str()).unwrap_or_default();
+                let named = format!("{}!{content}{suffix}", key.version);
+                rename_pulled(conn, source_id, before, &named).await?;
+                Ok(*content == key.content)
+            }
+            None => Ok(true),
+        }
+    }
+
     /// A pull's Observation, row by row: each row (the value, or a panel's component) has its own
     /// ledger key, `<key><suffix>` (`#component1`). A component a person dismissed stays gone while a
     /// sibling still waits in review, and a component an open item or another import's fact holds
@@ -1559,7 +1706,7 @@ impl Run<'_> {
         conn: &mut PgConnection,
         e: &Entry,
         rows: Vec<mapping::ObsRow>,
-        key: &str,
+        key: &LedgerKey,
         source_id: Uuid,
         sha: &str,
     ) -> Result<()> {
@@ -1567,8 +1714,8 @@ impl Run<'_> {
         let reference = format!("{}/{tail}", self.bundle_key);
         let mut here = false;
         for row in rows {
-            let row_key = format!("{key}{}", row.suffix);
-            if ownhealth_core::dedup::pulled_before(&mut *conn, source_id, &row_key, self.profile.id).await? {
+            let row_key = key.and(&row.suffix);
+            if self.sent_before(&mut *conn, &row_key).await? {
                 self.skipped("duplicate");
                 continue;
             }
@@ -1578,7 +1725,7 @@ impl Run<'_> {
                 ownhealth_core::dedup::record_pulled(
                     &mut *conn,
                     source_id,
-                    &row_key,
+                    &row_key.now,
                     sha,
                     self.document_id,
                     self.profile.id,
@@ -1594,26 +1741,26 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// [`pull_key`], plus what the mapping read besides the resource. A medication named only by
+    /// [`LedgerKey`], plus what the mapping read besides the resource. A medication named only by
     /// `medicationReference` maps from the Medication it points at, so its key carries that
     /// Medication's [`content_sha`], or `+unresolved` when the bundle does not hold it: a later pull
     /// that brings the Medication imports the request once, and an unchanged one stays a duplicate.
-    fn ledger_key(&self, e: &Entry, mapped: Option<&Mapped>) -> String {
+    fn ledger_key(&self, e: &Entry, mapped: Option<&Mapped>) -> LedgerKey {
         let r = &e.resource;
-        let key = pull_key(r);
+        let key = LedgerKey::of(r, mapped.is_some());
         // Older importers kept EpisodeOfCare under the raw key without projecting it. Give
         // each mapped episode version its own receipt, written only after insertion or review
         // routing. A sibling in the same bundle cannot satisfy it, and a dismissal still sticks.
         if matches!(mapped, Some(Mapped::Log { spec, .. }) if spec.kind == "pregnancy_episode") {
-            return format!("{key}#projection");
+            return key.and("#projection");
         }
         if !by_reference(r) {
             return key;
         }
         let reference = r["medicationReference"].get("reference").and_then(Value::as_str);
         match self.resolve_medication(e, reference) {
-            Some(medication) => format!("{key}+{}", content_sha(medication)),
-            None => format!("{key}+unresolved"),
+            Some(medication) => key.and(&format!("+{}", content_sha(medication))),
+            None => key.and("+unresolved"),
         }
     }
 

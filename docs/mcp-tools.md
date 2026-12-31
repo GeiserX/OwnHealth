@@ -32,7 +32,7 @@ On an install served over **https**, OwnHealth is also an OAuth 2.1 authorizatio
 - Access tokens last one hour and are refreshed with a rotating refresh token; a refresh token used twice ends the whole connection. The approved clients are listed under **Settings → Connected apps**, where you can revoke each one.
 - On a plain-http install the OAuth endpoints answer 404 and only personal access tokens work. Personal access tokens work the same on both.
 
-Each token carries its own language (`es`, `en`), unit preference (`as_reported`, `si`, `conventional`) and identity mode (`full`, `pseudonymous`, `minimal`). They change the wording only. The `state_hash` stays the same for every token.
+Each token carries its own language (`es`, `en`), unit preference (`as_reported`, `si`, `conventional`) and identity mode (`full`, `pseudonymous`, `minimal`). They change the wording only. The `state_hash` stays the same for every token that may see the same wearable days.
 
 ## Scopes
 

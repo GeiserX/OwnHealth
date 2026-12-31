@@ -409,7 +409,10 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
     if let (Some(r), Some("observation")) = (row.as_ref(), fact_table) {
         // the group's lab part by the rule every read of the group uses, so the name shown opens it
         let group = r.get("alias_group").and_then(Value::as_str);
-        let groups = issuer::shown_groups(&mut *call.conn, &perm, perm.profile.id, group).await?;
+        let pid = perm.profile.id;
+        let sources = issuer::sources_of_groups(&mut *call.conn, &perm, pid, group).await?;
+        let hidden = gate::unnamed_sources(&mut *call.conn, &perm, g, &sources, true, None).await?;
+        let groups = issuer::shown_groups_at(&mut *call.conn, &perm, pid, group, None, &hidden).await?;
         data.insert(
             "derived".into(),
             json!({

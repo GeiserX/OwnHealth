@@ -751,6 +751,81 @@ pub async fn day_sources(
     Ok(rows.into_iter().map(|(s, t, ids)| ((s, t), ids)).collect())
 }
 
+/// The clocks of the Apple Health `sources` at `until`, for a reader who may not see the imports in `hidden`:
+/// metric, source and minutes from UTC, for each one that has the day after `until` in UTC stored. The clock is
+/// the one of the sample nearest to `until` that does not rest on a hidden import.
+///
+/// A sample rests on the import that brought it. One without an import counts as `newest_import`, but only when
+/// no import brought any sample of its day: the days and their imports are the ones of [`day_sources`].
+pub async fn visible_clocks(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    until: DateTime<Utc>,
+    sources: &HashSet<i16>,
+    hidden: &[String],
+    newest_import: Option<&str>,
+) -> Result<Vec<(String, i16, i16)>> {
+    // no person's clock is more than 14 hours ahead of UTC
+    let Some(day) = until
+        .date_naive()
+        .succ_opt()
+        .map(day_start)
+        .filter(|day| *day <= until + chrono::Duration::hours(14))
+    else {
+        return Ok(Vec::new());
+    };
+    // only the metrics that have that day: a profile without it reads no sample
+    let sel = "w.profile_id = $1 and w.source_id = any($3) and w.metric = any(array(select r.metric \
+         from wearable_rollup r where r.profile_id = $1 and r.bucket = 'day' and r.t = $2 and r.source_id = any($3)))";
+    // the samples that can give the clock, and every other one of their days
+    let plain =
+        "w.t >= cast($5 as timestamptz) - interval '5 days' and w.t < cast($5 as timestamptz) + interval '5 days'";
+    // the lock and the staging check are the ones of `day_sources`
+    let mut tx = conn.begin().await?;
+    sqlx::query("lock table only wearable_sample in access share mode")
+        .execute(&mut *tx)
+        .await?;
+    let table = match staging_access(&mut tx, false).await? {
+        StagingAccess::Absent => "wearable_sample".to_string(),
+        StagingAccess::Usable => with_staged(),
+        StagingAccess::Denied => {
+            return Err(ownhealth_core::Error::PartitionState(format!(
+                "cannot look up the imports of wearable days without SELECT on {STAGED_SAMPLES}"
+            )));
+        }
+    };
+    let sql = format!(
+        "with cited as materialized (select distinct on (c.document_id) c.document_id, c.id from src c \
+           where c.profile_id = $1 and c.kind = 'apple_health' and c.document_id is not null \
+           order by c.document_id, c.created_at desc, c.id desc), \
+         near as materialized (select s.metric, s.source_id, s.t, {LOCAL_DAY} as day, c.id as src \
+           from {from} left join cited c on c.document_id = s.document_id), \
+         days as (select distinct n.metric, n.source_id, n.day from near n where n.src is not null) \
+         select distinct on (w.metric, w.source_id) w.metric, w.source_id, coalesce(w.tz_offset_min, 0::smallint) \
+         from near n \
+         join wearable_sample w on w.profile_id = $1 and w.metric = n.metric and w.source_id = n.source_id and w.t = n.t \
+         left join days d on d.metric = n.metric and d.source_id = n.source_id and d.day = n.day \
+         where n.t > $5 - interval '2 days' and n.t < $2 + interval '36 hours' \
+         and coalesce(n.src, case when d.day is null then $7 end, '') <> all($6) \
+         order by w.metric, w.source_id, abs(extract(epoch from w.t - $5)), w.t",
+        from = samples(&table, sel, plain),
+    );
+    let shown: Vec<i16> = sources.iter().copied().collect();
+    let sleep: Vec<String> = SLEEP_METRICS.iter().map(|s| s.to_string()).collect();
+    let rows: Vec<(String, i16, i16)> = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        .bind(profile_id)
+        .bind(day)
+        .bind(&shown)
+        .bind(&sleep)
+        .bind(until)
+        .bind(hidden)
+        .bind(newest_import)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
 // ------------------------------------------------------------------- queries ----
 
 /// One point of a series: the rollup of the best source for that bucket.
@@ -839,20 +914,34 @@ pub async fn points_and_left_out(
     resolution: &str,
     reader: Reader,
 ) -> Result<Series> {
-    let info = metric(metric_key);
+    candidates(conn, profile_id, metric_key, since, until, resolution, reader)
+        .await?
+        .choose(conn)
+        .await
+}
+
+/// Every bucket of every source the reader may see, before a source is chosen. A caller that may not
+/// see some of them drops those with [`Candidates::retain`] first, so that they never decide which
+/// source a series shows or names.
+pub struct Candidates {
+    metric: String,
+    /// Each source with its default rank, best first (`order`).
+    order: Vec<(i16, Option<i32>)>,
+    rows: Vec<RollupRow>,
+    withheld: usize,
+}
+
+/// The buckets [`points_and_left_out`] chooses from.
+pub async fn candidates(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    metric_key: &str,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    resolution: &str,
+    reader: Reader,
+) -> Result<Candidates> {
     let order = order(&mut *conn, profile_id, metric_key).await?;
-    let rank: HashMap<i16, usize> = order.iter().enumerate().map(|(i, s)| (s.0, i)).collect();
-    // an explicit place is its own; a default rank is shared by every source that has it
-    let place: HashMap<i16, (u8, i64)> = order
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            (
-                s.0,
-                s.1.map_or((0, i64::try_from(i).unwrap_or(i64::MAX)), |r| (1, i64::from(r))),
-            )
-        })
-        .collect();
     let mut rows = rollup_rows(conn, profile_id, metric_key, (since, until), resolution, None).await?;
     // the provider policy first: a withheld provider is neither a point, nor a choice, nor a name
     let mut withheld: BTreeSet<DateTime<Utc>> = BTreeSet::new();
@@ -863,58 +952,100 @@ pub async fn points_and_left_out(
         }
         sees
     });
-    let rank_of = |s: i16| rank.get(&s).copied().unwrap_or(99);
-    // each source's points in the window and its newest one
-    let mut seen: HashMap<i16, (usize, DateTime<Utc>)> = HashMap::new();
-    for r in &rows {
-        let e = seen.entry(r.1).or_insert((0, r.0));
-        e.0 += 1;
-        e.1 = e.1.max(r.0);
-    }
-    // HRV source order: its place, then more points in the window, then the newest point, then id
-    let key = |s: i16| {
-        let (n, newest) = seen.get(&s).copied().unwrap_or((0, DateTime::<Utc>::MIN_UTC));
-        (place.get(&s).copied().unwrap_or((2, 0)), Reverse(n), Reverse(newest), s)
-    };
-    let mut left_out: Vec<i16> = Vec::new();
-    let chosen = seen
-        .keys()
-        .copied()
-        .min_by_key(|s| key(*s))
-        .filter(|_| one_source(metric_key));
-    if let Some(chosen) = chosen {
-        left_out = seen.keys().copied().filter(|s| *s != chosen).collect();
-        left_out.sort_by_key(|s| key(*s));
-        rows.retain(|r| r.1 == chosen);
-    }
-    let mut best: BTreeMap<DateTime<Utc>, RollupRow> = BTreeMap::new();
-    for r in rows {
-        match best.get(&r.0) {
-            Some(cur) if rank_of(r.1) >= rank_of(cur.1) => {}
-            _ => {
-                best.insert(r.0, r);
-            }
-        }
-    }
-    let names: Vec<(i16, String)> = match chosen {
-        None => Vec::new(),
-        Some(c) => {
-            sqlx::query_as("select id, coalesce(device, provider) from wearable_source where id = any($1)")
-                .bind(left_out.iter().copied().chain([c]).collect::<Vec<i16>>())
-                .fetch_all(&mut *conn)
-                .await?
-        }
-    };
-    let name = |id: i16| names.iter().find(|n| n.0 == id).map(|n| n.1.clone());
-    let shown = chosen.and_then(name);
-    let left_out = left_out.iter().filter_map(|id| name(*id)).collect();
-    let points = best.into_values().map(|row| rollup_point(row, info.agg)).collect();
-    Ok(Series {
-        points,
-        left_out,
-        shown,
+    Ok(Candidates {
+        metric: metric_key.to_string(),
+        order,
+        rows,
         withheld: withheld.len(),
     })
+}
+
+impl Candidates {
+    /// Every bucket as a point, more than one for a time that several sources have.
+    pub fn points(&self) -> Vec<Point> {
+        let agg = metric(&self.metric).agg;
+        self.rows.iter().map(|r| rollup_point(r.clone(), agg)).collect()
+    }
+
+    /// Keep only the buckets `keep` accepts, by source and time.
+    pub fn retain(&mut self, keep: impl Fn(i16, DateTime<Utc>) -> bool) {
+        self.rows.retain(|r| keep(r.1, r.0));
+    }
+
+    /// The series: the best source of each bucket, or one source for HRV.
+    pub async fn choose(self, conn: &mut PgConnection) -> Result<Series> {
+        let Candidates {
+            metric: metric_key,
+            order,
+            mut rows,
+            withheld,
+        } = self;
+        let info = metric(&metric_key);
+        let rank: HashMap<i16, usize> = order.iter().enumerate().map(|(i, s)| (s.0, i)).collect();
+        // an explicit place is its own; a default rank is shared by every source that has it
+        let place: HashMap<i16, (u8, i64)> = order
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    s.0,
+                    s.1.map_or((0, i64::try_from(i).unwrap_or(i64::MAX)), |r| (1, i64::from(r))),
+                )
+            })
+            .collect();
+        let rank_of = |s: i16| rank.get(&s).copied().unwrap_or(99);
+        // each source's points in the window and its newest one
+        let mut seen: HashMap<i16, (usize, DateTime<Utc>)> = HashMap::new();
+        for r in &rows {
+            let e = seen.entry(r.1).or_insert((0, r.0));
+            e.0 += 1;
+            e.1 = e.1.max(r.0);
+        }
+        // HRV source order: its place, then more points in the window, then the newest point, then id
+        let key = |s: i16| {
+            let (n, newest) = seen.get(&s).copied().unwrap_or((0, DateTime::<Utc>::MIN_UTC));
+            (place.get(&s).copied().unwrap_or((2, 0)), Reverse(n), Reverse(newest), s)
+        };
+        let mut left_out: Vec<i16> = Vec::new();
+        let chosen = seen
+            .keys()
+            .copied()
+            .min_by_key(|s| key(*s))
+            .filter(|_| one_source(&metric_key));
+        if let Some(chosen) = chosen {
+            left_out = seen.keys().copied().filter(|s| *s != chosen).collect();
+            left_out.sort_by_key(|s| key(*s));
+            rows.retain(|r| r.1 == chosen);
+        }
+        let mut best: BTreeMap<DateTime<Utc>, RollupRow> = BTreeMap::new();
+        for r in rows {
+            match best.get(&r.0) {
+                Some(cur) if rank_of(r.1) >= rank_of(cur.1) => {}
+                _ => {
+                    best.insert(r.0, r);
+                }
+            }
+        }
+        let names: Vec<(i16, String)> = match chosen {
+            None => Vec::new(),
+            Some(c) => {
+                sqlx::query_as("select id, coalesce(device, provider) from wearable_source where id = any($1)")
+                    .bind(left_out.iter().copied().chain([c]).collect::<Vec<i16>>())
+                    .fetch_all(&mut *conn)
+                    .await?
+            }
+        };
+        let name = |id: i16| names.iter().find(|n| n.0 == id).map(|n| n.1.clone());
+        let shown = chosen.and_then(name);
+        let left_out = left_out.iter().filter_map(|id| name(*id)).collect();
+        let points = best.into_values().map(|row| rollup_point(row, info.agg)).collect();
+        Ok(Series {
+            points,
+            left_out,
+            shown,
+            withheld,
+        })
+    }
 }
 
 async fn rollup_rows(

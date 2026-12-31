@@ -24,7 +24,8 @@ calculators, and their flags enter the state body:
 
 - **Computed on read.** Nothing is stored. Each read builds the document `ownhealth.calculators/v1`
   for one profile and one `as_of` day. Its `calculators_hash` is the sha256 of the same canonical JSON
-  that `state_hash` uses. The document never enters the hashed state body.
+  that `state_hash` uses. The document never enters the hashed state body. For an agent, wearable days
+  from an import that is hidden from it are left out before the calculation.
 - **One draw.** All inputs of one result come from one draw: the lab report (`report_key`), else the
   document and the day, else the day. A document alone is not a draw, because a FHIR bundle or an
   Apple Health export with no DiagnosticReport holds values from many days. Inputs with different

@@ -9,7 +9,7 @@
 //! makes its own OWNHEALTH_SECRETS_KEY at run time; a fresh stack takes the live one unless a test
 //! wants another, and reads the live keyring folder, as a restore on the same host does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,7 @@ use ownhealth_core::demo::seed_demo;
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::migrate;
 use ownhealth_core::testing::TestDb;
-use ownhealth_ops::verify_restore;
+use ownhealth_ops::{RestoreOptions, restore_with_options, verify_restore};
 use serde_json::Value;
 use sha2::Digest;
 use tempfile::TempDir;
@@ -2620,5 +2620,399 @@ async fn i614_a_copy_linked_to_a_sensitive_result_is_closed_after_a_restore() ->
         Some("{jit=off}"),
         "the rule lost its setting in the restore"
     );
+    Ok(())
+}
+
+/// The choice of `ownhealth restore --allow-missing-files`.
+const WITHOUT_LOST_FILES: RestoreOptions = RestoreOptions {
+    allow_missing_keys: false,
+    allow_missing_files: true,
+};
+
+/// [`fresh`] in a folder of its own, for a test that restores more than once.
+async fn fresh_in(l: &Live, folder: &str) -> anyhow::Result<(TestDb, Settings)> {
+    let db = TestDb::empty().await?;
+    let mut settings = db.settings(&l.dir.path().join(folder))?;
+    settings.secrets_key = l.settings.secrets_key.clone();
+    settings.keyring_dir = Some(l.settings.keyring_path());
+    Ok((db, settings))
+}
+
+/// Every file of a folder with its bytes.
+fn contents(dir: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    files(dir).into_iter().map(|p| Ok((p.clone(), fs::read(&p)?))).collect()
+}
+
+/// Remove the file `key` of a backup, or change one byte of it.
+fn lose(archive: &Path, key: &str, fault: &str) -> R {
+    let path = tree(archive)?.remove(key).expect("the backup holds the file");
+    match fault {
+        "missing" => Ok(fs::remove_file(path)?),
+        _ => flip_last_byte(&path),
+    }
+}
+
+/// `blobs.left_out` of a report: the fault and the documents of each file.
+fn left_out(report: &Value) -> BTreeMap<String, (String, Vec<String>)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let files = report["blobs"]["left_out"].as_array();
+    assert!(files.is_some(), "no list of the files left out: {report:#}");
+    files
+        .into_iter()
+        .flatten()
+        .map(|f| (text(&f["blob"]), (text(&f["fault"]), strs(&f["documents"]))))
+        .collect()
+}
+
+/// One file gone, one file changed, and both at once. Without the option nothing is loaded and the
+/// error names every one of them. With it everything else is there, and the report names exactly these
+/// files and their documents. The backup stays as it was both times.
+#[tokio::test]
+async fn i690_a_restore_can_go_on_without_the_files_a_backup_lost() -> R {
+    let l = live().await?;
+    let (sealed_sha, _) = alex_sealed_document(&l).await?;
+    let sealed = BlobStore::for_settings(&l.settings)?.key_of(BlobOwner::Profile(l.alex), &sealed_sha)?;
+    let plain = hex::encode(sha2::Sha256::digest(&l.legacy));
+    let whole = tree(&l.archive)?;
+    let (sealed, sealed_sha, plain) = (sealed.as_str(), sealed_sha.as_str(), plain.as_str());
+    let cases: [&[(&str, &str, &str)]; 3] = [
+        &[(sealed, sealed_sha, "missing")],
+        &[(plain, plain, "damaged")],
+        &[(plain, plain, "missing"), (sealed, sealed_sha, "damaged")],
+    ];
+    for (n, faults) in cases.into_iter().enumerate() {
+        let bad = l.dir.path().join(format!("bad-{n}"));
+        copy_dir(&l.archive, &bad)?;
+        let mut expected = BTreeMap::new();
+        for (key, sha, fault) in faults {
+            lose(&bad, key, fault)?;
+            let documents: Vec<String> = sqlx::query_scalar(
+                "select id::text from document where profile_id = $1 and blob_sha256 = decode($2, 'hex') order by id",
+            )
+            .bind(l.alex)
+            .bind(*sha)
+            .fetch_all(&l.db.pool)
+            .await?;
+            assert!(!documents.is_empty());
+            expected.insert(key.to_string(), (fault.to_string(), documents));
+        }
+        let before = contents(&bad)?;
+        let (db, target) = fresh_in(&l, &format!("target-{n}")).await?;
+
+        let refused = err_text(ownhealth_ops::restore(&target, &bad).await);
+        for (key, _, fault) in faults {
+            let line = match *fault {
+                "missing" => format!("blob {key} the manifest lists is missing from the backup"),
+                _ => format!("blob {key} in the backup is corrupt"),
+            };
+            assert!(refused.lines().any(|l| l == line), "{line:?} is not in: {refused}");
+        }
+        assert!(refused.contains("--allow-missing-files"), "{refused}");
+        assert_eq!(public_tables(&db).await?, 0);
+        assert!(files(&target.blobs_path()).is_empty());
+        assert_eq!(contents(&bad)?, before, "a refused restore changed the backup");
+
+        let report = restore_with_options(&target, &bad, WITHOUT_LOST_FILES).await?;
+        assert_eq!(report["ok"], true, "{report:#}");
+        assert_eq!(left_out(&report), expected, "{report:#}");
+        let placed = tree_files(&target.blobs_path())?;
+        let others: Vec<&String> = whole.keys().filter(|k| !expected.contains_key(*k)).collect();
+        assert_eq!(placed.keys().collect::<Vec<_>>(), others);
+        for (key, path) in &placed {
+            assert_eq!(fs::read(path)?, fs::read(&whole[key])?, "{key}");
+        }
+        assert_eq!(contents(&bad)?, before, "a restore changed the backup");
+    }
+    Ok(())
+}
+
+/// A profile's file, a document with no profile, a held mail, a shared relative's file, an imaging
+/// upload and an inbox item nobody owns, all lost from the backup. A backup of the restored data lists
+/// them as known losses and asks for none of them, also the second time, and it restores without the
+/// option.
+#[tokio::test]
+async fn i690_a_new_backup_after_that_restore_works_for_every_kind_of_file() -> R {
+    let l = live().await?;
+    let pool = &l.db.pool;
+    let store = BlobStore::for_settings(&l.settings)?;
+    let household: Uuid = sqlx::query_scalar("select household_id from profile where id = $1")
+        .bind(l.alex)
+        .fetch_one(pool)
+        .await?;
+    let source: Uuid = sqlx::query_scalar(
+        "insert into source (household_id, kind, label, config, created_by) \
+         values ($1, 'email', 'Correo de casa', '{}', (select id from app_user limit 1)) returning id",
+    )
+    .bind(household)
+    .fetch_one(pool)
+    .await?;
+    let (profile_sha, _) = alex_sealed_document(&l).await?;
+    let mut lost = vec![(BlobOwner::Profile(l.alex), profile_sha)];
+
+    let scan = b"%PDF-1.4 LabNorte scan of the Rivera household, no profile yet";
+    let sha = hex::encode(sha2::Sha256::digest(scan));
+    let mut c = pool.acquire().await?;
+    let upload = NewDocument::upload(household, None, &sha, "application/pdf", scan.len() as i64);
+    let unfiled = create_document(&mut c, &upload).await?.id;
+    drop(c);
+    store.put_bytes(BlobOwner::Pending(unfiled), scan)?;
+    lost.push((BlobOwner::Pending(unfiled), sha));
+
+    let held = Uuid::new_v4();
+    let sha = store.put_bytes(
+        BlobOwner::Pending(held),
+        b"From: promo@ofertas-salud.example\r\n\r\nheld mail",
+    )?;
+    sqlx::query(
+        "insert into quarantine_item (id, household_id, source_id, raw_blob, reason) \
+         values ($1, $2, $3, decode($4, 'hex'), 'sender_not_allowed')",
+    )
+    .bind(held)
+    .bind(household)
+    .bind(source)
+    .bind(&sha)
+    .execute(pool)
+    .await?;
+    lost.push((BlobOwner::Pending(held), sha));
+
+    let relative = Uuid::new_v4();
+    let sha = store.put_bytes(
+        BlobOwner::Pending(relative),
+        b"a letter about a relative of the Rivera family",
+    )?;
+    sqlx::query(
+        "insert into family_ancestor_document (id, staged_profile_id, blob_sha256, mime, size_bytes) \
+         values ($1, $2, decode($3, 'hex'), 'text/plain', 46)",
+    )
+    .bind(relative)
+    .bind(l.alex)
+    .bind(&sha)
+    .execute(pool)
+    .await?;
+    lost.push((BlobOwner::Pending(relative), sha));
+
+    let sha = store.put_bytes(BlobOwner::Profile(l.alex), b"PK the zip of an imaging disc")?;
+    sqlx::query(
+        "insert into imaging_import (profile_id, zip_blob, size_bytes, files) values ($1, decode($2, 'hex'), 29, 1)",
+    )
+    .bind(l.alex)
+    .bind(&sha)
+    .execute(pool)
+    .await?;
+    lost.push((BlobOwner::Profile(l.alex), sha));
+
+    let sha = store.put_bytes(BlobOwner::Reference, b"an inbox item from before the keys")?;
+    sqlx::query("insert into source_item (source_id, external_id, blob_sha256) values ($1, 'old', decode($2, 'hex'))")
+        .bind(source)
+        .bind(&sha)
+        .execute(pool)
+        .await?;
+    lost.push((BlobOwner::Reference, sha));
+
+    let archive = ownhealth_ops::backup(&l.settings, &l.dir.path().join("every-kind")).await?;
+    let mut expected: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    for (n, (owner, sha)) in lost.iter().enumerate() {
+        let key = store.key_of(*owner, sha)?;
+        lose(&archive, &key, if n % 2 == 0 { "missing" } else { "damaged" })?;
+        keys.insert(key);
+        expected.entry(owner.loss_id()).or_default().insert(sha.clone());
+    }
+    assert_eq!((keys.len(), expected.len()), (6, 5), "{keys:?}");
+
+    let (_db, target) = fresh_in(&l, "target").await?;
+    let report = restore_with_options(&target, &archive, WITHOUT_LOST_FILES).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    let listed = left_out(&report);
+    assert_eq!(listed.keys().cloned().collect::<BTreeSet<_>>(), keys, "{report:#}");
+    let unfiled_key = store.key_of(BlobOwner::Pending(unfiled), &lost[1].1)?;
+    assert_eq!(listed[&unfiled_key].1, [unfiled.to_string()], "{report:#}");
+    assert_eq!(read_restore_losses(&target)?, expected);
+
+    let mut newest = archive;
+    for n in 1..=2 {
+        newest = ownhealth_ops::backup(&target, &l.dir.path().join(format!("after-{n}"))).await?;
+        let m = manifest(&newest)?;
+        assert_eq!(
+            m["blobs"]["accepted_omissions"],
+            serde_json::json!(expected),
+            "backup {n}: {m:#}"
+        );
+        let report = verify_restore(&target, &newest).await?;
+        assert_eq!(report["ok"], true, "backup {n}: {report:#}");
+    }
+    let (_db, third) = fresh_in(&l, "third").await?;
+    let report = ownhealth_ops::restore(&third, &newest).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    assert_eq!(read_restore_losses(&third)?, expected);
+    Ok(())
+}
+
+/// The manifest lists the hash of a file that was damaged before the backup, so only the restored key
+/// shows the damage. The option leaves such a file out too, and the next backup is whole again.
+#[tokio::test]
+async fn i690_a_file_damaged_before_the_backup_is_not_put_in_place() -> R {
+    let l = live().await?;
+    let (sha, _) = alex_sealed_document(&l).await?;
+    let key = BlobStore::for_settings(&l.settings)?.key_of(BlobOwner::Profile(l.alex), &sha)?;
+    flip_last_byte(&tree_files(&l.settings.blobs_path())?[&key])?;
+    let archive = ownhealth_ops::backup(&l.settings, &l.dir.path().join("damaged")).await?;
+
+    let (_db, target) = fresh(&l).await?;
+    let report = restore_with_options(&target, &archive, WITHOUT_LOST_FILES).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    let listed = left_out(&report);
+    assert_eq!(listed.keys().collect::<Vec<_>>(), [&key], "{report:#}");
+    assert_eq!(listed[&key].0, "damaged", "{report:#}");
+    assert!(!tree_files(&target.blobs_path())?.contains_key(&key));
+
+    let next = ownhealth_ops::backup(&target, &l.dir.path().join("next")).await?;
+    let report = verify_restore(&target, &next).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    Ok(())
+}
+
+/// The option never lets in a file that the manifest does not list. A whole backup restores with the
+/// option as it does without: every file is there, and nothing is recorded as lost.
+#[tokio::test]
+async fn i690_the_option_refuses_an_unlisted_file_and_changes_nothing_for_a_whole_backup() -> R {
+    let l = live().await?;
+    let bad = copy(&l)?;
+    let mut m = manifest(&bad)?;
+    let victim = sealed_keys(&m).remove(0);
+    if let Some(o) = m["blobs"]["sealed"].as_object_mut() {
+        o.shift_remove(&victim);
+    }
+    write_manifest(&bad, &m)?;
+    let (db, target) = fresh(&l).await?;
+    let error = err_text(restore_with_options(&target, &bad, WITHOUT_LOST_FILES).await);
+    let line = format!("blob {victim} in the backup is corrupt: the manifest does not list it");
+    assert!(error.lines().any(|l| l == line), "{error}");
+    assert_eq!(public_tables(&db).await?, 0);
+    assert!(files(&target.blobs_path()).is_empty());
+
+    let report = restore_with_options(&target, &l.archive, WITHOUT_LOST_FILES).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    assert!(left_out(&report).is_empty(), "{report:#}");
+    assert!(read_restore_losses(&target)?.is_empty());
+    let placed = tree_files(&target.blobs_path())?;
+    assert_eq!(
+        placed.keys().collect::<Vec<_>>(),
+        tree(&l.archive)?.keys().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// A backup of 0.4.0 has no keys and an older schema. The restore without a lost file stops while it
+/// places the others; the same restore again finishes, and the backup after the upgrade is whole.
+#[tokio::test]
+async fn i690_a_keyless_backup_without_a_lost_file_can_retry_and_be_backed_up_again() -> R {
+    ownhealth_ops::register();
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("0.4.0");
+    copy_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/upgrade/0.4.0"),
+        &archive,
+    )?;
+    let referenced = strs(&manifest(&archive)?["blobs"]["referenced"]);
+    let gone = referenced.first().expect("the fixture references files").clone();
+    lose(&archive, &gone, "missing")?;
+    let (last, _) = tree(&archive)?.pop_last().expect("the fixture has files");
+    assert_ne!(gone, last);
+
+    let db = TestDb::empty().await?;
+    let settings = db.settings(&dir.path().join("upgraded"))?;
+    let shard = settings.blobs_path().join("sha256").join(&last[..2]).join(&last[2..4]);
+    let blocked = shard.join(format!(".{last}.part"));
+    fs::create_dir_all(&blocked)?;
+    let error = restore_with_options(&settings, &archive, WITHOUT_LOST_FILES)
+        .await
+        .expect_err("the last file's temporary path is a directory");
+    assert!(matches!(error, ownhealth_core::Error::RestoreLoss(_)), "{error}");
+    fs::remove_dir(&blocked)?;
+
+    // without the option it is another restore, so it does not go on from the stopped one
+    let other = err_text(restore_with_options(&settings, &archive, RestoreOptions::default()).await);
+    assert!(other.contains("the target database is not empty"), "{other}");
+
+    let report = restore_with_options(&settings, &archive, WITHOUT_LOST_FILES).await?;
+    assert_eq!(left_out(&report).keys().collect::<Vec<_>>(), [&gone], "{report:#}");
+    assert_eq!(strs(&report["blobs"]["missing"]), Vec::<String>::new(), "{report:#}");
+    assert!(tree_files(&settings.blobs_path())?.contains_key(&last));
+    assert!(
+        read_restore_losses(&settings)?
+            .values()
+            .any(|files| files.contains(&gone))
+    );
+
+    migrate::migrate_embedded(&db.pool).await?;
+    let next = ownhealth_ops::backup(&settings, &dir.path().join("after")).await?;
+    assert!(!strs(&manifest(&next)?["blobs"]["referenced"]).contains(&gone));
+    let report = verify_restore(&settings, &next).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    Ok(())
+}
+
+/// The manifest names the hash of the dump, so a dump that changed is refused before anything is loaded, with the
+/// option too. A byte after its end is one that `pg_restore` does not look at. The restore test refuses it as well.
+#[tokio::test]
+async fn i690_a_damaged_or_missing_dump_stops_the_restore_with_the_option_too() -> R {
+    let l = live().await?;
+    let bad = copy(&l)?;
+    let dump = bad.join("db.dump");
+    assert_eq!(
+        manifest(&bad)?["dump_sha256"],
+        hex::encode(sha2::Sha256::digest(fs::read(&dump)?))
+    );
+    let (db, target) = fresh(&l).await?;
+    for fault in ["damaged", "missing"] {
+        match fault {
+            "missing" => fs::remove_file(&dump)?,
+            _ => {
+                let mut bytes = fs::read(&dump)?;
+                bytes.push(0);
+                fs::write(&dump, bytes)?;
+            }
+        }
+        for error in [
+            err_text(restore_with_options(&target, &bad, WITHOUT_LOST_FILES).await),
+            err_text(verify_restore(&l.settings, &bad).await),
+        ] {
+            assert!(
+                error.contains("db.dump of this backup is missing or damaged"),
+                "{fault}: {error}"
+            );
+        }
+        assert_eq!(public_tables(&db).await?, 0, "{fault}");
+        assert!(files(&target.blobs_path()).is_empty(), "{fault}");
+    }
+    Ok(())
+}
+
+/// A document's file has a sealed and a plain copy, and the backup lost the sealed one. The report names the
+/// document, but its file still opens, so nothing is recorded as lost.
+#[tokio::test]
+async fn i690_a_lost_copy_names_its_documents_and_is_no_loss_while_another_copy_is_there() -> R {
+    let l = live().await?;
+    let (sha, bytes) = alex_sealed_document(&l).await?;
+    let store = BlobStore::for_settings(&l.settings)?;
+    let key = store.key_of(BlobOwner::Profile(l.alex), &sha)?;
+    BlobStore::new(l.settings.blobs_path())?.put_bytes(BlobOwner::Reference, &bytes)?;
+    let archive = ownhealth_ops::backup(&l.settings, &l.dir.path().join("two-copies")).await?;
+    assert!(tree(&archive)?.contains_key(&sha), "the backup has no plain copy");
+    lose(&archive, &key, "missing")?;
+    let documents: Vec<String> = sqlx::query_scalar(
+        "select id::text from document where profile_id = $1 and blob_sha256 = decode($2, 'hex') order by id",
+    )
+    .bind(l.alex)
+    .bind(&sha)
+    .fetch_all(&l.db.pool)
+    .await?;
+    let (_db, target) = fresh(&l).await?;
+    let report = restore_with_options(&target, &archive, WITHOUT_LOST_FILES).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    let expected = BTreeMap::from([(key, ("missing".to_string(), documents))]);
+    assert_eq!(left_out(&report), expected, "{report:#}");
+    assert!(read_restore_losses(&target)?.is_empty());
     Ok(())
 }
