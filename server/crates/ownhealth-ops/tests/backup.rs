@@ -2952,3 +2952,67 @@ async fn i690_a_keyless_backup_without_a_lost_file_can_retry_and_be_backed_up_ag
     assert_eq!(report["ok"], true, "{report:#}");
     Ok(())
 }
+
+/// The manifest names the hash of the dump, so a dump that changed is refused before anything is loaded, with the
+/// option too. A byte after its end is one that `pg_restore` does not look at. The restore test refuses it as well.
+#[tokio::test]
+async fn i690_a_damaged_or_missing_dump_stops_the_restore_with_the_option_too() -> R {
+    let l = live().await?;
+    let bad = copy(&l)?;
+    let dump = bad.join("db.dump");
+    assert_eq!(
+        manifest(&bad)?["dump_sha256"],
+        hex::encode(sha2::Sha256::digest(fs::read(&dump)?))
+    );
+    let (db, target) = fresh(&l).await?;
+    for fault in ["damaged", "missing"] {
+        match fault {
+            "missing" => fs::remove_file(&dump)?,
+            _ => {
+                let mut bytes = fs::read(&dump)?;
+                bytes.push(0);
+                fs::write(&dump, bytes)?;
+            }
+        }
+        for error in [
+            err_text(restore_with_options(&target, &bad, WITHOUT_LOST_FILES).await),
+            err_text(verify_restore(&l.settings, &bad).await),
+        ] {
+            assert!(
+                error.contains("db.dump of this backup is missing or damaged"),
+                "{fault}: {error}"
+            );
+        }
+        assert_eq!(public_tables(&db).await?, 0, "{fault}");
+        assert!(files(&target.blobs_path()).is_empty(), "{fault}");
+    }
+    Ok(())
+}
+
+/// A document's file has a sealed and a plain copy, and the backup lost the sealed one. The report names the
+/// document, but its file still opens, so nothing is recorded as lost.
+#[tokio::test]
+async fn i690_a_lost_copy_names_its_documents_and_is_no_loss_while_another_copy_is_there() -> R {
+    let l = live().await?;
+    let (sha, bytes) = alex_sealed_document(&l).await?;
+    let store = BlobStore::for_settings(&l.settings)?;
+    let key = store.key_of(BlobOwner::Profile(l.alex), &sha)?;
+    BlobStore::new(l.settings.blobs_path())?.put_bytes(BlobOwner::Reference, &bytes)?;
+    let archive = ownhealth_ops::backup(&l.settings, &l.dir.path().join("two-copies")).await?;
+    assert!(tree(&archive)?.contains_key(&sha), "the backup has no plain copy");
+    lose(&archive, &key, "missing")?;
+    let documents: Vec<String> = sqlx::query_scalar(
+        "select id::text from document where profile_id = $1 and blob_sha256 = decode($2, 'hex') order by id",
+    )
+    .bind(l.alex)
+    .bind(&sha)
+    .fetch_all(&l.db.pool)
+    .await?;
+    let (_db, target) = fresh(&l).await?;
+    let report = restore_with_options(&target, &archive, WITHOUT_LOST_FILES).await?;
+    assert_eq!(report["ok"], true, "{report:#}");
+    let expected = BTreeMap::from([(key, ("missing".to_string(), documents))]);
+    assert_eq!(left_out(&report), expected, "{report:#}");
+    assert!(read_restore_losses(&target)?.is_empty());
+    Ok(())
+}

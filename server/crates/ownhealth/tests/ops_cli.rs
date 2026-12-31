@@ -830,9 +830,10 @@ async fn restore_sh_can_go_on_without_the_files_a_snapshot_lost() -> R {
     fresh.secrets_key = s.secrets_key.clone();
     fresh.keyring_dir = Some(s.keyring_path());
     let mut env = env_for(&fresh, tmp.path());
+    env.vars.push((ALLOW_MISSING_FILES.into(), "0".into())); // whatever the environment of the tests sets
     let refused = script("restore.sh", &env)?;
     assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
-    env.vars.push(("OWNHEALTH_ALLOW_MISSING_FILES".into(), "1".into()));
+    env.vars.push((ALLOW_MISSING_FILES.into(), "1".into()));
     let restored = script("restore.sh", &env)?;
     assert!(restored.status.success(), "{}", text(&restored));
     let said = String::from_utf8_lossy(&restored.stderr);
@@ -841,6 +842,237 @@ async fn restore_sh_can_go_on_without_the_files_a_snapshot_lost() -> R {
         said.contains("OWNHEALTH_ALLOW_MISSING_FILES=1 ./deploy/restic/restore.sh"),
         "{said}"
     );
+    Ok(())
+}
+
+const ALLOW_MISSING_FILES: &str = "OWNHEALTH_ALLOW_MISSING_FILES";
+
+/// A snapshot of the backup in `staging`, in a repository that is really damaged: restic cannot read the data of
+/// `file` any more. The file is saved alone first, so its data has a pack of its own, and one byte of each part of it
+/// changes.
+fn snapshot_with_unreadable(restic: &Path, env: &Env, repo: &Path, staging: &Path, file: &Path) -> R {
+    use std::os::unix::fs::PermissionsExt;
+    let alone = run(restic, env, &["backup", "--quiet", &file.display().to_string()])?;
+    assert!(alone.status.success(), "{}", text(&alone));
+    let listed = run(restic, env, &["list", "index"])?;
+    assert!(listed.status.success(), "{}", text(&listed));
+    let mut damaged = 0;
+    for index in String::from_utf8(listed.stdout)?.split_whitespace() {
+        let index: Value = serde_json::from_slice(&run(restic, env, &["cat", "index", index])?.stdout)?;
+        for pack in index["packs"].as_array().into_iter().flatten() {
+            if pack["blobs"][0]["type"] != "data" {
+                continue;
+            }
+            let id = pack["id"].as_str().unwrap_or_default();
+            let path = repo.join("data").join(&id[..2]).join(id);
+            let mut bytes = std::fs::read(&path)?;
+            for blob in pack["blobs"].as_array().into_iter().flatten() {
+                let start = blob["offset"].as_u64().unwrap_or_default() as usize; // 16 bytes of nonce, then the data
+                bytes[start + 20] ^= 1;
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?; // stored read-only
+            std::fs::write(&path, bytes)?;
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0, "no pack of {} was found", file.display());
+    snapshot(restic, env, staging, &[])
+}
+
+const NO_DUMP: &str = "restic cannot read the database dump or the manifest of snapshot";
+
+/// Make the backup in `staging` one from before the manifest had the hash of the dump.
+fn without_dump_hash(staging: &Path) -> R {
+    let path = staging.join("manifest.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let hash = m.as_object_mut().and_then(|m| m.shift_remove("dump_sha256"));
+    assert!(hash.is_some_and(|h| h.is_string()));
+    Ok(std::fs::write(&path, serde_json::to_vec(&m)?)?)
+}
+
+/// How often restic was asked to restore, by the calls that a test wrote down one per line.
+fn restores(calls: &Path) -> anyhow::Result<usize> {
+    let calls = std::fs::read_to_string(calls)?;
+    Ok(calls.lines().filter(|l| l.split(' ').next() == Some("restore")).count())
+}
+
+/// The number of tables in a target. A restore that loaded nothing leaves none.
+async fn tables(db: &TestDb) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("select count(*) from pg_tables where schemaname = 'public'")
+            .fetch_one(&db.pool)
+            .await?,
+    )
+}
+
+/// The restic repository itself is damaged, so restic fails to read one file of the snapshot. Without the option
+/// nothing is loaded. With it restic runs again, everything else comes back, the report names exactly that file,
+/// and the end says that the restore is incomplete.
+#[tokio::test]
+async fn restore_sh_goes_on_without_a_file_restic_cannot_read() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let (_db, s) = seeded(tmp.path()).await?;
+    let env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    let staging = tmp.path().join("staging");
+    ownhealth_ops::backup(&s, &staging).await?;
+    without_dump_hash(&staging)?;
+    let whole = ownhealth_core::blobs::tree_files(&staging.join("blobs"))?;
+    let (unreadable, path) = whole.first_key_value().expect("a file in the backup");
+    snapshot_with_unreadable(&restic, &env, &tmp.path().join("repo"), &staging, path)?;
+    let fresh_db = TestDb::empty().await?;
+    let mut fresh = fresh_db.settings(&tmp.path().join("fresh"))?;
+    fresh.secrets_key = s.secrets_key.clone();
+    fresh.keyring_dir = Some(s.keyring_path());
+    let mut env = env_for(&fresh, tmp.path());
+    let calls = logged_restic(&mut env, &restic, tmp.path())?;
+
+    env.vars.push((ALLOW_MISSING_FILES.into(), "0".into()));
+    let refused = script("restore.sh", &env)?;
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert_eq!(tables(&fresh_db).await?, 0);
+    assert!(ownhealth_core::blobs::tree_files(&fresh.blobs_path())?.is_empty());
+    assert_eq!(restores(&calls)?, 1);
+
+    env.vars.push((ALLOW_MISSING_FILES.into(), "1".into()));
+    let restored = script("restore.sh", &env)?;
+    assert!(restored.status.success(), "{}", text(&restored));
+    assert_eq!(
+        restores(&calls)?,
+        4,
+        "twice for all, then once for the dump and the manifest"
+    );
+    let report: Value = serde_json::from_slice(&restored.stdout)?;
+    let left_out = report["blobs"]["left_out"].as_array().cloned().unwrap_or_default();
+    let named: Vec<&str> = left_out.iter().filter_map(|f| f["blob"].as_str()).collect();
+    assert_eq!(named, [unreadable], "{report:#}");
+    let placed = ownhealth_core::blobs::tree_files(&fresh.blobs_path())?;
+    assert_eq!(
+        placed.keys().collect::<Vec<_>>(),
+        whole.keys().filter(|key| *key != unreadable).collect::<Vec<_>>()
+    );
+    let said = String::from_utf8_lossy(&restored.stderr);
+    for part in [
+        "restic could not read everything in snapshot",
+        "This restore is incomplete, because you chose --allow-missing-files.",
+        "restored WITHOUT the files named above, so this install is incomplete",
+        "OWNHEALTH_ALLOW_MISSING_FILES=1 ./deploy/restic/restore.sh",
+    ] {
+        assert!(said.contains(part), "{part:?} is not in: {said}");
+    }
+    assert!(!said.contains("restored; start the app"), "{said}");
+    assert_eq!(entries(&tmp.path().join("restore"))?, Vec::<String>::new());
+    Ok(())
+}
+
+/// restic cannot read part of the database dump. The backup is one from before the manifest had the hash of the dump,
+/// and the unreadable part lies behind the end of the dump, where `pg_restore` does not look: only restic knows of
+/// it. The option does not go on, and nothing is loaded.
+#[tokio::test]
+async fn restore_sh_stops_when_restic_cannot_read_the_dump() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let (_db, s) = seeded(tmp.path()).await?;
+    let env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    let staging = tmp.path().join("staging");
+    ownhealth_ops::backup(&s, &staging).await?;
+    without_dump_hash(&staging)?;
+    // restic cuts a file into parts of 8 MiB at most, so one part of this end is the same in both files
+    let end = vec![b'x'; 17 << 20];
+    let alone = tmp.path().join("end-of-the-dump");
+    std::fs::write(&alone, &end)?;
+    let mut dump = std::fs::OpenOptions::new().append(true).open(staging.join("db.dump"))?;
+    std::io::Write::write_all(&mut dump, &end)?;
+    drop(dump);
+    snapshot_with_unreadable(&restic, &env, &tmp.path().join("repo"), &staging, &alone)?;
+    let fresh_db = TestDb::empty().await?;
+    let mut fresh = fresh_db.settings(&tmp.path().join("fresh"))?;
+    fresh.secrets_key = s.secrets_key.clone();
+    fresh.keyring_dir = Some(s.keyring_path());
+    let mut env = env_for(&fresh, tmp.path());
+    env.vars.push((ALLOW_MISSING_FILES.into(), "1".into()));
+    let refused = script("restore.sh", &env)?;
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains(NO_DUMP), "{said}");
+    assert_eq!(tables(&fresh_db).await?, 0);
+    assert!(ownhealth_core::blobs::tree_files(&fresh.blobs_path())?.is_empty());
+    assert_eq!(entries(&tmp.path().join("restore"))?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A snapshot without a dump, and a document that restic cannot read: asked for the dump alone, restic finds
+/// nothing and exits with 0. The script sees that the file did not arrive, and starts no restore.
+#[tokio::test]
+async fn restore_sh_stops_when_the_dump_does_not_arrive() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let (_db, s) = seeded(tmp.path()).await?;
+    let env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    let staging = tmp.path().join("staging");
+    ownhealth_ops::backup(&s, &staging).await?;
+    std::fs::remove_file(staging.join("db.dump"))?;
+    let files = ownhealth_core::blobs::tree_files(&staging.join("blobs"))?;
+    let (_, path) = files.first_key_value().expect("a file in the backup");
+    snapshot_with_unreadable(&restic, &env, &tmp.path().join("repo"), &staging, path)?;
+    let mut env = env;
+    env.vars.push((ALLOW_MISSING_FILES.into(), "1".into()));
+    fake(
+        &mut env,
+        tmp.path(),
+        "ownhealth",
+        "echo a restore was started >&2\nexit 1\n",
+    )?;
+    let refused = script("restore.sh", &env)?;
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains(NO_DUMP) && !said.contains("a restore was started"),
+        "{said}"
+    );
+    Ok(())
+}
+
+/// A short outage does not turn into an incomplete restore: the second try brings every file. An exit code other
+/// than 1 says that restic did not get to the files at all, so it stops at once, with the option too.
+#[tokio::test]
+async fn restore_sh_tries_restic_once_more_and_stops_on_every_other_code() -> R {
+    let Some(restic) = restic_or_skip() else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let (_db, s) = seeded(tmp.path()).await?;
+    let env = env_for(&s, tmp.path());
+    assert!(run(&restic, &env, &["init", "--quiet"])?.status.success());
+    assert!(script("backup.sh", &env)?.status.success());
+    let fresh_db = TestDb::empty().await?;
+    let mut fresh = fresh_db.settings(&tmp.path().join("fresh"))?;
+    fresh.secrets_key = s.secrets_key.clone();
+    fresh.keyring_dir = Some(s.keyring_path());
+    let mut env = env_for(&fresh, tmp.path());
+    env.vars.push((ALLOW_MISSING_FILES.into(), "1".into()));
+    for (code, calls) in [(11, 1), (1, 2)] {
+        let log = tmp.path().join(format!("restores-{code}"));
+        let body = format!(
+            "if [ \"$1\" = restore ]; then\n  echo restore >> '{log}'\n  \
+             if [ $(wc -l < '{log}') -eq 1 ]; then exit {code}; fi\nfi\nexec '{real}' \"$@\"\n",
+            log = log.display(),
+            real = restic.display()
+        );
+        fake(&mut env, tmp.path(), "restic", &body)?;
+        let done = script("restore.sh", &env)?;
+        assert_eq!(restores(&log)?, calls, "exit code {code}: {}", text(&done));
+        if code != 1 {
+            assert_eq!(done.status.code(), Some(code), "{}", text(&done));
+            assert_eq!(tables(&fresh_db).await?, 0);
+            continue;
+        }
+        assert!(done.status.success(), "{}", text(&done));
+        let report: Value = serde_json::from_slice(&done.stdout)?;
+        assert_eq!(report["blobs"]["left_out"], serde_json::json!([]), "{report:#}");
+        assert!(!text(&done).contains("incomplete"), "{}", text(&done));
+    }
     Ok(())
 }
 

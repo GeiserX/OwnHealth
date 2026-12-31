@@ -4,7 +4,8 @@
 //! encryption and retention, and this module only has to make the directory consistent:
 //!
 //! ```text
-//! <dest>/manifest.json    app version, migrations, row counts, blob list, state_hash per profile
+//! <dest>/manifest.json    app version, migrations, row counts, blob list, state_hash per profile, sha256 of the
+//!                         dump
 //! <dest>/db.dump          pg_dump -Fc, taken from the same database snapshot as the counts and hashes,
 //!                         without the rows of `profile_key`
 //! <dest>/blobs/..         the blob store, hard-linked when on the same disk (blobs never change)
@@ -836,6 +837,7 @@ pub async fn backup(settings: &Settings, dest: &Path) -> Result<PathBuf> {
             fs::remove_file(p)?;
         }
     }
+    let dump_sha256 = sha256_file(staged_dump.path())?;
     let mut bytes = 0u64;
     let mut plain = Vec::new();
     let mut sealed = Map::new();
@@ -876,6 +878,7 @@ pub async fn backup(settings: &Settings, dest: &Path) -> Result<PathBuf> {
         "rules_version": ownhealth_rules::rules_version()?,
         "as_of": as_of.to_string(),
         "tables": tables,
+        "dump_sha256": dump_sha256,
         "blobs": {
             "count": files.len(),
             "bytes": bytes,
@@ -981,6 +984,24 @@ fn read_manifest(archive: &Path) -> Result<(Value, ArchivedLosses)> {
         profile_sealed: manifest_profile_blobs(&manifest, "profile_sealed")?,
     };
     Ok((manifest, losses))
+}
+
+/// Refuse a backup whose database dump is missing, or is not the one its manifest names. No option goes on
+/// without the dump. A manifest from before the `dump_sha256` field says nothing of its bytes: then `pg_restore`
+/// alone reads them, in one transaction.
+fn check_dump(manifest: &Value, archive: &Path) -> Result<()> {
+    let dump = archive.join("db.dump");
+    let whole = dump.is_file()
+        && match manifest.get("dump_sha256") {
+            Some(sha) => sha.as_str() == Some(sha256_file(&dump)?.as_str()),
+            None => true,
+        };
+    if whole {
+        return Ok(());
+    }
+    Err(ops_error(
+        "the database dump db.dump of this backup is missing or damaged. Restore another snapshot. Nothing was loaded",
+    ))
 }
 
 async fn pg_restore(url: &str, archive: &Path) -> Result<()> {
@@ -1495,12 +1516,12 @@ async fn record_lost(
         {
             places.push(blobs::sealed_key(slot, dek, &sha)?);
         }
-        if !places.iter().any(|key| backup_blobs.contains_key(key)) {
-            places.retain(|key| left_out.contains_key(key));
-            if !places.is_empty() {
-                lost = true;
-                gone.insert((owner, sha.clone()), places);
-            }
+        let usable = places.iter().any(|key| backup_blobs.contains_key(key));
+        places.retain(|key| left_out.contains_key(key));
+        if !places.is_empty() {
+            // With another copy the file still opens: the report names its documents, and nothing is lost.
+            lost |= !usable;
+            gone.insert((owner, sha.clone()), places);
         }
         if lost {
             expected.entry(id).or_default().insert(sha);
@@ -1741,6 +1762,7 @@ pub async fn restore_with_options(settings: &Settings, archive: &Path, options: 
         allow_missing_files,
     } = options;
     let (manifest, archived_losses) = read_manifest(archive)?;
+    check_dump(&manifest, archive)?;
     let kek = backup_key(settings, &manifest)?;
     let url = settings.sqlx_url();
     // Held to the end, and taken before the keyring lock as a backup takes it: a backup of this
@@ -2042,6 +2064,7 @@ pub async fn verify_restore(settings: &Settings, archive: &Path) -> Result<Value
     }
     drop_scratch(&mut live_conn, &scratch).await?;
     let (manifest, _) = read_manifest(archive)?;
+    check_dump(&manifest, archive)?;
     let kek = backup_key(settings, &manifest)?;
     let ring_lock = if manifest["keys"].get("keyring").is_some() {
         Some(keyfile::lock(settings).await.map_err(|e| ops_error(e.0))?)
