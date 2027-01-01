@@ -495,7 +495,7 @@ const PLAIN_SQL: &str = "with items as (select payload->>'job_id' as job_id, boo
            when j.state = 'queued' and j.run_after <= $1::timestamptz then 'due' \
            when j.state = 'queued' and j.last_error is null then 'scheduled' \
            when j.state = 'queued' and (j.attempts = 0 \
-             or j.last_error like any (array['PartitionPendingError:%', 'StorageFullError:%'])) then 'waiting' \
+             or j.last_error like any (array['PartitionPendingError:%', 'StorageFullError:%', 'BusyError:%'])) then 'waiting' \
            when j.state = 'queued' then 'retrying' \
            when j.state = 'running' and j.locked_until >= $1::timestamptz then 'running' \
            when j.state = 'running' then 'expired' \

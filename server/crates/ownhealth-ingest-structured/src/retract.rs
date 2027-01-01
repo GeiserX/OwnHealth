@@ -14,7 +14,8 @@
 //! (Apple Health, CGM and Garmin exports) or last (Gadgetbridge, whose exports are cumulative); they
 //! leave with that one. A retracted Gadgetbridge, CGM, Garmin or Apple Health export queues the profile's
 //! other active exports of its kind for import again, so what they hold comes back. An ECG or a
-//! clinical record that two Apple Health exports hold does too.
+//! clinical record that two Apple Health exports hold does too. A lab result that another report repeats stays with that
+//! report ([`crate::hand_over`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -259,6 +260,7 @@ pub fn retract_locked_document_facts<'c>(
     Box::pin(async move {
         let locked = state.tree.get(&document_id).cloned().unwrap_or_default();
         let mut observations: Vec<Value> = Vec::new();
+        let leaving: Vec<Uuid> = state.tree.keys().copied().chain([document_id]).collect();
         let mut records = Map::new();
         let children: Vec<Uuid> = sqlx::query_scalar(
             "update document set status = 'retracted', status_reason = $2, \
@@ -310,7 +312,12 @@ pub fn retract_locked_document_facts<'c>(
                 .fetch_all(&mut *conn)
                 .await?;
             for id in &ids {
-                lifecycle::retract(&mut *conn, table, *id, reason).await?;
+                if table == "observation" {
+                    // a value that another report repeats stays, as a new result of that report
+                    crate::hand_over::withdraw(&mut *conn, *id, reason, &leaving).await?;
+                } else {
+                    lifecycle::retract(&mut *conn, table, *id, reason).await?;
+                }
             }
             let ids: Vec<Value> = ids.iter().map(|i| json!(i.to_string())).collect();
             if table == "observation" {

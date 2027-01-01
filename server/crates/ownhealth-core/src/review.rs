@@ -220,6 +220,8 @@ fn accept_handler(kind: &str) -> Option<AcceptHandler> {
 
 // ------------------------------------------------------------- extraction runs ----
 
+/// The run starts at the moment of this call, not at the start of the transaction. An import makes it while it holds its
+/// document, so the runs of a document start in the order in which they read it.
 pub async fn create_extraction_run(
     conn: &mut PgConnection,
     document_id: Uuid,
@@ -230,8 +232,8 @@ pub async fn create_extraction_run(
     engine_version: Option<&str>,
 ) -> Result<Uuid> {
     Ok(sqlx::query_scalar(
-        "insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \
-         values ($1, $2, $3, $4, $5, $6) returning id",
+        "insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash, \
+         started_at) values ($1, $2, $3, $4, $5, $6, clock_timestamp()) returning id",
     )
     .bind(document_id)
     .bind(engine)
@@ -250,7 +252,7 @@ pub async fn finish_extraction_run(
     status: &str,
     error: Option<&str>,
 ) -> Result<()> {
-    sqlx::query("update extraction_run set status = $1, error = $2, finished_at = now() where id = $3")
+    sqlx::query("update extraction_run set status = $1, error = $2, finished_at = clock_timestamp() where id = $3")
         .bind(status)
         .bind(error)
         .bind(run_id)
@@ -861,6 +863,30 @@ pub const NO_COLLECTION_DATE: &str = "no collection date";
 /// date at all. It did so before it knew pages of mixed formats, so every row held on one has it. An answer about the
 /// date order that dates the row writes its day there.
 pub const NO_DATE_KEY: &str = "nodate";
+
+/// The flag of a printed report that says how much of its collection time was printed: a clock (`exact`), or a clock in
+/// another zone, of which only the date counts (`date`). A midnight without the flag is a date alone. A clock without it
+/// comes from an import before the flag existed, and it is not known which of the two it was.
+pub const COLLECTED_PRECISION: &str = "collected_precision";
+
+/// The flag of a printed report that says how each page writes its numbers: the page number and the language whose
+/// separators its newest reading read the rows with. A report from an import before the flag existed has none.
+pub const NUMBER_FORMATS: &str = "number_formats";
+
+/// How much of the collection time `at` a printed report states. `flag` is its [`COLLECTED_PRECISION`], if it has one.
+/// None when that is not known.
+pub fn collected_precision(at: chrono::NaiveTime, flag: Option<&str>) -> Option<EffectivePrecision> {
+    let date_alone = (at == chrono::NaiveTime::MIN).then_some(EffectivePrecision::Date);
+    flag.and_then(EffectivePrecision::parse).or(date_alone)
+}
+
+/// The `report_key` that groups the rows a printed report gives for one draw: the template it was read with, the day,
+/// and the printed sample number (hashed) or else the start of the report's own id.
+pub fn draw_key(template: Option<&str>, day: Option<NaiveDate>, sample_hash: Option<&str>, document: Uuid) -> String {
+    let day = day.map_or_else(|| NO_DATE_KEY.to_string(), |day| day.format("%Y-%m-%d").to_string());
+    let tail = sample_hash.map_or_else(|| document.to_string()[..8].to_string(), str::to_string);
+    format!("{}:{day}:{tail}", template.unwrap_or("generic"))
+}
 
 /// The `dates` check of a held row. Only the PDF import writes it: no other row takes its date from the printed ones.
 fn dates_check(payload: &Value) -> Option<&Value> {

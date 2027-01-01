@@ -16,8 +16,8 @@ use ownhealth_core::dedup::{
 };
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::observations::{
-    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, get_observation, only_derived_again,
-    supersede_observation_with_options,
+    CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, get_observation, keep_labels,
+    only_derived_again, supersede_observation_with_options,
 };
 use ownhealth_core::provenance::{SrcIn, SrcRef, create_src, region_label};
 use ownhealth_core::review::{
@@ -277,19 +277,13 @@ async fn import_locked(
         summary.reasons.insert("encrypted_original".into(), 1);
         return Ok(summary);
     }
-    if !force && ocr_in.is_none() {
-        // an OCR pass is never skipped here: the job reads only pages not read since they were stored
-        let done: Option<i32> = sqlx::query_scalar(
-            "select 1 from extraction_run where document_id = $1 and status = 'done' and extractor <> 'agent'",
-        )
-        .bind(document_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if done.is_some() {
-            summary.reasons.insert("already_imported".into(), 1);
-            return Ok(summary);
-        }
+    // an OCR pass is never skipped here: the job reads only pages not read since they were stored
+    let read_before = was_read(&mut *conn, document_id).await?;
+    if read_before && !force && ocr_in.is_none() {
+        summary.reasons.insert("already_imported".into(), 1);
+        return Ok(summary);
     }
+    ownhealth_core::review_locks::hold_names_of_document(&mut *conn, document_id).await?;
     let data = blobs.get_bytes(BlobOwner::Profile(profile_id), &hex::encode(&doc.blob_sha256))?;
     if doc.mime != "application/pdf" && ocr_in.is_none() {
         if opts.ocr {
@@ -463,9 +457,12 @@ async fn import_locked(
             summary.reasons.insert("pending_document".into(), 1);
         }
     }
-    if results.is_empty() && ext.pending().is_empty() {
+    let empty = results.is_empty() && ext.pending().is_empty();
+    if empty {
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
-        return Ok(summary);
+        if !read_before {
+            return Ok(summary);
+        }
     }
 
     let config_hash = ext.config_hash();
@@ -480,6 +477,12 @@ async fn import_locked(
     )
     .await?;
     summary.run = Some(run_id);
+    if empty {
+        // The report has the time and the separators of this reading now ([`update_document`]), and its rows are of an
+        // earlier one. The run says so (#632).
+        finish_extraction_run(&mut *conn, run_id, "done", None).await?;
+        return Ok(summary);
+    }
     let (effective_at, date_check, date_flags) = effective_at(&ext, &profile);
     // what the dates check found, for the person who picks the date (#453); gone once it passes. The
     // day a person picked for the report (`chosen`, with the rows they accepted on it) stays, as the
@@ -617,6 +620,7 @@ async fn import_locked(
         flag_near(&mut *conn, &doc, near.as_ref(), &mut summary).await?;
     }
     if let Some((e, EditionMatch::Sample | EditionMatch::Overlap)) = editions_of.ordinary {
+        ownhealth_core::review_locks::hold_named_document(&mut *conn, e).await?;
         sqlx::query("update document set supersedes_document = $1 where id = $2")
             .bind(e)
             .bind(document_id)
@@ -687,8 +691,8 @@ async fn import_locked(
                     bump(&mut summary, "identical_in_earlier_edition");
                     continue;
                 }
-                // the stored row was replaced while this document was read: a person decides
-                cand.checks.push(edition_row_changed(*observation_id));
+                // the stored row was replaced while this document was read, or a later report holds it: a person decides
+                hold_beside(&mut *conn, &mut cand, "edition", *observation_id, document_id).await?;
             } else if let Some((_, _, observation_id)) = stored {
                 cand.checks.push(match_check(
                     "edition",
@@ -749,9 +753,9 @@ async fn import_locked(
                     bump(&mut summary, "identical_in_earlier_edition");
                     continue;
                 }
-                // the stored row was replaced while this document was read: a person decides,
-                // and the superseded row is no amendment target
-                cand.checks.push(edition_row_changed(old.id));
+                // the stored row was replaced while this document was read, or a later report holds it: a person
+                // decides, and the row is no amendment target
+                hold_beside(&mut *conn, &mut cand, "edition", old.id, document_id).await?;
             } else {
                 // Without an equivalent reading, only a single prior result can be
                 // designated as the target of an amendment.
@@ -803,13 +807,8 @@ async fn import_locked(
                     continue;
                 } else {
                     // the stored row was replaced while this document was read: its successor may hold
-                    // another value, so a person decides instead of a citation on a superseded row
-                    cand.checks.push(match_check(
-                        "duplicate",
-                        "duplicate",
-                        "the stored result changed while this document was read",
-                        observation_id,
-                    ));
+                    // another value, or a later report holds it. So a person decides
+                    hold_beside(&mut *conn, &mut cand, "duplicate", observation_id, document_id).await?;
                 }
             }
             ObservationMatch::Review { observation_id, reason } => {
@@ -915,6 +914,17 @@ async fn has_open_item(conn: &mut PgConnection, document_id: Uuid, kind: &str) -
             .fetch_optional(conn)
             .await?;
     Ok(found.is_some())
+}
+
+/// Whether an import has read `document_id` to the end. What an agent read does not count.
+async fn was_read(conn: &mut PgConnection, document_id: Uuid) -> Result<bool> {
+    let done: Option<i32> = sqlx::query_scalar(
+        "select 1 from extraction_run where document_id = $1 and status = 'done' and extractor <> 'agent'",
+    )
+    .bind(document_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(done.is_some())
 }
 
 async fn flag_near(
@@ -1119,6 +1129,19 @@ async fn update_document(
     if let Some(date_order) = date_order {
         flags.insert(crate::date_order::FLAG.into(), date_order);
     }
+    flags.insert(
+        ownhealth_core::review::NUMBER_FORMATS.into(),
+        Value::Object(ext.number_formats()),
+    );
+    // the stored time does not show whether a midnight was printed, nor whether a clock counts
+    let (precision, _) = printed_timing(c);
+    let alone = |at: NaiveDateTime| ownhealth_core::review::collected_precision(at.time(), None);
+    if c.collected_at.is_some_and(|at| alone(at) != Some(precision)) {
+        flags.insert(
+            ownhealth_core::review::COLLECTED_PRECISION.into(),
+            json!(precision.as_str()),
+        );
+    }
     let name_hash = c.patient_name.as_deref().map(|n| {
         let toks: Vec<String> = name_tokens(n).into_iter().collect();
         Sha256::digest(toks.join(" ").as_bytes()).to_vec()
@@ -1128,7 +1151,7 @@ async fn update_document(
          provider_name = coalesce(provider_name, $4), provider_fingerprint = $5, report_status = $6, \
          collected_at = case when flags->'dates' ? 'chosen' then collected_at else $7 end, reported_at = $8, \
          identity_name_hash = $9, identity_birth_date = $10, \
-         identity_match = $11, flags = flags || $12 where id = $13",
+         identity_match = $11, flags = (flags - $14::text) || $12 where id = $13",
     )
     .bind(ext.pdf.pages.len() as i32)
     .bind(&c.doc_type)
@@ -1143,6 +1166,7 @@ async fn update_document(
     .bind(identity)
     .bind(Value::Object(flags))
     .bind(doc.id)
+    .bind(ownhealth_core::review::COLLECTED_PRECISION)
     .execute(conn)
     .await?;
     Ok(())
@@ -1306,15 +1330,29 @@ async fn insert_candidate(
     .await?)
 }
 
-/// The failed edition check of a row whose stored result was replaced while this document was read
-/// ([`link_confirmed_row`] found it no longer live): the row waits for a person instead of being skipped.
-fn edition_row_changed(observation_id: Uuid) -> Check {
-    match_check(
-        "edition",
-        "duplicate",
-        "the stored result changed while this document was read",
-        observation_id,
-    )
+/// Makes the row wait for a person when [`link_confirmed_row`] did not cite the stored result that it equals. The failed
+/// check `name` names that result, and the row gets its labels: its card shows the same value.
+async fn hold_beside(
+    conn: &mut PgConnection,
+    cand: &mut CandidateIn,
+    name: &str,
+    observation_id: Uuid,
+    document_id: Uuid,
+) -> Result<()> {
+    let labels: Option<Vec<String>> =
+        sqlx::query_scalar("select sensitivity from observation where id = $1 and profile_id = $2")
+            .bind(observation_id)
+            .bind(cand.observation.profile_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    keep_labels(&mut cand.observation, labels.unwrap_or_default());
+    let detail = if is_of_later_report(conn, observation_id, document_id).await? {
+        ALREADY_STORED
+    } else {
+        "the stored result changed while this document was read"
+    };
+    cand.checks.push(match_check(name, "duplicate", detail, observation_id));
+    Ok(())
 }
 
 pub(crate) const MAYBE_SAME: &str = "maybe the same result as one already stored";
@@ -1460,7 +1498,8 @@ pub(crate) fn stored_matches(
 
 /// Cites this document's row as one more source of a stored observation, when that observation is
 /// still live: it is locked first, so nothing is written for a row superseded meanwhile (false), and a
-/// supersession after this point carries the citation to its successor.
+/// supersession after this point carries the citation to its successor. Nor is anything written for a result of a later
+/// report ([`is_of_later_report`]).
 async fn link_confirmed_row(
     conn: &mut PgConnection,
     run_id: Uuid,
@@ -1468,7 +1507,9 @@ async fn link_confirmed_row(
     cand: &CandidateIn,
     observation_id: Uuid,
 ) -> Result<bool> {
-    if !lock_live_observation(&mut *conn, observation_id).await? {
+    if is_of_later_report(&mut *conn, observation_id, document_id).await?
+        || !lock_live_observation(&mut *conn, observation_id).await?
+    {
         return Ok(false);
     }
     let row_id = insert_candidate(conn, run_id, cand, "confirmed", Some(observation_id)).await?;
@@ -2230,12 +2271,8 @@ pub(crate) fn date_check(
 
 fn report_key(ext: &Extraction, sample_hash: Option<&str>, document_id: Uuid) -> String {
     let when = ext.cls.collected_at.or(ext.cls.reported_at);
-    let provider = ext.template.as_ref().map_or("generic", |t| t.id.as_str());
-    let day = when.map_or(ownhealth_core::review::NO_DATE_KEY.to_string(), |w| {
-        w.date().format("%Y-%m-%d").to_string()
-    });
-    let tail = sample_hash.map_or_else(|| document_id.to_string()[..8].to_string(), String::from);
-    format!("{provider}:{day}:{tail}")
+    let template = ext.template.as_ref().map(|t| t.id.as_str());
+    ownhealth_core::review::draw_key(template, when.map(|w| w.date()), sample_hash, document_id)
 }
 
 /// The columns of an existing observation the edition and duplicate checks compare.
@@ -2482,6 +2519,20 @@ async fn has_different_sample(conn: &mut PgConnection, observation_id: Uuid, sam
     )
     .bind(observation_id)
     .bind(sample_hash)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Whether the result is of a report that came in after `document_id`. A report that comes back, or whose import ran late,
+/// cites no such result: its row waits, and the card names the result (#632).
+async fn is_of_later_report(conn: &mut PgConnection, observation_id: Uuid, document_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from observation o join document later on later.id = o.document_id \
+             join document mine on mine.id = $2 \
+             where o.id = $1 and o.profile_id = mine.profile_id and later.created_at > mine.created_at)",
+    )
+    .bind(observation_id)
+    .bind(document_id)
     .fetch_one(conn)
     .await?)
 }

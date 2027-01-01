@@ -10,7 +10,7 @@
 //!   hangs while its worker lives counts as running;
 //! - how many attempts failed in a period: a retry leaves no time of its own;
 //! - whether a queued job with failed attempts now waits for something outside, unless its error is the
-//!   partition wait or a full disk: it counts as retrying.
+//!   partition wait, a full disk or a busy document: it counts as retrying.
 //!
 //! The query reads the whole table twice. No index serves the ended jobs, and nothing deletes them, so its
 //! cost grows with the history: run it on demand or every few minutes, not every second.
@@ -146,7 +146,7 @@ const HEALTH_SQL: &str = "with items as (select payload->>'job_id' as job_id, bo
            when j.state = 'queued' and j.run_after <= $1::timestamptz then 'due' \
            when j.state = 'queued' and j.last_error is null then 'scheduled' \
            when j.state = 'queued' and (j.attempts = 0 \
-             or j.last_error like any (array['PartitionPendingError:%', 'StorageFullError:%'])) then 'waiting' \
+             or j.last_error like any (array['PartitionPendingError:%', 'StorageFullError:%', 'BusyError:%'])) then 'waiting' \
            when j.state = 'queued' then 'retrying' \
            when j.state = 'running' and j.locked_until >= $1::timestamptz then 'running' \
            when j.state = 'running' then 'expired' \

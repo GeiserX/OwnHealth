@@ -78,6 +78,10 @@ pub enum Error {
     RestoreLoss(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    /// Another transaction holds a document that an import asks for without a wait
+    /// (`review_locks::hold_named_document`). The job waits and runs again. HTTP 503 `busy`, as any other held row.
+    #[error(transparent)]
+    DocumentBusy(sqlx::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

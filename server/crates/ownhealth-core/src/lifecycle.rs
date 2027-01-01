@@ -91,6 +91,20 @@ pub async fn mark_superseded(conn: &mut PgConnection, table: &str, row_id: Uuid,
 
 /// Withdraw a fact (entered in error, deleted by a person). Reason required; nothing is deleted.
 pub async fn retract(conn: &mut PgConnection, table: &str, row_id: Uuid, reason: &str) -> Result<()> {
+    retract_for_new_row(conn, table, row_id, reason).await?;
+    Ok(())
+}
+
+/// Withdraw a fact for a row that this transaction stores in its place, and return the moment it ends. The new row must
+/// start at that moment ([`CommitOptions::recorded_at`](crate::observations::CommitOptions)), so that every past moment
+/// shows one of them. The start of the transaction is no such moment: it can lie before the row, when the transaction
+/// waited for the one that stored it.
+pub async fn retract_for_new_row(
+    conn: &mut PgConnection,
+    table: &str,
+    row_id: Uuid,
+    reason: &str,
+) -> Result<DateTime<Utc>> {
     let reason = reason.trim();
     if reason.is_empty() {
         return Err(Error::Lifecycle("a retraction needs a reason".into()));
@@ -105,14 +119,14 @@ pub async fn retract(conn: &mut PgConnection, table: &str, row_id: Uuid, reason:
             .ok_or_else(|| Error::Lifecycle(format!("{t} {row_id} is missing profile_id")))?;
         crate::cycle_history::claim_write_xid(&mut *conn, profile_id).await?;
     }
-    sqlx::query(AssertSqlSafe(format!(
-        "update {t} set status = 'retracted', status_reason = $2, superseded_at = clock_timestamp() where id = $1"
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "update {t} set status = 'retracted', status_reason = $2, superseded_at = clock_timestamp() where id = $1 \
+         returning superseded_at"
     )))
     .bind(row_id)
     .bind(reason)
-    .execute(conn)
-    .await?;
-    Ok(())
+    .fetch_one(conn)
+    .await?)
 }
 
 /// A final report confirmed a preliminary value: provisional -> current.

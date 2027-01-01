@@ -604,6 +604,8 @@ pub struct CommitOptions<'a> {
     /// Optional explicit local calendar date for `EffectivePrecision::Date` rows whose stored
     /// `effective_at` instant falls on a different UTC calendar date.
     pub effective_date: Option<NaiveDate>,
+    /// When the row starts to count. None is the start of the transaction.
+    pub recorded_at: Option<DateTime<Utc>>,
 }
 
 impl<'a> CommitOptions<'a> {
@@ -615,6 +617,7 @@ impl<'a> CommitOptions<'a> {
             supersedes: None,
             effective_precision: EffectivePrecision::Unspecified,
             effective_date: None,
+            recorded_at: None,
         }
     }
 
@@ -1350,10 +1353,10 @@ pub async fn commit_observation(
          ref_applies, specimen, loinc, alias_group, unit_ucum, value_canonical, unit_canonical, interpretation, \
          derivation_version, effective_at, effective_precision, effective_date, effective_offset_minutes, \
          document_id, candidate_row_id, report_key, sensitivity, src_id, \
-         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at, ref_basis, source_fhir) values ($1, $2, $3, \
+         accepted_by, status, reviewed_by, supersedes, fhir, reviewed_at, ref_basis, source_fhir, recorded_at) values ($1, $2, $3, \
          $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, \
          $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, case when $36::uuid is null then null else now() \
-         end, $39, $40) returning id",
+         end, $39, $40, coalesce($41, now())) returning id",
     )
     .bind(obs.profile_id)
     .bind(&obs.category)
@@ -1400,6 +1403,7 @@ pub async fn commit_observation(
             .and_then(crate::fhir::Received::evidence)
             .filter(|r| r.is_object()),
     )
+    .bind(opts.recorded_at)
     .fetch_one(&mut *conn)
     .await?;
     // rules a newer version brought (a range for pregnancy, say) did not judge this result (#520)

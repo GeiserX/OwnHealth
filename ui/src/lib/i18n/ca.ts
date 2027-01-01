@@ -977,6 +977,8 @@ export const ca: Table = {
 	err_fit_empty: "Aquest fitxer FIT no conté cap activitat: ni freqüència cardíaca, ni distància, ni energia (per exemple, una ruta o un fitxer de configuració).",
 	err_fit_too_big: "Aquest fitxer FIT és massa gran per a una activitat (més de 32 MB descomprimit).",
 	err_wearable_split_wait: "Aquest fitxer té mostres amb data posterior a una data per a la qual el servidor està preparant les dades de wearables. La importació espera i es repeteix d'aquí a una hora.",
+	err_import_busy: "Un altre canvi està fent servir un informe que aquesta importació necessita. La importació espera i es repeteix d'aquí a un minut.",
+	err_import_busy_over: "Més d'un dia després d'afegir aquesta importació, un altre canvi encara fa servir un informe que necessita.",
 	i2_up_genome: "Els resultats genòmics vénen de",
 	i2_up_sending: "S'està pujant…",
 	i2_up_none: "Cap d'aquests fitxers no es pot importar.",
