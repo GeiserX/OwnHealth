@@ -40,6 +40,9 @@
       "profile_id": "uuid",
       "provider": "string",
       "template_score": "float"
+    },
+    "number_formats": {
+      "1": "string"
     }
   },
   "id": "uuid",

@@ -937,8 +937,8 @@ export const dict = {
 		err_fit_too_big: "This FIT file is too large for one activity (over 32 MB once unpacked).",
 		// ---- end FIT activity files ----
 		err_wearable_split_wait: "This file holds samples dated ahead of a date the server is preparing its wearable data for. The import waits and runs again in an hour.",
-		err_import_busy: "Another change is using a report that this import needs. The import waits and runs again in a minute.",
-		err_import_busy_over: "More than a day after this import was added, another change is still using a report that it needs.",
+		err_import_busy: "Another change is using a report that this import needs. The import waits and runs again in about a minute, or later if other jobs are waiting.",
+		err_import_busy_over: "More than a day after this import was added, another change was still using a report that it needed.",
 		i2_up_genome: "Genome results come from",
 		i2_up_sending: "Uploading…",
 		i2_up_none: "None of these files can be imported.",
@@ -4676,8 +4676,8 @@ export const dict = {
 		err_fit_too_big: "Este archivo FIT es demasiado grande para una actividad (más de 32 MB descomprimido).",
 		// ---- end FIT activity files ----
 		err_wearable_split_wait: "Este archivo tiene muestras con fecha posterior a una fecha para la que el servidor está preparando los datos de wearables. La importación espera y se repite dentro de una hora.",
-		err_import_busy: "Otro cambio está usando un informe que esta importación necesita. La importación espera y se repite dentro de un minuto.",
-		err_import_busy_over: "Más de un día después de añadir esta importación, otro cambio sigue usando un informe que necesita.",
+		err_import_busy: "Otro cambio está usando un informe que esta importación necesita. La importación espera y se repite en un minuto aproximadamente, o más tarde si hay otras tareas en espera.",
+		err_import_busy_over: "Más de un día después de añadir esta importación, otro cambio seguía usando un informe que necesitaba.",
 		i2_up_genome: "Los resultados genómicos vienen de",
 		i2_up_sending: "Subiendo…",
 		i2_up_none: "Ninguno de estos archivos se puede importar.",
