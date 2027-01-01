@@ -1,4 +1,4 @@
-//! Issue 640: the connection breaks at the last commit of a tool call. The call is written down once, whether the
+//! Issue 640: the connection breaks at the last commit of a tool call or of a resource read. It is written down once, whether the
 //! store carried the commit out or never got it: one audit row, one count. The answer goes by what is stored. While
 //! nobody can know that, a call that writes tells whether the same call is safe to send again.
 
@@ -323,12 +323,20 @@ async fn ask_within(limit: Duration, c: &Client, tool: &str, args: Value) -> any
         .context("the call did not end")?
 }
 
-/// What the agent hears of `call` when its last commit breaks at `at`. One search, over a whole connection, is
-/// written down before it.
+/// What the agent hears of `call` when its last commit breaks at `at`.
 async fn broken_at(
     at: Break,
     (tool, args): (&str, Value),
 ) -> anyhow::Result<(World, Client, Arc<Link>, anyhow::Result<ToolRes>)> {
+    broken_while(at, async |c, limit| ask_within(limit, c, tool, args).await).await
+}
+
+/// What the agent hears of `request` when its last commit breaks at `at`. One search, over a whole connection, is
+/// written down before it.
+async fn broken_while<T: std::fmt::Debug>(
+    at: Break,
+    request: impl AsyncFnOnce(&Client, Duration) -> anyhow::Result<T>,
+) -> anyhow::Result<(World, Client, Arc<Link>, anyhow::Result<T>)> {
     let mut w = world().await?;
     let tok = w.tok().await?;
     let (first, plain) = search();
@@ -342,7 +350,7 @@ async fn broken_at(
     } else {
         LIMIT * 2
     };
-    let answer = ask_within(limit, &c, tool, args).await;
+    let answer = request(&c, limit).await;
     if at == Break::Never {
         assert!(
             !link.taken.load(Ordering::SeqCst),
@@ -388,6 +396,48 @@ async fn a_call_whose_commit_never_arrived_is_written_down_once() -> R {
         "one row and one count: {answer:?}"
     );
     assert_eq!(answer?.err()["code"], "internal_error");
+    Ok(())
+}
+
+/// A read that stores no state, so that its last transaction holds the count and the audit row only.
+const CALCULATORS: &str = "ownhealth://profile/alex/calculators";
+
+/// The same for a resource read: what the agent hears when its last commit breaks at `at`.
+async fn read_broken_at(at: Break) -> anyhow::Result<(World, Client, anyhow::Result<Value>)> {
+    let (w, c, _, answer) = broken_while(at, async |c, limit| {
+        let read = tokio::time::timeout(limit, c.read_resource(CALCULATORS));
+        read.await
+            .context("the read did not end")?
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    })
+    .await?;
+    Ok((w, c, answer))
+}
+
+#[tokio::test]
+async fn a_read_whose_commit_arrived_unheard_is_written_down_once() -> R {
+    let (w, c, answer) = read_broken_at(Break::AfterTheCommit).await?;
+    assert_eq!(
+        written(&w).await?,
+        (rows(&["ok", "ok"]), 2),
+        "one row and one count: {answer:?}"
+    );
+    // the agent gets what the next read gives
+    let next = c.read_text(CALCULATORS).await?;
+    assert_eq!(answer?["contents"][0]["text"], json!(next));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_whose_commit_never_arrived_is_written_down_once() -> R {
+    let (w, _, answer) = read_broken_at(Break::BeforeTheCommit).await?;
+    assert_eq!(
+        written(&w).await?,
+        (rows(&["ok", "error"]), 2),
+        "one row and one count: {answer:?}"
+    );
+    let told = format!("{:?}", answer.err());
+    assert!(told.contains("Internal error"), "{told}");
     Ok(())
 }
 

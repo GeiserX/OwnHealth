@@ -701,6 +701,7 @@ async fn a_call_that_names_no_day_reads_the_record_as_it_is() -> R {
             tool: "check_drug".into(),
             majority: 18,
             family_history: None,
+            state: None,
         };
         let answer = drug::check_drug(&mut call).await;
         let answer = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;

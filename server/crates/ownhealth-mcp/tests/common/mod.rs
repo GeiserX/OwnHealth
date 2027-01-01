@@ -1188,6 +1188,8 @@ fn fake_render(body: &Value, lang: &str) -> Value {
     Value::Object(out)
 }
 
+type StoredAt = Option<chrono::DateTime<Utc>>;
+
 impl Services for Fakes {
     fn rules_version(&self) -> Result<String> {
         Ok("ownhealth-rules 0.1.0".into())
@@ -1197,6 +1199,23 @@ impl Services for Fakes {
         Lanes.rule_pack()
     }
 
+    fn state_stored_at<'a>(
+        &'a self,
+        _conn: &'a mut PgConnection,
+        _pid: Uuid,
+        _body: &'a Value,
+    ) -> BoxFuture<'a, Result<StoredAt>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn store_state<'a>(
+        &'a self,
+        _conn: &'a mut PgConnection,
+        _pid: Uuid,
+        _body: &'a Value,
+        _stored_at: StoredAt,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn build_state<'a>(
         &'a self,
         conn: &'a mut PgConnection,
@@ -1538,6 +1557,23 @@ impl Services for RealWords {
     }
     fn rule_pack(&self) -> Result<Value> {
         Lanes.rule_pack()
+    }
+    fn state_stored_at<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        pid: Uuid,
+        body: &'a Value,
+    ) -> BoxFuture<'a, Result<StoredAt>> {
+        Lanes.state_stored_at(conn, pid, body)
+    }
+    fn store_state<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        pid: Uuid,
+        body: &'a Value,
+        stored_at: StoredAt,
+    ) -> BoxFuture<'a, Result<()>> {
+        Lanes.store_state(conn, pid, body, stored_at)
     }
     fn build_state<'a>(
         &'a self,

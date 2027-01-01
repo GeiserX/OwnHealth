@@ -1,0 +1,6 @@
+### Fixed
+
+- **These answers to an agent now come from one state of your data (#610): `get_wearables`, `search_observations`, `get_trend`, `list_profiles`, `get_health_status` and the status, profile and calculator resources.** Before, a file that arrived or was removed while an agent was asking could be in one part of the answer and not in another. An answer could hold a day's old total and the sources from after the change. Each of them now reads everything from one moment.
+- **Answers for the same agent token are checked against the daily limit one after the other.** This holds for every tool and resource.
+- **A resource read that was let in and then fails with an internal error now shows in the access log.** Such tool calls already did. When an answered read loses its connection to the database in its last step, it is counted once and shows once, as a tool call does.
+- **An answer also replaces a name that changes while an agent is asking.** In the pseudonymous mode an agent reads "[name]" in place of a person's name. The names came from before the data was read. They now come from two lists, one from before and one from after it. A name that neither list has may still be in the answer. In the minimal mode, when two people have the same short name, the profile you asked for no longer gets the handle of the other one.

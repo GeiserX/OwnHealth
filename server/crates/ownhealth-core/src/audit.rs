@@ -180,10 +180,11 @@ pub async fn write_audit_row(conn: &mut PgConnection, e: &AuditEvent) -> Result<
     insert(conn, e, None).await
 }
 
-/// Whether this very row is stored: its id with its time, its token and its tool.
-pub async fn is_stored(conn: &mut PgConnection, row: AuditRow, token_id: Uuid, tool: &str) -> Result<bool> {
+/// Whether this very row is stored: its id with its time, its token and its tool, which a resource read has none of.
+pub async fn is_stored(conn: &mut PgConnection, row: AuditRow, token_id: Uuid, tool: Option<&str>) -> Result<bool> {
     Ok(sqlx::query_scalar(
-        "select exists (select from audit_event where id = $1 and ts = $2 and token_id = $3 and tool = $4)",
+        "select exists (select from audit_event where id = $1 and ts = $2 and token_id = $3 \
+         and tool is not distinct from $4)",
     )
     .bind(row.id)
     .bind(row.ts)

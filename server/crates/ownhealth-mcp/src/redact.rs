@@ -208,6 +208,33 @@ fn replace_ranges(text: &str, ranges: &[(usize, usize)], with: impl Fn(&str) -> 
 
 /// Scrub identifiers (email, IBAN, NIE, DNI, SSN, NHS, phone) and household names from free text.
 pub fn scrub(text: &str, names: &[String]) -> String {
+    scrub_lists(text, &[names.to_vec()])
+}
+
+/// What one list replaces in `text`. Each name is looked for in what the names before it left, as when they are replaced
+/// in turn. A find that takes in an earlier "[name]" covers all that the earlier one stands for.
+fn places(text: &str, names: &[String]) -> Vec<(usize, usize)> {
+    let mut left = text.to_string();
+    // for each byte of `left`, the part of `text` it comes from
+    let mut origin: Vec<(usize, usize)> = (0..text.len()).map(|i| (i, i + 1)).collect();
+    let mut found = Vec::new();
+    for name in names.iter().filter(|n| !n.is_empty()) {
+        let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(name))) else {
+            continue;
+        };
+        for (start, end) in name_matches(&re, &left).into_iter().rev() {
+            let whole = (origin[start].0, origin[end - 1].1);
+            left.replace_range(start..end, "[name]");
+            origin.splice(start..end, [whole; "[name]".len()]);
+            found.push(whole);
+        }
+    }
+    found
+}
+
+/// [`scrub`] with more lists. The names of one list are replaced in turn. With more, each list looks at the same text and
+/// finds that overlap are replaced as one: a name of one list must not break up a name of another and leave a part of it.
+fn scrub_lists(text: &str, lists: &[Vec<String>]) -> String {
     let mut text = text.to_string();
     for (label, re) in DETECTORS.iter() {
         text = re.replace_all(&text, format!("[{label}]").as_str()).into_owned();
@@ -238,23 +265,35 @@ pub fn scrub(text: &str, names: &[String]) -> String {
             });
         }
     }
-    for name in names.iter().filter(|n| !n.is_empty()) {
-        let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(name))) else {
-            continue;
-        };
-        let ranges = name_matches(&re, &text);
-        text = replace_ranges(&text, &ranges, |_| "[name]".into());
+    if let [names] = lists {
+        for name in names.iter().filter(|n| !n.is_empty()) {
+            let Ok(re) = Regex::new(&format!("(?i){}", regex::escape(name))) else {
+                continue;
+            };
+            let ranges = name_matches(&re, &text);
+            text = replace_ranges(&text, &ranges, |_| "[name]".into());
+        }
+        return text;
     }
-    text
+    let mut found: Vec<(usize, usize)> = lists.iter().flat_map(|names| places(&text, names)).collect();
+    found.sort_unstable();
+    found.dedup_by(|next, last| {
+        let overlap = next.0 < last.1;
+        if overlap {
+            last.1 = last.1.max(next.1);
+        }
+        overlap
+    });
+    replace_ranges(&text, &found, |_| "[name]".into())
 }
 
 /// Scrub a page word layer (`x0 top x1 bottom<TAB>text` per line, from `get_document_page`) one
 /// line's text at a time, so a phone run can never span a newline, a tab or a bbox. Any other text
 /// is scrubbed whole.
-fn scrub_untrusted(text: &str, names: &[String]) -> String {
+fn scrub_untrusted(text: &str, names: &[Vec<String>]) -> String {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.is_empty() || !lines.iter().all(|l| BBOX_LINE.is_match(l)) {
-        return scrub(text, names);
+        return scrub_lists(text, names);
     }
     let mut out = String::with_capacity(text.len());
     for line in lines {
@@ -263,7 +302,7 @@ fn scrub_untrusted(text: &str, names: &[String]) -> String {
             .strip_suffix('\n')
             .map_or((&line[prefix..], ""), |b| (b, "\n"));
         out.push_str(&line[..prefix]);
-        out.push_str(&scrub(body, names));
+        out.push_str(&scrub_lists(body, names));
         out.push_str(nl);
     }
     out
@@ -441,13 +480,13 @@ fn embedded_dates(value: &str, key: Option<&str>, as_of: NaiveDate) -> String {
         .into_owned()
 }
 
-/// What one walk redacts: the mode, the day relative dates count from, the household names
+/// What one walk redacts: the mode, the day relative dates count from, the lists of household names
 /// untrusted text is scrubbed of, the v2 date and drop keys, and in minimal mode the profiles whose
 /// slug (a first name) reads as the profile's opaque handle in a field that names a profile.
 struct Lens<'a> {
     mode: &'a str,
     as_of: NaiveDate,
-    names: &'a [String],
+    names: &'a [Vec<String>],
     v2: bool,
     profiles: &'a [(String, String)],
 }
@@ -497,7 +536,7 @@ pub(crate) fn envelope(
     map: Map<String, Value>,
     mode: &str,
     as_of: NaiveDate,
-    names: &[String],
+    names: &[Vec<String>],
     v2: bool,
     profiles: &[(String, String)],
 ) -> Map<String, Value> {
@@ -577,12 +616,12 @@ fn granted_handle<'p>(value: &str, key: Option<&str>, profiles: &'p [(String, St
 
 /// A redacted copy of `data` (the envelope's data block or any part of a response).
 pub fn apply(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
-    redact(data, mode, as_of, names, false, &[])
+    redact(data, mode, as_of, &[names.to_vec()], false, &[])
 }
 
 #[cfg(test)]
 fn apply_v2(data: Value, mode: &str, as_of: NaiveDate, names: &[String]) -> Value {
-    redact(data, mode, as_of, names, true, &[])
+    redact(data, mode, as_of, &[names.to_vec()], true, &[])
 }
 
 /// [`apply`] with optional v2 fields that also writes each `(slug, handle)` of `profiles` as its handle in
@@ -591,7 +630,7 @@ pub(crate) fn redact(
     data: Value,
     mode: &str,
     as_of: NaiveDate,
-    names: &[String],
+    names: &[Vec<String>],
     v2: bool,
     profiles: &[(String, String)],
 ) -> Value {
@@ -663,6 +702,30 @@ mod tests {
             scrub("ALEXANDRA met alex, Lucía.", &names),
             "ALEXANDRA met [name], [name]."
         );
+    }
+
+    /// Somebody gets another name while a call runs, and a text has both names in each other.
+    #[test]
+    fn a_name_of_one_list_does_not_break_up_a_name_of_the_other() {
+        let before = name_dictionary(&["Anne-Marie".into()]);
+        let after = name_dictionary(&["Marie Williams".into()]);
+        let text = "Anne-Marie Williams, marie, ANNE-MARIE.";
+        assert_eq!(scrub(text, &before), "[name] Williams, marie, [name].");
+        assert_eq!(scrub(text, &after), "Anne-[name], [name], ANNE-[name].");
+        for lists in [[before.clone(), after.clone()], [after, before]] {
+            assert_eq!(scrub_lists(text, &lists), "[name], [name], [name].");
+        }
+        // a name can hold "[name]", and then it also fits what an earlier name left
+        let before = name_dictionary(&["Christopher".into(), "Li [Name]".into()]);
+        let after = name_dictionary(&["Chris".into(), "Li [Name]".into()]);
+        assert_eq!(scrub("Li Christopher", &before), "[name]");
+        for lists in [[before.clone(), after.clone()], [after, before]] {
+            assert_eq!(scrub_lists("Li Christopher", &lists), "[name]");
+        }
+        // names of one list that overlap each other: the longer one first, and then what is left
+        let names = name_dictionary(&["Ana Maria".into(), "Maria Lopez".into()]);
+        assert_eq!(scrub("Ana Maria Lopez", &names), "[name] [name]");
+        assert_eq!(scrub_lists("Ana Maria Lopez", &[names.clone(), names]), "[name] [name]");
     }
 
     #[test]

@@ -220,6 +220,15 @@ pub async fn usage(conn: &mut PgConnection, token_id: Uuid, day: NaiveDate) -> R
     )
 }
 
+/// The day's usage, with its row held until the caller's transaction ends: two answers that end at once are
+/// checked against the budget one after the other. Take it after every other lock, and hold it only to check,
+/// count and write the audit row (which takes the lock of the audit chain by itself).
+pub async fn lock_usage(conn: &mut PgConnection, token_id: Uuid, day: NaiveDate) -> Result<Usage> {
+    // an empty count: it makes the row when the day has none, and holds it either way
+    add_usage(&mut *conn, token_id, day, Usage::default()).await?;
+    usage(conn, token_id, day).await
+}
+
 pub async fn add_usage(conn: &mut PgConnection, token_id: Uuid, day: NaiveDate, add: Usage) -> Result<()> {
     sqlx::query(
         "insert into mcp_usage (token_id, day, calls, facts, bytes, lookups, proposals) \
