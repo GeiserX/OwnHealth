@@ -163,6 +163,11 @@ const ALLOWED: &[(&str, &str)] = &[
         "ownhealth-rules/src/summary.rs",
         r#"["es", "en"].iter().find_map(|locale| {"#,
     ),
+    // a printed row read a second time with the other of the two number formats
+    (
+        "ownhealth-ingest-structured/src/hand_over.rs",
+        r#"let lang = if row.lang == "en" { "es" } else { "en" };"#,
+    ),
     // the catalogs whose fields are es and en, read only through their per-language accessors,
     // which `text_tables` below checks against the registry
     (
