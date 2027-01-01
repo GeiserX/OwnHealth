@@ -9,12 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::Result;
 use ownhealth_core::access::get_profile;
+use ownhealth_core::documents::{import_transfer, without_digest_names};
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{
     DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, MOVED_FROM, RECORD_SOURCE_ACCESS, STORED_MATCHES, get_item,
 };
 use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown};
-use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
+use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor, error_without_digest};
 use ownhealth_normalize::{RefBasis, ResultReader};
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
@@ -99,19 +100,29 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
         if let Some(payload) = fields.get_mut("payload").and_then(Value::as_object_mut) {
             ownhealth_normalize::settle_change_checks(conn, Some(caller), payload).await?;
         }
+        let status = fields.get("status").and_then(Value::as_str).unwrap_or_default();
+        if import_transfer::is_accepted_upload(status, fields.get("ref_table").and_then(Value::as_str))
+            && let Some(payload) = fields.get_mut("payload")
+        {
+            import_transfer::without_size(payload);
+        }
         return Ok(Some(item));
     }
     if kind == ALERT_KIND {
         return show_alert(conn, caller, item).await;
     }
-    // the error of a minor's failed genome import names no single fact, as on the review card (#561)
+    // the error of a failed genome import quotes no digest (#599), and that of a minor names no single fact (#561),
+    // as on the review card
     if kind == "job_failed"
-        && caller.reach.minor
         && let Some(payload) = fields.get_mut("payload")
         && payload["kind"] == GENOME_JOB
-        && let Some(error) = payload["error"].as_str().map(error_for_a_minor)
+        && let Some(error) = payload["error"].as_str().map(error_without_digest)
     {
-        payload["error"] = json!(error);
+        payload["error"] = json!(if caller.reach.minor {
+            error_for_a_minor(&error)
+        } else {
+            error
+        });
     }
     ownhealth_normalize::show_held_judgement(&mut *conn, Some(caller), fields).await?;
     let shows = match fields.get_mut("payload").and_then(Value::as_object_mut) {
@@ -131,6 +142,9 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
         }
         _ => true,
     };
+    if let Some(payload) = fields.get_mut("payload") {
+        without_digest_names(payload);
+    }
     Ok(shows.then_some(item))
 }
 

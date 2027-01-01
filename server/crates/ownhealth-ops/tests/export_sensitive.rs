@@ -2329,3 +2329,82 @@ async fn i631_an_archive_without_the_breakdown_holds_the_total_and_differs_in_no
     );
     Ok(())
 }
+
+/// A FHIR file without an id of its own is named by the start of its digest, and what it held keeps that name in the
+/// database, a result also for its report. When the file is closed, no entry of the archive has it, and an ordinary
+/// result of the file is still there (#599).
+#[tokio::test]
+async fn a_result_of_a_closed_file_names_no_digest_of_it() -> R {
+    ownhealth_ingest_structured::register();
+    let e = Env::new().await?;
+    let sodium = json!({"resourceType": "Observation", "id": "synthetic-sodium", "status": "final",
+        "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category",
+            "code": "laboratory"}]}],
+        "code": {"coding": [{"system": "http://loinc.org", "code": "2951-2"}], "text": "Sodium"},
+        "subject": {"reference": "Patient/synthetic-carmen"}, "effectiveDateTime": "2026-05-12T09:00:00+02:00",
+        "valueQuantity": {"value": 141, "unit": "mmol/L", "system": "http://unitsofmeasure.org", "code": "mmol/L"}});
+    let report = json!({"resourceType": "DiagnosticReport", "id": "synthetic-report", "status": "final",
+        "code": {"text": "Synthetic panel"}, "subject": {"reference": "Patient/synthetic-carmen"},
+        "result": [{"reference": "Observation/synthetic-sodium"}]});
+    let patient = json!({"resourceType": "Patient", "id": "synthetic-carmen", "name": [{"text": "Carmen Ortega"}],
+        "birthDate": "1955-01-30"});
+    let bundle = json!({"resourceType": "Bundle", "type": "collection",
+        "entry": [{"resource": patient}, {"resource": sodium}, {"resource": report}]})
+    .to_string();
+
+    let mut tx = e.db.pool.begin().await?;
+    ownhealth_core::family::shared::lock_history(&mut tx, e.family.household_id).await?;
+    let sha = e.blobs.put_bytes(BlobOwner::Profile(e.pid), bundle.as_bytes())?;
+    let new = NewDocument {
+        filename: Some("synthetic.json"),
+        ..NewDocument::upload(
+            e.family.household_id,
+            Some(e.pid),
+            &sha,
+            "application/fhir+json",
+            bundle.len() as i64,
+        )
+    };
+    let file = create_document(&mut tx, &new).await?.id;
+    ownhealth_ingest_structured::fhir::import_fhir(&mut tx, &e.blobs, file).await?;
+    let name: String =
+        sqlx::query_scalar("select report_key from observation where document_id = $1 and status = 'current'")
+            .bind(file)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    assert_eq!(name, format!("doc-{}/DiagnosticReport/synthetic-report", &sha[..12]));
+
+    let trusted: Vec<&str> = PLAIN.into_iter().chain(["read:sensitive"]).collect();
+    for closed in [false, true] {
+        if closed {
+            // one more fact of the same file, which only one of the two readers may read
+            let mut c = e.db.pool.acquire().await?;
+            let src = e.src_of(&mut c, file).await?;
+            let fact = json!({
+                "id": Uuid::new_v4(), "src_id": src, "text": "Synthetic labelled diagnosis", "status": "current",
+                "sensitivity": ["mental_health"], "clinical_status": "active", "verification_status": "confirmed",
+                "accepted_by": "person", "recorded_at": "2026-05-12T10:00:00Z", "fhir": {"resourceType": "Condition"},
+            });
+            e.row(&mut c, "condition", fact).await?;
+        }
+        for (reader, opens) in [(&PLAIN[..], !closed), (&trusted[..], true)] {
+            let reach = e.guardian(reader).await?;
+            let archive = e.archive(reach).await?;
+            let results = archive["fhir/Observation.ndjson"].join(
+                "
+",
+            );
+            assert!(
+                results.contains("2951-2"),
+                "closed {closed}, opens {opens}: the result is gone"
+            );
+            assert_eq!(
+                text(&archive).contains(&sha[..12]),
+                opens,
+                "closed {closed}, opens {opens}: the digest"
+            );
+        }
+    }
+    Ok(())
+}

@@ -90,7 +90,8 @@ export interface SourceDetail {
 		report_status: string | null;
 		collected_at: IsoDateTime | null;
 		reported_at: IsoDateTime | null;
-		sha256: string;
+		/** null when the reader may not open the file */
+		sha256: string | null;
 		status: string;
 	} | null;
 	location: { page: number; bbox: [number, number, number, number] | null; units: 'pt' } | null;
@@ -635,7 +636,8 @@ export interface DateOrderChange {
 
 export interface DocumentDetail extends DocumentSummary {
 	mime: string;
-	size_bytes: number;
+	/** Only with a file that the reader may open. */
+	size_bytes?: number;
 	pages_info: { page_no: number; width_pt: number; height_pt: number; text_layer_ok: boolean; flags: Record<string, unknown> }[];
 }
 
@@ -706,7 +708,8 @@ export interface SessionReportOut {
 			budget_cuts: number;
 			denied: number;
 			errors: number;
-			arg_bytes: number;
+			/** null for the tool that sends the parts of a file: they add up to its size. */
+			arg_bytes: number | null;
 		}[];
 	}[];
 }

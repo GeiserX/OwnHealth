@@ -608,6 +608,15 @@ impl ExportReach {
         }
     }
 
+    /// [`ExportReach::hidden_genome`] for one finding.
+    fn hides_finding(self, row: &ownhealth_genome::findings::FindingRow) -> bool {
+        if self.minor {
+            row.sensitive || row.adult_onset || row.carrier
+        } else {
+            row.sensitive && !self.sensitive_genome
+        }
+    }
+
     /// Whether the caller may know how many sensitive facts a read left out. The minor rule decides about a
     /// minor's genome findings (`shown_for_a_minor`).
     fn counts_sensitive(self) -> bool {
@@ -1522,7 +1531,9 @@ pub async fn export_profile_for<W: Write + Seek>(
                     json!({"url": "urn:ownhealth:location", "valueString": location(doc, page_no, bbox.as_deref())}),
                 );
             }
-            if let Some(r) = import_ref.filter(|r| !r.is_empty() && !withheld.names_document(r)) {
+            if let Some(r) = import_ref
+                .filter(|r| !r.is_empty() && !withheld.names_document(r) && !withheld.names_digest(r, document_id))
+            {
                 ext.push(json!({"url": "urn:ownhealth:import-ref", "valueString": r}));
             }
             // Python's key order: "extension" is in the literal, "entity" is added after it

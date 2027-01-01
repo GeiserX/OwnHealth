@@ -4306,6 +4306,131 @@ async fn i584_two_reapers_and_a_start_at_once_queue_one_repair_each() -> R {
     Ok(())
 }
 
+/// Issue 630: a server with other rules starts while this one, a start or the reaper, has found the lost job and is
+/// about to queue its repair. The other one queues the same repair and a worker finishes it, or it waits and finds
+/// the repair of this one. Either way the lost job gets one repair.
+#[tokio::test]
+async fn i630_servers_with_different_rules_queue_one_repair() -> R {
+    use ownhealth_core::jobs::reap_expired;
+    ownhealth_normalize::register();
+    // the lock that a server with other rules takes before it looks for a repair: it is the same for all rules
+    let lock = "normalize.rederive:repair";
+    let db = TestDb::new().await?;
+    let mut c = db.pool.acquire().await?;
+    let sam = family(&mut c).await?.profile("sam");
+    let key = format!("normalize.rederive:identity:{sam}");
+    // every insert into the queue waits while lock 630 is held, but for the other server
+    sqlx::raw_sql(
+        "create function wait_630() returns trigger language plpgsql as $$ begin \
+           if coalesce(current_setting('test.other', true), '') <> 'on' then \
+             perform pg_advisory_xact_lock(630); end if; return new; end $$; \
+         create trigger wait_630 before insert on job for each row execute function wait_630();",
+    )
+    .execute(&mut *c)
+    .await?;
+    let mut repairs = Vec::new();
+    for case in ["a start", "the reaper"] {
+        sqlx::query("delete from job").execute(&mut *c).await?;
+        let lost = past_job(&mut c, sam, Some(&key), "running", 30, None).await?;
+        worker_died(&mut c, lost, 5).await?;
+        let repair = format!("{key}:repair:{lost}");
+
+        let mut gate = db.pool.begin().await?;
+        let gate_pid: i32 = sqlx::query_scalar("select pg_backend_pid() from pg_advisory_xact_lock(630)")
+            .fetch_one(&mut *gate)
+            .await?;
+        let mut other = db.pool.begin().await?;
+        let other_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *other)
+            .await?;
+
+        let first = async {
+            if case == "a start" {
+                enqueue_outdated(&mut *db.pool.acquire().await?).await?;
+            } else {
+                reap_expired(&db.pool).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let ended = std::cell::Cell::new(false);
+        let second = async {
+            sqlx::query("set local test.other = 'on'").execute(&mut *other).await?;
+            sqlx::query("select pg_advisory_xact_lock(hashtext($1))")
+                .bind(lock)
+                .execute(&mut *other)
+                .await?;
+            sqlx::query(
+                "insert into job (queue, kind, payload, dedupe_key, state, finished_at) \
+                 select 'core', 'normalize.rederive', jsonb_build_object('profile_id', $1::text), $2, 'done', now() \
+                 where not exists (select 1 from job where dedupe_key = $2)",
+            )
+            .bind(sam)
+            .bind(&repair)
+            .execute(&mut *other)
+            .await?;
+            other.commit().await?;
+            ended.set(true);
+            Ok::<_, anyhow::Error>(())
+        };
+        let between = async {
+            let held = waits(&mut c, "$1 = any(pg_blocking_pids(pid))", gate_pid, || false).await?;
+            let (second, open) = tokio::join!(second, async {
+                // until the other server has ended, or waits for this one
+                let it_waits = waits(
+                    &mut c,
+                    "pid = $1 and cardinality(pg_blocking_pids(pid)) > 0",
+                    other_pid,
+                    || ended.get(),
+                )
+                .await?;
+                anyhow::ensure!(
+                    it_waits || ended.get(),
+                    "{case}: within ten seconds the other server neither waited nor ended"
+                );
+                gate.commit().await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            second?;
+            open?;
+            Ok::<_, anyhow::Error>(held)
+        };
+        let (first, held) = tokio::join!(first, between);
+        first?;
+        let count: i64 = sqlx::query_scalar("select count(*) from job where dedupe_key = $1")
+            .bind(&repair)
+            .fetch_one(&mut *c)
+            .await?;
+        repairs.push((case, held?, count));
+    }
+    assert_eq!(
+        repairs,
+        [("a start", true, 1), ("the reaper", true, 1)],
+        "(case, it was held before its insert, repairs of the lost job)"
+    );
+    Ok(())
+}
+
+/// Looks for a connection of this database that meets `condition` for `pid` until there is one, `stop` says so, or
+/// ten seconds have passed. True when there was one.
+async fn waits(c: &mut PgConnection, condition: &str, pid: i32, stop: impl Fn() -> bool) -> anyhow::Result<bool> {
+    let sql =
+        format!("select exists (select 1 from pg_stat_activity where datname = current_database() and {condition})");
+    for _ in 0..500 {
+        if stop() {
+            return Ok(false);
+        }
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(pid)
+            .fetch_one(&mut *c)
+            .await?;
+        if found {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Ok(false)
+}
+
 /// Issue 584: the job is dead and its repair queued, or neither. A repair that cannot be stored leaves the job
 /// expired for the next pass.
 #[tokio::test]

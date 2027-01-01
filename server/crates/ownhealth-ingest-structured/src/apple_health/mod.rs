@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, NaiveDate, Utc};
 use ownhealth_core::access::get_profile;
 use ownhealth_core::blobs::{BlobOwner, BlobStore, Hold, ImportHold};
-use ownhealth_core::documents::{LEFT_WITH_EXPORT, NewDocument, create_document};
+use ownhealth_core::documents::{DigestKey, LEFT_WITH_EXPORT, NewDocument, create_document};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::lock_set::{RowMode, lock_document};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
@@ -1095,7 +1095,7 @@ pub(crate) async fn import_apple_health_parsed(
     }
 
     if !parsed.entries.is_empty() {
-        let key = format!("apple-{}", &sha[..12]);
+        let key = DigestKey::AppleHealth.of(&sha);
         let (entries, label) = (&parsed.entries, "Apple Health");
         let (s, _) = if again {
             // what the first import found: a record from a file that it could not match waits for a person

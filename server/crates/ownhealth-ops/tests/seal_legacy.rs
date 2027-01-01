@@ -606,6 +606,70 @@ async fn a_corrupt_plain_file_fails_the_run_and_stays() -> R {
     Ok(())
 }
 
+/// A writer the test reads back.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut v) = self.0.lock() {
+            v.extend_from_slice(b);
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log of a run names a file it could not seal by its document, or as a file without one, and by no digest. The
+/// report still names it by its digest (#633).
+#[tokio::test]
+async fn the_log_names_a_failed_file_by_its_document() -> R {
+    use std::os::unix::fs::PermissionsExt;
+    let m = mixed().await?;
+    for sha in [&m.inbox, &m.push] {
+        let folder = m.settings.blobs_path().join("sha256").join(&sha[..2]).join(&sha[2..4]);
+        let path = folder.join(sha);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+        std::fs::write(&path, b"other bytes")?;
+    }
+    let doc: Uuid = sqlx::query_scalar("select id from document where blob_sha256 = decode($1, 'hex')")
+        .bind(&m.inbox)
+        .fetch_one(&m.db.pool)
+        .await?;
+
+    let out = Captured::default();
+    let writer = out.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    // Another test thread can reach the line first and have it cached as unwanted for every thread. With a second,
+    // inert dispatcher tracing asks each of them.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let r = ownhealth_ops::seal_legacy(&m.db.pool, &m.store, &m.sb, false).await?;
+
+    assert_eq!(r["files"]["failed"], 2, "{r:#}");
+    let errors = r["errors"].to_string();
+    assert!(errors.contains(&m.inbox) && errors.contains(&m.push), "{errors}");
+    let text = String::from_utf8(out.0.lock().map(|v| v.clone()).unwrap_or_default())?;
+    let named = |name: &str| text.lines().filter(|line| line.contains(name)).count();
+    assert_eq!(
+        named(&format!("the file of document {doc} (plain file retained")),
+        1,
+        "{text}"
+    );
+    assert_eq!(named("a file without a document (plain file retained"), 1, "{text}");
+    for sha in [&m.inbox, &m.push] {
+        assert!(!text.contains(&sha[..12]), "a digest in the log: {text}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_inbox_claim_uses_the_linked_owner_when_the_document_names_different_bytes() -> R {
     let m = mixed().await?;

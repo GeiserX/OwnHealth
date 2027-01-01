@@ -33,6 +33,7 @@ use ownhealth_core::{Error, Result};
 use ownhealth_mcp::envelope::dumps as py_dumps;
 use ownhealth_mcp::services::{FindingsArgs, Lanes, LookupError, ProposedRow, Services, VariantArgs};
 use ownhealth_normalize::Normalized;
+use ownhealth_rules::DrugDay;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -1268,7 +1269,7 @@ impl Services for Fakes {
         drug: &'a str,
         _scopes: &'a Scopes,
         lang: &'a str,
-        as_of: NaiveDate,
+        on: DrugDay<'a>,
     ) -> BoxFuture<'a, Result<Value>> {
         let mode = *self.drug.lock().unwrap();
         Box::pin(async move {
@@ -1288,7 +1289,7 @@ impl Services for Fakes {
                     .bind(profile_id)
                     .fetch_optional(&mut *conn)
                     .await?;
-            let meds = active_medications(&mut *conn, profile_id, Some(as_of), None, None, true).await?;
+            let meds = active_medications(&mut *conn, profile_id, Some(on.day()), None, None, true).await?;
             let pgx = match g {
                 Some(g) => {
                     json!([{"gene": "SLCO1B1", "phenotype": "Decreased function", "call_state": "alt", "src": g}])
@@ -1564,9 +1565,9 @@ impl Services for RealWords {
         drug: &'a str,
         scopes: &'a Scopes,
         lang: &'a str,
-        as_of: NaiveDate,
+        on: DrugDay<'a>,
     ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(Lanes.check_drug(conn, profile_id, drug, scopes, lang, as_of))
+        Box::pin(Lanes.check_drug(conn, profile_id, drug, scopes, lang, on))
     }
     fn resolve_drug<'a>(&'a self, conn: &'a mut PgConnection, name: &'a str) -> BoxFuture<'a, Result<Option<Value>>> {
         Box::pin(Lanes.resolve_drug(conn, name))

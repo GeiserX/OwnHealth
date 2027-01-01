@@ -443,11 +443,26 @@ async fn the_genome_files_are_listed_with_what_ownhealth_holds() -> R {
     assert_eq!(vcf["path"], "vcf/AR-01.vcf.gz");
     assert_eq!(vcf["index_path"], "vcf/AR-01.vcf.gz.tbi");
     assert_eq!(vcf["attached"], true);
-    assert!(vcf["bytes"].as_u64().is_some_and(|b| b > 0));
+    assert_eq!(vcf["bytes"], Value::Null, "the genome switch is off: no size (#599)");
     assert!(!body.to_string().contains("sha256"), "paths only: {body}");
     assert_eq!(ds["inputs"], json!([]));
     let read = env.audits("alex", "read").await?;
     assert!(read.iter().any(|r| r.0 == "GET /api/profiles/{p}/genome/files"));
+
+    // With the switch on, Alex may open the file and sees its size.
+    sqlx::query("update profile set genome_sensitive_ui = true where id = $1")
+        .bind(env.fam.profile("alex"))
+        .execute(&env.db.pool)
+        .await?;
+    let (s, open) = env.get(&alex, "/api/profiles/alex/genome/files").await?;
+    assert_eq!(s, StatusCode::OK, "{open}");
+    let vcf = open["datasets"][0]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["role"] == "calls_vcf")
+        .unwrap_or(&Value::Null);
+    assert!(vcf["bytes"].as_u64().is_some_and(|b| b > 0), "{open}");
 
     // Lucía's facts file lists no file: her dataset names none.
     let (s, body) = env.get(&alex, "/api/profiles/lucia/genome/files").await?;

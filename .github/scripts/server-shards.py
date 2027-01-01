@@ -3,13 +3,15 @@
 
 Subcommands:
   plan        Compile workspace tests (--no-run --message-format=json), discover doc-tests
-              via cargo metadata, and deterministically partition shardable test binaries.
+              via cargo metadata, split configured heavy test binaries by `--list` name,
+              and deterministically partition shardable test binaries across shards.
   run-shard   Run one shard's assigned binaries (no-fail-fast) plus workspace doc-tests on
               shard 1, preserving Cargo's working directory, environment, and arguments.
   run-latency Run the ignored MCP latency budget binary alone from the compiled plan.
   run-single  Compile and run one dedicated integration test target (lint wording, deploy).
-  verify      Fail if any upstream job was not success, if any report or program failed, or
-              if the executed program set differs from Cargo's listed set (missing/duplicate).
+  verify      Fail if any upstream job was not success, if any report or program failed, if
+              the executed program set differs from Cargo's listed set, or if any split
+              binary missed or repeated a test named by `--list`.
 """
 
 from __future__ import annotations
@@ -44,13 +46,121 @@ SHARD_1_EXTRA_SECS = 15.0
 # round-robin across shards rather than piling onto one shard).
 DEFAULT_UNKNOWN_SECS = 2.0
 
+# Heavy integration test binaries split across distinct shards by `--list` test name (`--exact`).
+# Clamped to min(parts, num_shards, len(tests)) during planning.
+SPLIT_PROGRAMS: dict[str, int] = {
+    "ownhealth-genome:test:clinvar": 3,
+}
+
+# Fallback per-test weight inside a split binary so tests with 0–1 DBs and any new unlisted test
+# land in a part automatically and are never left out.
+DEFAULT_SPLIT_TEST_WEIGHT = 1
+
+# Database counts per test (>= 2 DBs; 84 of 151 measured tests, 1670 of 1729 DBs total) for
+# `ownhealth-genome:test:clinvar`, used ONLY for balancing parts. The authoritative list of tests
+# to run always comes from `<binary> --list`.
+CLINVAR_TEST_DB_WEIGHTS: dict[str, int] = {
+    "a_guardian_reads_only_a_change_that_a_finding_that_shows_supports": 168,
+    "the_first_comparison_after_an_upgrade_does_not_depend_on_a_hidden_finding": 135,
+    "a_record_with_two_rows_reads_the_same_in_every_order": 120,
+    "a_record_with_two_rows_reads_the_same_in_every_order_with_a_calls_file": 120,
+    "a_change_of_what_shows_loses_no_waiting_class": 99,
+    "a_record_that_the_first_release_omits_is_new_when_it_comes_back": 96,
+    "a_finding_that_shows_again_brings_only_its_own_history": 90,
+    "overlapping_withdrawals_lose_no_downgrade": 66,
+    "one_upgrade_is_told_once": 54,
+    "one_change_has_one_entry_that_follows_the_reader": 51,
+    "a_record_that_left_after_its_finding_was_restored": 48,
+    "an_upgrade_changes_nothing_for_a_person_of_age": 36,
+    "a_change_during_the_withdrawal_of_a_finding_kept_back_is_told_once_the_person_is_of_age": 32,
+    "a_file_that_starts_later_repeats_no_alert": 32,
+    "a_new_record_with_another_class_than_the_genome_file": 24,
+    "a_new_record_with_the_class_of_the_genome_file": 24,
+    "a_person_who_comes_of_age_before_the_first_comparison_has_each_alert_once": 24,
+    "a_record_that_an_older_app_had_is_not_new_after_an_upgrade": 24,
+    "a_record_that_left_and_comes_back_is_told_once": 24,
+    "an_alert_from_before_an_upgrade_comes_back_exactly_once": 24,
+    "the_last_release_once_more_starts_the_comparison_of_the_guardians": 24,
+    "the_guardians_read_the_start_from_the_upgrade_on": 21,
+    "a_record_of_a_finding_without_that_class_in_its_file_is_told_once": 16,
+    "an_upgrade_loses_no_alert_of_a_gene_that_alerts_on_any_change": 16,
+    "the_current_class_does_not_depend_on_a_hidden_finding_in_a_file_with_calls": 16,
+    "the_baselines_of_a_finding_that_shows_and_of_one_kept_back_stay_apart": 13,
+    "a_new_warning_after_an_upgrade_arrives_once": 12,
+    "a_person_of_age_reads_nothing_new_from_the_start": 12,
+    "a_record_that_moves_during_withdrawals_is_told_once_with_its_alert": 12,
+    "the_current_class_between_an_upgrade_and_the_next_release": 12,
+    "the_next_change_after_the_start_is_told_once": 12,
+    "two_children_read_the_same_after_every_step": 10,
+    "a_corrected_date_of_birth_has_the_alert_of_the_start": 8,
+    "a_record_at_another_variant_of_the_same_finding_is_no_news": 8,
+    "a_record_that_moves_to_a_finding_that_was_hidden_is_told_of_it": 8,
+    "a_retraction_leaves_two_children_the_same_closed_alert": 8,
+    "a_second_file_with_the_same_change_later_repeats_no_alert_of_the_guardians": 8,
+    "a_silent_change_of_a_person_of_age_stays_silent_after_a_restore": 8,
+    "an_older_line_gets_its_place_from_a_row_of_its_own_finding": 8,
+    "the_last_release_once_more_changes_nothing_for_a_person_of_age": 8,
+    "without_a_calls_file_only_a_variant_that_shows_brings_a_change": 8,
+    "an_open_alert_moves_to_a_file_that_stands": 6,
+    "the_current_class_of_a_finding_that_shows_never_comes_from_one_kept_back": 6,
+    "a_change_that_nobody_saw_has_an_open_alert_when_the_finding_shows_again": 5,
+    "a_row_that_no_finding_names_adds_nothing_to_the_change_of_a_finding": 5,
+    "a_file_that_starts_later_goes_by_the_alert_that_the_guardians_have": 4,
+    "a_finding_that_is_restored_after_a_late_start_repeats_no_alert": 4,
+    "a_hidden_withdrawal_takes_no_line_of_a_retracted_file_away": 4,
+    "a_line_that_shows_again_keeps_its_date_and_the_state_of_its_alert": 4,
+    "a_new_file_after_a_retraction": 4,
+    "a_record_at_the_variant_of_a_finding_kept_back_leaves_the_other_baseline": 4,
+    "a_rejected_alert_does_not_come_back": 4,
+    "a_second_file_after_an_upgrade_adds_no_alert_of_the_same_change": 4,
+    "a_withdrawal_closes_no_alert": 4,
+    "an_alert_moves_when_an_app_start_hides_its_change": 4,
+    "an_alert_of_a_finding_that_is_kept_back_does_not_come_back": 4,
+    "no_reader_gets_an_alert_twice": 4,
+    "the_line_before_the_start_stays_until_a_release_is_compared": 4,
+    "the_start_reports_nothing_for_a_person_of_age": 4,
+    "a_changed_age_of_majority_leaves_the_words_right": 3,
+    "a_withdrawn_finding_kept_back_holds_no_record_without_a_place": 3,
+    "the_current_class_is_never_the_one_of_another_row": 3,
+    "a_change_or_an_alert_without_a_reader_is_the_persons": 2,
+    "a_closed_alert_keeps_its_file_and_its_words": 2,
+    "a_closed_alert_stays_when_its_file_is_retracted": 2,
+    "a_different_change_after_a_finding_shows_again_is_told_once": 2,
+    "a_finding_kept_back_does_not_decide_the_change_of_one_that_shows": 2,
+    "a_finding_kept_back_does_not_use_up_a_change_made_during_a_withdrawal": 2,
+    "a_genome_file_after_a_chip_leaves_one_alert_of_a_change": 2,
+    "a_hidden_change_leaves_a_shared_line_alone": 2,
+    "a_person_of_age_keeps_the_row_that_comes_first": 2,
+    "a_record_only_a_finding_kept_back_brings_in_adds_no_change": 2,
+    "an_alert_decided_beside_a_comparison_stays_decided": 2,
+    "an_alert_of_a_finding_kept_back_stops_none_of_a_later_file": 2,
+    "an_alert_of_the_guardians_says_only_what_they_may_read": 2,
+    "an_empty_list_of_waiting_classes_says_whether_it_was_written": 2,
+    "an_upgrade_after_a_silent_downgrade_has_its_own_alert": 2,
+    "each_finding_kept_back_has_its_own_change": 2,
+    "each_reader_closes_their_own_alert": 2,
+    "new_stars_give_the_person_no_second_alert": 2,
+    "the_reason_text_does_not_say_who_closed_an_alert": 2,
+    "the_record_number_of_a_finding_kept_back_sets_no_earlier_class": 2,
+    "two_rows_that_differ_in_the_gene_read_the_same_in_every_order": 2,
+    "what_only_the_guardians_were_told_is_news_for_the_person": 2,
+}
+
+SPLIT_TEST_WEIGHTS: dict[str, dict[str, int]] = {
+    "ownhealth-genome:test:clinvar": CLINVAR_TEST_DB_WEIGHTS,
+}
+
 # Recorded durations (seconds, >= 5.0 s) from ubuntu-latest CI run 52723619649. The ClinVar and
-# minor rule programs are from run 52972308403, where clinvar was cut off after 1210 s: estimated.
+# minor rule programs are from run 52972308403, where clinvar was cut off after 1210 s: estimated
+# 32–44 min total (2200 s midpoint, split across 3 shards at ~733 s / 12.2 min each);
+# genome_minor_rule (195.0 s) is estimated in proportion to 49 tests, and lost_commit (35.0 s)
+# from its 14 tests, some of which wait ten seconds, and drug_check_past_day (18.0 s) from its 21 tests.
 # Used ONLY for load-balancing weights; the set of programs to run always comes from Cargo.
 RECORDED_SECS: dict[str, float] = {
-    "ownhealth-genome:test:clinvar": 1900.0,
+    "ownhealth-genome:test:clinvar": 2200.0,
     "ownhealth-api:test:records": 233.4,
     "ownhealth-api:test:review": 195.8,
+    "ownhealth-api:test:genome_minor_rule": 195.0,
     "ownhealth-ocr:test:scanner_ocr_layer": 151.7,
     "ownhealth-devices:lib:ownhealth_devices": 135.8,
     "ownhealth-ocr:test:ocr_off": 113.8,
@@ -95,8 +205,10 @@ RECORDED_SECS: dict[str, float] = {
     "ownhealth-ingest-pdf:test:spanish_layouts": 19.8,
     "ownhealth-ingest-pdf:test:eval": 19.3,
     "ownhealth-rules:test:drug_check": 19.2,
+    "ownhealth-mcp:test:drug_check_past_day": 18.0,
     "ownhealth-mcp:test:tools": 19.1,
     "ownhealth-imaging:test:imaging_sweep": 18.2,
+    "ownhealth-mcp:test:lost_commit": 35.0,
     "ownhealth-api:test:profile_delete_blobs": 17.4,
     "ownhealth-mcp:test:pending_paging": 16.5,
     "ownhealth-genome:test:ingest": 16.4,
@@ -201,6 +313,11 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TEST_RESULT_RE = re.compile(
     r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
     r"(\d+) measured; (\d+) filtered out; finished in ([\d.]+)s$"
+)
+LIST_TEST_RE = re.compile(r"^(\S+): test$")
+LIST_SUMMARY_RE = re.compile(r"^(\d+) tests?, (\d+) benchmarks?$")
+TEST_OUTCOME_RE = re.compile(
+    r"^test (\S+)(?: - should panic)? \.\.\. (?:ok|FAILED|ignored(?:, .*)?)$"
 )
 DOC_TEST_HEADER_RE = re.compile(r"^\s*Doc-tests\s+(\S+)\s*$")
 LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
@@ -422,12 +539,190 @@ def parse_cargo_messages(
     return bins
 
 
+def parse_libtest_list(lines: list[str]) -> list[str]:
+    """Parse `<binary> --list` output and return sorted unique test names."""
+    tests: list[str] = []
+    seen: set[str] = set()
+    summary_tests: int | None = None
+    summary_benchmarks: int | None = None
+
+    for raw in lines:
+        clean = strip_ansi(raw).strip()
+        if not clean:
+            continue
+        m_test = LIST_TEST_RE.match(clean)
+        if m_test:
+            name = m_test.group(1)
+            if name in seen:
+                raise ValueError(f"--list emitted duplicate test name: {name}")
+            seen.add(name)
+            tests.append(name)
+            continue
+        m_sum = LIST_SUMMARY_RE.match(clean)
+        if m_sum:
+            summary_tests = int(m_sum.group(1))
+            summary_benchmarks = int(m_sum.group(2))
+            continue
+        if clean.endswith(": benchmark"):
+            raise ValueError(f"split binary lists unsupported benchmark: {clean}")
+
+    if not tests:
+        raise ValueError("--list emitted no tests")
+    if summary_benchmarks:
+        raise ValueError(f"split binary lists {summary_benchmarks} benchmark(s)")
+    if summary_tests is None:
+        raise ValueError(f"--list ended without its summary line, after {len(tests)} tests")
+    if summary_tests != len(tests):
+        raise ValueError(f"--list summary reported {summary_tests} tests, parsed {len(tests)}")
+    return sorted(tests)
+
+
+def parse_libtest_executed_tests(lines: list[str]) -> list[str]:
+    """Return every test name libtest reported running before `failures:` or `test result:`."""
+    ran: list[str] = []
+    for raw in lines:
+        clean = strip_ansi(raw).rstrip("\r\n")
+        stripped = clean.strip()
+        if stripped == "failures:" or TEST_RESULT_RE.match(stripped):
+            break
+        m = TEST_OUTCOME_RE.match(clean)
+        if m:
+            ran.append(m.group(1))
+    return ran
+
+
+def partition_split_tests(
+    test_names: list[str],
+    num_parts: int,
+    test_weights: dict[str, int] | None = None,
+    default_weight: int = DEFAULT_SPLIT_TEST_WEIGHT,
+) -> list[list[str]]:
+    """Deterministically partition test_names into num_parts balanced lists using LPT."""
+    if num_parts < 1:
+        raise ValueError(f"num_parts must be >= 1, got {num_parts}")
+    if len(test_names) < num_parts:
+        raise ValueError(f"cannot split {len(test_names)} test(s) into {num_parts} parts")
+    if len(test_names) != len(set(test_names)):
+        raise ValueError("duplicate test names in split input")
+
+    wmap = test_weights or {}
+    loads = [0] * num_parts
+    buckets: list[list[str]] = [[] for _ in range(num_parts)]
+
+    def weight_of(name: str) -> int:
+        return max(int(wmap.get(name, default_weight)), 1)
+
+    ordered = sorted(test_names, key=lambda name: (-weight_of(name), name))
+    for name in ordered:
+        idx = min(range(num_parts), key=lambda i: (loads[i], len(buckets[i]), i))
+        buckets[idx].append(name)
+        loads[idx] += weight_of(name)
+
+    return [sorted(bucket) for bucket in buckets]
+
+
+def list_binary_tests(
+    entry: dict[str, Any],
+    target_directory: str,
+    rustc_sysroot_lib: str,
+) -> list[str]:
+    """Run a compiled test binary with `--list` using Cargo's cwd and runtime environment."""
+    env = build_runtime_env(
+        base_env=dict(os.environ),
+        bin_env=dict(entry["env"]),
+        target_directory=target_directory,
+        rustc_sysroot_lib=rustc_sysroot_lib,
+    )
+    tmpdir = env.get("CARGO_TARGET_TMPDIR")
+    if tmpdir:
+        os.makedirs(tmpdir, exist_ok=True)
+    proc = subprocess.run(
+        [str(entry["executable"]), "--list"],
+        cwd=str(entry["manifest_dir"]),
+        env=env,
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{entry['id']} --list exited {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    return parse_libtest_list(proc.stdout.splitlines())
+
+
+def expand_split_programs(
+    bins: dict[str, dict[str, Any]],
+    shardable_ids: list[str],
+    num_shards: int,
+    target_directory: str,
+    rustc_sysroot_lib: str,
+    split_programs: dict[str, int] | None = None,
+    split_test_weights: dict[str, dict[str, int]] | None = None,
+    recorded_secs: dict[str, float] | None = None,
+    list_fn: Any = None,
+) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, list[str]], dict[str, float], list[list[str]]]:
+    """Expand configured split binaries into per-part entries backed by `--exact` test lists."""
+    cfg = SPLIT_PROGRAMS if split_programs is None else split_programs
+    all_test_weights = SPLIT_TEST_WEIGHTS if split_test_weights is None else split_test_weights
+    weights: dict[str, float] = dict(RECORDED_SECS if recorded_secs is None else recorded_secs)
+    lister = list_binary_tests if list_fn is None else list_fn
+
+    new_bins = dict(bins)
+    new_shardable: list[str] = []
+    expected_split_tests: dict[str, list[str]] = {}
+    separate_groups: list[list[str]] = []
+
+    for prog_id in shardable_ids:
+        target_parts = cfg.get(prog_id, 1)
+        if target_parts <= 1 or num_shards < 2:
+            new_shardable.append(prog_id)
+            continue
+
+        all_tests = lister(bins[prog_id], target_directory, rustc_sysroot_lib)
+        num_parts = min(target_parts, num_shards, len(all_tests))
+        if num_parts < 2:
+            new_shardable.append(prog_id)
+            continue
+
+        wmap = all_test_weights.get(prog_id, {})
+        parts = partition_split_tests(all_tests, num_parts, test_weights=wmap)
+        expected_split_tests[prog_id] = list(all_tests)
+
+        base_secs = weights.get(prog_id, DEFAULT_UNKNOWN_SECS)
+        part_db_loads = [
+            sum(max(int(wmap.get(t, DEFAULT_SPLIT_TEST_WEIGHT)), 1) for t in part)
+            for part in parts
+        ]
+        total_db = sum(part_db_loads)
+
+        base_entry = new_bins.pop(prog_id)
+        part_ids: list[str] = []
+        for idx, (part_tests, db_load) in enumerate(zip(parts, part_db_loads), start=1):
+            part_id = f"{prog_id}:part-{idx}"
+            part_ids.append(part_id)
+            new_bins[part_id] = {
+                **base_entry,
+                "id": part_id,
+                "split_of": prog_id,
+                "extra_args": ["--exact", *part_tests],
+                "expected_tests": part_tests,
+                "db_weight": db_load,
+            }
+            weights[part_id] = round(base_secs * db_load / total_db, 1)
+        new_shardable.extend(part_ids)
+        separate_groups.append(part_ids)
+
+    return new_bins, sorted(new_shardable), expected_split_tests, weights, separate_groups
+
+
 def assign_shards(
     program_ids: list[str],
     num_shards: int,
     weights: dict[str, float] | None = None,
     default_weight: float = DEFAULT_UNKNOWN_SECS,
     shard_1_extra: float = SHARD_1_EXTRA_SECS,
+    separate_groups: list[list[str]] | None = None,
 ) -> dict[str, list[str]]:
     """Deterministically partition program_ids across 1..=num_shards using LPT bin packing."""
     if num_shards < 1:
@@ -436,9 +731,24 @@ def assign_shards(
     loads = [shard_1_extra if i == 0 else 0.0 for i in range(num_shards)]
     buckets: list[list[str]] = [[] for _ in range(num_shards)]
 
+    group_of: dict[str, int] = {}
+    used_by_group: dict[int, set[int]] = {}
+    for g_idx, group in enumerate(separate_groups or []):
+        if len(group) > num_shards:
+            raise ValueError(f"cannot place {len(group)} separate parts across {num_shards} shards")
+        used_by_group[g_idx] = set()
+        for pid in group:
+            group_of[pid] = g_idx
+
     ordered = sorted(program_ids, key=lambda pid: (-rec.get(pid, default_weight), pid))
     for pid in ordered:
-        idx = min(range(num_shards), key=lambda i: (loads[i], i))
+        g_idx = group_of.get(pid)
+        if g_idx is not None:
+            candidates = [i for i in range(num_shards) if i not in used_by_group[g_idx]]
+            idx = min(candidates, key=lambda i: (loads[i], i))
+            used_by_group[g_idx].add(idx)
+        else:
+            idx = min(range(num_shards), key=lambda i: (loads[i], i))
         buckets[idx].append(pid)
         loads[idx] += rec.get(pid, default_weight)
 
@@ -617,6 +927,8 @@ def execute_test_binary(
     extra_args: list[str] | None = None,
     record_id: str | None = None,
     min_passed: int = 0,
+    split_of: str | None = None,
+    expected_tests: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run one compiled test binary with Cargo's cwd, env, and arguments."""
     prog_id = record_id or str(entry["id"])
@@ -631,7 +943,12 @@ def execute_test_binary(
     if tmpdir:
         os.makedirs(tmpdir, exist_ok=True)
 
-    args_note = f" {' '.join(extra_args)}" if extra_args else ""
+    if expected_tests is not None:
+        args_note = f" --exact ({len(expected_tests)} tests)"
+    elif extra_args:
+        args_note = f" {' '.join(extra_args)}"
+    else:
+        args_note = ""
     print(f"\n     Running {prog_id} ({entry['executable']}{args_note})", flush=True)
     start = time.monotonic()
     proc = subprocess.Popen(
@@ -672,7 +989,7 @@ def execute_test_binary(
             flush=True,
         )
 
-    return {
+    result: dict[str, Any] = {
         "id": prog_id,
         "ok": ok,
         "returncode": rc if rc != 0 else (0 if ok else 1),
@@ -683,6 +1000,42 @@ def execute_test_binary(
         "filtered": filtered,
         "secs": summary["reported_secs"] if summary else elapsed,
     }
+
+    if expected_tests is not None or split_of is not None:
+        tests_ran = parse_libtest_executed_tests(lines)
+        result["split_of"] = split_of or prog_id
+        result["tests_ran"] = tests_ran
+        expected_count = passed + failed + ignored
+        if len(tests_ran) != expected_count:
+            print(
+                f"::error::{prog_id} parsed {len(tests_ran)} executed test line(s), "
+                f"but summary reported {expected_count} (passed+failed+ignored)",
+                file=sys.stderr,
+                flush=True,
+            )
+            ok = False
+        if expected_tests is not None:
+            if len(tests_ran) != len(set(tests_ran)):
+                print(
+                    f"::error::{prog_id} reported duplicate test execution",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                ok = False
+            missing_t = sorted(set(expected_tests) - set(tests_ran))
+            extra_t = sorted(set(tests_ran) - set(expected_tests))
+            if missing_t or extra_t:
+                print(
+                    f"::error::{prog_id} executed test set mismatch "
+                    f"(missing={missing_t}, unexpected={extra_t})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                ok = False
+        result["ok"] = ok
+        result["returncode"] = rc if rc != 0 else (0 if ok else 1)
+
+    return result
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
@@ -711,8 +1064,22 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if gated:
         print(f"Not built, needs a feature that is off: {', '.join(gated)}", flush=True)
 
+    target_directory = str(metadata["target_directory"])
+    rustc_sysroot_lib = get_rustc_sysroot_lib(workspace)
     shardable_ids = sorted(pid for pid in bins if pid not in DEDICATED_PROGRAMS)
-    shards = assign_shards(shardable_ids, args.shards)
+    bins, shardable_ids, expected_split_tests, weights, separate_groups = expand_split_programs(
+        bins=bins,
+        shardable_ids=shardable_ids,
+        num_shards=args.shards,
+        target_directory=target_directory,
+        rustc_sysroot_lib=rustc_sysroot_lib,
+    )
+    shards = assign_shards(
+        shardable_ids,
+        args.shards,
+        weights=weights,
+        separate_groups=separate_groups,
+    )
 
     expected_programs = sorted(
         [*bins.keys(), *(doc["id"] for doc in expected_docs), LATENCY_PROGRAM_ID]
@@ -720,10 +1087,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     plan = {
         "workspace_root": str(metadata["workspace_root"]),
-        "target_directory": str(metadata["target_directory"]),
-        "rustc_sysroot_lib": get_rustc_sysroot_lib(workspace),
+        "target_directory": target_directory,
+        "rustc_sysroot_lib": rustc_sysroot_lib,
         "num_shards": args.shards,
         "expected_programs": expected_programs,
+        "expected_split_tests": expected_split_tests,
         "expected_docs": expected_docs,
         "bins": bins,
         "shards": shards,
@@ -734,12 +1102,20 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     print(
         f"Planned {len(expected_programs)} programs "
-        f"({len(bins)} binaries, {len(expected_docs)} doc-tests, 1 latency budget) "
+        f"({len(bins)} binary/part entries, {len(expected_docs)} doc-tests, 1 latency budget) "
         f"across {args.shards} shards + {len(DEDICATED_PROGRAMS)} dedicated jobs.",
         flush=True,
     )
+    for base_id, listed in sorted(expected_split_tests.items()):
+        part_ids = sorted(pid for pid, b in bins.items() if b.get("split_of") == base_id)
+        detail = ", ".join(
+            f"{pid.rsplit(':', 1)[-1]}={len(bins[pid]['expected_tests'])} tests/"
+            f"{bins[pid]['db_weight']} DBs (~{weights.get(pid, 0.0):.0f}s)"
+            for pid in part_ids
+        )
+        print(f"  split {base_id} ({len(listed)} tests): {detail}", flush=True)
     for shard_key, pids in shards.items():
-        est = sum(RECORDED_SECS.get(p, DEFAULT_UNKNOWN_SECS) for p in pids)
+        est = sum(weights.get(p, DEFAULT_UNKNOWN_SECS) for p in pids)
         extra = SHARD_1_EXTRA_SECS if shard_key == "1" else 0.0
         print(
             f"  shard {shard_key}: {len(pids):3d} binaries, est {est + extra:6.1f}s "
@@ -763,7 +1139,15 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
     bins = plan["bins"]
 
     for prog_id in plan["shards"][shard_key]:
-        result = execute_test_binary(bins[prog_id], target_dir, sysroot_lib)
+        entry = bins[prog_id]
+        result = execute_test_binary(
+            entry,
+            target_dir,
+            sysroot_lib,
+            extra_args=entry.get("extra_args"),
+            split_of=entry.get("split_of"),
+            expected_tests=entry.get("expected_tests"),
+        )
         ran.append(result)
 
     doctest_ok = True
@@ -806,6 +1190,8 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
         "duration_secs": duration,
         "ran": ran,
     }
+    if plan.get("expected_split_tests"):
+        report["expected_split_tests"] = plan["expected_split_tests"]
     report_path = Path(args.report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -921,9 +1307,11 @@ def verify_reports(
     if extra_reports:
         errors.append(f"unexpected reports: {', '.join(extra_reports)}")
 
-    # Check expected_programs across shard reports.
+    # Check expected_programs and expected_split_tests across shard reports.
     expected_ref: list[str] | None = None
     expected_source: str | None = None
+    expected_split_ref: dict[str, list[str]] | None = None
+    expected_split_source: str | None = None
     for i in range(1, num_shards + 1):
         sname = f"shard-{i}"
         rep = by_name.get(sname)
@@ -944,11 +1332,38 @@ def verify_reports(
                 f"expected_programs mismatch between '{expected_source}' and '{sname}'"
             )
 
+        raw_split = rep.get("expected_split_tests", {})
+        if not isinstance(raw_split, dict):
+            errors.append(f"report '{sname}' has invalid expected_split_tests")
+            continue
+        norm_split: dict[str, list[str]] = {}
+        split_valid = True
+        for base_id, tlist in sorted(raw_split.items()):
+            if not isinstance(tlist, list) or not tlist:
+                errors.append(f"report '{sname}' has empty/invalid expected_split_tests for '{base_id}'")
+                split_valid = False
+                continue
+            tsorted = sorted(str(t) for t in tlist)
+            if len(tsorted) != len(set(tsorted)):
+                errors.append(f"report '{sname}' has duplicate entries in expected_split_tests for '{base_id}'")
+                split_valid = False
+                continue
+            norm_split[str(base_id)] = tsorted
+        if split_valid:
+            if expected_split_ref is None:
+                expected_split_ref = norm_split
+                expected_split_source = sname
+            elif norm_split != expected_split_ref:
+                errors.append(
+                    f"expected_split_tests mismatch between '{expected_split_source}' and '{sname}'"
+                )
+
     if expected_ref is None:
         errors.append("no shard report provided Cargo's expected_programs list")
 
     # Collect executed programs and detect failures, duplicates, missing, and extra entries.
     seen_in: dict[str, list[str]] = defaultdict(list)
+    split_seen_in: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     failed_entries: list[str] = []
     totals = {
         "programs": 0,
@@ -958,6 +1373,7 @@ def verify_reports(
         "measured": 0,
         "filtered": 0,
         "per_report": [],
+        "split_tests": {},
     }
 
     for name in sorted(by_name.keys()):
@@ -990,6 +1406,19 @@ def verify_reports(
             totals["filtered"] += fl
             if not item.get("ok", False) or int(item.get("returncode", 1)) != 0 or f > 0:
                 failed_entries.append(f"{pid} (in {name}, rc={item.get('returncode')}, failed={f})")
+            if "split_of" in item or "tests_ran" in item:
+                base_id = str(item.get("split_of", ""))
+                tests_ran = item.get("tests_ran")
+                if not base_id or not isinstance(tests_ran, list):
+                    errors.append(f"split program '{pid}' in '{name}' has invalid split_of/tests_ran")
+                else:
+                    if len(tests_ran) != p + f + ig:
+                        errors.append(
+                            f"split program '{pid}' in '{name}' listed {len(tests_ran)} tests_ran "
+                            f"but summary reported {p + f + ig} (passed+failed+ignored)"
+                        )
+                    for tname in tests_ran:
+                        split_seen_in[base_id][str(tname)].append(f"{pid}@{name}")
         totals["per_report"].append(
             {
                 "name": name,
@@ -1023,6 +1452,29 @@ def verify_reports(
     else:
         totals["expected_programs"] = 0
 
+    split_expected_map = expected_split_ref or {}
+    for base_id in sorted(set(split_expected_map.keys()) | set(split_seen_in.keys())):
+        if base_id not in split_expected_map:
+            errors.append(f"unexpected split program '{base_id}' not in expected_split_tests")
+            continue
+        exp_tests = set(split_expected_map[base_id])
+        seen_tests = split_seen_in.get(base_id, {})
+        dup_tests = {t: locs for t, locs in seen_tests.items() if len(locs) > 1}
+        if dup_tests:
+            desc = ", ".join(f"{t} ({'+'.join(locs)})" for t, locs in sorted(dup_tests.items()))
+            errors.append(f"tests run more than once in {base_id} ({len(dup_tests)}): {desc}")
+        missing_tests = sorted(exp_tests - set(seen_tests.keys()))
+        if missing_tests:
+            errors.append(f"missing tests in {base_id} ({len(missing_tests)}): {', '.join(missing_tests)}")
+        extra_tests = sorted(set(seen_tests.keys()) - exp_tests)
+        if extra_tests:
+            errors.append(f"unexpected tests in {base_id} ({len(extra_tests)}): {', '.join(extra_tests)}")
+        totals["split_tests"][base_id] = {
+            "expected": len(exp_tests),
+            "executed": sum(len(locs) for locs in seen_tests.values()),
+            "unique": len(seen_tests),
+        }
+
     return (len(errors) == 0), errors, totals
 
 
@@ -1050,9 +1502,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
         f"  Tests passed:              {totals['passed']}",
         f"  Tests failed:              {totals['failed']}",
         f"  Tests ignored:             {totals['ignored']}",
+    ]
+    for base_id, stats in sorted(totals.get("split_tests", {}).items()):
+        lines.append(
+            f"  Split tests ({base_id}): {stats['unique']} / {stats['expected']} unique "
+            f"({stats['executed']} executed)"
+        )
+    lines.extend([
         "",
         "  Report         Status  Programs  Passed  Failed  Ignored  Duration",
-    ]
+    ])
     for row in totals["per_report"]:
         status = "ok" if row["job_ok"] else "FAIL"
         lines.append(

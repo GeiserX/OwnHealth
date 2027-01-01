@@ -3,14 +3,17 @@
 //! stays behind its scope, whatever the backing service returns, and the missing parts are named
 //! in `withheld.by_scope`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Map, Value, json};
 
 use ownhealth_core::Error;
+use ownhealth_core::access::today_utc;
+use ownhealth_rules::DrugDay;
 
 use super::{Answer, Call, Fail, ToolError, ToolResult, ToolSpec};
 use crate::envelope::wrap_plain;
+use crate::gate;
 
 const NOTICE: &str = "Information from your records, not medical advice. Discuss with your prescriber.";
 /// data key -> scopes it needs, all of them.
@@ -78,9 +81,27 @@ pub async fn check_drug(call: &mut Call<'_>) -> ToolResult<Answer> {
     let scopes = perm.read_scopes_for_sensitive("read:records");
     let pid = call.profile_id()?;
     let drug = call.arg_str("drug").unwrap_or_default().to_string();
+    let day = call.as_of.day;
+    // Only a caller who names a past day gets one: without `as_of`, the day is the one of the first page.
+    let named = call.arg_str("as_of").is_some_and(|v| !v.is_empty());
+    let seen: Option<HashSet<String>> = if named && day < today_utc() {
+        // A past day also reads earlier versions, and an earlier version can cite a source that has been closed or has
+        // left since then. So every source is asked first, by the gate that the finished answer applies.
+        let mut sources = ownhealth_rules::drugs::past_sources(&mut *call.conn, pid, &drug, &scopes, day).await?;
+        let (policy, at) = (call.gate()?, call.withdrawn_at());
+        let v2 = super::v2_call(Some(&SPEC), &call.args);
+        let hidden = gate::hidden_reasons_for(&mut *call.conn, &perm, policy, &sources, v2, at).await?;
+        sources.retain(|src| !hidden.contains_key(src));
+        Some(sources.into_iter().collect())
+    } else {
+        None
+    };
+    let on = seen
+        .as_ref()
+        .map_or(DrugDay::Now(day), |sources| DrugDay::Past(day, sources));
     let raw = call
         .svc
-        .check_drug(&mut *call.conn, pid, &drug, &scopes, &call.lang, call.as_of.day)
+        .check_drug(&mut *call.conn, pid, &drug, &scopes, &call.lang, on)
         .await
         .map_err(|e| match e {
             // a name outside the drug table never resolves on a retry, so say what to change

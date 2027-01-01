@@ -18,8 +18,8 @@
 //!
 //! A job's `result` counts what its import brought or lists files a failed import left out. The result of a wearables import
 //! ([`WEARABLE_JOBS`]) is shown only to a caller who may read wearables on that profile; anyone else
-//! with a grant there sees the job with `result: null`. A document's job (PDF, C-CDA, FHIR, Apple
-//! Health) shows its filename, error and result on the terms of that document, where it is now
+//! with a grant there sees the job with `result: null`. No result shows the digest of a device archive.
+//! A document's job (PDF, C-CDA, FHIR, Apple Health) shows its filename, error and result on the terms of that document, where it is now
 //! ([`jobs`]).
 
 use std::collections::hash_map::Entry;
@@ -41,7 +41,7 @@ use ownhealth_core::storage::Volume;
 use ownhealth_core::{Error, Runtime, ids, import_total};
 pub use ownhealth_devices::WEARABLE_JOBS;
 use ownhealth_genome::clinvar::is_minor_now;
-use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
+use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor, error_without_digest};
 use ownhealth_mcp::review_shown::{JobReader, job_reader};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -449,7 +449,12 @@ fn withhold(j: &mut Value) {
 /// (#561), and its error can name one. For a minor only the document stays in the summary, and the error says
 /// nothing of a single fact ([`error_for_a_minor`]). The person is a minor when the job's profile or the
 /// profile the file is on now is one.
+///
+/// The error quotes no digest to anyone ([`error_without_digest`]).
 async fn withhold_genome_details(conn: &mut PgConnection, j: &mut Value) -> Result<(), Error> {
+    if let Some(error) = j["last_error"].as_str().map(error_without_digest) {
+        j["last_error"] = json!(error);
+    }
     let own = j["profile_id"].as_str().and_then(|p| Uuid::parse_str(p).ok());
     let doc = j["result"]["document_id"]
         .as_str()
@@ -838,6 +843,8 @@ async fn jobs(State(rt): State<Runtime>, caller: Caller, Query(q): Query<Params>
     let mut read_jobs = BTreeMap::<_, Vec<_>>::new();
     for j in &mut jobs {
         pydantic_datetimes(j, &["created_at", "finished_at"]);
+        // a finished job keeps its result when the readings move to another profile (#633)
+        ownhealth_core::documents::without_archive_digests(&mut j["result"]);
         let permission = j["profile_id"]
             .as_str()
             .and_then(|id| pids.iter().position(|pid| pid == id))

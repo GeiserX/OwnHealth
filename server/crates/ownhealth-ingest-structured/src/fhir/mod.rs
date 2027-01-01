@@ -31,6 +31,7 @@ use futures::future::BoxFuture;
 use ownhealth_core::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept};
 use ownhealth_core::access::{Permission, Profile, get_profile};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::documents::DigestKey;
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
     ImportSource, ResourceIdentity, Version, asked_after_withdrawal, left_with_its_file, lock_versions,
@@ -433,7 +434,7 @@ pub(crate) async fn import_fhir_for_profile(
         }
         _ => read(&blobs.get_bytes(BlobOwner::Profile(profile_id), &sha)?, ndjson)?,
     };
-    let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
+    let key = file.bundle_id.clone().unwrap_or_else(|| DigestKey::File.of(&sha));
     let (summary, identity) = import_read(conn, &file, &profile, document_id, &key, "FHIR").await?;
     mark_imported(conn, document_id, &summary, Some(&identity)).await?;
     Ok(summary)
@@ -802,7 +803,7 @@ async fn import_pull_in(
     let profile = get_profile(&mut *conn, profile_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("unknown profile {profile_id}")))?;
-    let key = file.bundle_id.clone().unwrap_or_else(|| format!("doc-{}", &sha[..12]));
+    let key = file.bundle_id.clone().unwrap_or_else(|| DigestKey::File.of(&sha));
     let entries = &file.entries;
     let imported_before = flags.get("import").is_some_and(|d| truthy(Some(d)));
     if !imported_before {

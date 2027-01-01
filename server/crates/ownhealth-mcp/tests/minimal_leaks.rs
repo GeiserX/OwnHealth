@@ -217,7 +217,7 @@ fn raised_codes() -> anyhow::Result<BTreeSet<String>> {
 }
 
 /// Codes no minimal-mode call can raise on a working server, and why.
-const UNRAISED: [(&str, &str); 2] = [
+const UNRAISED: [(&str, &str); 3] = [
     (
         "internal_error",
         "only a server fault raises it, and its message is fixed text",
@@ -225,6 +225,10 @@ const UNRAISED: [(&str, &str); 2] = [
     (
         "schema_newer",
         "only a server older than its database raises it, and its message is fixed text",
+    ),
+    (
+        "outcome_unknown",
+        "only a database that stops answering raises it, and its message is fixed text",
     ),
 ];
 

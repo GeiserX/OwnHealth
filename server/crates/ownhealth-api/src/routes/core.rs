@@ -19,8 +19,8 @@ use ownhealth_core::access::{
 };
 use ownhealth_core::audit::{AuditEvent, write_audit_at};
 use ownhealth_core::documents::{
-    document_is_sensitive, document_profile_scope, file_opens, file_opens_anywhere, files_open,
-    http_genome_document_refusal,
+    digest_starts, document_is_sensitive, document_profile_scope, file_opens, file_opens_anywhere, files_open,
+    http_genome_document_refusal, manifest_digest, names_file_digest, names_open_file,
 };
 use ownhealth_core::observations::{category_scope, observation_history};
 use ownhealth_core::provenance::{ResolvedSrc, SUPERSEDABLE_FACT_TABLES, resolve_sources};
@@ -601,6 +601,19 @@ async fn source(
             }
         }
     }
+    // the digest shows only with the file, also as the key of an import (#599)
+    let closed = match document_id {
+        Some(doc) => !file_opens(&mut tx, &perm, doc).await?,
+        None => false,
+    };
+    // a source without a file of its own, or one that names a manifest, names a file that is gone, unless an open file
+    // has the digest (#633)
+    let named_closed = match s.get("import_ref").and_then(Value::as_str) {
+        Some(name) if names_file_digest(name) && (document_id.is_none() || manifest_digest(name).is_some()) => {
+            !names_open_file(&mut tx, &perm, name).await?
+        }
+        _ => false,
+    };
     let mut audit = AuditEvent::new(principal.actor_kind(), "ui", "read");
     audit.actor_id = principal.user_id;
     audit.token_id = principal.token_id;
@@ -642,12 +655,21 @@ async fn source(
     };
     let mut document = resolved.document.map_or(Value::Null, Value::Object);
     pydantic_datetimes(&mut document, &["collected_at", "reported_at"]);
+    let digest = document.get_mut("sha256").filter(|_| closed).map(Value::take);
+    // the digest of a part of the file, such as a health card's, names it too
+    let names_closed = |reference: &str| {
+        if closed && names_file_digest(reference) {
+            return true;
+        }
+        let digest = digest.as_ref().and_then(Value::as_str);
+        digest.is_some_and(|digest| digest_starts(reference).any(|start| digest.starts_with(start)))
+    };
     let mut import_ref = field("import_ref");
-    if import_ref
-        .as_str()
-        .is_some_and(|reference| reference.starts_with("archive:"))
-        && !perm.own_only().may_read_sensitive("read:records")
-    {
+    if import_ref.as_str().is_some_and(|reference| {
+        named_closed
+            || names_closed(reference)
+            || (reference.starts_with("archive:") && !perm.own_only().may_read_sensitive("read:records"))
+    }) {
         import_ref = Value::Null;
     }
     let mut out = json!({

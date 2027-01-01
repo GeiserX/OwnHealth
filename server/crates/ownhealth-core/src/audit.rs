@@ -167,16 +167,46 @@ pub async fn write_audit(conn: &mut PgConnection, e: &AuditEvent) -> Result<i64>
     write_audit_at(conn, e, None).await
 }
 
+/// A row as its insert gave it. The id alone can name another row later: after a crash, the database can give out an
+/// id again when it had not stored the transaction that took it first.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditRow {
+    pub id: i64,
+    pub ts: DateTime<Utc>,
+}
+
+/// `write_audit`, for a caller that may have to ask later whether the row is stored ([`is_stored`]).
+pub async fn write_audit_row(conn: &mut PgConnection, e: &AuditEvent) -> Result<AuditRow> {
+    insert(conn, e, None).await
+}
+
+/// Whether this very row is stored: its id with its time, its token and its tool.
+pub async fn is_stored(conn: &mut PgConnection, row: AuditRow, token_id: Uuid, tool: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select from audit_event where id = $1 and ts = $2 and token_id = $3 and tool = $4)",
+    )
+    .bind(row.id)
+    .bind(row.ts)
+    .bind(token_id)
+    .bind(tool)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// `write_audit` with the row's time given: a read done in an earlier transaction is logged at the
 /// moment that read began (`at`), not at the moment its row is written. `None` is now().
 pub async fn write_audit_at(conn: &mut PgConnection, e: &AuditEvent, at: Option<DateTime<Utc>>) -> Result<i64> {
+    Ok(insert(conn, e, at).await?.id)
+}
+
+async fn insert(conn: &mut PgConnection, e: &AuditEvent, at: Option<DateTime<Utc>>) -> Result<AuditRow> {
     let ip = parse_ip(e.ip.as_deref()).map(|a| a.to_string());
-    Ok(sqlx::query_scalar(
+    let (id, ts): (i64, DateTime<Utc>) = sqlx::query_as(
         "insert into audit_event (actor_kind, actor_id, token_id, client, via, action, tool, profile_id, \
          resource_type, resource_ids, src_ids, args_summary, result_kind, rows_out, bytes_out, withheld, \
          protocol_version, ip, user_agent, not_assessed_n, arg_bytes, ts) values ($1, $2, $3, $4, $5, $6, $7, $8, \
          $9, $10, $11, $12, $13, $14, $15, $16, $17, cast($18 as inet), $19, $20, $21, coalesce($22, now())) \
-         returning id",
+         returning id, ts",
     )
     .bind(&e.actor_kind)
     .bind(e.actor_id)
@@ -201,7 +231,8 @@ pub async fn write_audit_at(conn: &mut PgConnection, e: &AuditEvent, at: Option<
     .bind(e.arg_bytes)
     .bind(at)
     .fetch_one(conn)
-    .await?)
+    .await?;
+    Ok(AuditRow { id, ts })
 }
 
 /// Newest first. Filter by the profiles the caller may see, or by actor.

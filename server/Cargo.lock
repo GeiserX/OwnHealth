@@ -4579,6 +4579,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
  "zip 9.4.2",

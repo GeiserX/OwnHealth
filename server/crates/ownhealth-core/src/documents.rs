@@ -1986,6 +1986,235 @@ pub async fn files_open(
         .collect())
 }
 
+/// The first 12 digits of each digest that a source's `import_ref` holds. An import without an id of its own is
+/// keyed by them (`doc-<12 digits>`), and an archive by its whole digest.
+pub fn digest_starts(reference: &str) -> impl Iterator<Item = &str> {
+    reference
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter_map(|part| part.get(..12))
+}
+
+/// What an import is named after when its file has no id of its own: the start of a digest. Every such name is made by
+/// [`DigestKey::of`], so [`names_file_digest`] knows it. `tests/digest_names.rs` finds one that is made elsewhere.
+#[derive(Debug, Clone, Copy)]
+pub enum DigestKey {
+    AppleHealth,
+    Ccda,
+    File,
+    HealthCard,
+    HealthLink,
+    /// The entries of one pull from a SMART on FHIR server.
+    Pulled,
+}
+
+impl DigestKey {
+    pub const ALL: [DigestKey; 6] = [
+        DigestKey::AppleHealth,
+        DigestKey::Ccda,
+        DigestKey::File,
+        DigestKey::HealthCard,
+        DigestKey::HealthLink,
+        DigestKey::Pulled,
+    ];
+
+    /// The word before the digits, and how many digits follow.
+    fn form(self) -> (&'static str, usize) {
+        match self {
+            DigestKey::AppleHealth => ("apple-", 12),
+            DigestKey::Ccda => ("ccda-", 12),
+            DigestKey::File => ("doc-", 12),
+            DigestKey::HealthCard => ("shc-", 16),
+            DigestKey::HealthLink => ("shl-", 16),
+            DigestKey::Pulled => ("smart-", 16),
+        }
+    }
+
+    /// The name that an import takes from `digest`, in hex.
+    pub fn of(self, digest: &str) -> String {
+        let (word, digits) = self.form();
+        let name = format!("{word}{}", digest.get(..digits).unwrap_or(digest));
+        debug_assert!(names_file_digest(&name), "a form that the rule does not know: {name}");
+        name
+    }
+
+    fn names(self, reference: &str) -> bool {
+        let (word, digits) = self.form();
+        let start = reference.strip_prefix(word).and_then(|rest| rest.get(..digits));
+        start.is_some_and(|start| start.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+}
+
+/// Whether a reference names a file by a digest: as [`DigestKey`] does, or with the whole digest. A review card shows
+/// such a name to nobody, and a source only to who may open the file (#599).
+pub fn names_file_digest(reference: &str) -> bool {
+    DigestKey::ALL.iter().any(|key| key.names(reference))
+        || reference
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|part| part.len() == 64)
+}
+
+/// Take the names made of a digest out of the payload of a review item: a held fact repeats the key of its import. No
+/// reader gets them, on the card or in the ZIP (#599). The stored item keeps them.
+pub fn without_digest_names(payload: &mut Value) {
+    for place in ["/src/import_ref", "/src/fhir_bundle_key", "/observation/report_key"] {
+        if let Some(name) = payload.pointer_mut(place)
+            && name.as_str().is_some_and(names_file_digest)
+        {
+            *name = Value::Null;
+        }
+    }
+}
+
+/// The digest of the manifest of a clinical archive, when a reference names one. The source beside it cites a page of a
+/// PDF. The manifest is a file of its own and can move alone, so that PDF says nothing of this name (#633).
+pub fn manifest_digest(reference: &str) -> Option<&str> {
+    let digest = reference.strip_prefix("archive:")?.split('#').next()?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
+/// What a file's digest is compared with to know whether `reference` names that file: the whole digest of a manifest,
+/// else each of [`digest_starts`].
+pub fn named_digests(reference: &str) -> Vec<&str> {
+    match manifest_digest(reference) {
+        Some(digest) => vec![digest],
+        None => digest_starts(reference).collect(),
+    }
+}
+
+/// Whether an open file of the person has a digest that `reference` names. Only then does such a name show in a source
+/// without a file of its own, and that of a manifest in any source (#633).
+pub async fn names_open_file(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    reference: &str,
+) -> Result<bool> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select d.id from document d, encode(d.blob_sha256, 'hex') digest \
+         where d.profile_id = $1 and (digest = any($2) or left(digest, 12) = any($2))",
+    )
+    .bind(perm.profile.id)
+    .bind(named_digests(reference))
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(!files_open(conn, perm, &ids).await?.is_empty())
+}
+
+/// The flags that a device archive leaves on the document of its readings. The archive itself is deleted, and the flag
+/// keeps its digest under [`ARCHIVE_DIGEST`]. The result of its import job holds the same objects.
+pub const DEVICE_ARCHIVES: [&str; 3] = ["garmin", "strava", "fitbit_takeout"];
+
+/// The key of an archive's digest in the objects of [`DEVICE_ARCHIVES`].
+pub const ARCHIVE_DIGEST: &str = "archive_sha256";
+
+/// Take the digests of device archives out of a document's flags, or out of the result of an import job.
+pub fn without_archive_digests(flags: &mut Value) {
+    for archive in DEVICE_ARCHIVES {
+        if let Some(details) = flags.get_mut(archive).and_then(Value::as_object_mut) {
+            details.shift_remove(ARCHIVE_DIGEST);
+        }
+    }
+}
+
+/// The digests of the device archives whose readings the person has now, each with the document of those readings.
+pub async fn archive_digests(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<(Uuid, String)>> {
+    Ok(sqlx::query_as(
+        "select d.id, d.flags -> a.flag ->> $3::text from document d cross join unnest($2::text[]) a(flag) \
+         where d.profile_id = $1 and (d.flags -> a.flag ->> $3::text) is not null",
+    )
+    .bind(profile)
+    .bind(&DEVICE_ARCHIVES[..])
+    .bind(ARCHIVE_DIGEST)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// The digests that the log may show of one person's uploads. An entry names an upload by the digests of its files,
+/// and a digest says as much of a file as its size (#599). A digest shows only while a file of this person backs it
+/// and the reader may open that file. Any other one is empty for everyone: that of a file which moved to another
+/// person, and that of a file which became no document (#633). The app and the ZIP decide by this one rule.
+#[derive(Debug, Default)]
+pub struct UploadDigests {
+    open: BTreeSet<String>,
+}
+
+impl UploadDigests {
+    /// `files`: the digests of the person's documents, each with whether the reader may open it, and those of
+    /// [`archive_digests`], each with whether the reader may open its readings and manages the profile.
+    /// `opens_genome`: whether they may open a genome file, by the rule of the file route.
+    pub async fn load(
+        conn: &mut PgConnection,
+        profile: Uuid,
+        files: impl IntoIterator<Item = (String, bool)>,
+        opens_genome: bool,
+    ) -> Result<UploadDigests> {
+        // the same bytes can be two documents: whoever opens one of them knows the digest
+        let mut open: BTreeSet<String> = files
+            .into_iter()
+            .filter_map(|(digest, opens)| opens.then_some(digest))
+            .collect();
+        // An import job names its files from the moment they are sent, and stays when the import fails. So it closes
+        // their digests to who may not open a genome file, also when the same bytes are an open document. It opens
+        // none: a file that was refused is not stored here. A dataset holds its files, and opens them too.
+        let genome: Vec<(String, bool)> = sqlx::query_as(
+            "with jobs as (select payload from job where kind = 'import.genome_facts' and payload->>'profile_id' = ($1::uuid)::text)
+             select payload->>'blob_sha256', false from jobs where payload->>'blob_sha256' is not null
+             union select f.value, false from jobs, jsonb_each_text(
+                 case when jsonb_typeof(payload->'files') = 'object' then payload->'files' end) f
+                 where f.value is not null
+             union select encode(b, 'hex'), true from genome_dataset, unnest(array[facts_sha256, facts_blob, vcf_blob, tbi_blob,
+                 coverage_blob, gvcf_blob, gvcf_tbi_blob, sites_blob, sites_tbi_blob]) b
+                 where profile_id = $1 and b is not null",
+        )
+        .bind(profile)
+        .fetch_all(conn)
+        .await?;
+        for (digest, stored) in genome {
+            if !opens_genome {
+                open.remove(&digest);
+            } else if stored {
+                open.insert(digest);
+            }
+        }
+        Ok(UploadDigests { open })
+    }
+
+    pub fn shows(&self, digest: &str) -> bool {
+        self.open.contains(digest)
+    }
+}
+
+/// What the log may show `perm` of these digests: [`UploadDigests`] for a reader in the app.
+pub async fn upload_digests(
+    conn: &mut PgConnection,
+    perm: &crate::access::Permission,
+    digests: &[String],
+) -> Result<UploadDigests> {
+    let files: Vec<(Uuid, String)> = sqlx::query_as(
+        "select id, encode(blob_sha256, 'hex') from document \
+         where profile_id = $1 and encode(blob_sha256, 'hex') = any($2)",
+    )
+    .bind(perm.profile.id)
+    .bind(digests)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = files.iter().map(|(id, _)| *id).collect();
+    let open = files_open(&mut *conn, perm, &ids).await?;
+    let mut files: Vec<(String, bool)> = files
+        .into_iter()
+        .map(|(id, digest)| (digest, open.contains(&id)))
+        .collect();
+    if perm.can_manage() {
+        let mut archives = archive_digests(&mut *conn, perm.profile.id).await?;
+        archives.retain(|(_, digest)| digests.contains(digest));
+        let ids: Vec<Uuid> = archives.iter().map(|(id, _)| *id).collect();
+        // emergency access opens the readings, and says nothing of the archive
+        let open = files_open(&mut *conn, &perm.own_only(), &ids).await?;
+        files.extend(archives.into_iter().map(|(id, digest)| (digest, open.contains(&id))));
+    }
+    let opens_genome = may_read_genome_document(&mut *conn, perm).await?;
+    UploadDigests::load(conn, perm.profile.id, files, opens_genome).await
+}
+
 /// The correctable metadata and the row revision used for optimistic locking.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DocumentMetadata {
@@ -2410,6 +2639,34 @@ mod tests {
             "text/plain",
         ] {
             assert_eq!(stored_job(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn only_a_reference_with_a_digest_names_a_file() {
+        let digest = "0123456789ab".repeat(6)[..64].to_string();
+        for key in DigestKey::ALL {
+            let name = key.of(&digest);
+            assert!(name.contains("0123456789ab"), "{name}");
+            for named in [name.clone(), format!("{name}/DiagnosticReport/1")] {
+                assert!(names_file_digest(&named), "{named}");
+            }
+            // one digit fewer is no such name
+            assert!(!names_file_digest(&name[..name.len() - 1]), "{name}");
+        }
+        assert!(names_file_digest(&format!("archive:{digest}#L4")));
+        assert_eq!(named_digests(&format!("archive:{digest}#L4")), [digest.as_str()]);
+        assert_eq!(named_digests(&DigestKey::File.of(&digest)), [&digest[..12]]);
+        assert_eq!(manifest_digest("archive:review:7"), None);
+        for plain in [
+            "bundle#1",
+            "doc-1",
+            "doc-0123456789xy/Observation/1",
+            "urn:lab/Observation/0123456789ab",
+            "Observation/01234567-89ab-4def-8123-0123456789ab",
+            "labnorte:2026-09-14:0123456789abcdef",
+        ] {
+            assert!(!names_file_digest(plain), "{plain}");
         }
     }
 

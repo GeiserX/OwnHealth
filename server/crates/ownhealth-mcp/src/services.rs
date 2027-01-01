@@ -10,7 +10,7 @@ use ownhealth_core::blobs::BlobStore;
 use ownhealth_core::issuer::GroupsShown;
 use ownhealth_core::{Error, Result};
 use ownhealth_normalize::{Normalized, ResolveQuery, RowIn};
-use ownhealth_rules::DaysLeftOut;
+use ownhealth_rules::{DaysLeftOut, DrugDay};
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -98,7 +98,7 @@ pub trait Services: Send + Sync {
         drug: &'a str,
         scopes: &'a Scopes,
         lang: &'a str,
-        as_of: NaiveDate,
+        on: DrugDay<'a>,
     ) -> BoxFuture<'a, Result<Value>>;
     fn resolve_drug<'a>(&'a self, conn: &'a mut PgConnection, name: &'a str) -> BoxFuture<'a, Result<Option<Value>>>;
     /// The `Findings` of lane D as JSON: findings (each with `clinvar_now` once a ClinVar release was
@@ -206,15 +206,10 @@ impl Services for Lanes {
         drug: &'a str,
         scopes: &'a Scopes,
         lang: &'a str,
-        as_of: NaiveDate,
+        on: DrugDay<'a>,
     ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(ownhealth_rules::check_drug(
-            conn,
-            profile_id,
-            drug,
-            scopes,
-            lang,
-            Some(as_of),
+        Box::pin(ownhealth_rules::drugs::check_drug(
+            conn, profile_id, drug, scopes, lang, on,
         ))
     }
 

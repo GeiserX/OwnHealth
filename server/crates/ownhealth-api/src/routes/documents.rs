@@ -122,6 +122,35 @@ async fn card_rows_hidden(
     Ok(document_is_sensitive(conn, id).await?)
 }
 
+/// Leave the digest of a device archive out of the flags of document `row`, unless `perm` manages the profile and may
+/// open the readings on their own grant: the rule of the log ([`ownhealth_core::documents::upload_digests`]).
+async fn hide_archive_digest(
+    conn: &mut PgConnection,
+    row: &mut Map<String, Value>,
+    perm: &Permission,
+) -> Result<(), ApiError> {
+    use ownhealth_core::documents::{ARCHIVE_DIGEST, DEVICE_ARCHIVES, file_opens, without_archive_digests};
+
+    let id = row.get("id").and_then(Value::as_str).and_then(|id| id.parse().ok());
+    let Some(flags) = row.get_mut("flags") else {
+        return Ok(());
+    };
+    if DEVICE_ARCHIVES
+        .iter()
+        .all(|archive| flags[archive][ARCHIVE_DIGEST].is_null())
+    {
+        return Ok(());
+    }
+    let shows = match id {
+        Some(id) if perm.can_manage() => file_opens(conn, &perm.own_only(), id).await?,
+        _ => false,
+    };
+    if !shows {
+        without_archive_digests(flags);
+    }
+    Ok(())
+}
+
 const FTS_CFG: &str = "cast(case d.language when 'es' then 'spanish' when 'en' then 'english' when 'de' then 'german' \
                        when 'fr' then 'french' else 'simple' end as regconfig)";
 
@@ -490,7 +519,8 @@ pub async fn list_for(
     let mut items = Vec::new();
     let mut ids = Vec::new();
     for (row, doc) in rows.iter().zip(&docs) {
-        let j = row_to_json(row)?;
+        let mut j = row_to_json(row)?;
+        hide_archive_digest(&mut *conn, &mut j, &perm).await?;
         ids.push(j.get("id").and_then(Value::as_str).unwrap_or("").to_string());
         let snip = if with_text {
             j.get("snippet").and_then(Value::as_str)
@@ -565,7 +595,8 @@ async fn get_document(
 ) -> R<Response> {
     let document_id = uuid_path("document_id", &document_id)?;
     let mut tx = rt.pool.begin().await?;
-    let doc = visible_document(&mut tx, &principal, document_id, None, false).await?;
+    let mut doc = visible_document(&mut tx, &principal, document_id, None, false).await?;
+    hide_archive_digest(&mut tx, &mut doc.row, &doc.perm).await?;
     let open = super::review::shown_per_document(&mut tx, &doc.perm, &[document_id]).await?;
     let owed = owed_readings(&mut tx, &[document_id]).await?;
     let hide_card_rows = card_rows_hidden(&mut tx, &doc.row, &doc.perm).await?;
@@ -610,10 +641,13 @@ async fn get_document(
         out.insert("reading".into(), json!(state));
     }
     out.insert("mime".into(), doc.row.get("mime").cloned().unwrap_or(Value::Null));
-    out.insert(
-        "size_bytes".into(),
-        doc.row.get("size_bytes").cloned().unwrap_or(Value::Null),
-    );
+    // the size tells of a file that the caller may not open (#599)
+    if opens {
+        out.insert(
+            "size_bytes".into(),
+            doc.row.get("size_bytes").cloned().unwrap_or(Value::Null),
+        );
+    }
     let pages_info = pages
         .iter()
         .map(|p| row_to_json(p).map(Value::Object))

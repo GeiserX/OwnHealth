@@ -663,19 +663,29 @@ pub async fn seal_legacy(pool: &PgPool, blobs: &BlobStore, sb: &SecretBox, dry_r
             Err(e) => {
                 t.failed += 1;
                 let docs = documents_of(pool, sha).await;
-                let what = if docs.is_empty() {
-                    format!("the file {sha}")
+                let ids: Vec<String> = docs.iter().map(Uuid::to_string).collect();
+                let ids = ids.join(", ");
+                let retained = if !dry_run && !progress.removed {
+                    " (plain file retained for retry)"
                 } else {
-                    let ids: Vec<String> = docs.iter().map(Uuid::to_string).collect();
-                    format!("the file {sha} (document {})", ids.join(", "))
+                    ""
                 };
-                let what = if !dry_run && !progress.removed {
-                    format!("{what} (plain file retained for retry)")
+                // the report finds the file for the person who runs the command, and the log keeps no digest
+                let (reported, logged) = if docs.is_empty() {
+                    (format!("the file {sha}"), "a file without a document".to_string())
                 } else {
-                    what
+                    (
+                        format!("the file {sha} (document {ids})"),
+                        format!("the file of document {ids}"),
+                    )
                 };
-                t.error(&what, &e);
-                tracing::warn!(%sha, sealed = progress.sealed, removed = progress.removed, error = %e, "{what}");
+                t.error(&format!("{reported}{retained}"), &e);
+                tracing::warn!(
+                    sealed = progress.sealed,
+                    removed = progress.removed,
+                    error = %e,
+                    "{logged}{retained}"
+                );
             }
         }
         t.seen += 1;

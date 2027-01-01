@@ -1,0 +1,3 @@
+### Fixed
+
+- **A call of an assistant is written down at most once when the connection to the database breaks while it is saved (#640).** Such a call could get two entries in the access log and count twice towards the daily limits. OwnHealth now looks in the database whether the call was saved, and answers by that. The entry can be missing when the save did not arrive and the database stays away. When it cannot find out within ten seconds, a call that writes gets the new error `outcome_unknown`. The error says whether the same call is safe to send again. It is safe for `cancel_import`, and for a call with a `request_id` that names its profile itself, not by `me`. For any other call, check Import & review first.

@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use ownhealth_core::access::{Profile, get_profile, majority};
-use ownhealth_core::lifecycle::visible_sql;
+use ownhealth_core::lifecycle::{closed_versions, visible_sql};
+use ownhealth_core::observations::left_with_file;
 use ownhealth_core::records::{active_medications, list_records};
 use ownhealth_core::{Error, Result};
 use rust_decimal::Decimal;
@@ -404,6 +405,7 @@ pub struct Cutoff {
     pub id: Uuid,
 }
 
+/// `sources`: when given, a result that cites no source of these is read as if it were not there.
 #[allow(clippy::too_many_arguments)]
 async fn load_points(
     conn: &mut PgConnection,
@@ -414,6 +416,7 @@ async fn load_points(
     pack: &Pack,
     through: Option<Cutoff>,
     categories: Option<&[&str]>,
+    sources: Option<&HashSet<String>>,
 ) -> Result<(HashMap<String, Vec<Point>>, i64)> {
     let mut where_ = vec![
         "o.profile_id = $1".to_string(),
@@ -477,7 +480,7 @@ async fn load_points(
         "d.provider_name"
     };
     let sql = format!(
-        "select o.id, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
+        "select o.id, o.status, o.alias_group, o.loinc, o.effective_at, o.value_num, o.value_cmp, o.value_canonical, o.unit_canonical, \
          o.printed_value, o.printed_unit, o.unit_ucum, o.printed_ref_range, o.ref_low, o.ref_high, \
          {basis} as ref_basis, \
          o.interpretation, o.printed_flag, o.method, o.src_id, o.derivation_version, \
@@ -502,6 +505,16 @@ async fn load_points(
         q = q.bind(cats.iter().map(|s| (*s).to_string()).collect::<Vec<String>>());
     }
     let rows = q.fetch_all(&mut *conn).await?;
+    // only a state of a past moment holds versions that are not current: their labels count as of now, and one whose
+    // file left the profile does not count
+    let mut earlier: Vec<Uuid> = Vec::new();
+    for r in &rows {
+        if r.try_get::<&str, _>("status")? != "current" {
+            earlier.push(r.try_get("id")?);
+        }
+    }
+    let closed = closed_versions(&mut *conn, "observation", &earlier, |_| false).await?;
+    let gone = left_with_file(&mut *conn, profile_id, &earlier).await?;
     // the engine reads what every reader of the profile's results may read, as it leaves sensitive
     // rows out: a result a band for pregnancy could judge is read unassessed, pregnant or not
     // (issue 432)
@@ -514,7 +527,13 @@ async fn load_points(
     let mut sensitive = 0;
     let mut judge = ownhealth_normalize::BoundsJudge::default();
     for r in rows {
-        if r.try_get::<bool, _>("sensitive")? {
+        let id: Uuid = r.try_get("id")?;
+        // it is in no count either
+        let src: &str = r.try_get("src_id")?;
+        if gone.contains(&id) || sources.is_some_and(|s| !s.contains(src)) {
+            continue;
+        }
+        if r.try_get::<bool, _>("sensitive")? || closed.contains(&id) {
             sensitive += 1;
             continue;
         }
@@ -564,7 +583,7 @@ async fn load_points(
             (None, None)
         };
         series.entry(group).or_default().push(Point {
-            id: r.try_get("id")?,
+            id,
             date: effective.date_naive(),
             value: value_num,
             comparator: r.try_get("value_cmp")?,
@@ -1087,6 +1106,45 @@ pub async fn evaluate(
     evaluate_through(conn, profile_id, as_of, pack, known_at, only_group, None, None).await
 }
 
+/// One lab, as the record held it at `known_at` (None: as it is), read only from `sources` when given.
+pub(crate) async fn evaluate_lab(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+    known_at: Option<DateTime<Utc>>,
+    group: &str,
+    sources: Option<&HashSet<String>>,
+) -> Result<Evaluation> {
+    evaluate_as(
+        conn,
+        profile_id,
+        as_of,
+        pack,
+        known_at,
+        Some(group),
+        None,
+        None,
+        false,
+        &DaysLeftOut::new(),
+        sources,
+    )
+    .await
+}
+
+/// The sources of the results that [`evaluate_lab`] reads.
+pub(crate) async fn lab_sources(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    as_of: NaiveDate,
+    pack: &Pack,
+    known_at: Option<DateTime<Utc>>,
+    group: &str,
+) -> Result<Vec<String>> {
+    let (series, _) = load_points(conn, profile_id, as_of, known_at, Some(group), pack, None, None, None).await?;
+    Ok(series.into_values().flatten().map(|p| p.src).collect())
+}
+
 /// The whole evaluation as every release before #561 made it, for the hash in a backup's manifest and nothing
 /// else: it counts the findings that the minor rule keeps back ([`ownhealth_genome::FindingsQuery::for_backup`]).
 pub(crate) async fn evaluate_for_backup(
@@ -1106,6 +1164,7 @@ pub(crate) async fn evaluate_for_backup(
         None,
         true,
         &DaysLeftOut::new(),
+        None,
     )
     .await
 }
@@ -1118,7 +1177,10 @@ pub(crate) async fn evaluate_without(
     pack: &Pack,
     left_out: &DaysLeftOut,
 ) -> Result<Evaluation> {
-    evaluate_as(conn, profile_id, as_of, pack, None, None, None, None, false, left_out).await
+    evaluate_as(
+        conn, profile_id, as_of, pack, None, None, None, None, false, left_out, None,
+    )
+    .await
 }
 
 /// [`evaluate`] seeing only the readings up to and including `through`, when given, and restricted
@@ -1146,6 +1208,7 @@ pub async fn evaluate_through(
         categories,
         false,
         &DaysLeftOut::new(),
+        None,
     )
     .await
 }
@@ -1162,6 +1225,7 @@ async fn evaluate_as(
     categories: Option<&[&str]>,
     for_backup: bool,
     left_out: &DaysLeftOut,
+    sources: Option<&HashSet<String>>,
 ) -> Result<Evaluation> {
     let profile = get_profile(&mut *conn, profile_id)
         .await?
@@ -1174,7 +1238,7 @@ async fn evaluate_as(
     };
     let age = profile.age_on(as_of);
     let (series, sensitive) = load_points(
-        &mut *conn, profile_id, as_of, known_at, only_group, pack, through, categories,
+        &mut *conn, profile_id, as_of, known_at, only_group, pack, through, categories, sources,
     )
     .await?;
 
