@@ -155,13 +155,14 @@ fn same_variant_sql() -> (String, String) {
 ///
 /// A finding counts too if it supported the event until its file was retracted. This is for what stays on
 /// file: a closed alert, and a line where a reader lists the changes of a retracted file. A finding that was withdrawn
-/// or retracted for another reason does not count. No open alert and no new one rests on it.
-pub fn supported_until_retracted_sql(event: &str) -> String {
+/// or retracted for another reason does not count. No open alert and no new one rests on it. `param`: the instant at
+/// which a withdrawal counts (null: now).
+pub fn supported_until_retracted_sql(event: &str, param: &str) -> String {
     let with_its_file = format!(
         "(gs.status in ('current', 'superseded') or (gs.status = 'retracted' \
          and starts_with(gs.status_reason, '{}') and {}))",
         ownhealth_core::documents::RETRACTED_WITH_DOCUMENT,
-        not_withdrawn_sql("gs", "null", true)
+        not_withdrawn_sql("gs", param, true)
     );
     support_sql(event, &with_its_file)
 }

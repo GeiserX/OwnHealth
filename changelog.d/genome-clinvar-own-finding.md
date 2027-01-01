@@ -1,7 +1,7 @@
 ### Fixed
 
 - **ClinVar: a change to a child's finding that shows is judged from that finding alone (#576).** A second finding on the same variant that is kept back for a minor neither stops its alert nor adds one.
-- **ClinVar: a change made while a finding was withdrawn is told once after the restore (#600).** A downgrade has its alert, also when two findings have the same ClinVar record. A person of age can get such an alert for an older change right after the upgrade.
+- **ClinVar: a change made while a finding was withdrawn is told by a check that starts after the restore (#600).** A downgrade then has its alert, also when two findings have the same ClinVar record. A person of age can get such an alert for an older change right after the upgrade.
 - **ClinVar: a release with two rows for one record reads the same in every order for the guardians of a minor (#600).** The row at the variant of a finding counts first. When the rows do not agree, a finding shows the current class of its own variant or none.
 - **ClinVar: the guardians of a minor read a change, and the current class of a finding, only when a finding that shows supports it (#600).** The person reads the other changes once they are of age.
 
