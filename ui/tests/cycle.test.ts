@@ -12,6 +12,7 @@ import {
 	entriesByDay,
 	entryBody,
 	entryIsEmpty,
+	mayOpen,
 	monthGrid,
 	monthOf,
 	painIsValid,
@@ -228,6 +229,20 @@ test('the page reads the local date again at midnight and when the tab comes bac
 	assert.match(page, /setHours\(24, 0, 1, 0\)/, 'a timer for the next local midnight');
 	assert.match(page, /visibilitychange/, 'and on a return to the tab');
 	assert.match(page, /void today;\s*if \(readable\) void loadMonth\(\)/, 'a new date reloads the month with it as as_of');
+});
+
+// What `/api/me` says of one profile, by default while emergency access is open: `scopes` counts what that adds.
+const both = ['read:records', 'read:sensitive'];
+const answer = (own_scopes: string[], break_glass = true) => ({ scopes: both, own_scopes, break_glass });
+
+test('the page opens by the own grant, also while emergency access is open', () => {
+	assert.equal(mayOpen(answer(both, false)), true);
+	assert.equal(mayOpen(answer(both)), true);
+});
+
+test('the page stays closed without both scopes on the own grant, whatever emergency access adds', () => {
+	assert.equal(mayOpen(null), false);
+	for (const own of [[], ['read:records'], ['read:sensitive']]) assert.equal(mayOpen(answer(own)), false, own.join());
 });
 
 test('a finished save closes only the editor it came from', () => {

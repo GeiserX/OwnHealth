@@ -1,6 +1,14 @@
 // The Cycle page's logic, kept pure for tests/cycle.test.ts.
 import type { CycleEntry, CyclePeriod, ImportPlan, PeriodCycle, Precision } from '../../lib/api/cycle.ts';
 
+/**
+ * Whether the page opens for this person: cycle records always carry the reproductive label, so it needs
+ * both scopes, on the person's own grant. Emergency access neither opens the page nor closes it.
+ */
+export function mayOpen(profile: { own_scopes: readonly string[] } | null): boolean {
+	return !!profile && profile.own_scopes.includes('read:records') && profile.own_scopes.includes('read:sensitive');
+}
+
 /** `YYYY-MM-DD` of a calendar date in UTC (the dates here carry no time). */
 export function iso(date: Date): string {
 	return date.toISOString().slice(0, 10);
