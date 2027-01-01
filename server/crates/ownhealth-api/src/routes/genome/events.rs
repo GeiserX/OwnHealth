@@ -70,6 +70,7 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
     let gate = gate(rt, &mut tx, &perm, principal).await?;
     // An event that rests on a finding the person withdrew leaves this list until a restore, as on MCP.
     let on_file = ownhealth_genome::withdrawal::on_file(&mut tx).await?;
+    let mut ask = ownhealth_genome::withdrawal::without_jit(&mut tx).await?;
     let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, e.old, e.new, \
          e.release_from, e.release_to, e.alerted, e.fact_id, e.created_at, d.assay from genome_event e \
@@ -82,8 +83,9 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         ownhealth_genome::clinvar::other_reader_sql("e", gate.minor)
     )))
     .bind(perm.profile.id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *ask)
     .await?;
+    ownhealth_genome::withdrawal::jit_as_before(ask).await?;
     // a line for a hidden change would say that there is one: a child's list leaves it out
     rows.retain(|r| !(gate.minor && (r.sensitive || r.adult_onset || r.carrier)));
     one_line_each(&mut rows, |r| {

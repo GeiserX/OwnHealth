@@ -1597,9 +1597,17 @@ pub async fn export_profile_for<W: Write + Seek>(
         // vendor_score), `to_jsonb(t)` reads that column and each line would be a bare timestamp
         let row = health_log::kind_for_table(table).map_or_else(|| "to_jsonb(t.*)".into(), |spec| spec.row_sql("t"));
         let q = format!("select {row} from {from} where t.profile_id = $1");
+        // `ask` is dropped with the reader at the end of this table, so the next one has JIT as before
+        let mut ask;
+        let reader: &mut PgConnection = if table == "genome_event" {
+            ask = ownhealth_genome::withdrawal::without_jit(&mut *conn).await?;
+            &mut ask
+        } else {
+            &mut *conn
+        };
         let mut rows = sqlx::query_scalar::<_, Value>(AssertSqlSafe(q))
             .bind(profile_id)
-            .fetch(&mut *conn);
+            .fetch(reader);
         let mut n = 0u64;
         while let Some(row) = rows.try_next().await? {
             let row = if table == "review_item" {

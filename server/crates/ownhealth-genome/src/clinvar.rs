@@ -1393,6 +1393,7 @@ async fn starts(conn: &mut PgConnection, dataset: Uuid, prev: Option<NaiveDate>)
 /// The class that the newest alert of the guardians tells of this record, open or closed, from before `release` and of a
 /// genome file that stands. None: they have none.
 async fn guardians_know(conn: &mut PgConnection, profile: Uuid, record: i64, release: &str) -> Result<Option<Value>> {
+    let mut ask = crate::withdrawal::without_jit(&mut *conn).await?;
     let class: Option<Option<Value>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select e.new -> 'class' from clinvar_alert a join review_item r on r.id = a.item_id \
          join genome_event e on e.id = r.ref_id join genome_dataset d on d.id = e.dataset_id \
@@ -1403,8 +1404,9 @@ async fn guardians_know(conn: &mut PgConnection, profile: Uuid, record: i64, rel
     .bind(profile)
     .bind(record)
     .bind(release)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *ask)
     .await?;
+    crate::withdrawal::jit_as_before(ask).await?;
     Ok(class.flatten())
 }
 
@@ -2234,6 +2236,7 @@ async fn settle(
     }
     ownhealth_core::review_locks::lock_clinvar_alerts(&mut *conn, profile.id).await?;
     // a current file before a replaced one, a genome file before a chip, then the oldest
+    let mut ask = crate::withdrawal::without_jit(&mut *conn).await?;
     let changes: Vec<AlertedChange> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.variation_id, e.release_from, e.release_to, e.sensitive, e.adult_onset or e.carrier as kept_back, \
          d.document_id, d.assay in ('chip', 'chip_imputed') as chip, not {} as for_guardians, not {} as for_person \
@@ -2246,7 +2249,7 @@ async fn settle(
     .bind(profile.id)
     .bind(retracted)
     .bind(when)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *ask)
     .await?;
     let mut alerts: Vec<StoredAlert> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select r.id, a.minor, a.counts, r.status = 'open' as open, \
@@ -2261,8 +2264,9 @@ async fn settle(
     .bind(profile.id)
     .bind(retracted)
     .bind(when)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *ask)
     .await?;
+    crate::withdrawal::jit_as_before(ask).await?;
     let of_changes = changes.iter().map(|c| (c.release_to.clone(), c.variation_id));
     let of_alerts = alerts.iter().map(|a| (a.release_to.clone(), a.variation_id));
     let told: BTreeSet<(String, i64)> = of_changes.chain(of_alerts).collect();
@@ -2384,6 +2388,7 @@ struct PassedOn {
 /// changes that are new to the person.
 async fn pass_on(conn: &mut PgConnection, profile: Uuid, when: DateTime<Utc>) -> Result<Vec<Uuid>> {
     // of one release, the line of all findings together is the person's last one
+    let mut ask = crate::withdrawal::without_jit(&mut *conn).await?;
     let mut lines: Vec<PassedOn> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.dataset_id, e.variation_id, e.release_to, e.new ->> 'class' as class, e.alerted, \
          m.minor is not true as for_person, coalesce(m.minor and not m.older, false) as for_guardians, \
@@ -2397,8 +2402,9 @@ async fn pass_on(conn: &mut PgConnection, profile: Uuid, when: DateTime<Utc>) ->
     )))
     .bind(profile)
     .bind(when)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut *ask)
     .await?;
+    crate::withdrawal::jit_as_before(ask).await?;
     let mut new = Vec::new();
     for lines in lines.chunk_by_mut(|a, b| (a.dataset_id, a.variation_id) == (b.dataset_id, b.variation_id)) {
         for at in 0..lines.len() {
@@ -2518,15 +2524,17 @@ pub async fn leave_out_hidden_alerts(
     if events.is_empty() {
         return Ok(());
     }
+    let mut ask = crate::withdrawal::without_jit(conn).await?;
     let hidden: HashSet<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select e.id from genome_event e where e.id = any($1) and {}",
         hidden_from_guardians_sql("e", "null")
     )))
     .bind(&events)
-    .fetch_all(conn)
+    .fetch_all(&mut *ask)
     .await?
     .into_iter()
     .collect();
+    crate::withdrawal::jit_as_before(ask).await?;
     items.retain(|i| !(of_a_minor(i) && i.ref_id.is_some_and(|id| hidden.contains(&id))));
     Ok(())
 }
@@ -2559,13 +2567,15 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
     } else {
         "false".into()
     };
+    let mut ask = crate::withdrawal::without_jit(&mut *conn).await?;
     let event: Option<(bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.sensitive, {hidden} from genome_event e where e.id = $1 and e.profile_id = $2"
     )))
     .bind(item.ref_id)
     .bind(profile.id)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(&mut *ask)
     .await?;
+    crate::withdrawal::jit_as_before(ask).await?;
     let Some((sensitive, hidden)) = event else {
         return Ok((!minor).then_some(payload));
     };

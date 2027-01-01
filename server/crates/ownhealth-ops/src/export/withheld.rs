@@ -265,14 +265,16 @@ impl Withheld {
             }
         }
         if let Some(flagged) = reach.hidden_genome() {
+            let mut ask = withdrawal::without_jit(&mut *conn).await?;
             let events: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "select id from genome_event where profile_id = $1 and ({flagged} or ({} and {}))",
                 reach.minor,
                 other_reader_sql("genome_event", true)
             )))
             .bind(profile)
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut *ask)
             .await?;
+            withdrawal::jit_as_before(ask).await?;
             out.rows.extend(events.iter().map(Uuid::to_string));
             out.genome.extend(events.iter().map(Uuid::to_string));
             let facts: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(

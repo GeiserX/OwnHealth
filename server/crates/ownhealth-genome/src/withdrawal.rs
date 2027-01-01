@@ -78,6 +78,27 @@ pub fn not_withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
     format!("not {}", withdrawn_sql(alias, param, on_file))
 }
 
+/// A transaction for the questions with the rules of this file, inside the one of the caller if there is one. PostgreSQL
+/// adds the cost of every part of the rules for every change, though it reads few of them, and above a limit it compiles
+/// the question (JIT) each time. In the measured case that took up to 5.4 s, and the answer itself milliseconds (#707).
+/// [`jit_as_before`] ends it. Dropped without that, as after an error, it is rolled back, and JIT is as before too. A
+/// caller that is cancelled in between must give up its own transaction as well.
+pub async fn without_jit(conn: &mut PgConnection) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = conn.begin().await?;
+    sqlx::raw_sql("savepoint jit_off; set local jit = off")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// After the answers of [`without_jit`]: JIT is as before, for the caller and for the next user of the connection. The
+/// savepoint goes too: rolled back alone it would stay open, and each question of a long comparison would nest one deeper.
+pub async fn jit_as_before(mut tx: sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+    sqlx::query("rollback to savepoint jit_off").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// SQL that is true when the finding row `alias` is withdrawn at the instant `param`. `on_file` is
 /// [`on_file`]: without the table no row is withdrawn.
 pub fn withdrawn_sql(alias: &str, param: &str, on_file: bool) -> String {
