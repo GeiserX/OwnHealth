@@ -35,6 +35,8 @@ enum Break {
     AfterTheCommitTokenGone,
     /// As `AfterTheCommit`, and from then on nobody reaches the store.
     AfterTheCommitStoreAway,
+    /// As `AfterTheCommit`, and from then on the store takes connections and says nothing on them after the login.
+    AfterTheCommitStoreSilent,
     /// The store never gets the commit and does not notice that the server is gone: the call's transaction stays open
     /// until the test ends it.
     StaysOpen,
@@ -51,6 +53,7 @@ struct Link {
     /// The test ends the transaction of `StaysOpen`.
     ended: watch::Sender<bool>,
     away: AtomicBool,
+    silent: AtomicBool,
 }
 
 /// No step of a break lasts longer on a working store.
@@ -111,8 +114,24 @@ async fn until_one_waits(direct: &PgPool, backend: i32) -> anyhow::Result<()> {
     }
 }
 
+/// Return when no transaction in the store waits for another one.
+async fn until_nobody_waits(direct: &PgPool) -> anyhow::Result<()> {
+    loop {
+        let waits: bool = sqlx::query_scalar(
+            "select exists (select from pg_stat_activity where datname = current_database() \
+             and cardinality(pg_blocking_pids(pid)) > 0)",
+        )
+        .fetch_one(direct)
+        .await?;
+        if !waits {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Pass everything on between the server and the store, up to the break. Every other connection works, unless the
-/// store is away.
+/// store is away or silent. A connection from before the silence ends, and a later one gets no word after its login.
 async fn relay(server: TcpStream, store: TcpStream, link: Arc<Link>) -> anyhow::Result<()> {
     server.set_nodelay(true)?;
     store.set_nodelay(true)?;
@@ -120,13 +139,14 @@ async fn relay(server: TcpStream, store: TcpStream, link: Arc<Link>) -> anyhow::
     let (from_store, mut to_store) = store.into_split();
     let (mut asked, mut answered) = (Messages::new(from_server, 0), Messages::new(from_store, 1));
     let (mut audited, mut backend) = (false, 0);
+    let (silent, mut logged_in) = (link.silent.load(Ordering::SeqCst), false);
     let commit = loop {
         tokio::select! {
             message = asked.next() => {
                 let Some(message) = message? else {
                     return Ok(());
                 };
-                if link.away.load(Ordering::SeqCst) {
+                if link.away.load(Ordering::SeqCst) || (!silent && link.silent.load(Ordering::SeqCst)) {
                     return Ok(());
                 }
                 audited |= holds(&message, b"insert into audit_event");
@@ -147,6 +167,10 @@ async fn relay(server: TcpStream, store: TcpStream, link: Arc<Link>) -> anyhow::
                 if message[0] == b'K' {
                     backend = i32::from_be_bytes(message[5..9].try_into()?);
                 }
+                if silent && logged_in {
+                    continue;
+                }
+                logged_in |= message[0] == b'Z';
                 to_server.write_all(&message).await?;
             }
         }
@@ -178,7 +202,10 @@ async fn relay(server: TcpStream, store: TcpStream, link: Arc<Link>) -> anyhow::
                 to_server.shutdown().await?;
                 return until_one_waits(&link.direct, backend).await;
             }
-            Break::AfterTheCommit | Break::AfterTheCommitTokenGone | Break::AfterTheCommitStoreAway => {}
+            Break::AfterTheCommit
+            | Break::AfterTheCommitTokenGone
+            | Break::AfterTheCommitStoreAway
+            | Break::AfterTheCommitStoreSilent => {}
         }
         to_store.write_all(&commit).await?;
         // read on until the store is ready for the next query: then the transaction is over
@@ -200,6 +227,8 @@ async fn relay(server: TcpStream, store: TcpStream, link: Arc<Link>) -> anyhow::
     tokio::time::timeout(LIMIT, the_break).await??;
     link.away
         .store(link.at == Break::AfterTheCommitStoreAway, Ordering::SeqCst);
+    link.silent
+        .store(link.at == Break::AfterTheCommitStoreSilent, Ordering::SeqCst);
     link.broken.send_replace(true);
     if link.at == Break::StaysOpen {
         // both ways to the store stay open until then
@@ -222,6 +251,7 @@ async fn through_relay(w: &mut World, at: Break) -> anyhow::Result<Arc<Link>> {
         broken: watch::Sender::new(false),
         ended: watch::Sender::new(false),
         away: AtomicBool::new(false),
+        silent: AtomicBool::new(false),
     });
     let seen = link.clone();
     tokio::spawn(async move {
@@ -284,7 +314,11 @@ fn proposal() -> (&'static str, Value) {
 
 /// One call, with an end also when the store hangs.
 async fn ask(c: &Client, tool: &str, args: Value) -> anyhow::Result<ToolRes> {
-    tokio::time::timeout(LIMIT * 2, c.call_tool(tool, args))
+    ask_within(LIMIT * 2, c, tool, args).await
+}
+
+async fn ask_within(limit: Duration, c: &Client, tool: &str, args: Value) -> anyhow::Result<ToolRes> {
+    tokio::time::timeout(limit, c.call_tool(tool, args))
         .await
         .context("the call did not end")?
 }
@@ -303,7 +337,12 @@ async fn broken_at(
     let link = through_relay(&mut w, at).await?;
     let c = w.connect_real(&tok).await?;
     // the test looks at the store before it looks at an error
-    let answer = ask(&c, tool, args).await;
+    let limit = if at == Break::AfterTheCommitStoreSilent {
+        LIMIT
+    } else {
+        LIMIT * 2
+    };
+    let answer = ask_within(limit, &c, tool, args).await;
     if at == Break::Never {
         assert!(
             !link.taken.load(Ordering::SeqCst),
@@ -450,6 +489,27 @@ async fn a_proposal_with_the_store_away_has_an_unknown_outcome() -> R {
     Ok(())
 }
 
+/// The store takes the new connection and never answers on it: the call ends all the same, and the connection it gave
+/// up does not keep its place in the pool.
+#[tokio::test]
+async fn a_proposal_with_a_silent_store_has_an_unknown_outcome() -> R {
+    let (w, .., answer) = broken_at(Break::AfterTheCommitStoreSilent, proposal()).await?;
+    assert!(
+        matches!(&answer, Ok(a) if a.is_error && a.sc["code"] == "outcome_unknown"),
+        "the agent was told: {answer:?}"
+    );
+    let free = async {
+        while w.rt.pool.size() as usize > w.rt.pool.num_idle() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let freed = tokio::time::timeout(LIMIT, free).await.is_ok();
+    assert!(freed, "a connection that says nothing keeps its place");
+    assert_eq!(written(&w).await?, (rows(&["ok", "ok"]), 2));
+    assert_eq!(proposals(&w).await?, 1);
+    Ok(())
+}
+
 /// With a `request_id` the same call may be sent again, and it is saved once.
 #[tokio::test]
 async fn a_proposal_with_a_request_id_may_be_sent_again_after_an_unknown_outcome() -> R {
@@ -489,6 +549,12 @@ async fn a_proposal_that_names_no_profile_is_not_safe_to_send_again() -> R {
     Ok(())
 }
 
+/// The wait for a transaction that stays open ends in the store too, and not only in the server.
+async fn the_wait_ends_in_the_store(w: &World) {
+    let ended = tokio::time::timeout(LIMIT, until_nobody_waits(&w.db.pool)).await;
+    assert!(matches!(ended, Ok(Ok(()))), "somebody still waits: {ended:?}");
+}
+
 /// The call's own transaction never ends: the wait for it does, and nothing is known of the call.
 #[tokio::test]
 async fn a_proposal_whose_transaction_stays_open_has_an_unknown_outcome() -> R {
@@ -497,6 +563,7 @@ async fn a_proposal_whose_transaction_stays_open_has_an_unknown_outcome() -> R {
         matches!(&answer, Ok(a) if a.is_error && a.sc["code"] == "outcome_unknown"),
         "the agent was told: {answer:?}"
     );
+    the_wait_ends_in_the_store(&w).await;
     link.ended.send_replace(true);
     // the next call waits until the store has undone the lost one
     let (tool, args) = proposal();
@@ -514,6 +581,7 @@ async fn a_search_whose_transaction_stays_open_ends() -> R {
         matches!(&answer, Err(e) if e.to_string().contains("Internal error")),
         "the agent was told: {answer:?}"
     );
+    the_wait_ends_in_the_store(&w).await;
     link.ended.send_replace(true);
     let (tool, args) = search();
     ask(&c, tool, args).await?.ok();

@@ -35,6 +35,7 @@ pub mod wearables;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use ownhealth_core::access::{self, Permission, Principal, ProfileRef, Scopes};
@@ -974,13 +975,19 @@ async fn write_tool_audit(
 
 // ---------------------------------------------------------------- pipeline ----
 
-/// How long a call whose last commit failed waits for its own transaction to end. A commit that the database still
-/// carries out ends well within this time. A transaction that stays open longer has lost its server, and the database
-/// can take hours to notice.
-const LOST_COMMIT_WAIT: &str = "set local lock_timeout = '10s'";
+/// How long a call whose last commit failed looks for what became of it, with the wait for a connection. The database
+/// may be away, or keep a connection open and answer nothing on it.
+const LOST_COMMIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long that call waits for its own transaction to end. A commit that the database still carries out ends well
+/// within this time. A transaction that stays open longer has lost its server, and the database can take hours to
+/// notice. A little less than [`LOST_COMMIT_LIMIT`], so the wait ends in the database too: a query that only this
+/// process gave up would go on there.
+const LOST_COMMIT_WAIT: &str = "set local lock_timeout = '9s'";
 
 /// Count a call that gave no answer. `row` is the audit row of a call whose last commit failed: the last value
 /// tells whether that row is stored, and with it the whole call. The one before it is false when the token is gone.
+/// With a `row` it ends within [`LOST_COMMIT_LIMIT`].
 async fn count_or_find(
     rt: &Runtime,
     token_id: Uuid,
@@ -988,23 +995,30 @@ async fn count_or_find(
     name: &str,
     row: Option<AuditRow>,
 ) -> Result<(Transaction<'static, Postgres>, bool, bool), Error> {
-    let mut tx = rt.pool.begin().await?;
-    // Count first, then ask. The call's own transaction may still run in the database, and it holds the usage
-    // row of this token and day. The count waits for that row, so it returns only when that transaction is over,
-    // and the answer cannot change any more. A deleted token is no exception: its usage row goes with it, so the
-    // deletion waited too. When the wait runs out, nothing is known of the call.
-    if row.is_some() {
-        sqlx::query(LOST_COMMIT_WAIT).execute(&mut *tx).await?;
-    }
-    let counted = limits::count_refused(&mut tx, token_id, day).await?;
-    if row.is_some() {
-        sqlx::query("reset lock_timeout").execute(&mut *tx).await?;
-    }
-    let stored = match row {
-        Some(row) => is_stored(&mut tx, row, token_id, name).await?,
-        None => false,
+    let Some(row) = row else {
+        let mut tx = rt.pool.begin().await?;
+        let counted = limits::count_refused(&mut tx, token_id, day).await?;
+        return Ok((tx, counted, false));
     };
-    Ok((tx, counted, stored))
+    let find = async {
+        let mut conn = rt.pool.acquire().await?;
+        // The pool asks a connection that comes back whether it still works, and waits for the answer without an end.
+        // This one may never answer, and would keep its place in the pool.
+        conn.close_on_drop();
+        let mut tx: Transaction<'static, Postgres> = Transaction::begin(conn, None).await?;
+        // Count first, then ask. The call's own transaction may still run in the database, and it holds the usage
+        // row of this token and day. The count waits for that row, so it returns only when that transaction is over,
+        // and the answer cannot change any more. A deleted token is no exception: its usage row goes with it, so the
+        // deletion waited too. When the wait runs out, nothing is known of the call.
+        sqlx::query(LOST_COMMIT_WAIT).execute(&mut *tx).await?;
+        let counted = limits::count_refused(&mut tx, token_id, day).await?;
+        sqlx::query("reset lock_timeout").execute(&mut *tx).await?;
+        let stored = is_stored(&mut tx, row, token_id, name).await?;
+        Ok::<_, Error>((tx, counted, stored))
+    };
+    tokio::time::timeout(LOST_COMMIT_LIMIT, find)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "the database does not answer"))?
 }
 
 /// Run one tools/call and return the CallToolResult as JSON.

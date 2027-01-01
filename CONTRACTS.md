@@ -220,8 +220,8 @@ Rules every tool follows (mcp.md 3, 9):
   agent_note|person_note>, "text": ...}` via `core::text::untrusted`.
 - Tool errors are `isError: true` with `code`, `message`, `fix` (`profile_not_granted`, `scope_missing`,
   `rate_limited`, `egress_budget_exhausted`, `genome_lookup_cap`, `propose_cap`, `bad_input`,
-  `outcome_unknown` when the database stops answering while a call that writes is being saved, or the
-  transaction of that call is still open ten seconds later).
+  `outcome_unknown` when the database stops answering while a call that writes is being saved, and
+  OwnHealth cannot find out within ten seconds whether it is saved).
 - Limits per token (mcp.md 9.4): 60 calls/min burst 20; 2 000 facts and 2 MB per day; 200 lookups per
   day; 50 proposals per day, 200 rows per call. Counters live in Postgres.
 - Every call writes one `audit_event` for the call (`via = "mcp"`, `tool`, codes and ids only, free-text args
