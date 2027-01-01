@@ -25,6 +25,7 @@ use ownhealth_core::documents::{LEFT_WITH_EXPORT, REIMPORTED_EXPORTS};
 use ownhealth_core::ingest::ImportSummary;
 use ownhealth_core::jobs::{Job, JobError};
 use ownhealth_core::lifecycle::{self, LIFECYCLE_TABLES};
+use ownhealth_core::lock_set::lock_record_writers;
 use ownhealth_core::review_locks::DocumentState;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -262,6 +263,7 @@ pub fn retract_locked_document_facts<'c>(
         let mut observations: Vec<Value> = Vec::new();
         let leaving: Vec<Uuid> = state.tree.keys().copied().chain([document_id]).collect();
         let mut records = Map::new();
+        lock_printed_results(&mut *conn, &leaving).await?;
         let children: Vec<Uuid> = sqlx::query_scalar(
             "update document set status = 'retracted', status_reason = $2, \
              flags = flags || jsonb_build_object($4::text, true) where flags->>'parent_document' = $1 \
@@ -402,6 +404,22 @@ pub fn retract_locked_document_facts<'c>(
             "documents": children.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         }))
     })
+}
+
+/// Takes the turn of each person whose printed reports are among `documents`, before the first result is locked. An
+/// import of a printed report takes it too, and locks the results that it cites in the order of its page.
+async fn lock_printed_results(conn: &mut PgConnection, documents: &[Uuid]) -> Result<()> {
+    let persons: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct profile_id from document where id = any($1) and profile_id is not null \
+         and (mime = 'application/pdf' or mime like 'image/%') order by profile_id",
+    )
+    .bind(documents)
+    .fetch_all(&mut *conn)
+    .await?;
+    for person in persons {
+        lock_record_writers(&mut *conn, person, &["observation"]).await?;
+    }
+    Ok(())
 }
 
 /// The exports of the same kind and profile that are still active, and locked with the retraction

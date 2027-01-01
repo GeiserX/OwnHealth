@@ -15,6 +15,7 @@ use ownhealth_core::dedup::{
     match_observation, match_observations, simhash64, store_page_fingerprint,
 };
 use ownhealth_core::ingest::ImportSummary;
+use ownhealth_core::lock_set::lock_record_writers;
 use ownhealth_core::observations::{
     CommitOptions, EffectivePrecision, ObservationIn, confirm_observation, get_observation, keep_labels,
     only_derived_again, supersede_observation_with_options,
@@ -627,6 +628,8 @@ async fn import_locked(
             .execute(&mut *conn)
             .await?;
     }
+    // the person's turn, before the first stored result is locked: each report names results in the order of its own page
+    lock_record_writers(&mut *conn, profile_id, &["observation"]).await?;
     let copy_rows = if copies.is_empty() {
         None
     } else {
@@ -634,6 +637,7 @@ async fn import_locked(
     };
     let old_rows = edition_results(&mut *conn, &editions_of).await?;
     let provisional = cls.report_status == "preliminary";
+    let mut confirmed = BTreeSet::new();
 
     for NormalizedRow {
         allowance,
@@ -731,7 +735,8 @@ async fn import_locked(
                 && editions_of.of(old) == Some(EditionMatch::Sample)
             {
                 if link_confirmed_row(&mut *conn, run_id, document_id, &cand, old.id).await? {
-                    if old.status == "provisional" && !provisional {
+                    // once, also when the report prints the row twice
+                    if old.status == "provisional" && !provisional && confirmed.insert(old.id) {
                         confirm_observation(&mut *conn, old.id).await?;
                     }
                     // A final row may also be the final form of a sensitive provisional result. Only who
