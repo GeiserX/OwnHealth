@@ -3511,7 +3511,7 @@ async fn the_archive_of_a_person_of_age_has_their_own_alert_with_its_file() -> R
     Ok(())
 }
 
-/// Counts the SQL statements of a request.
+/// Counts the queries of a request, as sqlx logs them.
 struct CountQueries(Arc<AtomicUsize>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountQueries {
@@ -3526,9 +3526,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountQueries {
     }
 }
 
-/// The guardians open a full page of the inbox. A thousand older alerts of the person cost no statement more, because the
-/// query of the list leaves them out. Alerts of the guardians whose change is hidden now cost two statements for 200 of
-/// them, in the list and in the count: the next batch, and one question for the whole batch.
+/// The guardians open a full page of the inbox. A thousand older alerts of the person cost no query more, because the
+/// query of the list leaves them out. Alerts of the guardians whose change is hidden now cost five logged queries for
+/// 200 of them, in the list and in the count: the next batch, one question for the whole batch, and three around that
+/// question, which open its savepoint with JIT off and end it.
 #[tokio::test]
 async fn a_page_costs_the_same_with_a_thousand_alerts_of_the_other_reader() -> R {
     let mut e = env().await?;
@@ -3588,9 +3589,102 @@ async fn a_page_costs_the_same_with_a_thousand_alerts_of_the_other_reader() -> R
     let batches = 1000 / usize::try_from(SCAN_BATCH)?;
     assert_eq!(
         page().await?,
-        (queries + 2 * 2 * batches, alone),
+        (queries + 2 * 5 * batches, alone),
         "a thousand alerts of the guardians that do not show"
     );
+    Ok(())
+}
+
+/// Every question with the rules of the ClinVar changes runs without JIT, and a connection that comes back has it on
+/// again: PostgreSQL compiled such a question for up to 5.4 s in the measured case (#707). `genome_event_reader`, which
+/// every such question reads, is a view here. It counts whether JIT is on when a statement with the rules reads it, in a
+/// sequence, which keeps the count when the transaction is rolled back.
+#[tokio::test]
+async fn the_rules_of_a_change_run_without_jit_and_leave_it_on() -> R {
+    let e = env().await?;
+    sqlx::raw_sql(
+        "create sequence rules_with_jit; create sequence rules_without_jit; \
+         create function count_rules() returns boolean language plpgsql stable as $$ begin \
+           if current_query() like '%from genome_finding gn %' or current_query() like '%from genome_finding gs %' then \
+             perform nextval((case current_setting('jit') when 'on' then 'rules_with_jit' else 'rules_without_jit' end)::regclass); \
+           end if; \
+           return true; \
+         end $$; \
+         alter table genome_event_reader rename to genome_event_reader_row; \
+         create view genome_event_reader as select * from genome_event_reader_row where count_rules();",
+    )
+    .execute(&e.db.pool)
+    .await?;
+    let asked = async || -> anyhow::Result<(bool, bool)> {
+        let counts: (bool, bool) =
+            sqlx::query_as("select a.is_called, b.is_called from rules_with_jit a, rules_without_jit b")
+                .fetch_one(&e.db.pool)
+                .await?;
+        sqlx::raw_sql("alter sequence rules_with_jit restart; alter sequence rules_without_jit restart")
+            .execute(&e.db.pool)
+            .await?;
+        // whoever gets one of these connections next has JIT again
+        let mut open = Vec::new();
+        for _ in 0..e.db.pool.size() {
+            let mut c = e.db.pool.acquire().await?;
+            let jit: String = sqlx::query_scalar("show jit").fetch_one(&mut *c).await?;
+            assert_eq!(jit, "on", "the next user of a connection");
+            open.push(c);
+        }
+        Ok(counts)
+    };
+
+    // a change that the guardians read, so every reader below has an answer to give
+    e.files_with_a_change(&[("SHOWS", Some(dpyd("pgx", A)))], false).await?;
+    assert_eq!(asked().await?, (false, true), "the comparison");
+    let page = events(&e.rt, &e.guardian(), "lucia")
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(page["events"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(asked().await?, (false, true), "the list of the app");
+    let page = e
+        .tool("list_genome_comparisons", json!({"profile": "lucia", "view": "events"}))
+        .await?;
+    assert_eq!(page["data"]["items"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(asked().await?, (false, true), "the list of an agent");
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+    assert_eq!(asked().await?, (false, true), "the inbox");
+    let archive = e.archive("lucia").await?;
+    let changes = archive.iter().find(|(file, _)| file == "ownhealth/genome_event.ndjson");
+    assert_eq!(
+        changes.map(|(_, rows)| rows.len()),
+        Some(1),
+        "the change in the archive"
+    );
+    assert_eq!(asked().await?, (false, true), "the archive");
+    Ok(())
+}
+
+/// The setting `jit` for the next statement.
+async fn jit(conn: &mut sqlx::PgConnection) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar("show jit").fetch_one(conn).await?)
+}
+
+/// The caller goes on in its own transaction. It has JIT as it was before the question: after the answer, and after a
+/// question that was only dropped. That holds too for a caller who had switched it off.
+#[tokio::test]
+async fn a_caller_has_jit_as_before_in_the_same_transaction() -> R {
+    let e = env().await?;
+    let mut tx = e.db.pool.begin().await?;
+    for own in ["on", "off"] {
+        if own == "off" {
+            sqlx::query("set local jit = off").execute(&mut *tx).await?;
+        }
+        assert_eq!(jit(&mut tx).await?, own, "before the question");
+        let mut ask = withdrawal::without_jit(&mut tx).await?;
+        assert_eq!(jit(&mut ask).await?, "off", "in the question");
+        withdrawal::jit_as_before(ask).await?;
+        assert_eq!(jit(&mut tx).await?, own, "after the answer");
+        let mut ask = withdrawal::without_jit(&mut tx).await?;
+        assert_eq!(jit(&mut ask).await?, "off", "in a question that is dropped");
+        drop(ask);
+        assert_eq!(jit(&mut tx).await?, own, "after a question that was dropped");
+    }
     Ok(())
 }
 

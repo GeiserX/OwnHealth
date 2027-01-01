@@ -325,7 +325,8 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
         Vec::new()
     } else {
         let on_file = ownhealth_genome::withdrawal::on_file(&mut *call.conn).await?;
-        sqlx::query_as::<_, EventRow>(AssertSqlSafe(format!(
+        let mut ask = ownhealth_genome::withdrawal::without_jit(&mut *call.conn).await?;
+        let rows = sqlx::query_as::<_, EventRow>(AssertSqlSafe(format!(
             "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, \
              e.old, e.new, e.release_from, e.release_to, e.alerted, e.fact_id, d.assay, d.src_id, f.verification_status \
              from genome_event e \
@@ -348,8 +349,10 @@ pub async fn list_genome_comparisons(call: &mut Call<'_>) -> ToolResult<Answer> 
         .bind(profile_id)
         .bind(cutoff)
         .bind(&visible_dataset_ids)
-        .fetch_all(&mut *call.conn)
-        .await?
+        .fetch_all(&mut *ask)
+        .await?;
+        ownhealth_genome::withdrawal::jit_as_before(ask).await?;
+        rows
     };
     rows.retain(|row| !(gate.minor && (row.sensitive || row.adult_onset || row.carrier)));
     one_line_each(&mut rows, |row| {
