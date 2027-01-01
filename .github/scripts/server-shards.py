@@ -44,14 +44,18 @@ SHARD_1_EXTRA_SECS = 15.0
 # round-robin across shards rather than piling onto one shard).
 DEFAULT_UNKNOWN_SECS = 2.0
 
-# Recorded durations (seconds, >= 5.0 s) from ubuntu-latest CI run 52723619649.
+# Recorded durations (seconds, >= 5.0 s) from ubuntu-latest CI run 52723619649. The ClinVar and
+# minor rule programs are from run 52972308403, where clinvar was cut off after 1210 s: estimated.
 # Used ONLY for load-balancing weights; the set of programs to run always comes from Cargo.
 RECORDED_SECS: dict[str, float] = {
+    "ownhealth-genome:test:clinvar": 1900.0,
     "ownhealth-api:test:records": 233.4,
     "ownhealth-api:test:review": 195.8,
     "ownhealth-ocr:test:scanner_ocr_layer": 151.7,
     "ownhealth-devices:lib:ownhealth_devices": 135.8,
     "ownhealth-ocr:test:ocr_off": 113.8,
+    "ownhealth-ops:test:backup_minor_rule": 114.8,
+    "ownhealth:test:clinvar_upgrade": 91.3,
     "ownhealth-ops:test:backup": 88.2,
     "ownhealth-api:test:cycle_history": 63.8,
     "ownhealth:test:summary_pdf": 63.2,
@@ -102,7 +106,6 @@ RECORDED_SECS: dict[str, float] = {
     "ownhealth:test:review_lock_order": 15.1,
     "ownhealth-ops:test:export": 14.8,
     "ownhealth-devices:test:cgm_csv": 14.6,
-    "ownhealth-genome:test:clinvar": 14.6,
     "ownhealth-api:test:linked_sensitive": 14.2,
     "ownhealth-api:test:source_printed": 14.2,
     "ownhealth-ingest-structured:test:shc": 13.4,

@@ -10,6 +10,11 @@
 		"vcf": "Coverage from the calls VCF",
 		"facts_only": "Coverage limited to alternate calls in the imported facts",
 		"no_visible_changes": "No visible changes in this release.",
+		"list_rating": "The ClinVar rating of each finding is the one in the genome file. Later changes are in the ClinVar history below.",
+		"starts_next": "ClinVar alerts from before the upgrade are not shown now. This lasts until a ClinVar release has been compared. The comparison starts anew with that release, and older alerts may appear again then. If no release arrives, an owner or guardian in this household can switch on the ClinVar weekly check in Settings. A server without internet also needs the path of a ClinVar file there.",
+		"starts": "ClinVar changes are compared anew from the release of {release}. The present findings are in the list.",
+		"failed_help": "The file with the calls cannot be read, so new ClinVar releases are not compared. Import the genome again with a calls file (VCF) that can be read.",
+		"unsupported_help": "Only a genome made with GRCh38 can be compared. Import one made with GRCh38 to get ClinVar changes.",
 		"empty_history": "No ClinVar changes to show."
 	},
 	"es": {
@@ -23,6 +28,11 @@
 		"vcf": "Cobertura del VCF de variantes",
 		"facts_only": "Cobertura limitada a las variantes alternativas del archivo importado",
 		"no_visible_changes": "No hay cambios visibles en esta versión.",
+		"list_rating": "La clasificación de ClinVar de cada hallazgo es la del archivo del genoma. Los cambios posteriores están más abajo, en el historial de ClinVar.",
+		"starts_next": "Ahora no se muestran los avisos de ClinVar anteriores a la actualización. Será así hasta que se compare una versión de ClinVar. La comparación empieza de nuevo con esa versión, y entonces pueden volver a aparecer avisos anteriores. Si no llega ninguna versión, un titular o tutor de este hogar puede activar la revisión semanal de ClinVar en Ajustes. Un servidor sin internet necesita además que se indique allí la ruta de un archivo de ClinVar.",
+		"starts": "Los cambios de ClinVar se comparan de nuevo desde la versión del {release}. Los hallazgos actuales están en la lista.",
+		"failed_help": "No se puede leer el archivo de variantes, así que las versiones nuevas de ClinVar no se comparan. Importa el genoma otra vez con un archivo de variantes (VCF) que se pueda leer.",
+		"unsupported_help": "Solo se puede comparar un genoma hecho con GRCh38. Importa uno hecho con GRCh38 para recibir los cambios de ClinVar.",
 		"empty_history": "No hay cambios de ClinVar que mostrar."
 	},
 	"ca": {
@@ -36,6 +46,11 @@
 		"vcf": "Cobertura del VCF de variants",
 		"facts_only": "Cobertura limitada a les variants alternatives del fitxer importat",
 		"no_visible_changes": "No hi ha canvis visibles en aquesta versió.",
+		"list_rating": "La classificació de ClinVar de cada troballa és la del fitxer del genoma. Els canvis posteriors són més avall, a l'historial de ClinVar.",
+		"starts_next": "Ara no es mostren els avisos de ClinVar anteriors a l'actualització. Serà així fins que es compari una versió de ClinVar. La comparació comença de nou amb aquesta versió, i llavors poden tornar a aparèixer avisos anteriors. Si no arriba cap versió, un titular o tutor d'aquesta llar pot activar la revisió setmanal de ClinVar a Configuració. Un servidor sense internet necessita, a més, que s'hi indiqui la ruta d'un fitxer de ClinVar.",
+		"starts": "Els canvis de ClinVar es comparen de nou des de la versió del {release}. Les troballes actuals són a la llista.",
+		"failed_help": "No es pot llegir el fitxer de variants, així que les versions noves de ClinVar no es comparen. Importa el genoma una altra vegada amb un fitxer de variants (VCF) que es pugui llegir.",
+		"unsupported_help": "Només es pot comparar un genoma fet amb GRCh38. Importa'n un de fet amb GRCh38 per rebre els canvis de ClinVar.",
 		"empty_history": "No hi ha canvis de ClinVar per mostrar."
 	},
 	"de": {
@@ -49,6 +64,11 @@
 		"vcf": "Abdeckung aus der VCF-Datei",
 		"facts_only": "Abdeckung auf alternative Allele in der importierten Datei begrenzt",
 		"no_visible_changes": "Keine sichtbaren Änderungen in dieser Version.",
+		"list_rating": "Die ClinVar-Einstufung jedes Befunds stammt aus der Genomdatei. Spätere Änderungen stehen unten im ClinVar-Verlauf.",
+		"starts_next": "ClinVar-Hinweise aus der Zeit vor dem Upgrade werden jetzt nicht angezeigt. Das gilt, bis eine ClinVar-Version verglichen wurde. Mit dieser Version beginnt der Vergleich neu, und ältere Hinweise können dann noch einmal erscheinen. Wenn keine Version ankommt, kann ein Inhaber oder Vormund in diesem Haushalt die wöchentliche ClinVar-Prüfung in den Einstellungen einschalten. Ein Server ohne Internet braucht dort außerdem den Pfad zu einer ClinVar-Datei.",
+		"starts": "ClinVar-Änderungen werden ab der Version vom {release} neu verglichen. Die aktuellen Befunde stehen in der Liste.",
+		"failed_help": "Die Variantendatei ist nicht lesbar, deshalb werden neue ClinVar-Versionen nicht verglichen. Importiere das Genom noch einmal mit einer lesbaren Variantendatei (VCF).",
+		"unsupported_help": "Nur ein mit GRCh38 erstelltes Genom kann verglichen werden. Importiere eines mit GRCh38, um ClinVar-Änderungen zu erhalten.",
 		"empty_history": "Keine anzeigbaren ClinVar-Änderungen."
 	},
 	"fr": {
@@ -62,6 +82,11 @@
 		"vcf": "Couverture du fichier VCF de variants",
 		"facts_only": "Couverture limitée aux allèles alternatifs du fichier importé",
 		"no_visible_changes": "Aucun changement visible dans cette version.",
+		"list_rating": "La classification ClinVar de chaque résultat est celle du fichier du génome. Les changements ultérieurs sont plus bas, dans l'historique ClinVar.",
+		"starts_next": "Les alertes ClinVar d'avant la mise à jour ne sont pas affichées pour le moment. Cela dure jusqu'à ce qu'une version de ClinVar soit comparée. La comparaison recommence avec cette version, et d'anciennes alertes peuvent alors réapparaître. Si aucune version n'arrive, un titulaire ou un tuteur de ce foyer peut activer la vérification hebdomadaire ClinVar dans Réglages. Un serveur sans internet a aussi besoin du chemin d'un fichier ClinVar, à indiquer au même endroit.",
+		"starts": "Les changements de ClinVar sont comparés à nouveau à partir de la version du {release}. Les résultats actuels sont dans la liste.",
+		"failed_help": "Le fichier de variants est illisible, donc les nouvelles versions de ClinVar ne sont pas comparées. Importez à nouveau le génome avec un fichier de variants (VCF) lisible.",
+		"unsupported_help": "Seul un génome fait avec GRCh38 peut être comparé. Importez-en un fait avec GRCh38 pour recevoir les changements de ClinVar.",
 		"empty_history": "Aucun changement ClinVar à afficher."
 	},
 	"it": {
@@ -75,6 +100,11 @@
 		"vcf": "Copertura del file VCF delle varianti",
 		"facts_only": "Copertura limitata agli alleli alternativi nel file importato",
 		"no_visible_changes": "Nessuna modifica visibile in questa versione.",
+		"list_rating": "La classificazione ClinVar di ogni risultato è quella del file del genoma. Le modifiche successive sono più in basso, nella cronologia di ClinVar.",
+		"starts_next": "Gli avvisi di ClinVar precedenti all'aggiornamento ora non sono mostrati. Sarà così fino a quando non viene confrontata una versione di ClinVar. Il confronto ricomincia con quella versione, e allora possono riapparire avvisi precedenti. Se non arriva nessuna versione, un titolare o un tutore di questo nucleo familiare può attivare il controllo settimanale ClinVar in Impostazioni. Un server senza internet ha bisogno anche del percorso di un file ClinVar, da indicare nello stesso punto.",
+		"starts": "Le modifiche di ClinVar sono confrontate di nuovo a partire dalla versione del {release}. I risultati attuali sono nell'elenco.",
+		"failed_help": "Il file delle varianti non è leggibile, quindi le nuove versioni di ClinVar non vengono confrontate. Importa di nuovo il genoma con un file delle varianti (VCF) leggibile.",
+		"unsupported_help": "Si può confrontare solo un genoma fatto con GRCh38. Importane uno fatto con GRCh38 per ricevere le modifiche di ClinVar.",
 		"empty_history": "Nessuna modifica di ClinVar da mostrare."
 	},
 	"pt": {
@@ -88,6 +118,11 @@
 		"vcf": "Cobertura do ficheiro VCF de variantes",
 		"facts_only": "Cobertura limitada aos alelos alternativos no ficheiro importado",
 		"no_visible_changes": "Sem alterações visíveis nesta versão.",
+		"list_rating": "A classificação do ClinVar de cada resultado é a do ficheiro do genoma. As alterações posteriores estão mais abaixo, no histórico do ClinVar.",
+		"starts_next": "Os alertas do ClinVar anteriores à atualização não são mostrados agora. Será assim até ser comparada uma versão do ClinVar. A comparação recomeça com essa versão, e alertas anteriores podem então aparecer de novo. Se não chegar nenhuma versão, um titular ou tutor deste agregado pode ativar a verificação semanal do ClinVar em Definições. Um servidor sem internet precisa também do caminho de um ficheiro do ClinVar, indicado no mesmo sítio.",
+		"starts": "As alterações do ClinVar são comparadas de novo a partir da versão de {release}. Os resultados atuais estão na lista.",
+		"failed_help": "O ficheiro de variantes não pode ser lido, por isso as novas versões do ClinVar não são comparadas. Importe de novo o genoma com um ficheiro de variantes (VCF) que possa ser lido.",
+		"unsupported_help": "Só um genoma feito com GRCh38 pode ser comparado. Importe um feito com GRCh38 para receber as alterações do ClinVar.",
 		"empty_history": "Sem alterações do ClinVar para mostrar."
 	}
 }

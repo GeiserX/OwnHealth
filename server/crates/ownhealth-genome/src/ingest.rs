@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use ownhealth_core::blobs::{BlobOwner, BlobStore, sha256_hex_to_bytes};
 use ownhealth_core::ids::short;
 use ownhealth_core::ingest::ImportSummary;
-use ownhealth_core::lock_set::{RowMode, lock_profiles};
+use ownhealth_core::lock_set::{RowMode, lock_clinvar_turn, lock_profiles};
 use ownhealth_core::provenance::{SrcIn, SrcRef, ensure_src};
 use ownhealth_core::{Error, Result};
 use serde_json::{Map, Value, json};
@@ -174,9 +174,13 @@ pub async fn recheck_stored_flags(pool: &sqlx::PgPool) -> Result<usize> {
     let persons: Vec<Uuid> = sqlx::query_scalar("select distinct profile_id from genome_dataset")
         .fetch_all(&mut *tx)
         .await?;
+    lock_clinvar_turn(&mut tx, &persons).await?;
     let persons: BTreeMap<Uuid, RowMode> = persons.into_iter().map(|id| (id, RowMode::Share)).collect();
     lock_profiles(&mut tx, &persons, None).await?;
     let raised = apply_to_stored(&mut tx, None, None).await?;
+    for &person in persons.keys() {
+        crate::clinvar::settle_alerts(&mut tx, person).await?;
+    }
     tx.commit().await?;
     Ok(raised)
 }

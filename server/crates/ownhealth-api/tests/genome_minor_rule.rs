@@ -1,21 +1,32 @@
 //! The minor rule must not say that a child has a hidden result (#561). Two children have the same genome file, but
 //! one file also holds results the rule keeps back. Every answer is the same for both. All data is made up.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use http::{Request, StatusCode, header};
 use ownhealth_api::routes::genome::{self, events::events};
 use ownhealth_auth::sessions;
+use ownhealth_auth::testing::sha256_hex;
 use ownhealth_auth::tokens::{TokenIn, create_token};
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Principal, all_scopes, set_grant};
+use ownhealth_core::access::{Principal, all_scopes, create_user, set_grant};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::testing::TestDb;
-use ownhealth_genome::{fact_id, synthetic, withdrawal};
-use regex::Regex;
+use ownhealth_genome::{clinvar, fact_id, synthetic, withdrawal};
+use ownhealth_mcp::review_shown::SCAN_BATCH;
+use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
+use sqlx::ConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing::metadata::LevelFilter;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 use uuid::Uuid;
 
 type R = anyhow::Result<()>;
@@ -161,14 +172,16 @@ impl Env {
         Ok(())
     }
 
-    /// A ClinVar change on file for the person, with one flag of the rule or none (`""`).
+    /// A ClinVar change on file for the person, with one flag of the rule or none (`""`), as this version stores it.
     async fn event(&self, slug: &str, flag: &str) -> anyhow::Result<Uuid> {
         Ok(sqlx::query_scalar(
-            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+            "with e as (insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
              carrier, old, new, release_from, release_to, alerted, fact_id) select profile_id, id, 999001, \
              'significance_changed', 'CFTR', $2 = 'sensitive', $2 = 'adult_onset', $2 = 'carrier', '{}', \
-             '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', '2026-10-12', true, null from genome_dataset \
-             where profile_id = $1 returning id",
+             '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', '2026-10-12', true, \
+             case when $2 = '' then (select f.fact_id from genome_finding f where f.dataset_id = genome_dataset.id \
+             and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) end from genome_dataset \
+             where profile_id = $1 returning id) insert into genome_event_reader (event_id) select id from e returning event_id",
         )
         .bind(self.fam.profile(slug))
         .bind(flag)
@@ -176,21 +189,76 @@ impl Env {
         .await?)
     }
 
-    /// The open alert of a change, worded as the ClinVar check words it when it raises one.
+    /// The person's open alert of a change, worded as the ClinVar check words it when it raises one. The guardians of a
+    /// minor get their own, if they can read the change.
     async fn alert(&self, event: Uuid, withheld: bool) -> anyhow::Result<Uuid> {
         let words = if withheld { WITHHELD } else { CHANGED };
         let payload = json!({"event_id": event, "withheld": withheld, "unconfirmed": false, "summary": words,
             "summary_en": words, "release_from": "2026-10-05", "release_to": "2026-10-12"});
-        Ok(sqlx::query_scalar(
+        let (alert, person): (Uuid, Uuid) = sqlx::query_as(
             "insert into review_item (household_id, profile_id, kind, ref_table, ref_id, document_id, reasons, payload) \
              select p.household_id, e.profile_id, 'genome_reinterpretation', 'genome_event', e.id, d.document_id, \
              '{clinvar_change}', $2 from genome_event e join genome_dataset d on d.id = e.dataset_id \
-             join profile p on p.id = e.profile_id where e.id = $1 returning id",
+             join profile p on p.id = e.profile_id where e.id = $1 returning id, profile_id",
         )
         .bind(event)
         .bind(payload)
         .fetch_one(&self.db.pool)
-        .await?)
+        .await?;
+        let mut c = self.db.pool.acquire().await?;
+        let minor = !clinvar::minors_among(&mut c, &[person]).await?.is_empty();
+        sqlx::query(
+            "insert into clinvar_alert (item_id, profile_id, variation_id, release_to, minor, for_a_minor) \
+             select $1, profile_id, variation_id, release_to, false, $3 from genome_event where id = $2",
+        )
+        .bind(alert)
+        .bind(event)
+        .bind(minor)
+        .execute(&mut *c)
+        .await?;
+        drop(c);
+        self.settle_alerts(person).await?;
+        Ok(alert)
+    }
+
+    /// The end of a comparison: the alerts of each reader follow the changes on file.
+    async fn settle_alerts(&self, person: Uuid) -> R {
+        let mut tx = self.db.pool.begin().await?;
+        withdrawal::lock_person(&mut tx, person).await?;
+        clinvar::settle_alerts(&mut tx, person).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn settle(&self, slug: &str) -> R {
+        self.settle_alerts(self.fam.profile(slug)).await
+    }
+
+    /// The one alert of the guardians on file.
+    async fn guardians_alert(&self) -> anyhow::Result<Uuid> {
+        Ok(sqlx::query_scalar("select item_id from clinvar_alert where minor")
+            .fetch_one(&self.db.pool)
+            .await?)
+    }
+
+    /// The owner of the household sets the age of majority in the app.
+    async fn household_says(&self, years: i32) -> R {
+        self.set("/api/household/settings", json!({"age_of_majority": years}))
+            .await
+    }
+
+    /// The owner changes a setting on the settings page, after a fresh sign-in.
+    async fn set(&self, uri: &str, setting: Value) -> R {
+        let mut c = self.db.pool.acquire().await?;
+        let secret = sessions::create_session(&mut c, self.fam.user("alex"), None, None, "passkey").await?;
+        drop(c);
+        let req = Request::put(uri)
+            .header("cookie", format!("{}={secret}", sessions::COOKIE))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(setting.to_string()))?;
+        let res = self.app.clone().oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::OK, "{setting}");
+        Ok(())
     }
 
     /// The answer of the app to `who`: the status and the body.
@@ -212,8 +280,8 @@ impl Env {
         Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
     }
 
-    /// The ZIP archive of the person as the guardian gets it: the rows of each file, and what the manifest counts.
-    async fn archive(&self, slug: &str) -> anyhow::Result<Vec<(String, Vec<Value>)>> {
+    /// The ZIP archive of the person as the guardian gets it.
+    async fn zip(&self, slug: &str) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
         let mut c = self.db.pool.acquire().await?;
         let secret = sessions::create_session(&mut c, self.fam.user("alex"), None, None, "passkey").await?;
         drop(c);
@@ -223,9 +291,13 @@ impl Env {
             .body(Body::from(json!({"fmt": "zip"}).to_string()))?;
         let res = self.app.clone().oneshot(req).await?;
         assert_eq!(res.status(), StatusCode::OK);
-        let zip = to_bytes(res.into_body(), 1 << 26).await?;
+        ownhealth_auth::testing::unzip(&to_bytes(res.into_body(), 1 << 26).await?)
+    }
+
+    /// The rows of each file of the archive, and what its manifest counts.
+    async fn archive(&self, slug: &str) -> anyhow::Result<Vec<(String, Vec<Value>)>> {
         let mut out = Vec::new();
-        for (name, body) in ownhealth_auth::testing::unzip(&zip)? {
+        for (name, body) in self.zip(slug).await? {
             if name.ends_with(".ndjson") {
                 let rows: Result<Vec<Value>, _> = String::from_utf8(body)?.lines().map(serde_json::from_str).collect();
                 out.push((name, rows?));
@@ -454,10 +526,14 @@ impl Env {
     }
 
     async fn tool(&self, name: &str, args: Value) -> anyhow::Result<Value> {
-        let body = self
-            .agent("tools/call", name, json!({"name": name, "arguments": args}))
-            .await?;
-        // two answers that are the same error compare nothing
+        let call = json!({"name": name, "arguments": args});
+        let mut body = self.agent("tools/call", name, call.clone()).await?;
+        // a test that reads many pages goes over the calls per second of one token
+        while let Some(wait) = body["result"]["structuredContent"]["retry_after_s"].as_f64() {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+            body = self.agent("tools/call", name, call.clone()).await?;
+        }
+        // two answers that are the same error compare nothing.
         assert!(body["result"].is_object(), "{name}: {body}");
         if name != "lookup_variant" {
             assert_ne!(body["result"]["isError"], true, "{name}: {body}");
@@ -713,7 +789,9 @@ fn hidden_id(gene: &str) -> String {
 
 /// A stored row without what differs between any two databases, in every column.
 fn stored_words(row: Value) -> Value {
-    let own = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9-]{10}T[0-9:.]{8,}(Z|[+-][0-9:]{5})|[0-9a-f]{64}";
+    // the hash of a page cursor covers the id of the last row on that page
+    let own =
+        "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9-]{10}T[0-9:.]{8,}(Z|[+-][0-9:]{5})|[0-9a-f]{64}|h:[0-9a-f]{12}";
     let text = same_words(row).to_string();
     let text = Regex::new(own).map_or(text.clone(), |r| r.replace_all(&text, "own").into_owned());
     serde_json::from_str(&text).unwrap_or_default()
@@ -828,7 +906,8 @@ async fn the_field_says_whether_the_rule_applies_to_the_person() -> R {
 /// age: only the switch for sensitive results still withholds its words.
 #[tokio::test]
 async fn a_hidden_alert_of_a_child_shows_once_the_child_is_of_age() -> R {
-    for flag in ["carrier", "adult_onset", "sensitive"] {
+    let flags = ["carrier", "adult_onset", "sensitive"];
+    for (flag, older_app) in flags.into_iter().flat_map(|flag| [(flag, false), (flag, true)]) {
         let e = env().await?;
         e.child(false).await?;
         let alert = e.alert(e.event("lucia", flag).await?, true).await?;
@@ -840,6 +919,11 @@ async fn a_hidden_alert_of_a_child_shows_once_the_child_is_of_age() -> R {
                 .await?;
         assert_eq!(stored, ("open".to_string(), true), "{flag}");
 
+        if older_app {
+            sqlx::query("update clinvar_alert set for_a_minor = null")
+                .execute(&e.db.pool)
+                .await?;
+        }
         // the alert is four days old, and the birthday was two days ago
         sqlx::query("update review_item set created_at = now() - interval '4 days' where id = $1")
             .bind(alert)
@@ -858,13 +942,17 @@ async fn a_hidden_alert_of_a_child_shows_once_the_child_is_of_age() -> R {
 /// raised no longer says so. Its words follow the normal rules all the same.
 #[tokio::test]
 async fn a_lower_age_of_majority_ends_the_withheld_words() -> R {
-    let e = env().await?;
-    e.child(false).await?;
-    e.born("lucia", 17).await?;
-    e.alert(e.event("lucia", "carrier").await?, true).await?;
-    assert_eq!(e.alerts("lucia").await?, Vec::<String>::new());
-    e.majority(16).await?;
-    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+    for (flag, first) in [("carrier", CHANGED), ("sensitive", WITHHELD)] {
+        let e = env().await?;
+        e.child(false).await?;
+        e.born("lucia", 17).await?;
+        e.alert(e.event("lucia", flag).await?, true).await?;
+        assert_eq!(e.alerts("lucia").await?, Vec::<String>::new(), "{flag}");
+        e.majority(16).await?;
+        assert_eq!(e.alerts("lucia").await?, [first], "{flag}");
+        e.switch("lucia", true).await?;
+        assert_eq!(e.alerts("lucia").await?, [CHANGED], "{flag}: the switch is on");
+    }
     Ok(())
 }
 
@@ -882,6 +970,7 @@ async fn an_alert_the_rule_lets_through_shows_for_a_child() -> R {
     e.alert(e.event("lucia", "carrier").await?, true).await?;
     assert_eq!(e.alerts("lucia").await?, Vec::<String>::new());
     e.event("lucia", "").await?;
+    e.settle("lucia").await?;
     assert_eq!(e.alerts("lucia").await?, [CHANGED]);
     Ok(())
 }
@@ -919,11 +1008,11 @@ async fn an_alert_gets_its_words_back_when_the_second_variant_is_restored() -> R
         let house = e.fam.household_id;
         synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "genome-facts.json", None).await?;
         let event: Uuid = sqlx::query_scalar(
-            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+            "with e as (insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
              carrier, old, new, release_from, release_to, alerted, fact_id) select profile_id, id, 999001, \
              'significance_changed', 'HFE', $2 = 'sensitive', $2 = 'adult_onset', false, '{}', \
              '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', '2026-10-12', true, $3 from genome_dataset \
-             where profile_id = $1 returning id",
+             where profile_id = $1 returning id) insert into genome_event_reader (event_id) select id from e returning event_id",
         )
         .bind(lucia)
         .bind(flag)
@@ -935,7 +1024,7 @@ async fn an_alert_gets_its_words_back_when_the_second_variant_is_restored() -> R
         let gone = withdrawal::withdraw(&mut c, lucia, &id(0), "a made-up reason", None).await?;
         assert_eq!(e.alerts("lucia").await?, Vec::<String>::new(), "{flag}: withdrawn");
         let withheld: bool =
-            sqlx::query_scalar("select (payload ->> 'withheld')::boolean from review_item where ref_id = $1")
+            sqlx::query_scalar("select bool_and((payload ->> 'withheld')::boolean) from review_item where ref_id = $1")
                 .bind(event)
                 .fetch_one(&mut *c)
                 .await?;
@@ -960,6 +1049,82 @@ async fn an_adult_s_withheld_alert_still_shows() -> R {
     assert_eq!(e.alerts("alex").await?, [WITHHELD]);
     e.switch("alex", true).await?;
     assert_eq!(e.alerts("alex").await?, [WITHHELD]);
+    Ok(())
+}
+
+/// An alert of a sensitive result is stored whatever the switch says. After the switch goes on, each alert that was made
+/// while it was off is there and open, once, with its id, its time and the neutral words it was made with. Somebody who
+/// may review but not read the genome has the same alerts (#600).
+#[tokio::test]
+async fn an_alert_made_with_the_switch_off_is_there_after_it_goes_on() -> R {
+    let e = env().await?;
+    let alex = e.fam.profile("alex");
+    let mut c = e.db.pool.acquire().await?;
+    let (house, facts) = (e.fam.household_id, synthetic::alex_facts());
+    synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &facts, &[], "genome-facts.json", None).await?;
+    set_grant(&mut c, e.fam.user("sam"), alex, "caregiver", None, None, None).await?;
+    drop(c);
+    let (status, said) = e.app("sam", None, "/api/profiles/alex/genome").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no right to the genome: {said}");
+
+    // a release that says this of the APOE result, which is sensitive
+    let release = async |day: &str, class: &str| -> R {
+        let file = e._dir.path().join(format!("{day}.vcf"));
+        std::fs::write(
+            &file,
+            format!(
+                "##fileformat=VCFv4.1\n##fileDate=202610{day}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                 19\t44908684\t900050\tT\tC\t.\t.\tCLNREVSTAT=criteria_provided,_single_submitter;CLNSIG={class};\
+                 GENEINFO=APOE:348\n"
+            ),
+        )?;
+        let done = clinvar::diff_release(&e.db.pool, &e.rt.blobs, &file).await?;
+        assert!(
+            done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()),
+            "{done:?}"
+        );
+        Ok(())
+    };
+    // the open alerts that both readers have, and their number
+    let alerts = async |what: &str| -> anyhow::Result<Vec<[Value; 3]>> {
+        let uri = "/api/review?status=open&profile=alex&kind=genome_reinterpretation";
+        let mut read = Vec::new();
+        for who in ["alex", "sam"] {
+            let (status, list) = e.app(who, None, uri).await?;
+            assert_eq!(status, StatusCode::OK, "{what}, {who}: {list}");
+            let items = list["items"].as_array().into_iter().flatten();
+            let items: Vec<_> = items
+                .map(|item| ["id", "created_at", "payload"].map(|key| item[key].clone()))
+                .collect();
+            let counted = list["open_by_kind"]["genome_reinterpretation"].as_u64().unwrap_or(0);
+            assert_eq!(counted, items.len() as u64, "{what}, {who}: the count");
+            for [_, _, payload] in &items {
+                assert_eq!(payload["summary_en"], WITHHELD, "{what}, {who}");
+            }
+            read.push(items);
+        }
+        assert_eq!(read[0], read[1], "{what}: the two readers");
+        Ok(read.swap_remove(0))
+    };
+    let switch = async |on: bool| e.set("/api/profiles/alex/sensitive", json!({"ui": on})).await;
+
+    release("05", "Pathogenic").await?;
+    let first = alerts("the switch is off").await?;
+    assert_eq!(first.len(), 1, "{first:?}");
+    switch(true).await?;
+    assert_eq!(alerts("the switch goes on").await?, first);
+
+    switch(false).await?;
+    release("12", "Benign").await?;
+    switch(true).await?;
+    let both = alerts("the switch goes on again").await?;
+    let days: BTreeMap<&str, &[Value; 3]> = both
+        .iter()
+        .map(|alert| (alert[2]["release_to"].as_str().unwrap_or_default(), alert))
+        .collect();
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert_eq!(days.get("2026-10-05"), Some(&&first[0]), "the first one as it was");
+    assert!(days.contains_key("2026-10-12"), "{both:?}");
     Ok(())
 }
 
@@ -1230,5 +1395,1859 @@ async fn the_log_in_the_archive_of_a_child_misses_no_entry_about_a_hidden_result
     let log = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
     let log = stored(log.map(|(_, rows)| rows.as_slice()).unwrap_or_default());
     assert_eq!(log, page[..4], "the archive");
+    Ok(())
+}
+
+/// The source of a person's own entry in the list of profiles says too whether the minor rule applies. The answer
+/// still names the person by the handle of that list.
+#[tokio::test]
+async fn the_source_of_a_profile_says_whether_the_rule_applies() -> R {
+    let e = env().await?;
+    let listed = e.tool("list_profiles", json!({})).await?;
+    let rows = listed["data"]["profiles"].as_array().cloned().unwrap_or_default();
+    for (who, applies) in [("lucia", 1), ("alex", 0)] {
+        let name: String = sqlx::query_scalar("select display_name from profile where id = $1")
+            .bind(e.fam.profile(who))
+            .fetch_one(&e.db.pool)
+            .await?;
+        let row = rows
+            .iter()
+            .find(|r| r["label"]["text"] == name)
+            .cloned()
+            .unwrap_or_default();
+        assert!(row["src"].is_string(), "{who}: {listed}");
+        let source = e.tool("get_source", json!({"src_id": row["src"]})).await?;
+        assert_eq!(source["data"]["kind"], "profile_identity", "{source}");
+        assert_eq!(source["withheld"]["minor_rule"], applies, "{who}: {source}");
+        assert_eq!(source["profile"], row["profile"], "{who}: {source}");
+    }
+    Ok(())
+}
+
+/// The change of an alert was hidden later. Without another file with the change the guardians have nothing. With one,
+/// their alert follows: it names that file and its change, in the list and by its id, in the filter and in the counts per
+/// file, and it keeps its place and its words (#575, #600). The person's own alert stays as it was until its file is
+/// retracted.
+#[tokio::test]
+async fn an_alert_whose_change_was_hidden_later_tells_only_of_the_one_that_shows() -> R {
+    let e = env().await?;
+    e.child(false).await?;
+    let own = e.event("lucia", "").await?;
+    let persons = e.alert(own, false).await?;
+    let guardians = e.guardians_alert().await?;
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+    let stored = async |alert: Uuid| -> anyhow::Result<Value> {
+        let row = sqlx::query_scalar("select to_jsonb(r) from review_item r where id = $1");
+        Ok(row.bind(alert).fetch_one(&e.db.pool).await?)
+    };
+    let uri = format!("/api/review/{guardians}");
+    let (_, mut ordinary) = e.app("alex", None, &uri).await?;
+    let before = stored(persons).await?;
+    let first: Uuid = sqlx::query_scalar("select document_id from review_item where id = $1")
+        .bind(persons)
+        .fetch_one(&e.db.pool)
+        .await?;
+    sqlx::query("update genome_event set sensitive = true where id = $1")
+        .bind(own)
+        .execute(&e.db.pool)
+        .await?;
+    e.settle("lucia").await?;
+    assert_eq!(e.alerts("lucia").await?, Vec::<String>::new());
+    assert_eq!(e.app("alex", None, &uri).await?.0, StatusCode::NOT_FOUND);
+
+    // three more files have the change: one shows, one is kept back and older, and one is newer with the lowest id
+    let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+    let of_file = "with e as (insert into genome_event (id, created_at, profile_id, dataset_id, variation_id, kind, gene, \
+         sensitive, adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) \
+         select $3, e.created_at + $4, e.profile_id, d.id, e.variation_id, e.kind, e.gene, $5, false, false, e.old, \
+         e.new, $6, e.release_to, true, (select f.fact_id from genome_finding f where f.dataset_id = d.id \
+         and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) from genome_event e \
+         join genome_dataset d on d.profile_id = e.profile_id and d.document_id = $2 where e.id = $1 returning id) \
+         insert into genome_event_reader (event_id) select id from e";
+    let mut files = Vec::new();
+    for (name, id, hours, hidden, from) in [
+        ("SECOND", 3, 1, false, "2026-09-07"),
+        ("THIRD", 2, -48, true, "2026-08-03"),
+        ("FOURTH", 1, 48, false, "2026-08-10"),
+    ] {
+        let mut doc = synthetic::lucia_facts();
+        doc["subject"]["sample_id"] = json!(name);
+        let mut c = e.db.pool.acquire().await?;
+        let file = format!("{name}.json");
+        let (file, _) = synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], &file, None).await?;
+        sqlx::query(of_file)
+            .bind(own)
+            .bind(file)
+            .bind(Uuid::from_u128(id))
+            .bind(chrono::Duration::hours(hours))
+            .bind(hidden)
+            .bind(from)
+            .execute(&mut *c)
+            .await?;
+        files.push(file);
+    }
+    let [second, third, fourth] = files[..] else {
+        anyhow::bail!("{files:?}")
+    };
+    e.settle("lucia").await?;
+
+    assert_eq!(e.alerts("lucia").await?, [CHANGED]);
+    let (_, one) = e.app("alex", None, &uri).await?;
+    let queue = "/api/review?status=open&profile=lucia";
+    let (_, list) = e.app("alex", None, queue).await?;
+    let items = list["items"].as_array().into_iter().flatten();
+    let listed: Vec<&Value> = items.filter(|i| i["id"] == json!(guardians)).collect();
+    assert_eq!(listed.len(), 1, "{list}");
+    for item in [&one, listed[0]] {
+        assert!(!item.to_string().contains(&own.to_string()), "{item}");
+        assert_eq!(item["document_id"], json!(second), "the file: {item}");
+        assert!(e.opens(&item["document_id"]).await?, "the file opens: {item}");
+        let told = ["event_id", "withheld", "unconfirmed", "release_from", "release_to"].map(|k| &item["payload"][k]);
+        let of_second = json!([Uuid::from_u128(3), false, false, "2026-09-07", "2026-10-12"]);
+        assert_eq!(json!(told), of_second, "{item}");
+    }
+    // the rest of the answer is the one of before, with the same keys in the same order
+    ordinary["payload"]["event_id"] = json!(Uuid::from_u128(3));
+    ordinary["payload"]["release_from"] = json!("2026-09-07");
+    ordinary["document_id"] = json!(second);
+    assert_eq!(one.to_string(), ordinary.to_string(), "the text of the answer");
+
+    for (document, open) in [(first, 0), (second, 1), (third, 0), (fourth, 0)] {
+        let uri = format!("{queue}&document_id={document}");
+        let (status, named) = e.app("alex", None, &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{named}");
+        assert_eq!(named["items"].as_array().map(Vec::len), Some(open), "filter: {named}");
+        let (_, files) = e.app("alex", None, "/api/profiles/lucia/documents").await?;
+        let file = files["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| f["id"] == json!(document));
+        assert_eq!(file.map(|f| &f["open_review"]), Some(&json!(open)), "count: {files}");
+        let (_, alone) = e.app("alex", None, &format!("/api/documents/{document}")).await?;
+        assert_eq!(alone["open_review"], json!(open), "count of the file alone: {alone}");
+    }
+    // the archive has the two changes that show, and nothing in it names the one that was hidden
+    let archive = e.archive("lucia").await?;
+    let changes = archive
+        .iter()
+        .filter(|(file, _)| file == "ownhealth/genome_event.ndjson");
+    let mut changes: Vec<String> = changes
+        .flat_map(|(_, rows)| rows)
+        .map(|row| row["id"].to_string())
+        .collect();
+    changes.sort();
+    let shown = [1, 3].map(|id| json!(Uuid::from_u128(id)).to_string());
+    assert_eq!(changes, shown, "the changes in the archive");
+    assert!(!format!("{archive:?}").contains(&own.to_string()));
+
+    // the person's own alert tells of the first file all the time
+    assert_eq!(stored(persons).await?, before);
+    e.born("lucia", 30).await?;
+    let (_, grown) = e.app("alex", None, &format!("/api/review/{persons}")).await?;
+    assert_eq!(grown["payload"]["event_id"], json!(own), "of age: {grown}");
+    e.born("lucia", 9).await?;
+
+    // each file goes: the person's alert takes the oldest change of a file that stands, the guardians' one that shows
+    let why = json!({"reason": "a made-up reason"});
+    for (file, of_person, of_guardians) in [(first, 2, 3), (second, 2, 1)] {
+        let uri = format!("/api/documents/{file}/retract");
+        let (status, said) = e.app("alex", Some(why.clone()), &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        for (alert, event) in [(persons, of_person), (guardians, of_guardians)] {
+            let now = stored(alert).await?;
+            assert_eq!(
+                now["payload"]["event_id"],
+                json!(Uuid::from_u128(event)),
+                "moved: {now}"
+            );
+            assert_eq!(now["status"], "open", "moved: {now}");
+        }
+    }
+    let inbox = e.inbox().await?;
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    assert_eq!(inbox[0][1], json!(fourth), "{inbox:?}");
+    Ok(())
+}
+
+/// A made-up DPYD result at one of two variants. The minor rule keeps a `carrier` one back.
+fn dpyd(category: &str, (pos, alleles): (i64, [&str; 2])) -> Value {
+    let vrs = synthetic::vrs_id("chr1", pos, alleles[0], alleles[1]);
+    let mut fact = hidden_call();
+    let key = if category == "pgx" { "DPYD" } else { vrs.as_str() };
+    fact["id"] = json!(fact_id(category, "DPYD", key));
+    fact["category"] = json!(category);
+    fact["gene"] = json!("DPYD");
+    fact["variants"] = json!([{"chrom": "chr1", "pos": pos, "ref": alleles[0], "alt": alleles[1], "vrs_id": vrs,
+        "genotype": {"call_state": "alt", "gt": "0/1", "zygosity": "het"}}]);
+    if category == "carrier" {
+        if let Some(own) = fact.as_object_mut() {
+            own.shift_remove("value");
+        }
+        fact["evidence"]["clinvar_stars"] = json!(2);
+        fact["condition"] = json!({"name": "A made-up condition", "inheritance": "AD"});
+    }
+    fact
+}
+
+/// What happens to a child whose one ClinVar record moves between the variant of a result that shows (`A`) and the
+/// one of a hidden result (`B`).
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    Release(&'static str, &'static str),
+    Away(&'static str),
+    Back(&'static str),
+}
+
+const A: (i64, [&str; 2]) = (97_450_058, ["C", "T"]);
+const B: (i64, [&str; 2]) = (97_515_787, ["A", "C"]);
+
+impl Env {
+    async fn then(&self, n: usize, step: Then, hidden: bool) -> R {
+        let own = |name: &str| {
+            if name == "A" {
+                dpyd("pgx", A)
+            } else {
+                dpyd("carrier", B)
+            }
+        };
+        let id = |name: &str| own(name)["id"].as_str().unwrap_or_default().to_string();
+        let lucia = self.fam.profile("lucia");
+        let mut c = self.db.pool.acquire().await?;
+        match step {
+            Then::Release(at, class) => {
+                let (pos, [r, a]) = if at == "A" { A } else { B };
+                let file = self._dir.path().join(format!("{n}.vcf"));
+                std::fs::write(
+                    &file,
+                    format!(
+                        "##fileformat=VCFv4.1\n##fileDate=202610{:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                         1\t{pos}\t900040\t{r}\t{a}\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,\
+                         _no_conflicts;CLNSIG={class};GENEINFO=DPYD:1806\n",
+                        n + 1
+                    ),
+                )?;
+                let done = ownhealth_genome::clinvar::diff_release(&self.db.pool, &self.rt.blobs, &file).await?;
+                anyhow::ensure!(done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()));
+            }
+            Then::Away(name) if name == "A" || hidden => {
+                withdrawal::withdraw(&mut c, lucia, &id(name), "a made-up reason", None).await?;
+            }
+            Then::Back(name) if name == "A" || hidden => {
+                let open: Uuid = sqlx::query_scalar(
+                    "select id from genome_finding_withdrawal where fact_id = $1 and restored_at is null",
+                )
+                .bind(id(name))
+                .fetch_one(&mut *c)
+                .await?;
+                withdrawal::restore(&mut c, lucia, &id(name), open, None).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The ids of the changes that the person reads when they are of age. The age is put back.
+    async fn of_age_reads(&self) -> anyhow::Result<Vec<(Value, Value)>> {
+        let lucia = self.fam.profile("lucia");
+        let born: chrono::NaiveDate = sqlx::query_scalar("select birth_date from profile where id = $1")
+            .bind(lucia)
+            .fetch_one(&self.db.pool)
+            .await?;
+        self.born("lucia", 30).await?;
+        let page = events(&self.rt, &self.guardian(), "lucia").await;
+        sqlx::query("update profile set birth_date = $2 where id = $1")
+            .bind(lucia)
+            .bind(born)
+            .execute(&self.db.pool)
+            .await?;
+        let page = page.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let read = |e: &Value| (e["id"].clone(), e["release_to"].clone());
+        Ok(page["events"].as_array().into_iter().flatten().map(read).collect())
+    }
+
+    /// Every list that tells of a ClinVar change: the page, an agent, the inbox, the counts and the archive.
+    async fn told(&self) -> anyhow::Result<Vec<(String, Value)>> {
+        let page = events(&self.rt, &self.guardian(), "lucia").await;
+        let mut out = vec![("page".to_string(), page.map_err(|e| anyhow::anyhow!("{e:?}"))?)];
+        for view in ["events", "datasets"] {
+            let args = json!({"profile": "lucia", "view": view});
+            out.push((
+                format!("agent {view}"),
+                self.tool("list_genome_comparisons", args).await?,
+            ));
+        }
+        // the hash of each call that asks for a next page: its cursor is sealed with a random number
+        let mut sealed: Vec<String> = Vec::new();
+        // the rule comes before a page is cut: the same pages of one row
+        let (mut pages, mut args) = (Vec::new(), json!({"profile": "lucia", "view": "events", "limit": 1}));
+        for _ in 0..20 {
+            let page = self.tool("list_genome_comparisons", args.clone()).await?;
+            if args.get("cursor").is_some() {
+                sealed.push(
+                    sqlx::query_scalar::<_, String>(
+                        "select args_summary from audit_event where tool = 'list_genome_comparisons' order by id desc limit 1",
+                    )
+                    .fetch_one(&self.db.pool)
+                    .await?,
+                );
+            }
+            pages.push(json!([
+                page["items"],
+                page["data"]["items"],
+                page["next_cursor"].is_null()
+            ]));
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            args["cursor"] = page["next_cursor"].clone();
+        }
+        out.push(("agent pages".into(), json!(pages)));
+        let mut pages = Vec::new();
+        for offset in 0..5 {
+            let uri = format!("/api/review?status=open&profile=lucia&limit=1&offset={offset}");
+            let (status, page) = self.app("alex", None, &uri).await?;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            pages.push(page);
+        }
+        out.push(("inbox pages".into(), json!(pages)));
+        let status = self.tool("get_health_status", json!({"profile": "lucia"})).await?;
+        out.push(("agent status".into(), status["data"].clone()));
+        for uri in ["/api/review?profile=lucia", "/api/profiles/lucia/documents", "/api/me"] {
+            let (status, said) = self.app("alex", None, uri).await?;
+            assert_eq!(status, StatusCode::OK, "{uri}: {said}");
+            let said = match uri {
+                "/api/me" => said["review_open"].clone(),
+                "/api/profiles/lucia/documents" => {
+                    let mut open = Vec::new();
+                    values_of(&said, "open_review", &mut open);
+                    json!(open)
+                }
+                _ => said,
+            };
+            out.push((uri.to_string(), said));
+        }
+        for (file, rows) in self.archive("lucia").await? {
+            let mut rows = json!(rows);
+            for row in rows.as_array_mut().into_iter().flatten() {
+                if row["args_summary"]
+                    .as_str()
+                    .is_some_and(|a| sealed.iter().any(|s| s == a))
+                {
+                    row["args_summary"] = json!("a call with a cursor");
+                }
+            }
+            out.push((format!("archive {file}"), rows));
+        }
+        Ok(out)
+    }
+}
+
+/// The lines of one release by their words. The agent has them in the order of their ids, which are random.
+fn in_one_order(lines: &mut [Value]) {
+    for of_release in lines.chunk_by_mut(|a, b| a["release_to"] == b["release_to"]) {
+        of_release.sort_by_cached_key(Value::to_string);
+    }
+}
+
+/// `told` without what differs between two databases.
+fn compared(told: &[(String, Value)]) -> Vec<(String, Value)> {
+    let own = |(name, v): &(String, Value)| {
+        let mut v = v.clone();
+        if name.starts_with("archive ") {
+            let mut rows: Vec<String> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| stored_words(r.clone()).to_string())
+                .collect();
+            rows.sort();
+            v = json!(rows);
+        } else {
+            v = stored_words(v);
+        }
+        if name == "agent events"
+            && let Some(lines) = v.pointer_mut("/data/items").and_then(Value::as_array_mut)
+        {
+            in_one_order(lines);
+        }
+        if name == "agent pages"
+            && let Some(pages) = v.as_array_mut()
+        {
+            // a page has one line, or none
+            let mut places: Vec<&mut Value> = pages.iter_mut().filter_map(|page| page.pointer_mut("/1/0")).collect();
+            let mut lines: Vec<Value> = places.iter_mut().map(|place| place.take()).collect();
+            in_one_order(&mut lines);
+            places.into_iter().zip(lines).for_each(|(place, line)| *place = line);
+        }
+        (name.clone(), v)
+    };
+    told.iter().map(own).collect()
+}
+
+/// Two children have the same result that shows, and one of them has a hidden one with the same ClinVar record. After
+/// every release and withdrawal the guardians read the same everywhere, alerts and archive included (#600). Of age,
+/// the person reads the change as the whole history tells it, and not a second time.
+#[tokio::test]
+async fn a_change_that_reads_in_two_ways_never_tells_a_guardian_of_the_other_one() -> R {
+    use Then::{Away, Back, Release};
+    let (plp, vus, blb) = ("Pathogenic", "Uncertain_significance", "Benign");
+    // what the person reads of age, and the number of alerts: a downgrade alerts only when the class was shown, as before
+    let histories: [(&str, Vec<Then>, &[&str], usize); 3] = [
+        (
+            "one upgrade",
+            vec![
+                Release("A", blb),
+                Away("A"),
+                Release("B", plp),
+                Release("B", plp),
+                Back("A"),
+                Release("A", plp),
+            ],
+            &["upgraded_to_plp"],
+            1,
+        ),
+        (
+            "a downgrade after two withdrawals",
+            vec![
+                Release("B", plp),
+                Away("B"),
+                Release("B", blb),
+                Away("A"),
+                Release("A", vus),
+                Back("A"),
+                Back("B"),
+                Release("A", vus),
+            ],
+            &["downgraded_from_plp"],
+            1,
+        ),
+        (
+            "two readings of one alert",
+            vec![Release("B", blb), Release("A", plp)],
+            &["upgraded_to_plp", "downgraded_from_plp"],
+            1,
+        ),
+    ];
+    for (what, steps, of_age, alerts) in histories {
+        let (with, without) = (env().await?, env().await?);
+        for (e, hidden) in [(&with, true), (&without, false)] {
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = json!([dpyd("pgx", A)]);
+            if hidden {
+                doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+            }
+            let mut c = e.db.pool.acquire().await?;
+            let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+        }
+        let ids = async |minor: bool| -> anyhow::Result<Vec<Uuid>> {
+            Ok(
+                sqlx::query_scalar("select event_id from genome_event_reader where minor = $1")
+                    .bind(minor)
+                    .fetch_all(&with.db.pool)
+                    .await?,
+            )
+        };
+        let names = |told: &[(String, Value)], ids: &[Uuid]| {
+            let text = format!("{told:?}");
+            ids.iter().any(|id| text.contains(&id.to_string()))
+        };
+        for (n, step) in steps.iter().enumerate() {
+            with.then(n, *step, true).await?;
+            without.then(n, *step, false).await?;
+            let (seen, alone) = (with.told().await?, without.told().await?);
+            for (a, b) in compared(&seen).iter().zip(&compared(&alone)) {
+                assert_eq!(a, b, "{what}, after step {n}, {step:?}");
+            }
+            assert_eq!(seen.len(), alone.len());
+            assert!(
+                !names(&seen, &ids(false).await?),
+                "{what}, after step {n}: the other reading"
+            );
+            let text = format!("{seen:?}");
+            for table in ["clinvar_finding", "clinvar_alert"] {
+                assert!(!text.contains(table), "{what}: a table of this rule, {table}");
+            }
+        }
+        let (minor, grown) = (ids(true).await?, ids(false).await?);
+        assert!(!minor.is_empty() && !grown.is_empty(), "{what}: two readings on file");
+
+        with.born("lucia", 30).await?;
+        let seen = with.told().await?;
+        // the stored log keeps the ids that a guardian read at the time; no reader gets them, in no place
+        let places: Vec<&String> = seen
+            .iter()
+            .filter(|one| names(&[(*one).clone()], &minor))
+            .map(|(name, _)| name)
+            .collect();
+        assert!(places.is_empty(), "{what}: {places:?}");
+        let (status, log) = with.app("alex", None, "/api/audit?limit=500&profile=lucia").await?;
+        assert_eq!(status, StatusCode::OK, "{log}");
+        assert!(
+            !names(&[("the log page".into(), log.clone())], &minor),
+            "{what}: the log page"
+        );
+        // the entries themselves are all there, and a version that can be opened keeps its id
+        let kept: Vec<(i64, Vec<String>)> = sqlx::query_as(
+            "select id, resource_ids from audit_event where profile_id = $1 and resource_type = 'genome_event' order by id desc",
+        )
+        .bind(with.fam.profile("lucia"))
+        .fetch_all(&with.db.pool)
+        .await?;
+        let stored = |ids: &[Uuid]| {
+            ids.iter()
+                .any(|id| kept.iter().any(|(_, read)| read.contains(&id.to_string())))
+        };
+        assert!(
+            stored(&minor) && stored(&grown),
+            "{what}: the stored log has both versions"
+        );
+        let shown: Vec<(i64, Vec<String>)> = log["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["resource_type"] == "genome_event")
+            .map(|entry| (entry["id"].as_i64().unwrap_or(0), entry["resource_ids"].clone()))
+            .map(|(id, read)| Ok((id, serde_json::from_value(read)?)))
+            .collect::<anyhow::Result<_>>()?;
+        let expected: Vec<(i64, Vec<String>)> = kept
+            .iter()
+            .map(|(id, read)| {
+                let open = |one: &&String| !minor.iter().any(|gone| gone.to_string() == **one);
+                (*id, read.iter().filter(open).cloned().collect())
+            })
+            .collect();
+        assert_eq!(shown, expected, "{what}: the log page");
+        let kinds: Vec<&str> = seen[0].1["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, of_age, "{what}, of age: {}", seen[0].1);
+        assert_eq!(with.alerts("lucia").await?.len(), alerts, "{what}, alerts of age");
+    }
+    Ok(())
+}
+
+/// The rows of two answers that are not in both.
+fn only_in_one(a: &(String, Value), b: &(String, Value)) -> Vec<String> {
+    let rows = |v: &Value| -> Vec<String> {
+        match v.as_array() {
+            Some(rows) => rows.iter().map(Value::to_string).collect(),
+            None => vec![v.to_string()],
+        }
+    };
+    let (mut left, mut right) = (rows(&a.1), rows(&b.1));
+    left.retain(|row| match right.iter().position(|other| other == row) {
+        Some(at) => {
+            right.remove(at);
+            false
+        }
+        None => true,
+    });
+    let of = |side: &str, rows: Vec<String>| -> Vec<String> {
+        rows.iter().map(|r| format!("{} {side}: {r}", a.0)).collect()
+    };
+    [of("first", left), of("second", right)].concat()
+}
+
+/// A release of day `day` with these rows: the variant, the record and its class.
+fn weekly(dir: &std::path::Path, day: u32, rows: &[(&str, i64, &str)]) -> anyhow::Result<std::path::PathBuf> {
+    let mut text =
+        format!("##fileformat=VCFv4.1\n##fileDate=202610{day:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+    for (at, vid, class) in rows {
+        let (pos, [r, a]) = if *at == "A" { A } else { B };
+        text.push_str(&format!(
+            "1\t{pos}\t{vid}\t{r}\t{a}\t.\t.\tCLNREVSTAT=criteria_provided,_single_submitter;CLNSIG={class};\
+             GENEINFO=DPYD:1806\n"
+        ));
+    }
+    let path = dir.join(format!("w{day}.vcf"));
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// Leaves the changes, alerts and rows as migration 1929 leaves the ones of an older app: every alert is the person's.
+const AS_THE_LAST_RELEASE: &str = "delete from clinvar_finding_state; delete from clinvar_finding_baseline; \
+     delete from review_item r using clinvar_alert a where a.item_id = r.id and a.minor; \
+     update clinvar_alert set for_a_minor = null; \
+     delete from genome_event where id in (select event_id from genome_event_reader where minor); \
+     delete from genome_event_reader";
+
+/// Two children have the same result that shows, and one of them has a hidden one. An older app compared their genomes
+/// last. The guardians read the same after the upgrade, after the first release, which starts the comparison anew, and
+/// after the next one: the lists, the counts, the day of the start, the log and the archive. They cannot open or decide
+/// an alert of the older app, and once the person is of age it is there as it was. So it is with and without a calls
+/// file, and with a calls file of which the older app kept no row (#600).
+#[tokio::test]
+async fn an_upgrade_reads_the_same_with_and_without_a_hidden_result() -> R {
+    let (one, two) = (900_040, 900_041);
+    // the last release (`named` false) did not say whose a new line is
+    let unnamed = "update genome_event set chrom = null, pos = null, ref_allele = null, alt_allele = null, \
+                   fact_id = null, old = old - 'fact_id'";
+    for (calls, rows, named, dismissed) in [
+        (false, true, true, false),
+        (false, true, false, true),
+        (true, true, true, true),
+        (true, false, false, false),
+    ] {
+        // the genome file does not say P/LP, so that is what the first release tells
+        for (first, then, told) in [("Pathogenic", "Benign", [0, 1, 2]), ("Benign", "Pathogenic", [0, 0, 1])] {
+            let what = format!("calls {calls}, rows {rows}, named {named}, dismissed {dismissed}, {first}");
+            let mut read = Vec::new();
+            for hidden in [true, false] {
+                let e = env().await?;
+                let mut doc = synthetic::lucia_facts();
+                doc["facts"] = json!([dpyd("pgx", A)]);
+                if hidden {
+                    doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+                }
+                let sample = doc["subject"]["sample_id"].as_str().unwrap_or_default().to_string();
+                let mut files = Vec::new();
+                if calls {
+                    let rows = [A, B].map(|(pos, [r, a])| synthetic::VcfRow::new("chr1", pos, r, a, "0/1"));
+                    let name = format!("{sample}.vcf.gz");
+                    files.push(("calls_vcf".to_string(), synthetic::write_vcf(&name, &rows, &sample)?));
+                }
+                let owner = ownhealth_core::blobs::BlobOwner::Reference;
+                let (doc, attached) = synthetic::with_files(&doc, &e.rt.blobs, owner, &files)?;
+                let mut c = e.db.pool.acquire().await?;
+                let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+                synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+                let used = weekly(e._dir.path(), 1, &[("A", one, "Pathogenic"), ("B", two, "Pathogenic")])?;
+                ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &used).await?;
+                sqlx::raw_sql(AS_THE_LAST_RELEASE).execute(&mut *c).await?;
+                if !named {
+                    sqlx::raw_sql(unnamed).execute(&mut *c).await?;
+                }
+                if !rows {
+                    sqlx::raw_sql("delete from clinvar_carried").execute(&mut *c).await?;
+                }
+                if dismissed {
+                    sqlx::raw_sql("update review_item set status = 'dismissed' where kind = 'genome_reinterpretation'")
+                        .execute(&mut *c)
+                        .await?;
+                }
+                // the alert of the result that shows
+                let older: Uuid = sqlx::query_scalar(
+                    "select r.id from review_item r join genome_event e on e.id = r.ref_id \
+                     where e.variation_id = $1 and not (e.sensitive or e.adult_onset or e.carrier)",
+                )
+                .bind(one)
+                .fetch_one(&mut *c)
+                .await?;
+                drop(c);
+                let mut seen = vec![e.told().await?];
+                for (day, class) in [(8, first), (15, then)] {
+                    let next = weekly(e._dir.path(), day, &[("A", one, class), ("B", two, class)])?;
+                    let done = ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &next).await?;
+                    assert!(done.datasets.iter().all(|d| d.skipped.is_none()), "{what}: {done:?}");
+                    seen.push(e.told().await?);
+                }
+                for (n, seen) in seen.iter().enumerate() {
+                    let page = &seen[0].1;
+                    let lines = page["events"].as_array().map_or(0, Vec::len);
+                    assert_eq!(lines, told[n], "{what}, moment {n}: {page}");
+                    let start = if n == 0 { Value::Null } else { json!("2026-10-08") };
+                    assert_eq!(page["datasets"][0]["starts_release"], start, "{what}, moment {n}");
+                    assert_eq!(page["datasets"][0]["starts_next"], n == 0, "{what}, moment {n}");
+                    assert_eq!(page["datasets"][0]["state"], "compared", "{what}, moment {n}");
+                    let agent = seen.iter().find(|(name, _)| name == "agent datasets").map(|(_, v)| v);
+                    let agent = agent.map(|v| &v["data"]["items"][0]);
+                    let agent = agent.map(|d| (d["starts_release"].clone(), d["starts_next"] == true));
+                    assert_eq!(agent, Some((start, n == 0)), "{what}, moment {n}, an agent");
+                }
+                assert_eq!(
+                    e.alerts("lucia").await?.len(),
+                    told[2],
+                    "{what}: each line has one alert"
+                );
+                let uri = format!("/api/review/{older}");
+                let dismiss = Some(json!({"reason": "a made-up reason"}));
+                for (post, uri) in [(None, uri.clone()), (dismiss, format!("{uri}/dismiss"))] {
+                    let (status, said) = e.app("alex", post, &uri).await?;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{what}, {uri}: {said}");
+                }
+                e.born("lucia", 30).await?;
+                let (status, said) = e.app("alex", None, &uri).await?;
+                assert_eq!(status, StatusCode::OK, "{what}, of age: {said}");
+                let was = if dismissed { "dismissed" } else { "open" };
+                assert_eq!(said["status"], was, "{what}, of age");
+                read.push(seen);
+            }
+            for (n, (with, without)) in read[0].iter().zip(&read[1]).enumerate() {
+                assert_eq!(with.len(), without.len());
+                for (a, b) in compared(with).iter().zip(&compared(without)) {
+                    assert_eq!(
+                        only_in_one(a, b),
+                        Vec::<String>::new(),
+                        "{what}, moment {n}: the hidden result"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A line of the last release has neither a place nor a result, and its record moved to the variant of another result. No
+/// guardian reads it. The person of age has it all the time, except while its own result is withdrawn. Once a release has
+/// the record at the result that shows, the guardian is told of that.
+#[tokio::test]
+async fn a_line_without_a_place_goes_with_its_own_result_everywhere() -> R {
+    let steps = [
+        ("the move", Then::Release("B", "Pathogenic")),
+        ("the withdrawal", Then::Away("A")),
+        ("the restore", Then::Back("A")),
+        ("the next release", Then::Release("A", "Pathogenic")),
+    ];
+    let mut read = Vec::new();
+    let mut of_age = Vec::new();
+    for hidden in [true, false] {
+        let e = env().await?;
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!([dpyd("pgx", A)]);
+        if hidden {
+            doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+        }
+        let (doc, attached) =
+            synthetic::with_files(&doc, &e.rt.blobs, ownhealth_core::blobs::BlobOwner::Reference, &[])?;
+        let mut c = e.db.pool.acquire().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+        e.then(0, Then::Release("A", "Pathogenic"), hidden).await?;
+        sqlx::raw_sql(AS_THE_LAST_RELEASE).execute(&mut *c).await?;
+        sqlx::query(
+            "update genome_event set chrom = null, pos = null, ref_allele = null, alt_allele = null, fact_id = null",
+        )
+        .execute(&mut *c)
+        .await?;
+        drop(c);
+        let mut seen = Vec::new();
+        let mut own = Vec::new();
+        for (n, (_, step)) in steps.iter().enumerate() {
+            e.then(n + 1, *step, hidden).await?;
+            seen.push(compared(&e.told().await?));
+            let lines = e.of_age_reads().await?;
+            own.push(lines.iter().filter(|(_, to)| *to == "2026-10-01").count());
+        }
+        read.push(seen);
+        of_age.push(own);
+    }
+    let lines = |n: usize| {
+        let mut to = Vec::new();
+        values_of(&read[0][n][0].1, "release_to", &mut to);
+        to
+    };
+    for (n, words) in [
+        "after the move",
+        "during the withdrawal",
+        "after the restore",
+        "after the next release",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(read[0][n].len(), read[1][n].len());
+        let differ: Vec<String> = read[0][n]
+            .iter()
+            .zip(&read[1][n])
+            .flat_map(|(a, b)| only_in_one(a, b))
+            .collect();
+        assert_eq!(differ, Vec::<String>::new(), "{words}");
+    }
+    assert_eq!(
+        [lines(0), lines(1), lines(2), lines(3)],
+        [vec![], vec![], vec![], vec![json!("2026-10-05")]],
+        "what the guardian is told"
+    );
+    for own in of_age {
+        assert_eq!(own, [1, 0, 1, 1], "the line of age");
+    }
+    Ok(())
+}
+
+/// A line names no result. Its record is cited by a result that shows and, in one child, by one that is kept back. Another
+/// file has the second one in two copies, so it shows there, and the guardian withdraws it. The first file is retracted,
+/// and the same bytes are uploaded again. The guardians of both children read the same after each step: the list, the
+/// alert by its id, an agent and the archive, each looked at by itself.
+#[tokio::test]
+async fn a_withdrawal_of_a_result_that_shows_elsewhere_takes_no_line_away() -> R {
+    let count = Regex::new(r#"(ownhealth/genome_finding_withdrawal\\*":)[0-9]+"#)?;
+    let mut read = Vec::new();
+    for hidden in [true, false] {
+        let e = env().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        let mut shows = dpyd("pgx", A);
+        shows["variants"][0]["clinvar_variation_id"] = json!(900_040);
+        let mut other = dpyd("trait", A);
+        if let Some(own) = other.as_object_mut() {
+            own.shift_remove("value");
+        }
+        other["variants"][0]["clinvar_variation_id"] = json!(900_040);
+        let mut twice = other.clone();
+        twice["variants"][0]["genotype"] = json!({"call_state": "alt", "gt": "1/1", "zygosity": "hom"});
+        let mut docs = [synthetic::lucia_facts(), synthetic::lucia_facts()];
+        docs[0]["facts"] = if hidden { json!([shows, other]) } else { json!([shows]) };
+        docs[1]["subject"]["sample_id"] = json!("FILE1");
+        docs[1]["facts"] = json!([twice]);
+        let mut files = Vec::new();
+        for (n, doc) in docs.iter().enumerate() {
+            let mut c = e.db.pool.acquire().await?;
+            let name = format!("{n}.json");
+            let (file, _) = synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, doc, &[], &name, None).await?;
+            files.push(file);
+        }
+        let kept: Vec<bool> = sqlx::query_scalar(
+            "select f.carrier from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+             where f.category = 'trait' order by (d.document_id = $1) desc",
+        )
+        .bind(files[0])
+        .fetch_all(&e.db.pool)
+        .await?;
+        assert_eq!(kept, if hidden { vec![true, false] } else { vec![false] });
+        let line: Uuid = sqlx::query_scalar(
+            "with e as (insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_from, release_to, alerted) select profile_id, id, 900040, 'upgraded_to_plp', \
+             'DPYD', false, false, false, '{}', \
+             '{\"class\": \"plp\", \"stars\": 1, \"significance\": \"Pathogenic\"}', '2026-09-28', '2026-10-01', \
+             true from genome_dataset where document_id = $1 returning id) \
+             insert into genome_event_reader (event_id) select id from e returning event_id",
+        )
+        .bind(files[0])
+        .fetch_one(&e.db.pool)
+        .await?;
+        e.alert(line, false).await?;
+        let alert = e.guardians_alert().await?;
+        let mut seen = Vec::new();
+        for step in ["withdrawn", "retracted", "uploaded again"] {
+            match step {
+                "withdrawn" => {
+                    let id = other["id"].as_str().unwrap_or_default();
+                    let uri = format!("/api/profiles/lucia/genome/findings/{id}/withdraw");
+                    let (status, said) = e.app("alex", Some(json!({"reason": "made up"})), &uri).await?;
+                    assert_eq!(status, StatusCode::OK, "{said}");
+                }
+                "retracted" => {
+                    let uri = format!("/api/documents/{}/retract", files[0]);
+                    let (status, said) = e.app("alex", Some(json!({"reason": "made up"})), &uri).await?;
+                    assert_eq!(status, StatusCode::OK, "{said}");
+                }
+                _ => {
+                    let mut c = e.db.pool.acquire().await?;
+                    let blobs = &e.rt.blobs;
+                    let (file, summary) =
+                        synthetic::seed_genome(&mut c, blobs, house, lucia, &docs[0], &[], "0.json", None).await?;
+                    assert_eq!(file, files[0], "the same bytes");
+                    assert_eq!(summary.accepted, 0);
+                    assert_eq!(summary.reasons.get("duplicate_facts_file"), Some(&1));
+                }
+            }
+            let what = format!("{step}, hidden {hidden}");
+            let mut told = e.told().await?;
+            let has = |v: &Value| v.to_string().contains("2026-10-01");
+            let page = &told[0].1["events"];
+            assert_eq!(has(page), step != "retracted", "{what}, the list: {page}");
+            let agent = told.iter().find(|(name, _)| name == "agent events").map(|(_, v)| v);
+            assert_eq!(agent.is_some_and(has), step != "retracted", "{what}, an agent");
+            let archive = told.iter().find(|(name, _)| name.contains("genome_event."));
+            assert!(archive.is_some_and(|(_, v)| has(v)), "{what}, the archive");
+            let (status, said) = e.app("alex", None, &format!("/api/review/{alert}")).await?;
+            assert_eq!(status, StatusCode::OK, "{what}, the alert by its id: {said}");
+            told.push(("the alert by its id".into(), said));
+            // the withdrawal itself has a test of its own (#598)
+            told.retain(|(name, _)| !name.contains("genome_finding_withdrawal"));
+            for (_, v) in told.iter_mut().filter(|(name, _)| name.contains("export-manifest")) {
+                *v = serde_json::from_str(&count.replace_all(&v.to_string(), "${1}0"))?;
+            }
+            seen.push((step, compared(&told)));
+        }
+        read.push(seen);
+    }
+    for ((step, with), (_, without)) in read[0].iter().zip(&read[1]) {
+        assert_eq!(with.len(), without.len(), "{step}");
+        let differ: Vec<String> = with.iter().zip(without).flat_map(|(a, b)| only_in_one(a, b)).collect();
+        assert_eq!(differ, Vec::<String>::new(), "{step}");
+    }
+    Ok(())
+}
+
+/// The calls VCF has a variant that no finding that shows names. A guardian reads a change only of a finding that shows,
+/// so the guardians of two children read the same everywhere, whatever else the genome has. Of age, the person reads the
+/// change of the raw calls too.
+#[tokio::test]
+async fn a_guardian_reads_no_change_that_only_the_raw_calls_bring() -> R {
+    const RAW: (i64, [&str; 2]) = (1_000_600, ["C", "T"]);
+    const OWN: (i64, [&str; 2]) = (1_000_700, ["C", "T"]);
+    let fact = |(pos, alleles): (i64, [&str; 2]), gene: &str| {
+        let mut fact = dpyd("carrier", (pos, alleles));
+        let vrs = synthetic::vrs_id("chr3", pos, alleles[0], alleles[1]);
+        fact["id"] = json!(fact_id("monogenic_pathogenic", gene, &vrs));
+        fact["category"] = json!("monogenic_pathogenic");
+        fact["gene"] = json!(gene);
+        fact["variants"][0]["chrom"] = json!("chr3");
+        fact["variants"][0]["vrs_id"] = json!(vrs);
+        fact
+    };
+    // the file has the finding of OWN as pathogenic, so its first release is no change
+    for (changed, shows, of_age) in [(RAW, 0, 3), (OWN, 2, 2)] {
+        let (with, without) = (env().await?, env().await?);
+        for (e, hidden) in [(&with, true), (&without, false)] {
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = json!([fact(OWN, "SYNTH3")]);
+            if hidden {
+                doc["facts"] = json!([fact(OWN, "SYNTH3"), fact(RAW, "DPYD")]);
+            }
+            let calls = [RAW, OWN].map(|(pos, [r, a])| synthetic::VcfRow::new("chr3", pos, r, a, "0/1"));
+            let files = [(
+                "calls_vcf".to_string(),
+                synthetic::write_vcf("LR-01.vcf.gz", &calls, "LR-01")?,
+            )];
+            let owner = ownhealth_core::blobs::BlobOwner::Reference;
+            let (doc, attached) = synthetic::with_files(&doc, &e.rt.blobs, owner, &files)?;
+            let mut c = e.db.pool.acquire().await?;
+            let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+        }
+        for (n, class) in ["Pathogenic", "Uncertain_significance", "Pathogenic"]
+            .into_iter()
+            .enumerate()
+        {
+            for e in [&with, &without] {
+                let (pos, [r, a]) = changed;
+                let file = e._dir.path().join(format!("{n}.vcf"));
+                std::fs::write(
+                    &file,
+                    format!(
+                        "##fileformat=VCFv4.1\n##fileDate=202610{:02}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                         3\t{pos}\t900040\t{r}\t{a}\t.\t.\tCLNREVSTAT=criteria_provided,_multiple_submitters,\
+                         _no_conflicts;CLNSIG={class};GENEINFO=SYNTH3:1\n",
+                        n + 1
+                    ),
+                )?;
+                let done = ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &file).await?;
+                anyhow::ensure!(done.datasets.iter().all(|d| d.error.is_none() && d.skipped.is_none()));
+            }
+            let (seen, alone) = (with.told().await?, without.told().await?);
+            for (a, b) in compared(&seen).iter().zip(&compared(&alone)) {
+                assert_eq!(a, b, "{changed:?}, after release {n}");
+            }
+            assert_eq!(seen.len(), alone.len());
+            let shown = seen[0].1["events"].as_array().map_or(0, Vec::len);
+            assert_eq!(shown, if n == 0 { 0 } else { n.min(shows) }, "{changed:?}, {n}");
+        }
+        let alerts = without.alerts("lucia").await?.len();
+        assert_eq!(alerts, shows, "{changed:?}: alerts");
+        without.born("lucia", 30).await?;
+        assert_eq!(without.alerts("lucia").await?.len(), of_age, "{changed:?}: of age");
+        let page = without.told().await?;
+        assert_eq!(
+            page[0].1["events"].as_array().map_or(0, Vec::len),
+            of_age,
+            "{changed:?}: of age"
+        );
+    }
+    Ok(())
+}
+
+/// The guardians of two children read the log, and so does an agent. One child has a hidden result. The log is the same,
+/// also with the entries of a time when the person counted as of age and the other version was read (#600).
+#[tokio::test]
+async fn the_log_of_a_guardian_never_tells_that_a_change_has_two_versions() -> R {
+    let mut logs = Vec::new();
+    for hidden in [true, false] {
+        let e = env().await?;
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!([dpyd("pgx", A)]);
+        if hidden {
+            doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+        }
+        let mut c = e.db.pool.acquire().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+        e.then(0, Then::Release("B", "Benign"), hidden).await?;
+        e.then(1, Then::Release("A", "Pathogenic"), hidden).await?;
+        for years in [10, 30, 10] {
+            e.born("lucia", years).await?;
+            let page = events(&e.rt, &e.guardian(), "lucia").await;
+            page.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            e.tool("list_genome_comparisons", json!({"profile": "lucia", "view": "events"}))
+                .await?;
+        }
+        let versions: i64 = sqlx::query_scalar(
+            "select count(distinct one) from audit_event, unnest(resource_ids) one where resource_type = 'genome_event'",
+        )
+        .fetch_one(&e.db.pool)
+        .await?;
+        assert_eq!(
+            versions,
+            if hidden { 3 } else { 1 },
+            "the stored log names every version that was read"
+        );
+        logs.push(e.log("lucia").await?);
+    }
+    assert_eq!(logs[0], logs[1]);
+    Ok(())
+}
+
+/// A guardian dismisses the alert of a change that reads in two ways. The person, once they are of age, has an alert of
+/// their own, open, and a later comparison raises no second one. The one of the guardians stays dismissed, and nobody
+/// but the guardians of a minor opens it (#600).
+#[tokio::test]
+async fn the_person_has_an_alert_of_their_own_after_the_guardians_dismissed_theirs() -> R {
+    let e = env().await?;
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+    let mut c = e.db.pool.acquire().await?;
+    let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+    synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+    e.then(0, Then::Release("B", "Uncertain_significance"), true).await?;
+    e.then(1, Then::Release("A", "Pathogenic"), true).await?;
+    let open = async || -> anyhow::Result<Vec<Value>> {
+        let uri = "/api/review?status=open&profile=lucia&kind=genome_reinterpretation";
+        let (_, list) = e.app("alex", None, uri).await?;
+        Ok(list["items"].as_array().cloned().unwrap_or_default())
+    };
+    let first = open().await?;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let id = first[0]["id"].as_str().unwrap_or_default();
+    let why = json!({"reason": "a made-up reason"});
+    let (status, said) = e.app("alex", Some(why), &format!("/api/review/{id}/dismiss")).await?;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    e.born("lucia", 30).await?;
+    let own = open().await?;
+    assert_eq!(
+        own.len(),
+        1,
+        "nobody was shown the class that went down before it: {own:?}"
+    );
+    assert_ne!(own[0]["id"], first[0]["id"]);
+    assert_eq!(own[0]["payload"]["release_to"], "2026-10-02");
+    let uri = format!("/api/review/{id}");
+    assert_eq!(e.app("alex", None, &uri).await?.0, StatusCode::NOT_FOUND, "of age");
+    e.then(2, Then::Release("A", "Pathogenic"), true).await?;
+    assert_eq!(open().await?, own, "after another release");
+    e.born("lucia", 10).await?;
+    assert_eq!(open().await?, Vec::<Value>::new(), "a minor again");
+    let (status, one) = e.app("alex", None, &uri).await?;
+    assert_eq!((status, &one["status"]), (StatusCode::OK, &json!("dismissed")), "{one}");
+    Ok(())
+}
+
+/// The last release showed a finding that this version keeps back, and told the guardian of it in a line that names
+/// neither the finding nor its place. After the start-up check no finding that shows supports the line, so the guardian
+/// reads it nowhere, as if the finding was not there. The person of age still has it. So it is too when the finding names the
+/// record and a finding that shows stands at the same variant: the one that is kept back is no support, and the check gives
+/// the line its flag.
+#[tokio::test]
+async fn an_older_line_of_a_finding_that_is_now_kept_back_is_not_read() -> R {
+    for cites in [false, true] {
+        let mut read = Vec::new();
+        for hidden in [true, false] {
+            let e = env().await?;
+            let (chrom, at) = if cites {
+                ("chr1", A)
+            } else {
+                ("chr3", (1_000_600, ["C", "T"]))
+            };
+            let vrs = synthetic::vrs_id(chrom, at.0, at.1[0], at.1[1]);
+            let mut other = dpyd("carrier", at);
+            other["id"] = json!(fact_id("monogenic_pathogenic", "DPYD", &vrs));
+            other["category"] = json!("monogenic_pathogenic");
+            other["condition"]["inheritance"] = json!("AR");
+            other["variants"][0]["chrom"] = json!(chrom);
+            if cites {
+                other["variants"][0]["clinvar_variation_id"] = json!(900_040);
+            }
+            other["variants"][0]["vrs_id"] = json!(vrs);
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = json!([dpyd("pgx", A)]);
+            if hidden {
+                doc["facts"] = json!([dpyd("pgx", A), other]);
+            }
+            let owner = ownhealth_core::blobs::BlobOwner::Reference;
+            let (doc, attached) = synthetic::with_files(&doc, &e.rt.blobs, owner, &[])?;
+            let mut c = e.db.pool.acquire().await?;
+            let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+            let mut line = None;
+            if hidden {
+                let id = other["id"].as_str().unwrap_or_default();
+                // the last release had no such rule
+                let shown = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                    "begin; set local session_replication_role = replica; \
+                 update genome_finding set carrier = false, sensitive = false where fact_id = '{id}'; commit"
+                )));
+                shown.execute(&mut *c).await?;
+                let event: Uuid = sqlx::query_scalar(
+                "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+                 carrier, old, new, release_from, release_to, alerted) select profile_id, id, 900040, \
+                 'upgraded_to_plp', 'SYNTH3', false, false, false, '{\"in_previous_release\": false}', \
+                 '{\"class\": \"plp\", \"stars\": 2, \"significance\": \"Pathogenic\"}', '2026-09-28', \
+                 '2026-10-01', true from genome_dataset where profile_id = $1 returning id",
+            )
+            .bind(lucia)
+            .fetch_one(&mut *c)
+            .await?;
+                e.alert(event, false).await?;
+                line = Some(event);
+            }
+            drop(c);
+            let raised = ownhealth_genome::ingest::recheck_stored_flags(&e.db.pool).await?;
+            assert_eq!(raised, usize::from(hidden), "the start-up check");
+            if let Some(line) = line {
+                let flags: bool =
+                    sqlx::query_scalar("select sensitive or adult_onset or carrier from genome_event where id = $1")
+                        .bind(line)
+                        .fetch_one(&e.db.pool)
+                        .await?;
+                assert_eq!(flags, cites, "only the record ties the line to its finding");
+            }
+            read.push(compared(&e.told().await?));
+            // last, because each read is a row in the log
+            if let Some(line) = line {
+                let of_age = e.of_age_reads().await?;
+                assert!(of_age.iter().any(|(id, _)| *id == json!(line)), "of age: {of_age:?}");
+            }
+        }
+        let differ: Vec<String> = read[0]
+            .iter()
+            .zip(&read[1])
+            .flat_map(|(a, b)| only_in_one(a, b))
+            .collect();
+        assert_eq!(differ, Vec::<String>::new(), "the older line, record cited {cites}");
+    }
+    Ok(())
+}
+
+/// A line of the last release names neither its finding nor its place. No guardian reads it. It is not deleted: the line
+/// and its alert stay on file as they were, and the person of age reads the line all the time, also when the next release
+/// has the record elsewhere or no more. The guardians read the same with and without a hidden finding.
+#[tokio::test]
+async fn an_older_line_without_a_place_stays_on_file() -> R {
+    let (one, two) = (900_040, 900_041);
+    let rows = "select jsonb_build_array(to_jsonb(e) - '{chrom,pos,ref_allele,alt_allele}'::text[], to_jsonb(r)) \
+                from genome_event e join review_item r on r.ref_id = e.id where e.variation_id = $1 \
+                and e.release_to = '2026-10-01'";
+    for (calls, moved, dismissed) in [(true, false, false), (true, true, true), (false, false, true)] {
+        let what = format!("calls {calls}, moved {moved}, dismissed {dismissed}");
+        let mut read = Vec::new();
+        for hidden in [true, false] {
+            let e = env().await?;
+            let mut doc = synthetic::lucia_facts();
+            doc["facts"] = json!([dpyd("pgx", A)]);
+            if hidden {
+                doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+            }
+            let sample = doc["subject"]["sample_id"].as_str().unwrap_or_default().to_string();
+            let mut files = Vec::new();
+            if calls {
+                let rows = [A, B].map(|(pos, [r, a])| synthetic::VcfRow::new("chr1", pos, r, a, "0/1"));
+                let name = format!("{sample}.vcf.gz");
+                files.push(("calls_vcf".to_string(), synthetic::write_vcf(&name, &rows, &sample)?));
+            }
+            let owner = ownhealth_core::blobs::BlobOwner::Reference;
+            let (doc, attached) = synthetic::with_files(&doc, &e.rt.blobs, owner, &files)?;
+            let mut c = e.db.pool.acquire().await?;
+            let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+            let used = weekly(e._dir.path(), 1, &[("A", one, "Pathogenic"), ("B", two, "Benign")])?;
+            ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &used).await?;
+            sqlx::raw_sql(AS_THE_LAST_RELEASE).execute(&mut *c).await?;
+            sqlx::raw_sql(
+                "update genome_event set chrom = null, pos = null, ref_allele = null, alt_allele = null, fact_id = null, \
+                 old = old - 'fact_id'; \
+                 update clinvar_carried set chrom = null, pos = null, ref_allele = null, alt_allele = null",
+            )
+            .execute(&mut *c)
+            .await?;
+            if dismissed {
+                sqlx::query("update review_item set status = 'dismissed' where kind = 'genome_reinterpretation'")
+                    .execute(&mut *c)
+                    .await?;
+            }
+            drop(c);
+            let was: Vec<Value> = sqlx::query_scalar(rows).bind(one).fetch_all(&e.db.pool).await?;
+            assert_eq!(was.len(), 1, "{what}: one line with one alert");
+            let next = weekly(e._dir.path(), 8, &[("B", if moved { one } else { two }, "Benign")])?;
+            let mut seen = Vec::new();
+            for moment in ["after the upgrade", "after the comparison"] {
+                if moment == "after the comparison" {
+                    let done = ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &next).await?;
+                    assert!(
+                        done.datasets.iter().all(|d| d.skipped.is_none()),
+                        "{what}, {moment}: {done:?}"
+                    );
+                }
+                let of_age = e.of_age_reads().await?;
+                assert!(
+                    of_age.iter().any(|(id, _)| *id == was[0][0]["id"]),
+                    "{what}, {moment}: the person of age reads the line"
+                );
+                let told = e.told().await?;
+                assert_eq!(told[0].1["events"], json!([]), "{what}, {moment}: the guardian");
+                let now: Vec<Value> = sqlx::query_scalar(rows).bind(one).fetch_all(&e.db.pool).await?;
+                assert_eq!(now, was, "{what}, {moment}: the line and its alert on file");
+                seen.push((moment, compared(&told)));
+            }
+            read.push(seen);
+        }
+        for ((moment, with), (_, without)) in read[0].iter().zip(&read[1]) {
+            assert_eq!(with.len(), without.len());
+            let differ: Vec<String> = with.iter().zip(without).flat_map(|(a, b)| only_in_one(a, b)).collect();
+            assert_eq!(differ, Vec::<String>::new(), "{what}, {moment}: the hidden finding");
+        }
+    }
+    Ok(())
+}
+
+/// The last release told of a new record in a line that names no finding. One child has a second finding at the variant,
+/// which the last release showed and this version keeps back, and which names the record. The guardians of both read the
+/// same: not that line after the start-up check, and one new alert of the finding that shows after the first comparison.
+#[tokio::test]
+async fn the_start_tells_the_same_whatever_is_kept_back_since() -> R {
+    let one = 900_040;
+    let mut read = Vec::new();
+    for hidden in [true, false] {
+        let e = env().await?;
+        let vrs = synthetic::vrs_id("chr1", A.0, A.1[0], A.1[1]);
+        let mut other = dpyd("carrier", A);
+        other["id"] = json!(fact_id("monogenic_pathogenic", "DPYD", &vrs));
+        other["category"] = json!("monogenic_pathogenic");
+        other["condition"]["inheritance"] = json!("AR");
+        other["variants"][0]["clinvar_variation_id"] = json!(one);
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!([dpyd("pgx", A)]);
+        if hidden {
+            doc["facts"] = json!([dpyd("pgx", A), other]);
+        }
+        let sample = doc["subject"]["sample_id"].as_str().unwrap_or_default().to_string();
+        let rows = [synthetic::VcfRow::new("chr1", A.0, A.1[0], A.1[1], "0/1")];
+        let calls = synthetic::write_vcf(&format!("{sample}.vcf.gz"), &rows, &sample)?;
+        let owner = ownhealth_core::blobs::BlobOwner::Reference;
+        let files = [("calls_vcf".to_string(), calls)];
+        let (doc, attached) = synthetic::with_files(&doc, &e.rt.blobs, owner, &files)?;
+        let mut c = e.db.pool.acquire().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &attached, "g.json", None).await?;
+        sqlx::raw_sql(
+            "begin; set local session_replication_role = replica; \
+             update genome_finding set carrier = false, sensitive = false; \
+             update genome_dataset set clinvar_compared = '2026-10-01', clinvar_state = 'compared'; \
+             insert into clinvar_carried (dataset_id, release_date, variation_id, gene, significance, stars) \
+             select id, '2026-10-01', 900040, 'DPYD', 'Pathogenic', 1 from genome_dataset; commit",
+        )
+        .execute(&mut *c)
+        .await?;
+        let line: Uuid = sqlx::query_scalar(
+            "insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, adult_onset, \
+             carrier, old, new, release_from, release_to, alerted) select profile_id, id, 900040, 'upgraded_to_plp', \
+             'DPYD', false, false, false, '{\"in_previous_release\": false}', \
+             '{\"class\": \"plp\", \"stars\": 1, \"significance\": \"Pathogenic\"}', '2026-09-28', '2026-10-01', \
+             true from genome_dataset returning id",
+        )
+        .fetch_one(&mut *c)
+        .await?;
+        e.alert(line, false).await?;
+        drop(c);
+        let raised = ownhealth_genome::ingest::recheck_stored_flags(&e.db.pool).await?;
+        assert_eq!(raised, usize::from(hidden), "the start-up check");
+        let mut seen = vec![e.told().await?];
+        let next = weekly(e._dir.path(), 8, &[("A", one, "Pathogenic")])?;
+        let done = ownhealth_genome::clinvar::diff_release(&e.db.pool, &e.rt.blobs, &next).await?;
+        assert!(done.datasets.iter().all(|d| d.skipped.is_none()), "{done:?}");
+        seen.push(e.told().await?);
+        let lines = |n: usize| seen[n][0].1["events"].as_array().map_or(0, Vec::len);
+        let flag: bool =
+            sqlx::query_scalar("select sensitive or adult_onset or carrier from genome_event where id = $1")
+                .bind(line)
+                .fetch_one(&e.db.pool)
+                .await?;
+        // the second finding names the record, so the line has its flag
+        assert_eq!((lines(0), lines(1), flag), (0, 1, hidden), "second finding {hidden}");
+        assert_eq!(seen[1][0].1["events"][0]["release_to"], "2026-10-08");
+        assert_eq!(e.alerts("lucia").await?.len(), 1, "second finding {hidden}");
+        read.push(seen.iter().map(|told| compared(told)).collect::<Vec<_>>());
+    }
+    for (n, moment) in ["after the start-up check", "after the comparison"].iter().enumerate() {
+        let differ: Vec<String> = read[0][n]
+            .iter()
+            .zip(&read[1][n])
+            .flat_map(|(a, b)| only_in_one(a, b))
+            .collect();
+        assert_eq!(differ, Vec::<String>::new(), "{moment}");
+    }
+    Ok(())
+}
+
+impl Env {
+    /// Import a genome file of the sample for Lucia. A newer file of the same sample replaces the one before.
+    async fn genome_file(&self, sample: &str, facts: Value) -> anyhow::Result<Uuid> {
+        let mut doc = synthetic::lucia_facts();
+        doc["subject"]["sample_id"] = json!(sample);
+        doc["facts"] = facts;
+        let (house, lucia) = (self.fam.household_id, self.fam.profile("lucia"));
+        let mut c = self.db.pool.acquire().await?;
+        let (file, _) = synthetic::seed_genome(&mut c, &self.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+        Ok(file)
+    }
+
+    /// Compare the genome files with a release that has one record at both variants, with this class.
+    async fn weekly(&self, day: u32, class: &str) -> R {
+        let release = weekly(self._dir.path(), day, &[("A", 900_040, class), ("B", 900_040, class)])?;
+        let done = ownhealth_genome::clinvar::diff_release(&self.db.pool, &self.rt.blobs, &release).await?;
+        assert!(done.datasets.iter().all(|d| d.error.is_none()), "{done:?}");
+        Ok(())
+    }
+
+    /// Whether the guardian can open the page of this file.
+    async fn opens(&self, file: &Value) -> anyhow::Result<bool> {
+        let uri = format!("/api/documents/{}", file.as_str().unwrap_or_default());
+        let (status, said) = self.app("alex", None, &uri).await?;
+        Ok(status == StatusCode::OK && said["id"] == *file)
+    }
+
+    /// The ClinVar alerts in the inbox: what each says, its file, which opens, and its day.
+    async fn inbox(&self) -> anyhow::Result<Vec<[Value; 3]>> {
+        let uri = "/api/review?status=open&profile=lucia&kind=genome_reinterpretation";
+        let (status, list) = self.app("alex", None, uri).await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let mut alerts = Vec::new();
+        for item in list["items"].as_array().into_iter().flatten() {
+            assert!(self.opens(&item["document_id"]).await?, "the file opens: {item}");
+            alerts.push(["payload", "document_id", "created_at"].map(|key| item[key].clone()));
+        }
+        Ok(alerts)
+    }
+}
+
+/// The result at `A` as a newer file of the same sample has it.
+fn newer() -> Value {
+    let mut fact = dpyd("pgx", A);
+    fact["summary"] = json!("A newer made-up summary.");
+    json!([fact])
+}
+
+/// Two children have the same change in their second genome file. The person's own alert of one of them was raised for
+/// another result, which is in the first file. The guardians' alert stays when its file is replaced by a newer one: the inbox, the counts, the lists,
+/// the history and the archive are the same for both, before that, after it and after the next check. It stays too when
+/// the newer file is retracted, as the file that it names is not. That file opens at every moment (#600).
+#[tokio::test]
+async fn an_alert_stays_when_its_file_is_replaced_by_a_newer_one() -> R {
+    let mut read = Vec::new();
+    for other_result in [true, false] {
+        let e = env().await?;
+        let mut facts = synthetic::lucia_facts()["facts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        facts.retain(|f| f["gene"] == "TPMT");
+        facts.extend(other_result.then(|| dpyd("carrier", B)));
+        let first = e.genome_file("FIRST", json!(facts)).await?;
+        let second = e.genome_file("SECOND", json!([dpyd("pgx", A)])).await?;
+        e.weekly(1, "Benign").await?;
+        e.weekly(8, "Pathogenic").await?;
+        let raised: Option<Uuid> = sqlx::query_scalar(
+            "select d.document_id from review_item r join genome_event e on e.id = r.ref_id \
+             join genome_dataset d on d.id = e.dataset_id join clinvar_alert a on a.item_id = r.id and not a.minor",
+        )
+        .fetch_one(&e.db.pool)
+        .await?;
+        let what = format!("another result {other_result}");
+        assert_eq!(raised, Some(if other_result { first } else { second }), "{what}");
+        let alert = e.inbox().await?;
+        assert_eq!(e.alerts("lucia").await?, [CHANGED], "{what}");
+        assert!(
+            alert.iter().all(|[_, file, _]| *file == json!(second)),
+            "{what}: {alert:?}"
+        );
+        let mut seen = vec![e.told().await?];
+        let newest = e.genome_file("SECOND", newer()).await?;
+        assert_eq!(e.inbox().await?, alert, "{what}, replaced");
+        seen.push(e.told().await?);
+        // the newer file is compared with the release that the other one had
+        e.weekly(8, "Pathogenic").await?;
+        assert_eq!(e.inbox().await?, alert, "{what}, compared");
+        seen.push(e.told().await?);
+        let why = json!({"reason": "a made-up reason"});
+        let (status, said) = e
+            .app("alex", Some(why), &format!("/api/documents/{newest}/retract"))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert_eq!(e.inbox().await?, alert, "{what}, retracted");
+        seen.push(e.told().await?);
+        let lines = seen
+            .iter()
+            .map(|told| told[0].1["events"].as_array().map_or(0, Vec::len));
+        assert_eq!(lines.collect::<Vec<_>>(), [1, 1, 2, 1], "{what}: the list");
+        read.push(seen);
+    }
+    for (n, (one, other)) in read[0].iter().zip(&read[1]).enumerate() {
+        assert_eq!(one.len(), other.len());
+        for (a, b) in compared(one).iter().zip(&compared(other)) {
+            let differ = only_in_one(a, b);
+            assert!(
+                differ.is_empty(),
+                "moment {n}: the same for both\n{}",
+                differ.join("\n")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A person of age has an alert that shows through their second genome file. It stays when that file is replaced by a
+/// newer one, and so does the older alert of the first file (#600).
+#[tokio::test]
+async fn an_alert_of_a_person_of_age_stays_when_its_file_is_replaced_by_a_newer_one() -> R {
+    let e = env().await?;
+    e.born("lucia", 30).await?;
+    e.genome_file("FIRST", json!([dpyd("pgx", A)])).await?;
+    e.weekly(1, "Pathogenic").await?;
+    sqlx::raw_sql(AS_THE_LAST_RELEASE).execute(&e.db.pool).await?;
+    let second = e.genome_file("SECOND", json!([dpyd("pgx", A)])).await?;
+    e.weekly(8, "Pathogenic").await?;
+    let alerts = e.inbox().await?;
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(alerts.iter().any(|[_, file, _]| *file == json!(second)), "{alerts:?}");
+    e.genome_file("SECOND", newer()).await?;
+    assert_eq!(e.inbox().await?, alerts, "replaced");
+    assert_eq!(e.alerts("lucia").await?.len(), 2);
+    Ok(())
+}
+
+/// A person counts as of age, then the household's age of majority goes up and they are a minor, and then they are of
+/// age again. Each reader has the change and its alert at once. The person of age has the present class of the result
+/// too. DPYD is a gene of the carrier panel, so a guardian gets no class there (#600).
+#[tokio::test]
+async fn of_age_minor_and_of_age_again_loses_nothing() -> R {
+    let e = env().await?;
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+    let mut c = e.db.pool.acquire().await?;
+    let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+    synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+    e.then(0, Then::Release("B", "Pathogenic"), true).await?;
+    sqlx::raw_sql(AS_THE_LAST_RELEASE).execute(&mut *c).await?;
+    e.born("lucia", 17).await?;
+    e.household_says(16).await?;
+    e.then(1, Then::Release("A", "Pathogenic"), true).await?;
+    // a result that names its record says the class that the record has now
+    sqlx::raw_sql(
+        "begin; set local session_replication_role = replica; \
+         update genome_finding set fact = jsonb_set(fact, '{variants,0,clinvar_variation_id}', '900040') \
+         where category = 'pgx'; commit",
+    )
+    .execute(&mut *c)
+    .await?;
+    drop(c);
+    let day = json!("2026-10-02");
+    // of age, all results together tell nothing new, so the first news is the one of the guardians
+    for (step, (years, told)) in [(16, vec![]), (18, vec![&day]), (16, vec![&day]), (18, vec![&day])]
+        .into_iter()
+        .enumerate()
+    {
+        e.household_says(years).await?;
+        let what = format!("step {step}, of age at {years}");
+        let page = events(&e.rt, &e.guardian(), "lucia").await;
+        let page = page.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let lines = page["events"].as_array().into_iter().flatten();
+        let lines: Vec<&Value> = lines.map(|line| &line["release_to"]).collect();
+        assert_eq!(lines, told, "{what}: {page}");
+        let alerts = e.inbox().await?;
+        let alerts: Vec<&Value> = alerts.iter().map(|[payload, ..]| &payload["release_to"]).collect();
+        assert_eq!(alerts, told, "{what}: the alerts");
+        let found = e.tool("get_genome_findings", json!({"profile": "lucia"})).await?;
+        let mut now = Vec::new();
+        values_of(&found, "clinvar_now", &mut now);
+        now.retain(|class| !class.is_null());
+        now.dedup();
+        let class = (years == 16).then(|| json!({"class": "plp", "stars": 2, "release": day}));
+        assert_eq!(now, Vec::from_iter(class), "{what}: {found}");
+    }
+    Ok(())
+}
+
+/// A minor with a login of their own is a reader as their guardians are: the same changes and the same alert. Of age,
+/// they have the person's own alert (#600).
+#[tokio::test]
+async fn a_minor_with_a_login_of_their_own_reads_as_their_guardians() -> R {
+    let mut e = env().await?;
+    let mut doc = synthetic::lucia_facts();
+    doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+    let mut c = e.db.pool.acquire().await?;
+    let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+    synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+    let login = create_user(&mut c, house, "Lucía Rivera", "es", None).await?;
+    sqlx::query("update profile set user_id = $2 where id = $1")
+        .bind(lucia)
+        .bind(login)
+        .execute(&mut *c)
+        .await?;
+    set_grant(&mut c, login, lucia, "owner", None, None, None).await?;
+    drop(c);
+    e.fam.users.insert("lucia".into(), login);
+    e.then(0, Then::Release("B", "Benign"), true).await?;
+    e.then(1, Then::Release("A", "Pathogenic"), true).await?;
+    let read = async |who: &str| -> anyhow::Result<[Vec<Value>; 2]> {
+        let mut read = [vec![], vec![]];
+        for (ids, (uri, key)) in read.iter_mut().zip([
+            ("/api/profiles/lucia/genome/events", "events"),
+            (
+                "/api/review?status=open&profile=lucia&kind=genome_reinterpretation",
+                "items",
+            ),
+        ]) {
+            let (status, said) = e.app(who, None, uri).await?;
+            assert_eq!(status, StatusCode::OK, "{who}: {said}");
+            let rows = said[key].as_array().into_iter().flatten();
+            ids.extend(rows.map(|row| row["id"].clone()));
+        }
+        Ok(read)
+    };
+    let minor = read("lucia").await?;
+    assert_eq!(minor, read("alex").await?, "a minor reads what the guardian reads");
+    assert_eq!(minor[1], [json!(e.guardians_alert().await?)], "the guardians' alert");
+    e.born("lucia", 30).await?;
+    let grown = read("lucia").await?;
+    assert_eq!((minor[0].len(), grown[0].len()), (1, 2), "the changes");
+    assert_eq!(grown[1].len(), 1, "of age: {grown:?}");
+    assert_ne!(grown[1], minor[1], "of age, the alert of their own");
+    Ok(())
+}
+
+/// Who may decide about alerts but not read the genome, as a caregiver, and an agent without that right, are not told that
+/// a child's older alerts are not shown: it would say that there is a genome file. The state is the one in which a reader
+/// with the right is told: an older app compared the file, the check is off, and no release was compared since (#600).
+///
+/// Compared, with a genome file and without one: the whole refusal, its status and its body. The rest that these two
+/// read, such as the number of open items, can differ for other reasons, so there only the two fields that tell of the
+/// start are looked for. No answer has them.
+#[tokio::test]
+async fn a_reader_without_the_right_is_not_told_that_older_alerts_are_not_shown() -> R {
+    let changes = "/api/profiles/lucia/genome/events";
+    let told = |said: &Value| {
+        let mut told = Vec::new();
+        for field in ["starts_next", "starts_release"] {
+            values_of(said, field, &mut told);
+        }
+        told.retain(|v| !v.is_null());
+        told
+    };
+    let mut refused = Vec::new();
+    for file in [true, false] {
+        let mut e = env().await?;
+        let lucia = e.fam.profile("lucia");
+        let mut c = e.db.pool.acquire().await?;
+        if file {
+            e.genome_file("LR-01", json!([dpyd("pgx", A)])).await?;
+            e.weekly(1, "Pathogenic").await?;
+            sqlx::raw_sql(AS_THE_LAST_RELEASE).execute(&mut *c).await?;
+        }
+        sqlx::query("update source set enabled = false where kind = 'clinvar'")
+            .execute(&mut *c)
+            .await?;
+        set_grant(&mut c, e.fam.user("sam"), lucia, "caregiver", None, None, None).await?;
+        let token = create_token(
+            &mut c,
+            &TokenIn {
+                user_id: e.fam.user("alex"),
+                label: "an agent without the genome",
+                profile_ids: vec![lucia],
+                scopes: all_scopes()
+                    .into_iter()
+                    .filter(|s| !s.starts_with("read:genome"))
+                    .collect(),
+                default_profile: None,
+                days: 90,
+                identity_mode: "full",
+                lang: "en",
+                units: "si",
+            },
+        )
+        .await?;
+        drop(c);
+
+        // with the right: the line is there when there is a file
+        let line = if file { vec![json!(true)] } else { vec![] };
+        let (status, said) = e.app("alex", None, changes).await?;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert_eq!(said["weekly"], false, "the check is off: {said}");
+        assert_eq!(told(&said), line, "a guardian: {said}");
+        let said = e.tool("list_genome_comparisons", json!({"profile": "lucia"})).await?;
+        assert_eq!(told(&said), line, "an agent with the right: {said}");
+
+        // without it: a refusal, on the page and for the agent
+        e.token = token.plaintext;
+        let mut own = Vec::new();
+        for uri in [changes, "/api/profiles/lucia/genome"] {
+            let (status, said) = e.app("sam", None, uri).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "a caregiver, {uri}: {said}");
+            own.push((uri, said));
+        }
+        for view in ["datasets", "events"] {
+            let name = "list_genome_comparisons";
+            let call = json!({"name": name, "arguments": {"profile": "lucia", "view": view}});
+            let said = e.agent("tools/call", name, call).await?["result"].take();
+            assert_eq!(said["isError"], true, "an agent, {view}: {said}");
+            assert_eq!(said["structuredContent"]["code"], "scope_missing", "{view}: {said}");
+            own.push((view, said));
+        }
+        refused.push(own);
+
+        // what they do read
+        for uri in [
+            "/api/review?profile=lucia",
+            "/api/profiles/lucia/dashboard",
+            "/api/profiles/lucia/documents",
+            "/api/me",
+        ] {
+            let (status, said) = e.app("sam", None, uri).await?;
+            assert_eq!(status, StatusCode::OK, "a caregiver, {uri}: {said}");
+            assert_eq!(told(&said), Vec::<Value>::new(), "a caregiver, {uri}: {said}");
+        }
+        let said = e.tool("get_health_status", json!({"profile": "lucia"})).await?;
+        assert_eq!(told(&said), Vec::<Value>::new(), "an agent: {said}");
+    }
+    assert_eq!(refused[0], refused[1], "with a genome file and without one");
+    Ok(())
+}
+
+/// Every line of an archive, with what this archive says of an id, a hash or a time in its place. So two archives can be
+/// compared whole, with the rows that name each other, although no id is the same in both. One line that differs changes
+/// the word of each id in it, and so other lines. Not `linked`, every id reads "own", and only that line differs.
+fn whole(files: &BTreeMap<String, Vec<u8>>, linked: bool) -> anyhow::Result<Vec<String>> {
+    let own = Regex::new(
+        "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9-]{10}T[0-9:.]{8,}(Z|[+-][0-9:]{5})|[0-9a-f]{64}|\
+         h:[0-9a-f]{12}|src[_-]((g[_-][0-9a-f]{10}|gd)[_-])?[0-9a-z]{8}\\b|\"id\": ?[0-9]+",
+    )?;
+    // FHIR has a source id with hyphens, and a time with the last zeros that the stored rows leave out
+    let same = |id: &str| match chrono::DateTime::parse_from_rfc3339(id) {
+        Ok(time) => time.to_utc().to_rfc3339(),
+        Err(_) if id.starts_with("src-") => id.replace('-', "_"),
+        Err(_) => id.to_string(),
+    };
+    // a time ends without its zeros, so the size of a file can differ by a few characters
+    let size = Regex::new("\"bytes\": ?[0-9]+")?;
+    let mut lines = Vec::new();
+    for (name, body) in files {
+        let body = String::from_utf8_lossy(body).into_owned();
+        lines.extend(body.lines().map(|l| format!("{name}: {}", size.replace_all(l, "size"))));
+    }
+    let mut says: HashMap<String, String> = HashMap::new();
+    let named = |line: &str, says: &HashMap<String, String>| {
+        let said = own.replace_all(line, |m: &Captures<'_>| {
+            says.get(&same(&m[0])).cloned().unwrap_or_else(|| "own".to_string())
+        });
+        said.into_owned()
+    };
+    // first by the lines that it stands in, then by the lines of the ids beside it
+    let rounds = if linked { 3 } else { 0 };
+    for _ in 0..rounds {
+        let mut places: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for line in &lines {
+            let text = named(line, &says);
+            for (n, id) in own.find_iter(line).enumerate() {
+                places
+                    .entry(same(id.as_str()))
+                    .or_default()
+                    .push(format!("{n} in {text}"));
+            }
+        }
+        says = places
+            .into_iter()
+            .map(|(id, mut places)| {
+                places.sort();
+                (id, sha256_hex(places.join("\n").as_bytes()))
+            })
+            .collect();
+    }
+    let mut out: Vec<String> = lines.iter().map(|line| named(line, &says)).collect();
+    out.sort();
+    Ok(out)
+}
+
+/// One of two children has a hidden result, and the person has alerts and changes that the guardians do not have. The
+/// archives that the guardians get are the same, whole. They have the change that shows. They have no alert, not even
+/// the one that the guardians have in their inbox: it names the genome file, and a minor's archive leaves out what names
+/// that file (#600).
+#[tokio::test]
+async fn the_archives_of_two_children_are_the_same() -> R {
+    let mut archives = Vec::new();
+    for hidden in [true, false] {
+        let e = env().await?;
+        let mut doc = synthetic::lucia_facts();
+        doc["facts"] = json!([dpyd("pgx", A)]);
+        if hidden {
+            doc["facts"] = json!([dpyd("pgx", A), dpyd("carrier", B)]);
+        }
+        let mut c = e.db.pool.acquire().await?;
+        let (house, lucia) = (e.fam.household_id, e.fam.profile("lucia"));
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, lucia, &doc, &[], "g.json", None).await?;
+        drop(c);
+        for (n, step) in [
+            Then::Release("B", "Benign"),
+            Then::Release("B", "Pathogenic"),
+            Then::Release("A", "Pathogenic"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            e.then(n, step, hidden).await?;
+        }
+        let of_person: i64 = sqlx::query_scalar("select count(*) from clinvar_alert where not minor")
+            .fetch_one(&e.db.pool)
+            .await?;
+        assert!(of_person > 0, "the person has an alert");
+        let files = e.zip("lucia").await?;
+        assert!(
+            files.keys().all(|name| !name.contains("clinvar_alert")),
+            "a table of this rule"
+        );
+        let lines = whole(&files, true)?;
+        let changes = lines
+            .iter()
+            .filter(|l| l.starts_with("ownhealth/genome_event.ndjson: "));
+        assert_eq!(changes.count(), 1, "the change that shows");
+        let alerts = lines.iter().filter(|line| line.contains("genome_reinterpretation"));
+        assert_eq!(alerts.count(), 0, "an alert in the archive");
+        // read last, because the archive has the log
+        assert_eq!(e.inbox().await?.len(), 1, "the guardians' alert");
+        archives.push([json!(whole(&files, false)?), json!(lines)]);
+    }
+    let [with, without] = &archives[..] else {
+        anyhow::bail!("{}", archives.len())
+    };
+    let named = |lines: &Value| ("archive".to_string(), lines.clone());
+    for (n, what) in ["the lines", "the rows that name each other"].iter().enumerate() {
+        let differ = only_in_one(&named(&with[n]), &named(&without[n]));
+        assert!(differ.is_empty(), "{what}\n{}", differ.join("\n"));
+    }
+    Ok(())
+}
+
+/// The archive of a person of age has their own alert, and not the one that the guardians had. Both name the genome file,
+/// so an archive without the genome files has neither (#600).
+#[tokio::test]
+async fn the_archive_of_a_person_of_age_has_their_own_alert_with_its_file() -> R {
+    let e = env().await?;
+    let file = e.genome_file("LR-01", json!([dpyd("pgx", A)])).await?;
+    e.weekly(1, "Pathogenic").await?;
+    e.born("lucia", 30).await?;
+    let alert = async |of_guardians: bool| -> anyhow::Result<Value> {
+        let id: Uuid = sqlx::query_scalar(
+            "select r.id from clinvar_alert a join review_item r on r.id = a.item_id \
+             where a.minor = $1 and r.document_id = $2",
+        )
+        .bind(of_guardians)
+        .bind(file)
+        .fetch_one(&e.db.pool)
+        .await?;
+        Ok(json!(id))
+    };
+    let (own, of_guardians) = (alert(false).await?, alert(true).await?);
+    assert_ne!(own, of_guardians, "one alert for each reader");
+    // the switch for sensitive results opens the genome files too
+    for with_files in [true, false] {
+        e.switch("lucia", with_files).await?;
+        let archive = e.archive("lucia").await?;
+        let rows = |table: &str| -> Vec<Value> {
+            let name = format!("ownhealth/{table}.ndjson");
+            let rows = archive.iter().filter(|(file, _)| *file == name);
+            rows.flat_map(|(_, rows)| rows.clone()).collect()
+        };
+        let has_file = rows("document").iter().any(|d| d["id"] == json!(file));
+        assert_eq!(has_file, with_files, "the genome file, switch {with_files}");
+        let mut alerts = rows("review_item");
+        alerts.retain(|r| r["kind"] == "genome_reinterpretation");
+        let alerts: Vec<Value> = alerts.iter().map(|r| json!([r["id"], r["document_id"]])).collect();
+        let of_person: Vec<Value> = with_files.then(|| json!([own, file])).into_iter().collect();
+        assert_eq!(alerts, of_person, "the person's own alert, switch {with_files}");
+    }
+    Ok(())
+}
+
+/// Counts the SQL statements of a request.
+struct CountQueries(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountQueries {
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::WARN)
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The guardians open a full page of the inbox. A thousand older alerts of the person cost no statement more, because the
+/// query of the list leaves them out. Alerts of the guardians whose change is hidden now cost two statements for 200 of
+/// them, in the list and in the count: the next batch, and one question for the whole batch.
+#[tokio::test]
+async fn a_page_costs_the_same_with_a_thousand_alerts_of_the_other_reader() -> R {
+    let mut e = env().await?;
+    e.child(false).await?;
+    let options = e.db.url.parse::<PgConnectOptions>()?.log_statements("warn".parse()?);
+    e.rt.pool = PgPoolOptions::new().connect_with(options).await?;
+    e.app = Router::new()
+        .nest("/api", ownhealth_api::router())
+        .with_state(e.rt.clone());
+    let alerts = "with e as (insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) select d.profile_id, d.id, $2 + n, \
+         'significance_changed', 'TPMT', $5, false, false, '{}', '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', \
+         '2026-10-12', true, (select f.fact_id from genome_finding f where f.dataset_id = d.id \
+         and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) \
+         from genome_dataset d, generate_series(1, $3) n where d.profile_id = $1 returning id, variation_id, dataset_id), \
+         reader as (insert into genome_event_reader (event_id) select id from e), \
+         item as (insert into review_item (household_id, profile_id, kind, ref_table, ref_id, document_id, reasons, payload, \
+         created_at) select p.household_id, p.id, 'genome_reinterpretation', 'genome_event', e.id, d.document_id, '{clinvar_change}', \
+         jsonb_build_object('event_id', e.id, 'withheld', false, 'unconfirmed', false, 'release_from', '2026-10-05', \
+         'release_to', '2026-10-12'), now() - make_interval(secs => e.variation_id) \
+         from e join genome_dataset d on d.id = e.dataset_id join profile p on p.id = d.profile_id returning id, ref_id) \
+         insert into clinvar_alert (item_id, profile_id, variation_id, release_to, minor) \
+         select item.id, $1, e.variation_id, '2026-10-12', $4 from item join e on e.id = item.ref_id";
+    let store = async |first: i64, n: i32, minor: bool, hidden: bool| -> R {
+        let made = sqlx::query(alerts)
+            .bind(e.fam.profile("lucia"))
+            .bind(first)
+            .bind(n)
+            .bind(minor)
+            .bind(hidden)
+            .execute(&e.db.pool)
+            .await?;
+        assert_eq!(made.rows_affected(), u64::try_from(n)?);
+        Ok(())
+    };
+    let page = async || -> anyhow::Result<(usize, Value)> {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountQueries(queries.clone()));
+        let uri = "/api/review?status=open&profile=lucia&limit=50";
+        let (status, page) = e.app("alex", None, uri).with_subscriber(subscriber).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(50), "a full page: {page}");
+        Ok((queries.load(Ordering::Relaxed), page))
+    };
+    store(2_000_000, 60, true, false).await?;
+    // the first request also asks for what the app keeps
+    page().await?;
+    let (queries, alone) = page().await?;
+    assert!(queries > 0, "the statements are counted");
+    store(3_000_000, 1000, false, false).await?;
+    assert_eq!(
+        page().await?,
+        (queries, alone.clone()),
+        "a thousand alerts of the person"
+    );
+    store(4_000_000, 1000, true, true).await?;
+    let batches = 1000 / usize::try_from(SCAN_BATCH)?;
+    assert_eq!(
+        page().await?,
+        (queries + 2 * 2 * batches, alone),
+        "a thousand alerts of the guardians that do not show"
+    );
     Ok(())
 }

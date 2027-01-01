@@ -5,7 +5,7 @@
 //!
 //! | Step | Lock |
 //! | --- | --- |
-//! | 0 | A path's own turn, first on paths that take it: the Orthanc study advisory lock by StudyInstanceUID (`orthanc.rs`), a connector pull's `source.pull` key, an Open Wearables user's key |
+//! | 0 | A path's own turn, first on paths that take it: the Orthanc study advisory lock by StudyInstanceUID (`orthanc.rs`), a connector pull's `source.pull` key, an Open Wearables user's key, the ClinVar alerts of a person ([`lock_clinvar_turn`]) |
 //! | 1 | Profiles in ascending UUID order, each in the strongest mode needed, then the callers' grants on it |
 //! | 2 | Export advisory locks, by profile and kind, then the mail-move advisory locks of released mails, by mail id |
 //! | 3 | The shared side of the blob copy lock, then blob advisory locks by profile and hash, then the plain-copy locks by hash, then document rows by id |
@@ -97,9 +97,8 @@
 //! meets no path that writes grants and then locks a document. Two acquisitions skip the check, each with
 //! its reason at its call: [`try_shared_blob_out_of_order`] for the imaging report filing, and
 //! [`own_rows_only`] for the demo seed. Rows of one table that two plans take one after the other are not
-//! refused: each plan sorts its own, and a ClinVar diff locks the earlier alerts of each variant in turn
-//! under its dataset lock. Source, dataset, study and review-item rows do not close the order (see
-//! `Rank::closes_the_order`). Step 9 rows are taken outside this file and not recorded: a path that
+//! refused: each plan sorts its own, and a ClinVar diff locks the alerts of the person under its dataset
+//! lock. Source, dataset, study and review-item rows do not close the order (see `Rank::closes_the_order`). Step 9 rows are taken outside this file and not recorded: a path that
 //! saves a version of a record it locked (a correction) takes the writer lock of its table first, so
 //! it never waits for that lock while it holds a row an archive batch waits for. A correction of a result
 //! takes the documents its new version names before that row too
@@ -1357,6 +1356,22 @@ pub async fn lock_imaging_upload(conn: &mut PgConnection, id: Uuid, mode: RowMod
 /// Serialize import, replay, retraction and move for a profile's exports of this kind.
 pub async fn lock_exports(conn: &mut PgConnection, profile: Uuid, kind: &str) -> Result<()> {
     LockSet::new().export(profile, kind).acquire(conn).await?;
+    Ok(())
+}
+
+/// Take the turn of these persons for a change to their ClinVar alerts, by person: a comparison and the check at the
+/// start of the app take it before any other lock, and then hold the persons in share mode, so an upload or a decision
+/// goes on beside them. A path that holds the person `FOR NO KEY UPDATE` (a retraction, a withdrawal, a restore, a new
+/// age of majority) waits for that share lock and needs no turn. The unique index `clinvar_alert_one` is only a guard: a
+/// run that it stops ends with the error.
+pub async fn lock_clinvar_turn(conn: &mut PgConnection, persons: &[Uuid]) -> Result<()> {
+    require_transaction(conn)?;
+    for person in persons.iter().collect::<BTreeSet<_>>() {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('ownhealth.clinvar_alerts:' || $1::uuid::text, 0))")
+            .bind(person)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 

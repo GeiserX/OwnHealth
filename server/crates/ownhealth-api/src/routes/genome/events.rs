@@ -18,7 +18,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::Principal;
 use ownhealth_core::audit::write_audit_at;
 use ownhealth_core::pyjson::py_isoformat_utc;
-use ownhealth_genome::clinvar::{Before, EventText, list_dataset_comparisons, rerun_text, summary};
+use ownhealth_genome::clinvar::{Before, EventText, list_dataset_comparisons, one_line_each, rerun_text, summary};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -41,6 +41,7 @@ struct Row {
     release_from: Option<String>,
     release_to: String,
     alerted: bool,
+    fact_id: Option<String>,
     created_at: DateTime<Utc>,
     assay: String,
 }
@@ -71,19 +72,24 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
     let on_file = ownhealth_genome::withdrawal::on_file(&mut tx).await?;
     let mut rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.dataset_id, e.variation_id, e.kind, e.gene, e.sensitive, e.adult_onset, e.carrier, e.old, e.new, \
-         e.release_from, e.release_to, e.alerted, e.created_at, d.assay from genome_event e \
+         e.release_from, e.release_to, e.alerted, e.fact_id, e.created_at, d.assay from genome_event e \
          join genome_dataset d on d.id = e.dataset_id and d.profile_id = e.profile_id \
          where e.profile_id = $1 and d.status in ('current', 'superseded') \
          and not exists (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted') \
-         and not {} \
+         and not {} and not {} \
          order by e.created_at desc, e.release_to desc, e.variation_id, e.id",
-        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", on_file)
+        ownhealth_genome::withdrawal::withdrawn_event_sql("e", "null", on_file, gate.minor),
+        ownhealth_genome::clinvar::other_reader_sql("e", gate.minor)
     )))
     .bind(perm.profile.id)
     .fetch_all(&mut *tx)
     .await?;
     // a line for a hidden change would say that there is one: a child's list leaves it out
     rows.retain(|r| !(gate.minor && (r.sensitive || r.adult_onset || r.carrier)));
+    one_line_each(&mut rows, |r| {
+        let of = (r.dataset_id, r.variation_id, r.release_to.clone());
+        (of, (!r.alerted, r.fact_id.clone(), r.id))
+    });
     let mut withheld_sensitive = 0;
     let mut out = Vec::new();
     for r in &rows {
@@ -139,7 +145,7 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
         out.push(e);
     }
     let withheld = json!({"sensitive": withheld_sensitive, "minor_rule": i64::from(gate.minor)});
-    let datasets = list_dataset_comparisons(&mut tx, perm.profile.id).await?;
+    let datasets = list_dataset_comparisons(&mut tx, perm.profile.id, gate.minor).await?;
     let release = datasets
         .iter()
         .filter(|d| d.lifecycle == "current")
@@ -157,6 +163,8 @@ pub async fn events(rt: &Runtime, principal: &Principal, p: &str) -> R<Value> {
                 "last_compared_release": d.last_compared_release.map(|x| x.to_string()),
                 "state": d.state,
                 "basis": d.basis,
+                "starts_release": d.starts_release.map(|x| x.to_string()),
+                "starts_next": d.starts_next,
                 "src": d.src,
             })
         })

@@ -1488,100 +1488,39 @@ pub async fn lock_clinvar_dataset(
     Ok(lock_planned(conn, &mut plan).await?.and_then(|(row, _)| row))
 }
 
-/// Review items found by a query, locked by id and answered in the query's order. An item that starts
-/// to match after the locks were taken is in the next attempt's set.
-enum MatchingItems<'q> {
-    PriorAlerts {
-        profile: Uuid,
-        variation: i64,
-        release: &'q str,
-    },
-    Handover {
-        document: Uuid,
-    },
-}
+/// The ClinVar alerts of a person, locked by id. An alert that appears after the locks were taken is in the next
+/// attempt's set.
+struct ClinvarAlerts(Uuid);
 
-type ItemRow = (Uuid, bool, bool, Value);
+impl LockPlan for ClinvarAlerts {
+    type Out = ();
 
-impl LockPlan for MatchingItems<'_> {
-    type Out = Vec<ItemRow>;
-
-    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, Vec<ItemRow>> {
+    fn gather<'a>(&'a mut self, conn: &'a mut PgConnection, _: Option<&'a Held>) -> Gathered<'a, ()> {
         Box::pin(async move {
-            let rows: Vec<ItemRow> = match self {
-                MatchingItems::PriorAlerts {
-                    profile,
-                    variation,
-                    release,
-                } => {
-                    sqlx::query_as(
-                        "select r.id, r.status = 'open', coalesce((r.payload->>'unconfirmed')::boolean, false), r.payload
-                         from review_item r join genome_event g on g.id = r.ref_id join genome_dataset d on d.id = g.dataset_id
-                         where r.kind = 'genome_reinterpretation' and r.profile_id = $1 and g.variation_id = $2
-                         and g.release_to = $3 and d.status <> 'retracted' and not exists
-                         (select 1 from document doc where doc.id = d.document_id and doc.status = 'retracted')
-                         order by r.created_at, r.id",
-                    )
-                    .bind(*profile)
-                    .bind(*variation)
-                    .bind(*release)
-                    .fetch_all(conn)
-                    .await?
-                }
-                MatchingItems::Handover { document } => {
-                    sqlx::query_as(
-                        "select id, true, false, payload from review_item where document_id = $1 and status = 'open'
-                         and kind = 'genome_reinterpretation' order by id",
-                    )
-                    .bind(*document)
-                    .fetch_all(conn)
-                    .await?
-                }
-            };
+            let items: Vec<Uuid> = sqlx::query_scalar(
+                "select id from review_item where kind = 'genome_reinterpretation' and profile_id = $1",
+            )
+            .bind(self.0)
+            .fetch_all(conn)
+            .await?;
             let mut set = LockSet::new();
-            for row in &rows {
-                set.review_item(row.0);
+            for item in items {
+                set.review_item(item);
             }
-            Ok(Some((set, rows)))
+            Ok(Some((set, ())))
         })
     }
 
     fn exhausted(&self) -> Error {
-        Error::Lifecycle("the review items of a genome dataset changed repeatedly".into())
+        Error::Lifecycle("the ClinVar alerts of a person changed repeatedly".into())
     }
 }
 
-/// Lock existing alerts after the comparison has locked its profile, document and dataset.
-pub async fn lock_prior_clinvar_items(
-    conn: &mut PgConnection,
-    profile: Uuid,
-    variation: i64,
-    release: &str,
-) -> Result<Vec<(Uuid, bool, bool)>> {
-    let mut plan = MatchingItems::PriorAlerts {
-        profile,
-        variation,
-        release,
-    };
-    let rows = lock_planned(conn, &mut plan)
-        .await?
-        .map(|(rows, _)| rows)
-        .unwrap_or_default();
-    Ok(rows
-        .into_iter()
-        .map(|(id, open, unconfirmed, _)| (id, open, unconfirmed))
-        .collect())
-}
-
-/// Retraction already has the exclusive writer lock for the profile of both genome documents.
-/// This lets the handover move each alert to another current dataset of that profile.
-pub async fn lock_clinvar_handover_items(conn: &mut PgConnection, document: Uuid) -> Result<Vec<(Uuid, Value)>> {
-    let mut plan = MatchingItems::Handover { document };
-    let rows = lock_planned(conn, &mut plan)
-        .await?
-        .map(|(rows, _)| rows)
-        .unwrap_or_default();
-    Ok(rows.into_iter().map(|(id, _, _, payload)| (id, payload)).collect())
+/// Lock the ClinVar alerts of a person, open and closed, so no decision on one runs beside the caller, who has locked
+/// the person first. The caller reads them after this.
+pub async fn lock_clinvar_alerts(conn: &mut PgConnection, profile: Uuid) -> Result<()> {
+    lock_planned(conn, &mut ClinvarAlerts(profile)).await?;
+    Ok(())
 }
 
 /// A source with its current and proposed owners. A key-share lock is enough to hold off profile

@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::engine::{Evaluation, Marker, casefold, iso, med_drug, parse_date, str_of};
+use crate::engine::{Evaluation, Marker, iso, med_drug, parse_date, phen, str_of};
 use crate::num::{self, num, to_f64};
 use crate::pack::{P, Pack, cpic_snapshot, int, text, truthy};
 
@@ -125,7 +125,7 @@ fn f(v: Option<Decimal>) -> Value {
 }
 
 pub fn actionable_phenotype(phenotype: Option<&str>) -> bool {
-    let p = casefold(phenotype.unwrap_or_default().trim());
+    let p = phen(phenotype);
     !p.is_empty() && !NORMAL_PHENOTYPES.contains(&p.as_str()) && !p.ends_with("negative")
 }
 

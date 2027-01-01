@@ -162,7 +162,7 @@ async fn the_weekly_poll_fetches_the_release_diffs_it_and_deletes_the_file() -> 
     );
     assert_eq!(
         f.scalar(&format!(
-            "select count(*) from review_item where profile_id = '{alex}' and kind = 'genome_reinterpretation'"
+            "select count(*) from clinvar_alert where profile_id = '{alex}' and not minor"
         ))
         .await?,
         1

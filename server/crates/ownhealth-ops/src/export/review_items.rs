@@ -8,10 +8,12 @@
 use std::collections::{HashMap, HashSet};
 
 use ownhealth_core::Result;
+use ownhealth_core::access::get_profile;
 use ownhealth_core::family::intake;
 use ownhealth_core::review::{
-    DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, MOVED_FROM, RECORD_SOURCE_ACCESS, STORED_MATCHES,
+    DATE_READ_IN, HIDDEN_CHECKS, MCP_CHANGE_KIND, MOVED_FROM, RECORD_SOURCE_ACCESS, STORED_MATCHES, get_item,
 };
+use ownhealth_genome::clinvar::{ALERT_KIND, alert_shown};
 use ownhealth_genome::ingest::{JOB as GENOME_JOB, error_for_a_minor};
 use ownhealth_normalize::{RefBasis, ResultReader};
 use serde_json::{Map, Value, json};
@@ -99,6 +101,9 @@ async fn shown(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) ->
         }
         return Ok(Some(item));
     }
+    if kind == ALERT_KIND {
+        return show_alert(conn, caller, item).await;
+    }
     // the error of a minor's failed genome import names no single fact, as on the review card (#561)
     if kind == "job_failed"
         && caller.reach.minor
@@ -135,6 +140,23 @@ async fn result_shows(conn: &mut PgConnection, caller: &Caller<'_>, old: Option<
         return Ok(true);
     };
     ownhealth_normalize::observations_readable(conn, caller, &[old]).await
+}
+
+/// A ClinVar alert as the review card shows it, or None when it is the one of the other reader or does not show now.
+async fn show_alert(conn: &mut PgConnection, caller: &Caller<'_>, mut item: Value) -> Result<Option<Value>> {
+    let id = item["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
+    let stored = match id {
+        Some(id) => get_item(&mut *conn, id).await?,
+        None => None,
+    };
+    let (Some(stored), Some(profile)) = (stored, get_profile(&mut *conn, caller.profile).await?) else {
+        return Ok(Some(item));
+    };
+    let Some(payload) = alert_shown(&mut *conn, &stored, &profile).await? else {
+        return Ok(None);
+    };
+    item["payload"] = payload;
+    Ok(Some(item))
 }
 
 /// The entries of a re-derivation that name only results this caller reads as the re-derivation did

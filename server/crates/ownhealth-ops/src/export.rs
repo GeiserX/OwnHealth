@@ -29,6 +29,7 @@ use ownhealth_core::health_log;
 use ownhealth_core::import_total;
 use ownhealth_core::pyjson::{py_date, py_isoformat_utc};
 use ownhealth_core::{Error, Result};
+use ownhealth_genome::clinvar::{events_not_read_of_age, without_events};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -60,7 +61,9 @@ pub const LIFECYCLE_TAG: &str = "urn:ownhealth:lifecycle";
 /// it names other people and files that moved to other profiles, and nothing reads it back; the
 /// profile's relatives leave through the family files below (#305). `amended_row_original` is a second copy of a
 /// waiting row, for a changed date order: the review item says what waits, and nothing reads the copy back (#647).
-const SKIP_RAW: [&str; 22] = [
+/// `clinvar_alert` says which reader an alert is for (#600). An alert names its genome file, so an archive holds the
+/// alerts of its own reader only together with the genome files. A minor's archive has no genome file and no alert.
+const SKIP_RAW: [&str; 23] = [
     "amended_row_original",
     "imaging_import",
     "profile",
@@ -74,6 +77,7 @@ const SKIP_RAW: [&str; 22] = [
     "import_transfer",
     "import_transfer_chunk",
     "calendar_feed",
+    "clinvar_alert",
     "sender_rule",
     "shl",
     "source",
@@ -1552,6 +1556,8 @@ pub async fn export_profile_for<W: Write + Seek>(
     }
 
     let daily_sources = export_daily(conn, &mut w, &mut counts, pid, &patient_ref, &allowed_daily_docs).await?;
+    // the log names what was read at the time: an event that nobody of this age can open has no id there
+    let gone = events_not_read_of_age(conn, &[profile_id]).await?;
     // everything else, as stored
     for table in &raw_tables {
         // Without the cycle reach the archive does not even name the cycle tables.
@@ -1569,6 +1575,10 @@ pub async fn export_profile_for<W: Write + Seek>(
         // of it reads it.
         let from = if table == "audit_event" && !reach.cycle {
             ownhealth_core::cycle_reach::audit_rows_sql("t", "array[]::uuid[]")
+        } else if table == "genome_event" {
+            // a change that reads in two ways: only the one of the person's age now, as in the app
+            let other = ownhealth_genome::clinvar::other_reader_sql("e", reach.minor);
+            format!("(select e.* from genome_event e where not {other}) t")
         } else {
             format!("{} t", quote(table))
         };
@@ -1595,10 +1605,13 @@ pub async fn export_profile_for<W: Write + Seek>(
             }
             let row = row.map(|row| {
                 if reach.minor {
-                    shown_for_a_minor(table, row)
-                } else {
-                    row
+                    return shown_for_a_minor(table, row);
                 }
+                let mut row = row;
+                if table == "audit_event" {
+                    without_events(&mut row, &gone);
+                }
+                row
             });
             let Some(mut row) = row.and_then(|row| withheld.raw_row(table, row)) else {
                 continue;

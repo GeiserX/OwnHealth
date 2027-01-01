@@ -1313,6 +1313,11 @@ async fn genome_with(e: &Env, findings: &[Finding]) -> R {
         .bind(fact)
         .fetch_one(&mut *c)
         .await?;
+        // a change that this version stored: it reads the same at every age
+        sqlx::query("insert into genome_event_reader (event_id) values ($1)")
+            .bind(event)
+            .execute(&mut *c)
+            .await?;
         sqlx::query("insert into genome_finding_withdrawal (profile_id, fact_id, reason) values ($1, $2, $3)")
             .bind(e.pid)
             .bind(fact)

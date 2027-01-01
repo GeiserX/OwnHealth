@@ -394,6 +394,20 @@ It prints a JSON report and exits 1 on any difference.
 
 `tables` lists only the tables whose counts differ. Pass a snapshot id to test an older one: `./deploy/restic/restore-test.sh 4be1a2c3`. The script only reads the live database and blobs.
 
+### When only a `state_hash` differs
+
+Treat every failed check as damage until you know the reason. One harmless reason exists: a newer version judges the same records by a changed rule. That can be the reason only when all of this is true:
+
+- An older version made the backup (`app_version` in its manifest).
+- `tables` is empty, `missing` and `corrupt` under `blobs` are empty, and there is no `left_out` under `blobs`.
+- `ok` is `true` under `keys` and under `audit_chain`, or that part is `null`.
+- The only entries with `"ok": false` are under `profiles`, and each has a hash in both `expected` and `actual`.
+- The notes of the upgrade name a changed rule that fits each of these people.
+
+Any other report is never this case: a table with another count, a missing or corrupt file, a failed key, a broken audit log, a person without one of the two hashes, or a check that stops with an error. The same goes for a backup that the running version made itself.
+
+The report cannot prove the harmless reason. A `state_hash` does not say what differs, and a damaged value in a record can give the same report. To be sure, restore the backup with the version that made it, into an empty install and never over the live one. If its check is clean, the difference comes from the newer rules. If its check fails too, the backup is damaged: use another one. Keep the old backup until you know.
+
 A restore that works does not show how much you would lose: the snapshot can be weeks old. So the script reads the time of the snapshot from restic and reports its age, in whole seconds, apart from the time the restore took. It looks up which snapshot is the latest once, at the start, so a backup that lands meanwhile changes nothing. Set `OWNHEALTH_BACKUP_MAX_AGE_HOURS` to a whole number of hours (1 to 999999, without leading zeros) in the shell or the cron line, not in `.env`:
 
 | `state` | Exit code | What it means |
@@ -485,7 +499,9 @@ Some untagged builds wrote keyed backups before the keyring or listed profile UU
 
 **Images.** Orthanc's storage is not in the backup. With the `imaging` profile on, the app finds the recorded studies Orthanc lacks when it starts and sends them back from the stored uploads (the `imaging.rebuild` job). Until that job ends, opening such a study answers that its images are coming back. A study of a profile deleted since the backup stays closed, even when Orthanc's volume was kept: the viewer refuses it, the rebuild leaves it out, and the sweep deletes it from Orthanc. Delete that profile again to remove its records. Point `OWNHEALTH_ORTHANC_URL` only at OwnHealth's own Orthanc service: the app deletes every study in it that its record does not name, at every start and every hour.
 
-Restore with the OwnHealth version that made the backup (`app_version` in the manifest), then upgrade. A newer rule pack can change a `state_hash` on purpose, and the check would report it as a difference.
+Restore with the OwnHealth version that made the backup (`app_version` in the manifest), then upgrade. A newer rule pack or a changed rule can change a `state_hash` on purpose, and the check would report it as a difference. [When only a `state_hash` differs](#when-only-a-state_hash-differs) says how to check whether that is the reason.
+
+From the version that includes migration `1929_clinvar_finding_baseline`, OwnHealth reads "metaboliser" and "metabolizer" as one word. A backup from before it can report a different `state_hash` for a person who takes a medicine that this result matters for, when the genome file or a rule of your own writes "metaboliser". A medicine warning, or a reminder of a blood test that goes with it, can be new.
 
 ## Upgrades
 
