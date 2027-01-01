@@ -34,7 +34,7 @@ use ownhealth_core::blobs::{BlobOwner, BlobStore};
 use ownhealth_core::documents::DigestKey;
 use ownhealth_core::family::{self, MemberIn};
 use ownhealth_core::fhir::versions::{
-    ImportSource, ResourceIdentity, Version, asked_after_withdrawal, left_with_its_file, lock_versions,
+    ImportSource, Kept, ResourceIdentity, Version, asked_after_withdrawal, left_with_its_file, lock_versions,
     resource_versions, reviewed_version, withdrawn_versions,
 };
 use ownhealth_core::ingest::ImportSummary;
@@ -2521,8 +2521,11 @@ async fn accept_log_item(
     opts.fhir = received;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
-        Version::New => log::add(conn, spec, profile_id, &fields, &labels, &src, &opts).await?,
-        Version::Changed(id) => {
+        Version::New(kept) => {
+            labels.extend(kept.labels);
+            log::add(conn, spec, profile_id, &fields, &labels, &src, &opts).await?
+        }
+        Version::Changed(id) | Version::Hidden(id) => {
             // A later export may omit security labels. Keep those of the earlier version.
             let previous = log::get(conn, spec, profile_id, id, true)
                 .await?
@@ -2822,10 +2825,10 @@ async fn held_version(
         return Ok(Version::Changed(current));
     }
     let Some(resource) = received else {
-        return Ok(Version::New);
+        return Ok(Version::New(Kept::default()));
     };
     let Some(resource_type) = resource["resourceType"].as_str() else {
-        return Ok(Version::New);
+        return Ok(Version::New(Kept::default()));
     };
     let identity = ResourceIdentity {
         table,
@@ -2998,10 +3001,13 @@ async fn accept_fhir_item(
     .await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
-        Version::Changed(old) => {
+        Version::Changed(old) | Version::Hidden(old) => {
             supersede_record_from_source(conn, old, &record, &src, "person", "updated at the source").await?
         }
-        Version::New => add_record(conn, &record, &src, RecordOptions::new("person")).await?,
+        Version::New(kept) => {
+            record.common_mut().sensitivity = labels_added(kept.labels, &record.common().sensitivity);
+            add_record(conn, &record, &src, RecordOptions::new("person")).await?
+        }
     };
     if let Some(check) = dropped {
         sqlx::query(
@@ -3113,7 +3119,7 @@ async fn accept_family_item(
     member.queued_before_dates = queued_before_dates;
     member.queued_before_onset_limit = payload.get(ONSET_LIMIT).is_none();
     member.from_file = true;
-    let member = if recorded_death_age.is_some() {
+    let mut member = if recorded_death_age.is_some() {
         member.normalized_with_recorded_death_age(recorded_death_age)?
     } else {
         member.normalized()?
@@ -3129,10 +3135,14 @@ async fn accept_family_item(
     let version = held_version(conn, item, user_id, family::TABLE, received.get("fhir"), None, edited).await?;
     let committed = match version {
         Version::Unchanged => return Ok(Vec::new()),
-        Version::Changed(old) => {
+        Version::Changed(old) | Version::Hidden(old) => {
             family::supersede_from_source(conn, old, &member, &src, "person", "updated at the source").await?
         }
-        Version::New => family::add(conn, &member, &src, "person", None, None).await?,
+        Version::New(kept) => {
+            member.sensitivity = labels_added(kept.labels, &member.sensitivity);
+            member.restricted |= kept.restricted;
+            family::add(conn, &member, &src, "person", None, None).await?
+        }
     };
     Ok(vec![committed.id])
 }

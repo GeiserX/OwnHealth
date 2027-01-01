@@ -4474,10 +4474,10 @@ async fn reviewed_fhir_acceptance_hides_sensitive_facts_and_closed_source_files(
     let tables = ["condition", "observation", "family_member"];
     let mut baseline: Option<(Uuid, Vec<Uuid>, Value, Value, Value)> = None;
 
-    for mode in ["absent", "sensitive", "closed-source"] {
+    for mode in ["absent", "sensitive", "sensitive-in-order", "closed-source"] {
         if let Some((source, prior, _, _, _)) = &baseline {
             // Isolate each access check. The sensitive rows have no source file.
-            let sensitive = mode == "sensitive";
+            let sensitive = mode.starts_with("sensitive");
             let mut tx = a.rt.pool.begin().await?;
             // Set up synthetic historical rows without invoking the immutable-row triggers.
             sqlx::query("set local session_replication_role = replica")
@@ -4556,10 +4556,39 @@ async fn reviewed_fhir_acceptance_hides_sensitive_facts_and_closed_source_files(
 
         let mut created = Vec::new();
         let mut outcomes = Vec::new();
-        for (item, table) in items.iter().zip(tables) {
+        // The relative first: a record that keeps a label closes the file, and with it the relatives that still wait.
+        let in_order = mode == "sensitive-in-order";
+        let mut waiting: Vec<_> = items.iter().zip(tables).collect();
+        if !in_order {
+            waiting.reverse();
+        }
+        for (item, table) in waiting {
             assert!(item["payload"]["supersedes"].is_null(), "{mode}: {item}");
             let id = item["id"].as_str().expect("review item id");
-            let (code, mut response) = a.post("sam", &format!("/review/{id}/accept"), Some(json!({}))).await?;
+            let mut who = "sam";
+            if in_order && table != "condition" {
+                // The condition kept its label. The result still waits for Sam, and the relative for somebody who may
+                // open the file: Sam gets the answer of a card that does not exist.
+                let (code, body) = a.get("sam", &format!("/review?profile=alex&document_id={doc}")).await?;
+                assert_eq!(code, StatusCode::OK, "{table}: {body}");
+                let left = body["items"].as_array().expect("review items");
+                let left: Vec<_> = left.iter().map(|item| &item["payload"]["resource_type"]).collect();
+                let result = (table == "observation").then(|| json!("Observation"));
+                assert_eq!(left, result.iter().collect::<Vec<_>>(), "the cards that Sam still sees");
+                if table == "family_member" {
+                    let mut refused = Vec::new();
+                    for card in [id.to_owned(), Uuid::new_v4().to_string()] {
+                        refused.push(
+                            a.post("sam", &format!("/review/{card}/accept"), Some(json!({})))
+                                .await?,
+                        );
+                    }
+                    assert_eq!(refused[0].0, StatusCode::NOT_FOUND, "{refused:?}");
+                    assert_eq!(refused[0], refused[1], "the relative and a card that does not exist");
+                    who = "alex";
+                }
+            }
+            let (code, mut response) = a.post(who, &format!("/review/{id}/accept"), Some(json!({}))).await?;
             assert_eq!(code, StatusCode::OK, "{mode}: {response}");
             assert_eq!(response["id"], id);
             let result_ids = response["result_ids"].as_array().expect("result ids");
@@ -4579,7 +4608,7 @@ async fn reviewed_fhir_acceptance_hides_sensitive_facts_and_closed_source_files(
                 "select resource_ids from audit_event where actor_id = $1 and action = 'review_accept'
                  order by id desc limit 1",
             )
-            .bind(a.family.user("sam"))
+            .bind(a.family.user(who))
             .fetch_one(&a.rt.pool)
             .await?;
             assert_eq!(audit, [id], "{mode}: {table}");
@@ -4587,6 +4616,11 @@ async fn reviewed_fhir_acceptance_hides_sensitive_facts_and_closed_source_files(
             response["id"] = json!("review item");
             response["result_ids"] = json!(["new fact"]);
             outcomes.push(response);
+        }
+        if in_order {
+            outcomes.reverse();
+        } else {
+            created.reverse();
         }
 
         if let Some((_, _, expected_summary, expected_counts, expected_outcomes)) = &baseline {

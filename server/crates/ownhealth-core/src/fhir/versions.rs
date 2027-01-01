@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::access::{Principal, lock_own_permission};
 use crate::documents::{MOVED_WITH_DOCUMENT, RETRACTED_WITH_DOCUMENT};
 use crate::error::{Error, Result};
+use crate::lifecycle::labels_added;
 use crate::review::ReviewItem;
 
 pub struct ResourceIdentity<'a> {
@@ -610,7 +611,18 @@ pub async fn lock_versions(conn: &mut PgConnection, profile_id: Uuid) -> Result<
 pub enum Version {
     Unchanged,
     Changed(Uuid),
-    New,
+    /// The update of a version that its reviewer may not read, or whose file is closed to them. It replaces that
+    /// version as [`Version::Changed`] does, and nothing of the answer may tell of it (issue 644).
+    Hidden(Uuid),
+    New(Kept),
+}
+
+/// What a new record takes over from the stored versions of its resource, which it does not replace.
+#[derive(Debug, Default)]
+pub struct Kept {
+    pub labels: Vec<String>,
+    /// A relative under the generic restriction ([`crate::family::RESTRICTED`]).
+    pub restricted: bool,
 }
 
 /// The upstream identity of a held result that a FHIR or C-CDA file sent: the tail of its reference and the
@@ -679,7 +691,97 @@ pub(crate) async fn reviewed_candidates(conn: &mut PgConnection, item: &ReviewIt
     Ok(versions.into_iter().map(|version| version.id).collect())
 }
 
-/// Resolve identity only at review time and only against versions the reviewer can read.
+/// A stored version that an accept can belong to.
+struct Candidate {
+    version: ResourceVersion,
+    /// It carries a sensitive label, or the generic restriction.
+    labelled: bool,
+    /// The reviewer may not read it, or not open its file.
+    hidden: bool,
+    /// It counts, and nothing replaces it: it has a label and is of a category that the reviewer may not read at all,
+    /// or it was withdrawn, has no label, and its file is closed to them.
+    stays: bool,
+}
+
+/// The stored versions that an update can belong to, out of `candidates` in the order they are listed: for a result the
+/// ones with its very reference, if there are any. One that a person withdrew counts only when none on file comes before
+/// it. Doses are listed newest first, and of the other kinds the ones on file come first.
+fn matching<'a>(candidates: impl Iterator<Item = &'a Candidate>, reference: Option<&str>) -> Vec<&'a Candidate> {
+    let mut on_file = false;
+    let (exact, reexports): (Vec<&Candidate>, Vec<&Candidate>) = candidates
+        .filter(|c| {
+            on_file |= c.version.on_file;
+            c.version.on_file || !on_file
+        })
+        .partition(|c| reference == Some(c.version.source.import_ref.as_str()));
+    if exact.is_empty() { reexports } else { exact }
+}
+
+/// The sensitive labels of the stored versions of this resource, whatever became of them. An update that replaces no
+/// version takes them over, so that it does not show what a person closed. Of a version and its corrections the last
+/// one decides, so a label that a person took off stays off. When the resource was stored more than once, nothing says
+/// which of the records the update belongs to, and the labels of all of them count. A version known to come from
+/// another issuer does not count.
+async fn kept_from_versions(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    incoming: &ImportSource,
+    identity: &ResourceIdentity<'_>,
+) -> Result<Kept> {
+    let mut versions = stored_versions(&mut *conn, profile_id, incoming, identity, false, Find::Any).await?;
+    versions.retain(|version| !version.other_issuer);
+    let versions: Vec<Uuid> = versions.into_iter().map(|version| version.id).collect();
+    // a correction by hand has a source of its own, so it is not among the versions found. `offset 0` keeps each step
+    // a lookup in the index on `supersedes`
+    let table = identity.table;
+    let labels = crate::health_log::kind_for_table(table)
+        .map_or_else(|| "f.sensitivity".into(), |spec| spec.sensitivity_sql("f"));
+    let restricted = if table == crate::family::TABLE {
+        "f.restricted"
+    } else {
+        "false"
+    };
+    let sql = format!(
+        "with recursive version as (
+            select stored.id as root, stored.id, 0 as pos from unnest($1::uuid[]) as stored(id)
+            union all
+            select v.root, n.id, v.pos + 1 from version v
+            cross join lateral (select id from {table} where supersedes = v.id offset 0) n
+         )
+         select distinct on (v.root) {labels}, {restricted} from {table} f join version v on v.id = f.id
+         order by v.root, v.pos desc"
+    );
+    let last: Vec<(Vec<String>, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(versions)
+        .fetch_all(conn)
+        .await?;
+    let mut kept = Kept::default();
+    for (labels, restricted) in last {
+        kept.labels = labels_added(kept.labels, &labels);
+        kept.restricted |= restricted;
+    }
+    Ok(kept)
+}
+
+/// The stored version that the accept of `item` replaces, resolved only at review time. A version that the reviewer
+/// may not read, or whose file is closed to them, counts too, but the answer never tells of it (issue 644): whether the
+/// update is on file already is decided by the versions they see. An update that replaces a labelled version keeps its
+/// label. The versions meant here are the ones that [`resource_versions`] and [`withdrawn_versions`] find.
+///
+/// When it is unclear which of several versions the update belongs to, it is stored beside them with the labels of all.
+/// That is so for results without the very reference of the update. For two results with that reference, and for the
+/// other kinds, it is so when one of them is labelled. Otherwise the newest one is replaced.
+///
+/// What a reviewer may read changes this in three cases:
+/// - An exact copy of a version on file stores nothing when they see that version, and for a result when no other one
+///   that they see has the very reference of the update. When they do not see the one that it would replace, it is
+///   stored beside it with its labels: a person may have changed what came with that one.
+/// - A version without a label that was withdrawn, and whose file is closed to them, is never replaced. An older one
+///   can be replaced instead, where a reviewer who may open the file replaces the newest.
+/// - A version of a category that they may not read at all is never replaced. It counts only when it has a label.
+///   An update that belongs to it is stored beside it with that label. A reviewer who may read the category can replace
+///   it.
+///
 /// The caller holds the profile version lock so concurrent decisions also see newly added facts.
 pub async fn reviewed_version(
     conn: &mut PgConnection,
@@ -689,58 +791,75 @@ pub async fn reviewed_version(
     edited: bool,
 ) -> Result<Version> {
     let (Some(household_id), Some(profile_id)) = (item.household_id, item.profile_id) else {
-        return Ok(Version::New);
+        return Ok(Version::New(Kept::default()));
     };
     let observation_reference = item.payload["src"]["import_ref"]
         .as_str()
         .filter(|_| identity.table == "observation");
     let Some(incoming) = reviewed_source(&mut *conn, item, identity).await? else {
-        return Ok(Version::New);
+        return Ok(Version::New(Kept::default()));
     };
     let permission = lock_own_permission(conn, &Principal::session(user_id, household_id), profile_id).await?;
-    let mut candidates = resource_versions(conn, profile_id, &incoming, identity, true).await?;
-    let live = candidates.len();
+    let on_file = resource_versions(conn, profile_id, &incoming, identity, true).await?;
     let withdrawn = withdrawn_versions(conn, profile_id, &incoming, identity, true).await?;
-    candidates.extend(withdrawn.into_iter().filter(|version| !version.replaced));
-    let mut exact = Vec::new();
-    let mut reexports = Vec::new();
-    for (n, candidate) in candidates.into_iter().enumerate() {
-        // one the person withdrew counts only when none on file does
-        if n == live && !(exact.is_empty() && reexports.is_empty()) {
-            break;
-        }
+    let on_file = on_file.into_iter().map(|version| (version, true));
+    let withdrawn = withdrawn.into_iter().filter(|version| !version.replaced);
+    let mut candidates = Vec::new();
+    for (version, live) in on_file.chain(withdrawn.map(|version| (version, false))) {
         // a withdrawn one also when nothing says who issued it, as an import asks
-        if !candidate.same_issuer && (n < live || candidate.other_issuer) {
+        if !version.same_issuer && (live || version.other_issuer) {
             continue;
         }
-        let scope = candidate
+        let scope = version
             .category
             .as_deref()
             .map_or("read:records", crate::observations::category_scope);
-        if !permission.has(scope) || !candidate.labels.is_empty() && !permission.may_read_sensitive(scope) {
+        let labelled = !version.labels.is_empty() || version.restricted;
+        let closed_category = !permission.has(scope);
+        if closed_category && !labelled {
             continue;
         }
-        if let Some(source) = candidate.source.document_id
-            && !crate::documents::earlier_file_allows(conn, &permission, source, n >= live).await?
+        let mut hidden = labelled && !permission.may_read_sensitive(scope);
+        let mut stays = closed_category;
+        if !hidden
+            && let Some(source) = version.source.document_id
+            && !crate::documents::earlier_file_allows(conn, &permission, source, !live).await?
         {
-            continue;
+            hidden = true;
+            stays = !live && !labelled;
         }
-        if observation_reference == Some(candidate.source.import_ref.as_str()) {
-            exact.push(candidate);
-        } else {
-            reexports.push(candidate);
-        }
+        candidates.push(Candidate {
+            version,
+            labelled,
+            hidden,
+            stays,
+        });
     }
-    let matches = if exact.is_empty() { &reexports } else { &exact };
     // A withdrawn entry holds no copy of what the person approves now. It is answered as the earlier version,
-    // so the entry that comes back keeps its labels.
-    if matches.iter().any(|c| c.same_json && !edited && !c.retracted) {
+    // so the entry that comes back keeps its labels. An answer that nothing was stored would tell of a hidden copy.
+    let seen = matching(candidates.iter().filter(|c| !c.hidden), observation_reference);
+    let copy_of = |c: &&Candidate| !edited && c.version.same_json && !c.version.retracted;
+    if seen.iter().any(copy_of) {
         return Ok(Version::Unchanged);
     }
-    if let Some(candidate) = matches.first()
-        && (observation_reference.is_none() || !exact.is_empty() || matches.len() == 1)
+    // Before the choice, so that an upgrade that committed before this refuses an update and a new record alike. The
+    // accept asks again after its last write.
+    crate::migrate::refuse_newer_schema(&mut *conn).await?;
+    let matches = matching(candidates.iter(), observation_reference);
+    let reexport = observation_reference.is_some_and(|r| matches.iter().all(|c| c.version.source.import_ref != r));
+    let several = matches.len() > 1 && (reexport || matches.iter().any(|c| c.labelled));
+    if !several
+        && let Some(old) = matches.iter().find(|c| !c.stays)
+        && !(old.hidden && matches.iter().any(copy_of))
     {
-        return Ok(Version::Changed(candidate.id));
+        let id = old.version.id;
+        return Ok(if old.hidden {
+            Version::Hidden(id)
+        } else {
+            Version::Changed(id)
+        });
     }
-    Ok(Version::New)
+    Ok(Version::New(
+        kept_from_versions(conn, profile_id, &incoming, identity).await?,
+    ))
 }

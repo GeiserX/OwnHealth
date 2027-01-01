@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::acceptance::{Check, DEFAULT_THRESHOLD, auto_accept, failed_reasons};
 use crate::blobs::BlobStore;
 use crate::error::{Error, Result};
-use crate::fhir::versions::{ResourceIdentity, Version, lock_versions, received_identity, reviewed_version};
+use crate::fhir::versions::{Kept, ResourceIdentity, Version, lock_versions, received_identity, reviewed_version};
 use crate::observations::{
     CommitOptions, EffectivePrecision, EffectiveTiming, ObservationIn, commit_observation, get_observation,
     only_derived_again, supersede_observation_with_options,
@@ -1378,12 +1378,12 @@ async fn accept_candidate(
         lock_versions(conn, obs.profile_id).await?;
         reviewed_version(conn, item, user_id, &identity, !edited.is_empty()).await?
     } else {
-        Version::New
+        Version::New(Kept::default())
     };
-    let previous = match version {
+    let (previous, kept) = match version {
         Version::Unchanged => return Ok(Vec::new()),
-        Version::New => None,
-        Version::Changed(old) => Some(old),
+        Version::New(kept) => (None, kept),
+        Version::Changed(old) | Version::Hidden(old) => (Some(old), Kept::default()),
     };
     // judged again as it is stored, with any reviewer edits: the range, flag and basis every other
     // writer and rederive give it, reading the unit of the part of the resource its value came from
@@ -1397,6 +1397,7 @@ async fn accept_candidate(
     // commit builds the flag, range, unit and date from the judged row, so the export never carries
     // one the row does not store; the parts nobody edited stay as received
     let mut obs = reconcile_fhir(obs, &edited);
+    crate::observations::keep_labels(&mut obs, kept.labels);
     let src = SrcRef::New(src);
     let provisional = payload.get("provisional").and_then(Value::as_bool).unwrap_or(false);
     let options = CommitOptions {
@@ -1745,6 +1746,11 @@ async fn accept_in(
         .bind(item_id)
         .execute(&mut *conn)
         .await?;
+    // After the last write: an upgrade that has committed before this check is refused, for a new record as for an
+    // update.
+    if !created.is_empty() {
+        crate::migrate::refuse_newer_schema(&mut *conn).await?;
+    }
     decision.commit().await?;
     Ok(created)
 }
