@@ -179,7 +179,7 @@ pub provider_name: Option<String>,
 let lab: Option<String> = sqlx::query_scalar("select provider_name from document where id = $1")
 -- writes the extraction run
 extractor: &str,
-"insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash) \
+"insert into extraction_run (document_id, engine, engine_version, extractor, extractor_version, config_hash, \
 .bind(extractor)
 
 == ownhealth-ingest-pdf/src/date_order.rs
@@ -232,6 +232,14 @@ provider_name,
 == ownhealth-ingest-structured/src/fhir/mod.rs
 -- the label of the FHIR connection, on the import's own record
 let source = json!({"id": source_id.to_string(), "kind": pull.kind, "label": pull.label});
+
+== ownhealth-ingest-structured/src/hand_over.rs
+-- the provider only chooses the lab's own names when a stored row is read again. No answer holds it
+c.extraction_run_id as run_id, d.language, d.provider_name as provider, \
+-- leaves an agent's readings out when it looks for a newer reading of the same report; never shown
+and (later.started_at, later.id) > (r.started_at, r.id) and later.extractor <> 'agent'",
+-- the citation label the import wrote for this row, kept in the held row's src; review reads need the document's scope
+.and_then(|src| src["label"].as_str().map(str::to_string));
 
 == ownhealth-ingest-structured/src/shc.rs
 -- writes the provider of a received Health Card to its document

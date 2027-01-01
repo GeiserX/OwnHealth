@@ -36,6 +36,19 @@ pub const HEARTBEAT_SECONDS: u64 = 60;
 pub const BACKOFF_BASE_SECONDS: f64 = 30.0;
 /// How long a job whose error [`JobError::waits`] waits before it runs again.
 pub const WAIT_SECONDS: f64 = 3600.0;
+/// The type name of an import error that says another transaction holds a document the import needs
+/// ([`crate::Error::DocumentBusy`]).
+pub const BUSY: &str = "BusyError";
+/// How long an import that found a document busy waits before it runs again.
+pub const BUSY_SECONDS: f64 = 60.0;
+/// Two imports that stopped for each other wake up to this many seconds apart, by their job ids.
+const BUSY_SPREAD_SECONDS: i64 = 15;
+/// A job waits for a busy document until it is this many days old. From then on each such run is a failed attempt like
+/// any other, so the job ends and somebody learns of it. What holds a document is one move, retraction or import. They
+/// take minutes, so a day of them in a row means that something is stuck.
+pub const BUSY_WAIT_DAYS: i32 = 1;
+/// The type name of the error of such a run.
+pub const BUSY_WAIT_OVER: &str = "BusyWaitError";
 /// The check the wearable_sample partition job (ownhealth-ops partition.rs) sets between its preparing
 /// steps and the switch: it refuses samples dated on or after a cutoff. A job it refuses waits for the
 /// switch, which the owner's next run makes, instead of spending its attempts.
@@ -199,7 +212,8 @@ pub struct JobError {
     /// A retry cannot help (bad input): the job goes straight to dead.
     pub permanent: bool,
     /// Not this job's failure: something it needs is not ready yet. It runs again after
-    /// [`WAIT_SECONDS`] ([`storage_wait_seconds`] for a full disk) without spending an attempt.
+    /// [`WAIT_SECONDS`] ([`storage_wait_seconds`] for a full disk, [`BUSY_SECONDS`] for a busy document) without
+    /// spending an attempt.
     pub waits: bool,
 }
 
@@ -259,6 +273,16 @@ impl From<crate::Error> for JobError {
                 ..JobError::typed(SCHEMA_NEWER, e.to_string())
             };
         }
+        // nor is a document that another change holds
+        if let E::DocumentBusy(_) = &e {
+            return JobError {
+                waits: true,
+                ..JobError::typed(
+                    BUSY,
+                    "another change holds a document that this import needs: the import runs again in a minute",
+                )
+            };
+        }
         // a full disk is not this job's failure: it keeps its attempts, and so the file it names
         if let Some(full) = Full::of(&e) {
             full.log();
@@ -277,7 +301,7 @@ impl From<crate::Error> for JobError {
             E::Invalid(_) | E::BadRequest(_) | E::Coded(_) | E::DateRange { .. } => "ValueError",
             E::WearableIngestDenied { .. } => "WearableIngestDenied",
             E::NotFound(_) => "LookupError",
-            E::Db(_) => "DBAPIError",
+            E::Db(_) | E::DocumentBusy(_) => "DBAPIError",
             E::Io(_) => "OSError",
             E::Json(_) => "JSONDecodeError",
             E::Other(_) | E::Lock(_) | E::AuditUncheckable(_) | E::Key(_) | E::RestoreLoss(_) => "RuntimeError",
@@ -563,20 +587,29 @@ impl Guard<'_> {
     }
 }
 
-/// The error to record for `err`: its own, or the end of the wait of an import that is too old to wait
-/// for space any longer.
+/// The error to record for `err`: its own, or the end of the wait of a job that is too old to wait any longer, for
+/// space ([`STORAGE_WAIT_DAYS`], imports only) or for a busy document ([`BUSY_WAIT_DAYS`]).
 async fn wait_or_end(conn: &mut PgConnection, job: &Job, err: &JobError) -> sqlx::Result<JobError> {
-    if err.type_name != STORAGE_FULL || !is_import(&job.kind) {
-        return Ok(err.clone());
-    }
+    let days = match err.type_name.as_str() {
+        STORAGE_FULL if is_import(&job.kind) => STORAGE_WAIT_DAYS,
+        BUSY => BUSY_WAIT_DAYS,
+        _ => return Ok(err.clone()),
+    };
     let over: Option<bool> =
         sqlx::query_scalar("select created_at < now() - make_interval(days => $2) from job where id = $1")
             .bind(job.id)
-            .bind(STORAGE_WAIT_DAYS)
+            .bind(days)
             .fetch_optional(conn)
             .await?;
     if over != Some(true) {
         return Ok(err.clone());
+    }
+    if err.type_name == BUSY {
+        // not permanent: a job can be old for another reason, such as a full disk, and then it still has its attempts
+        return Ok(JobError::typed(
+            BUSY_WAIT_OVER,
+            "another change still holds a document that this import needs, more than a day after the import was added",
+        ));
     }
     let full = err.message.trim_end_matches(crate::storage::RUNS_AGAIN);
     Ok(JobError {
@@ -761,6 +794,7 @@ async fn record_failure(
             let wait = match err.type_name.as_str() {
                 SCHEMA_NEWER => 0.0,
                 STORAGE_FULL => storage_wait_seconds(job.id),
+                BUSY => BUSY_SECONDS + job.id.rem_euclid(BUSY_SPREAD_SECONDS) as f64,
                 _ => WAIT_SECONDS,
             };
             (wait, 1)

@@ -338,6 +338,13 @@ fn names_unexported(row: &Value, exported_docs: &HashSet<Uuid>) -> bool {
         .is_some_and(|doc_id| !exported_docs.contains(&doc_id))
 }
 
+/// Whether the archive wrote the document that `id` names.
+fn exported(id: &Value, exported_docs: &HashSet<Uuid>) -> bool {
+    id.as_str()
+        .and_then(|id| id.parse().ok())
+        .is_some_and(|id| exported_docs.contains(&id))
+}
+
 fn location(document_id: Uuid, page: Option<i32>, bbox: Option<&[f32]>) -> String {
     let page = page.map_or_else(|| "null".into(), |p| p.to_string());
     let bbox = bbox.map_or_else(
@@ -1652,6 +1659,10 @@ pub async fn export_profile_for<W: Write + Seek>(
             {
                 continue;
             }
+            // an earlier document that is not in the archive, such as one that moved to another profile (#615)
+            if table == "document" && !exported(&row["near_duplicate_of"], &exported_docs) {
+                row["near_duplicate_of"] = Value::Null;
+            }
             if table == "document" && !reach.import_breakdown {
                 let mime = row["mime"].as_str().map(str::to_string);
                 if let Some(flags) = row["flags"].as_object_mut() {
@@ -1708,7 +1719,10 @@ pub async fn export_profile_for<W: Write + Seek>(
                     });
                 let evidence_moved =
                     proposal_evidence(obj.get("payload")).any(|doc_id| !exported_evidence.contains(&doc_id));
-                if doc_moved || ctx_moved || evidence_moved {
+                // it tells of its earlier document too, and the app shows it to nobody once that one has left (#615)
+                let earlier_moved = obj.get("kind").and_then(Value::as_str) == Some("near_duplicate")
+                    && !obj.get("ref_id").is_some_and(|id| exported(id, &exported_docs));
+                if doc_moved || ctx_moved || evidence_moved || earlier_moved {
                     continue;
                 }
             }

@@ -6,15 +6,14 @@
 	import { i18n, t } from '#lib/i18n/index.svelte';
 	import { intlLocale } from '#lib/i18n/langs';
 	import { app, currentProfile } from '#lib/state/app.svelte';
-	import { bound, closeIfCurrent, dayState, entriesByDay, iso, monthGrid, monthOf, parseIso, periodCycles, stepMonth, ViewGuard } from './cycle';
+	import { bound, closeIfCurrent, dayState, entriesByDay, iso, mayOpen, monthGrid, monthOf, parseIso, periodCycles, stepMonth, ViewGuard } from './cycle';
 	import CycleImport from './CycleImport.svelte';
 	import EntryForm from './EntryForm.svelte';
 	import PeriodForm from './PeriodForm.svelte';
 	import Versions from './Versions.svelte';
 
 	const profile = $derived(currentProfile());
-	// Cycle records always carry the reproductive label: both scopes, on the person's own grant.
-	const readable = $derived(!!profile && profile.scopes.includes('read:records') && profile.scopes.includes('read:sensitive') && !profile.break_glass);
+	const readable = $derived(mayOpen(profile));
 	const canWrite = $derived(readable && profile?.role !== 'viewer' && app.me?.auth.kind !== 'token');
 	const locale = $derived(intlLocale(i18n.lang));
 	const localToday = () => iso(new Date(Date.now() - new Date().getTimezoneOffset() * 60_000));

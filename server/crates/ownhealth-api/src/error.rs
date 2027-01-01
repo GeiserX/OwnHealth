@@ -155,6 +155,7 @@ impl From<Error> for ApiError {
                 "Another change to this profile is running. Try again in a moment.",
             )
             .with("retry_after_s", json!(BUSY_RETRY_SECONDS)),
+            Error::DocumentBusy(e) => Error::Db(e).into(),
             other => {
                 tracing::error!(error = %other, "request failed");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Internal error.")

@@ -25,6 +25,7 @@ Then change the image tag of the `admin` and `app` services in `compose.yaml` to
 Then start it:
 
 ```sh
+docker compose stop
 docker compose pull && docker compose up -d
 ```
 
@@ -130,7 +131,7 @@ Passwords, passkeys, access tokens and OAuth connections keep working. Twenty-th
 1. Take a backup as in [Every upgrade](#every-upgrade), while the compose file still names your old version.
 2. Set `admin` and `app` to `drumsergio/ownhealth:1.0.0` and `ocr` to `drumsergio/ownhealth:1.0.0-ocr`, and take the new compose file.
 3. Before `docker compose up -d`, do the three steps below: the imaging folder (homelab only), the keyring folder and the secrets key.
-4. Start it with `docker compose pull && docker compose up -d`. Then take a backup, and [encrypt the older files](#encrypt-the-older-files) when you choose.
+4. Start it with `docker compose stop && docker compose pull && docker compose up -d`. Then take a backup, and [encrypt the older files](#encrypt-the-older-files) when you choose.
 
 #### The imaging folder (homelab)
 

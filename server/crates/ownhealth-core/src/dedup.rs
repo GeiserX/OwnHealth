@@ -435,6 +435,7 @@ pub async fn find_near_duplicate(conn: &mut PgConnection, document_id: Uuid) -> 
 /// review item (idempotent while it is open). The document is still processed; the review offers
 /// "link instead of import".
 pub async fn flag_near_duplicate(conn: &mut PgConnection, document_id: Uuid, near: &NearDuplicate) -> Result<Uuid> {
+    crate::review_locks::hold_named_document(&mut *conn, near.document_id).await?;
     let (household_id, profile_id): (Uuid, Option<Uuid>) =
         sqlx::query_as("update document set near_duplicate_of = $2 where id = $1 returning household_id, profile_id")
             .bind(document_id)

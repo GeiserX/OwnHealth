@@ -1350,6 +1350,460 @@ async fn a_final_report_confirms_a_provisional_reading_through_a_copy() -> anyho
     Ok(())
 }
 
+/// What the other transaction does with the provisional results while both imports wait.
+#[derive(Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// A third report confirms them.
+    Confirms,
+}
+
+/// The process id of a session, as `pg_blocking_pids` tells it.
+async fn pid(conn: &mut sqlx::PgConnection) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar("select pg_backend_pid()").fetch_one(conn).await?)
+}
+
+/// Returns when `sessions` wait at the same moment, for `holder` or for each other, and tells how many of them wait for
+/// the turn of the person's results. Nothing moves until `holder` ends, so the number stays the same until then.
+async fn in_turn(e: &support::env::Env, sessions: &[i32], holder: i32) -> anyhow::Result<i64> {
+    let mut watch = e.conn().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let wait: bool = sqlx::query_scalar(
+                "select bool_and(pg_blocking_pids(s) && ($1::int[] || $2::int)) from unnest($1::int[]) as s",
+            )
+            .bind(sessions)
+            .bind(holder)
+            .fetch_one(&mut *watch)
+            .await?;
+            if wait {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let turn = format!("ownhealth:records:observation:{}", e.fam.profile("alex"));
+    Ok(sqlx::query_scalar(
+        "select count(*) from pg_locks where locktype = 'advisory' and pid = any($1) and not granted \
+           and ((classid::bigint << 32) | objid::bigint) = hashtextextended($2, 0)",
+    )
+    .bind(sessions)
+    .bind(turn)
+    .fetch_one(&mut *watch)
+    .await?)
+}
+
+/// Returns when the session `pid` waits for one of `holders`.
+async fn waits_for(e: &support::env::Env, pid: i32, holders: &[i32]) -> anyhow::Result<()> {
+    let mut watch = e.conn().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let waits: bool = sqlx::query_scalar("select pg_blocking_pids($1) && $2::int[]")
+                .bind(pid)
+                .bind(holders)
+                .fetch_one(&mut *watch)
+                .await?;
+            if waits {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+async fn lock_result(conn: &mut sqlx::PgConnection, result: uuid::Uuid) -> anyhow::Result<()> {
+    sqlx::query("select 1 from observation where id = $1 for update")
+        .bind(result)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A transaction that holds `results`, and its process id.
+async fn holding(
+    e: &support::env::Env,
+    results: &[uuid::Uuid],
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    let mut hold = e.db.pool.begin().await?;
+    for id in results {
+        lock_result(&mut hold, *id).await?;
+    }
+    let holder = pid(&mut hold).await?;
+    Ok((hold, holder))
+}
+
+/// Imports `one` and `two` at the same moment. Another transaction holds `results` until each import waits for it or for
+/// the other import. Then only one of them has the turn, or none when the other transaction took it first.
+async fn import_together(
+    e: &support::env::Env,
+    results: &[uuid::Uuid],
+    meanwhile: Meanwhile,
+    (one, two): (uuid::Uuid, uuid::Uuid),
+) -> anyhow::Result<()> {
+    let (mut a, mut b) = (e.conn().await?, e.conn().await?);
+    let (first, second) = (pid(&mut a).await?, pid(&mut b).await?);
+    let (mut hold, holder) = holding(e, &[]).await?;
+    if meanwhile == Meanwhile::Confirms {
+        // an import takes its turn first
+        ownhealth_core::lock_set::lock_record_writers(&mut hold, e.fam.profile("alex"), &["observation"]).await?;
+    }
+    for id in results {
+        match meanwhile {
+            Meanwhile::Nothing => lock_result(&mut hold, *id).await?,
+            Meanwhile::Confirms => ownhealth_core::observations::confirm_observation(&mut hold, *id).await?,
+        }
+    }
+    let release = async {
+        let turns = in_turn(e, &[first, second], holder).await;
+        hold.commit().await?;
+        turns
+    };
+    let (one_done, two_done, turns) = tokio::join!(
+        ownhealth_ingest_pdf::import_pdf(&mut a, &e.blobs, one, false),
+        ownhealth_ingest_pdf::import_pdf(&mut b, &e.blobs, two, false),
+        release,
+    );
+    let expected = if meanwhile == Meanwhile::Confirms { 2 } else { 1 };
+    assert!(
+        matches!(turns, Ok(n) if n == expected),
+        "{expected} wait for the turn: {turns:?}, {one_done:?}, {two_done:?}"
+    );
+    assert!(
+        one_done.is_ok() && two_done.is_ok(),
+        "both imports finish: {one_done:?}, {two_done:?}"
+    );
+    Ok(())
+}
+
+/// Imports `last`, a final report that confirms the results `[x, y]` in this order, beside `other`, a report that only
+/// cites them, `y` first. The final report has confirmed `x` and waits for `y` when the other one holds `y`, unless the
+/// other one waits for its turn by then.
+async fn import_crossed(
+    e: &support::env::Env,
+    [x, y]: [uuid::Uuid; 2],
+    last: uuid::Uuid,
+    other: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let (mut a, mut b) = (e.conn().await?, e.conn().await?);
+    let (confirms, cites) = (pid(&mut a).await?, pid(&mut b).await?);
+    let (first, first_holder) = holding(e, &[x]).await?;
+    // it cites `y` itself, and keeps others from doing so until it goes back to the savepoint
+    let (mut second, second_holder) = holding(e, &[]).await?;
+    sqlx::query("select 1 from observation where id = $1 for share")
+        .bind(y)
+        .execute(&mut *second)
+        .await?;
+    sqlx::query("savepoint cited").execute(&mut *second).await?;
+    lock_result(&mut second, y).await?;
+    let release = async {
+        let other_waits = waits_for(e, cites, &[confirms, second_holder]).await;
+        first.commit().await?;
+        let reached = waits_for(e, confirms, &[second_holder]).await;
+        sqlx::query("rollback to savepoint cited").execute(&mut *second).await?;
+        let behind = waits_for(e, cites, &[confirms]).await;
+        let confirming = waits_for(e, confirms, &[second_holder, cites]).await;
+        second.commit().await?;
+        other_waits.and(reached).and(behind).and(confirming)
+    };
+    let beside = async {
+        waits_for(e, confirms, &[first_holder]).await?;
+        anyhow::Ok(ownhealth_ingest_pdf::import_pdf(&mut b, &e.blobs, other, false).await?)
+    };
+    let (one_done, two_done, released) = tokio::join!(
+        ownhealth_ingest_pdf::import_pdf(&mut a, &e.blobs, last, false),
+        beside,
+        release,
+    );
+    assert!(
+        one_done.is_ok() && two_done.is_ok(),
+        "both imports finish: {one_done:?}, {two_done:?}"
+    );
+    released
+}
+
+const PRELIMINARY: &str = "Informe provisional";
+const FINAL: &str = "Informe final";
+
+/// A stored report with these glucose values, of one sample. Its import has not run.
+async fn edition(e: &support::env::Env, values: &[&str], status: &str, name: &str) -> anyhow::Result<uuid::Uuid> {
+    let pdf = glucose_report_with_status("Muestra: RC-SYN-87", values, true, status);
+    e.store_pdf(&mut *e.conn().await?, &reshared(&pdf, name), name).await
+}
+
+/// An imported preliminary report and its provisional results, in the order of `values`.
+async fn preliminary(e: &support::env::Env, values: &[&str]) -> anyhow::Result<(uuid::Uuid, Vec<uuid::Uuid>)> {
+    let doc = edition(e, values, PRELIMINARY, "preliminary.pdf").await?;
+    let mut c = e.conn().await?;
+    ownhealth_ingest_pdf::import_pdf(&mut c, &e.blobs, doc, false).await?;
+    let mut stored = obs(&mut c, doc).await?;
+    assert_eq!(stored.len(), values.len());
+    assert!(stored.iter().all(|row| row["status"] == "provisional"), "{stored:?}");
+    stored.sort_by_key(|row| values.iter().position(|value| row["printed_value"] == *value));
+    Ok((doc, stored.iter().map(|row| uuid(&row["id"])).collect()))
+}
+
+/// The results of `first` are final, and `doc` has none of its own: each of its rows that is not in review cites one.
+async fn assert_cites(
+    e: &support::env::Env,
+    first: uuid::Uuid,
+    doc: uuid::Uuid,
+    expected: &[(&str, uuid::Uuid)],
+) -> anyhow::Result<()> {
+    let mut c = e.conn().await?;
+    assert!(obs(&mut c, doc).await?.is_empty());
+    let expected: Vec<(String, uuid::Uuid)> = expected.iter().map(|(value, id)| (value.to_string(), *id)).collect();
+    assert_eq!(copy_citations(&mut c, doc).await?, expected);
+    let stored = obs(&mut c, first).await?;
+    assert!(stored.iter().all(|row| row["status"] == "current"), "{stored:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_final_reports_confirm_one_provisional_result_together() -> anyhow::Result<()> {
+    let e = env().await?;
+    let (first, ids) = preliminary(&e, &["86"]).await?;
+    let one = edition(&e, &["86"], FINAL, "final.pdf").await?;
+    let two = edition(&e, &["86"], FINAL, "final-copy.pdf").await?;
+    import_together(&e, &ids, Meanwhile::Nothing, (one, two)).await?;
+    for doc in [one, two] {
+        assert_cites(&e, first, doc, &[("86", ids[0])]).await?;
+    }
+    Ok(())
+}
+
+/// Two final reports of one sample print the same two results in opposite order.
+async fn opposite_order(meanwhile: Meanwhile) -> anyhow::Result<()> {
+    let e = env().await?;
+    let (first, ids) = preliminary(&e, &["86", "92"]).await?;
+    let one = edition(&e, &["86", "92"], FINAL, "final.pdf").await?;
+    let two = edition(&e, &["92", "86"], FINAL, "other-order.pdf").await?;
+    import_together(&e, &ids, meanwhile, (one, two)).await?;
+    assert_cites(&e, first, one, &[("86", ids[0]), ("92", ids[1])]).await?;
+    assert_cites(&e, first, two, &[("92", ids[1]), ("86", ids[0])]).await
+}
+
+#[tokio::test]
+async fn two_final_reports_confirm_two_results_in_opposite_order() -> anyhow::Result<()> {
+    opposite_order(Meanwhile::Nothing).await
+}
+
+#[tokio::test]
+async fn two_final_reports_cite_two_results_that_a_third_one_confirmed() -> anyhow::Result<()> {
+    opposite_order(Meanwhile::Confirms).await
+}
+
+#[tokio::test]
+async fn a_final_and_a_preliminary_report_share_two_results_in_opposite_order() -> anyhow::Result<()> {
+    let e = env().await?;
+    let (first, ids) = preliminary(&e, &["86", "92"]).await?;
+    let one = edition(&e, &["86", "92"], FINAL, "final.pdf").await?;
+    let two = edition(&e, &["92", "86"], PRELIMINARY, "other-order.pdf").await?;
+    import_crossed(&e, [ids[0], ids[1]], one, two).await?;
+    assert_cites(&e, first, one, &[("86", ids[0]), ("92", ids[1])]).await?;
+    assert_cites(&e, first, two, &[("92", ids[1]), ("86", ids[0])]).await
+}
+
+/// The copy has the pages of the preliminary report, so it finds the results by their place on the page.
+#[tokio::test]
+async fn a_final_report_and_a_copy_share_two_results_in_opposite_order() -> anyhow::Result<()> {
+    let e = env().await?;
+    let (first, ids) = preliminary(&e, &["92", "86"]).await?;
+    let one = edition(&e, &["86", "92"], FINAL, "final.pdf").await?;
+    let two = edition(&e, &["92", "86"], PRELIMINARY, "copy.pdf").await?;
+    import_crossed(&e, [ids[1], ids[0]], one, two).await?;
+    assert_cites(&e, first, one, &[("86", ids[1]), ("92", ids[0])]).await?;
+    assert_cites(&e, first, two, &[("92", ids[0]), ("86", ids[1])]).await
+}
+
+/// The first row changes the provisional result, and the second one repeats it.
+#[tokio::test]
+async fn two_final_reports_amend_and_confirm_one_result_together() -> anyhow::Result<()> {
+    let e = env().await?;
+    let (first, ids) = preliminary(&e, &["86"]).await?;
+    let one = edition(&e, &["92", "86"], FINAL, "final.pdf").await?;
+    let two = edition(&e, &["92", "86"], FINAL, "final-copy.pdf").await?;
+    import_together(&e, &ids, Meanwhile::Nothing, (one, two)).await?;
+    for doc in [one, two] {
+        assert_cites(&e, first, doc, &[("86", ids[0])]).await?;
+        let amended = items(&mut *e.conn().await?, doc, Some("amended_report")).await?;
+        assert_eq!(amended.len(), 1, "{amended:?}");
+        assert_eq!(amended[0]["payload"]["observation"]["printed_value"], "92");
+        assert_eq!(uuid(&amended[0]["observation_id"]), ids[0]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_final_report_that_prints_a_row_twice_confirms_it_once() -> anyhow::Result<()> {
+    let e = env().await?;
+    let (first, ids) = preliminary(&e, &["86"]).await?;
+    let doc = edition(&e, &["86", "86"], FINAL, "final.pdf").await?;
+    let done = ownhealth_ingest_pdf::import_pdf(&mut *e.conn().await?, &e.blobs, doc, false).await;
+    assert!(done.is_ok(), "the import finishes: {done:?}");
+    assert_cites(&e, first, doc, &[("86", ids[0]), ("86", ids[0])]).await
+}
+
+/// The printed values of the live results of `doc`, and those of its open cards.
+async fn kept(e: &support::env::Env, doc: uuid::Uuid) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let mut c = e.conn().await?;
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let live = |row: &&Value| row["status"] == "current" || row["status"] == "provisional";
+    let stored = obs(&mut c, doc).await?;
+    let mut results: Vec<String> = stored
+        .iter()
+        .filter(live)
+        .map(|row| text(&row["printed_value"]))
+        .collect();
+    let cards = items(&mut c, doc, None).await?;
+    let open = cards.iter().filter(|item| item["status"] == "open");
+    let mut waiting: Vec<String> = open
+        .map(|item| text(&item["payload"]["observation"]["printed_value"]))
+        .collect();
+    results.sort();
+    waiting.sort();
+    Ok((results, waiting))
+}
+
+/// A withdrawal takes the results of its file in the order of their ids, and a copy cites them in the order of the page.
+#[tokio::test]
+async fn a_copy_is_read_beside_the_withdrawal_of_its_original() -> anyhow::Result<()> {
+    let pdf = glucose_report("Muestra: RC-SYN-87", &["86", "92"], true);
+    let mut found = None;
+    // the ids are random: the two orders differ in one of two tries
+    for _ in 0..20 {
+        let e = env().await?;
+        let first = e.store_pdf(&mut *e.conn().await?, &pdf, "original.pdf").await?;
+        ownhealth_ingest_pdf::import_pdf(&mut *e.conn().await?, &e.blobs, first, false).await?;
+        let stored = obs(&mut *e.conn().await?, first).await?;
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        let of = |value: &str| {
+            stored
+                .iter()
+                .find(|row| row["printed_value"] == value)
+                .map(|row| uuid(&row["id"]))
+        };
+        if of("86") > of("92") {
+            found = Some((e, first, [of("86"), of("92")]));
+            break;
+        }
+    }
+    let (e, first, ids) = found.ok_or_else(|| anyhow::anyhow!("the results always had the order of the page"))?;
+    let ids: Vec<uuid::Uuid> = ids.into_iter().flatten().collect();
+    let copy = e
+        .store_pdf(&mut *e.conn().await?, &reshared(&pdf, "copy"), "copy.pdf")
+        .await?;
+
+    let (mut a, mut b) = (e.conn().await?, e.conn().await?);
+    let (reads, withdraws) = (pid(&mut a).await?, pid(&mut b).await?);
+    let (hold, holder) = holding(&e, &ids).await?;
+    let withdrawal = async {
+        waits_for(&e, reads, &[holder]).await?;
+        anyhow::Ok(ownhealth_ingest_structured::retract::retract_document_facts_as_system(&mut b, first, "test").await?)
+    };
+    let release = async {
+        let turns = in_turn(&e, &[reads, withdraws], holder).await;
+        hold.commit().await?;
+        turns
+    };
+    let (read, withdrawn, turns) = tokio::join!(
+        ownhealth_ingest_pdf::import_pdf(&mut a, &e.blobs, copy, false),
+        withdrawal,
+        release,
+    );
+    assert!(
+        matches!(turns, Ok(1)),
+        "the withdrawal waits for the turn: {turns:?}, {read:?}, {withdrawn:?}"
+    );
+    assert!(
+        read.is_ok() && withdrawn.is_ok(),
+        "the import and the withdrawal finish: {read:?}, {withdrawn:?}"
+    );
+    assert_eq!(kept(&e, first).await?, (vec![], vec![]));
+    let (results, cards) = kept(&e, copy).await?;
+    let mut rows = [results, cards].concat();
+    rows.sort();
+    assert_eq!(rows, ["86", "92"], "each row of the copy has a result or a card, once");
+    Ok(())
+}
+
+/// A report with these rows: name, value, unit and range.
+fn panel(rows: &[[&str; 4]]) -> Vec<u8> {
+    let mut w = Writer::new();
+    spanish_lab_heading(&mut w);
+    line(
+        &mut w,
+        696.0,
+        &[(56.0, "Paciente: Alex Rivera   Fecha de nacimiento: 14/05/1979")],
+    );
+    line(
+        &mut w,
+        678.0,
+        &[(56.0, "Fecha de toma: 18/06/2026 08:15"), (350.0, "Muestra: RC-SYN-87")],
+    );
+    let columns = ["Prueba", "Resultado", "Unidad", "Referencia"];
+    for (i, cells) in [columns].iter().chain(rows).enumerate() {
+        let places = [56.0, 244.0, 340.0, 430.0];
+        let cells: Vec<(f64, &str)> = places.into_iter().zip(cells.iter().copied()).collect();
+        line(&mut w, 660.0 - 18.0 * i as f64, &cells);
+    }
+    w.finish().pdf
+}
+
+/// A move changes the row of its file more than once, and the database then checks the report that the file names. An
+/// import of that report holds it and wants the same turn.
+#[tokio::test]
+async fn a_report_is_read_again_beside_the_move_of_the_one_that_names_it() -> anyhow::Result<()> {
+    let e = env().await?;
+    let rows = [
+        ["Glucosa", "86", "mg/dL", "70 - 100"],
+        ["Ferritina", "45", "ng/mL", "10 - 291"],
+        ["Sodio", "141", "mmol/L", "136 - 145"],
+    ];
+    let mut docs = Vec::new();
+    for (rows, name) in [(&rows[..2], "first.pdf"), (&rows[..], "later.pdf")] {
+        let doc = e.store_pdf(&mut *e.conn().await?, &panel(rows), name).await?;
+        ownhealth_ingest_pdf::import_pdf(&mut *e.conn().await?, &e.blobs, doc, false).await?;
+        docs.push(doc);
+    }
+    let (first, later) = (docs[0], docs[1]);
+    let named: Option<uuid::Uuid> = sqlx::query_scalar("select supersedes_document from document where id = $1")
+        .bind(later)
+        .fetch_one(&mut *e.conn().await?)
+        .await?;
+    assert_eq!(named, Some(first));
+    let own = obs(&mut *e.conn().await?, later).await?;
+    assert_eq!(own.len(), 1, "{own:?}");
+
+    let (mut a, mut b) = (e.conn().await?, e.conn().await?);
+    let (moves, reads) = (pid(&mut a).await?, pid(&mut b).await?);
+    let (hold, holder) = holding(&e, &[uuid(&own[0]["id"])]).await?;
+    let again = async {
+        waits_for(&e, moves, &[holder]).await?;
+        anyhow::Ok(ownhealth_ingest_pdf::import_pdf(&mut b, &e.blobs, first, true).await?)
+    };
+    let release = async {
+        let both_wait = waits_for(&e, reads, &[moves, holder]).await;
+        hold.commit().await?;
+        both_wait
+    };
+    let (to, by) = (e.fam.profile("carmen"), e.fam.user("alex"));
+    let (moved, read, released) = tokio::join!(
+        ownhealth_ingest_pdf::assign_document_as_system(&mut a, &e.blobs, later, to, by, None),
+        again,
+        release,
+    );
+    assert!(
+        moved.is_ok() && read.is_ok(),
+        "the move and the import finish: {moved:?}, {read:?}"
+    );
+    released?;
+    assert_eq!(kept(&e, later).await?, (vec![], vec![]));
+    assert_eq!(kept(&e, first).await?, (vec!["45".into(), "86".into()], vec![]));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_sample_edition_matches_distinct_readings_and_leaves_an_ambiguous_amendment_open() -> anyhow::Result<()> {
     let e = env().await?;

@@ -87,6 +87,41 @@ test('This month brings back the month of today with today as the calendar tab s
 	await expect(stop).toBeFocused();
 });
 
+/** What open emergency access does to the answer of `/api/me`: the profile is marked, and `own_scopes` stays what the own grant gives. */
+async function emergency(page: Page, profile: string, missing?: string) {
+	const seen = { answers: 0 };
+	await page.route('**/api/me', async (route) => {
+		const res = await route.fetch();
+		const me = await res.json();
+		for (const p of me.profiles) {
+			if (profile !== '/api/profiles/' + p.slug) continue;
+			p.break_glass = true;
+			p.own_scopes = p.own_scopes.filter((s: string) => s !== missing);
+			seen.answers++;
+		}
+		await route.fulfill({ response: res, json: me });
+	});
+	return seen;
+}
+
+test('the page stays while emergency access is open, for a person whose own access is enough', async ({ page, profile }) => {
+	const seen = await emergency(page, profile);
+	await page.goto('/?lang=en');
+	await page.getByRole('link', { name: 'Cycle', exact: true }).click();
+	await expect(page.locator('table.cal')).toHaveAttribute('aria-busy', 'false');
+	await expect(page.getByRole('button', { name: 'Log this day' })).toBeVisible();
+	expect(seen.answers).toBeGreaterThan(0);
+});
+
+test('emergency access does not open the page for a person whose own access is not enough', async ({ page, profile }) => {
+	const seen = await emergency(page, profile, 'read:records');
+	await page.goto('/?lang=en');
+	await page.getByRole('link', { name: 'Cycle', exact: true }).click();
+	await expect(page.getByText('This page needs access to records and to sensitive records of this profile, on the same grant.', { exact: true })).toBeVisible();
+	await expect(page.locator('table.cal')).toHaveCount(0);
+	expect(seen.answers).toBeGreaterThan(0);
+});
+
 // A file whose rows are long and differ from what is stored: a phone still fits the page, the
 // conflict choices and the reason stay reachable, and every value shows on both sides.
 test('a long import preview with conflicts fits a phone', async ({ page, profile }) => {

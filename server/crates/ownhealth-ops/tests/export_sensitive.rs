@@ -7,6 +7,7 @@ use std::io::{Cursor, Read};
 use ownhealth_core::access::{Principal, all_scopes, effective_permission, set_genome_switches};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::{BlobOwner, BlobStore};
+use ownhealth_core::dedup::{NearDuplicate, flag_near_duplicate};
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::documents::{NewDocument, create_document};
 use ownhealth_core::health_log::{self as log, WriteOptions, kinds};
@@ -1989,6 +1990,102 @@ async fn an_item_about_a_closed_file_or_relative_stays_out_of_an_export() -> R {
     ] {
         assert!(!full.contains(field), "{field}: {full}");
     }
+    Ok(())
+}
+
+/// Issue 615: a document that looks like an earlier one names it, and so does the item that says so. Once the earlier
+/// document is on another profile, no archive of the old profile names it in either place, whoever asks. The later
+/// document stays and reads as one that looks like no other.
+#[tokio::test]
+async fn i615_an_export_names_no_earlier_document_that_moved_to_another_profile() -> R {
+    let e = Env::new().await?;
+    let guardian = e.guardian(&[&PLAIN[..], &["read:wearables"]].concat()).await?;
+    let mut c = e.db.pool.acquire().await?;
+    let earlier = e.device_file(&mut c, "earlier.txt").await?;
+    let later = e.device_file(&mut c, "later.txt").await?;
+    let near = NearDuplicate {
+        document_id: earlier,
+        pages: 1,
+        max_phash_distance: Some(0),
+        max_simhash_distance: None,
+    };
+    let open = flag_near_duplicate(&mut c, later, &near).await?;
+    // a decided item says the same
+    let closed = held(
+        &e,
+        &mut c,
+        "near_duplicate",
+        &["near_duplicate"],
+        json!({"document_id": later, "same_as": earlier, "pages": 1}),
+    )
+    .await?;
+    sqlx::query(
+        "update review_item set document_id = $2, ref_table = 'document', ref_id = $3, status = 'dismissed' where id = $1",
+    )
+    .bind(closed)
+    .bind(later)
+    .bind(earlier)
+    .execute(&mut *c)
+    .await?;
+    let rows = |archive: &Archive, table: &str| -> anyhow::Result<Vec<Value>> {
+        let lines = archive.get(&format!("ownhealth/{table}.ndjson")).cloned();
+        Ok(lines
+            .unwrap_or_default()
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?)
+    };
+    for (who, reach) in [("the owner", ExportReach::FULL), ("a guardian", guardian)] {
+        let archive = e.archive(reach).await?;
+        let named: Vec<Value> = rows(&archive, "document")?
+            .into_iter()
+            .filter(|row| row["id"] == json!(later))
+            .map(|row| row["near_duplicate_of"].clone())
+            .collect();
+        assert_eq!(named, [json!(earlier)], "{who}: both documents are on the profile");
+        let items = text(&archive);
+        for id in [open, closed] {
+            assert!(items.contains(&id.to_string()), "{who}: {items}");
+        }
+    }
+    // a withdrawn file is still on the profile, and the app shows the item too
+    sqlx::query("update document set status = 'retracted' where id = $1")
+        .bind(earlier)
+        .execute(&mut *c)
+        .await?;
+    let withdrawn = e.archive(ExportReach::FULL).await?;
+    assert!(
+        text(&withdrawn).contains(&open.to_string()),
+        "the earlier document is only withdrawn"
+    );
+
+    sqlx::query("update document set status = 'active', profile_id = $2 where id = $1")
+        .bind(earlier)
+        .bind(e.family.profile("lucia"))
+        .execute(&mut *c)
+        .await?;
+    for (who, reach) in [("the owner", ExportReach::FULL), ("a guardian", guardian)] {
+        let archive = e.archive(reach).await?;
+        let items = rows(&archive, "review_item")?;
+        assert!(
+            !items.iter().any(|item| item["kind"] == "near_duplicate"),
+            "{who}: an item tells of the document that moved: {items:?}"
+        );
+        let documents = rows(&archive, "document")?;
+        let named: Vec<&Value> = documents
+            .iter()
+            .filter(|row| row["id"] == json!(later))
+            .map(|row| &row["near_duplicate_of"])
+            .collect();
+        assert_eq!(named, [&Value::Null], "{who}: the later document names it");
+        let all = text(&archive);
+        assert!(!all.contains(&earlier.to_string()), "{who}: another place names it");
+    }
+    let stored: Option<Uuid> = sqlx::query_scalar("select near_duplicate_of from document where id = $1")
+        .bind(later)
+        .fetch_one(&mut *c)
+        .await?;
+    assert_eq!(stored, Some(earlier), "what is stored does not change");
     Ok(())
 }
 

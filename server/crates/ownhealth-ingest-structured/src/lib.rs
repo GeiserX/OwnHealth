@@ -8,6 +8,7 @@ pub mod brands;
 pub mod ccda;
 pub mod demo;
 pub mod fhir;
+mod hand_over;
 pub mod jobs;
 pub mod manual;
 pub mod partial_days;

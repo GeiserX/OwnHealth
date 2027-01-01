@@ -315,9 +315,34 @@ impl DocumentChange {
                 level.push(child);
             }
         }
+        let members: Vec<Uuid> = tree.keys().copied().collect();
+        if moving || self.with_studies {
+            // The other reports that repeat a result of these files keep it (#632): each gets a result of its own, or a
+            // card. Only a move or a retraction withdraws results. An import does not ask for these reports: the OCR job
+            // holds its document before this plan, so a wait for one of them could close a cycle.
+            let citing: Vec<Uuid> = sqlx::query_scalar(
+                "with leaving as ( \
+                   select id from observation where document_id = any($1) and status in ('current', 'provisional') \
+                   union select o.id from src s join observation o on o.src_id = s.id \
+                     where s.document_id = any($1) and o.status in ('current', 'provisional')) \
+                 select distinct l.document_id from leaving join observation_link l on l.observation_id = leaving.id \
+                 where l.document_id is not null and l.document_id <> all($1)",
+            )
+            .bind(&members)
+            .fetch_all(&mut *conn)
+            .await?;
+            for document in citing {
+                set.document(document, RowMode::KeyShare);
+            }
+            // The documents that these files name. A move or a retraction changes a row more than once, and from the
+            // second time on PostgreSQL checks these names again, although they stay the same. A change of a named one
+            // holds the reports that cite it, so a check that waits for it could close a cycle (#632).
+            for document in named_documents(&mut *conn, &members).await? {
+                set.document(document, RowMode::KeyShare);
+            }
+        }
         // A retraction that removes samples imports the profile's other exports of the kind again,
         // which writes their rows: they are locked with the tree, in the same id order.
-        let members: Vec<Uuid> = tree.keys().copied().collect();
         let peers: BTreeSet<Uuid> = crate::documents::export_peers(conn, &members)
             .await?
             .into_iter()
@@ -1703,6 +1728,47 @@ async fn correction_documents(conn: &mut PgConnection, observation: Uuid) -> Res
     .await?)
 }
 
+/// Hold the document `named` before a document names it, as an earlier edition or a near copy. An import learns it only
+/// after it holds its own document. A move or a retraction of `named` can hold that one and wait for the import's
+/// document, which cites its results (#632). So this never waits: it fails with [`Error::DocumentBusy`], and the job runs
+/// again.
+pub async fn hold_named_document(conn: &mut PgConnection, named: Uuid) -> Result<()> {
+    // a caller outside a transaction gets one here: its update then waits as any single statement does
+    let mut held = conn.begin().await?;
+    share_documents_now(&mut held, &[named]).await.map_err(document_busy)?;
+    held.commit().await?;
+    Ok(())
+}
+
+/// Hold the documents that `document` names already, as [`hold_named_document`] does, before an import changes the row
+/// of `document`. The import changes it more than once, and from the second time on PostgreSQL checks these names again,
+/// although they stay the same. That check would wait.
+pub async fn hold_names_of_document(conn: &mut PgConnection, document: Uuid) -> Result<()> {
+    let named = named_documents(&mut *conn, &[document]).await?;
+    share_documents_now(conn, &named).await.map_err(document_busy)
+}
+
+/// Tells a document that another transaction holds from every other lock that an import did not get.
+fn document_busy(e: Error) -> Error {
+    match e {
+        Error::Db(sqlx::Error::Database(d)) if d.code().as_deref() == Some("55P03") => {
+            Error::DocumentBusy(sqlx::Error::Database(d))
+        }
+        other => other,
+    }
+}
+
+/// The documents outside `documents` that one of them names, as an earlier edition or a near copy.
+async fn named_documents(conn: &mut PgConnection, documents: &[Uuid]) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select distinct named from document d, lateral (values (d.supersedes_document), (d.near_duplicate_of)) n (named) \
+         where d.id = any($1) and named is not null and named <> all($1)",
+    )
+    .bind(documents)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Hold the result an accept is about to replace, then every document its new version names. The request
 /// locked those documents first ([`lock_review_item`], [`lock_bulk_candidates`]), so this takes nothing new,
 /// unless a source was linked to the result since or only now it is known which result is replaced. The
@@ -1846,7 +1912,7 @@ async fn lock_mcp_change_item(conn: &mut PgConnection, hint: &ReviewItem, allow_
 }
 
 /// A duplicate check before filing reviewed bytes: the profile's copy exclusively, then the document
-/// it holds for them, which no other upload can create while the lock is held.
+/// it holds for them, which no other upload can create while the lock is held, with the documents that one names.
 struct UploadDuplicate<'d> {
     profile: Uuid,
     digest: &'d [u8],
@@ -1863,7 +1929,7 @@ impl LockPlan for UploadDuplicate<'_> {
     ) -> Gathered<'a, (Option<Uuid>, LockSet)> {
         Box::pin(async move {
             let existing: Option<Uuid> = crate::documents::find_by_blob(
-                conn,
+                &mut *conn,
                 None,
                 Some(self.profile),
                 self.digest,
@@ -1875,6 +1941,10 @@ impl LockPlan for UploadDuplicate<'_> {
             set.blob(self.profile, self.sha, BlobMode::Exclusive);
             if let Some(id) = existing {
                 set.document(id, RowMode::Update);
+                // the approval changes that row more than once, as a move does ([`DocumentChange`])
+                for document in named_documents(conn, &[id]).await? {
+                    set.document(document, RowMode::KeyShare);
+                }
             }
             let out = (existing, set.clone());
             Ok(Some((set, out)))
@@ -1889,7 +1959,7 @@ impl LockPlan for UploadDuplicate<'_> {
 /// With the profile held, lock the blob before checking for a duplicate. The exclusive
 /// lock keeps another upload from creating a duplicate between this check and dispatch. Returns the
 /// duplicate, and the write claim of the profile's copy that the lock is (`blobs::Claim`).
-pub(crate) async fn lock_upload_duplicate(
+pub async fn lock_upload_duplicate(
     conn: &mut PgConnection,
     profile: Uuid,
     digest: &[u8],

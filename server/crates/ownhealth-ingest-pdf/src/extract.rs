@@ -116,6 +116,12 @@ impl Extraction {
         }
     }
 
+    /// The language whose separators the rows of each page are read with, by page number.
+    pub(crate) fn number_formats(&self) -> serde_json::Map<String, serde_json::Value> {
+        let locale = |page: &PageRows| page.locale.unwrap_or_else(|| self.locale()).into();
+        self.pages.iter().map(|p| (p.page_no.to_string(), locale(p))).collect()
+    }
+
     pub fn results(&self) -> Vec<(&TableSpec, &Row)> {
         self.rows_with_locale("result")
             .map(|(page, row, _)| (&page.spec, row))

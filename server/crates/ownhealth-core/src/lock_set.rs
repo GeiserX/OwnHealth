@@ -13,7 +13,7 @@
 //! | 5 | Dependent rows by id: `source`, `genome_dataset`, then `imaging_study` |
 //! | 6 | Review items by id; a staged transfer after its proposal (`documents::import_transfer`) |
 //! | 7 | A held mail's `quarantine_item` row, for its release (`quarantine::lock_held`) |
-//! | 8 | Record-writer advisory locks, by profile and record table ([`lock_record_writers`]) |
+//! | 8 | Record-writer advisory locks, by profile and record table ([`lock_record_writers`]). That of `observation`: only an import of a printed report, and a change that withdraws one |
 //! | 9 | Saved record versions (`observation`, `condition`, `appointment` and the other record tables): an archive batch's citation links (`archive::link_many`), a correction's old version (`lifecycle::lock_current`) |
 //!
 //! A path never waits for a lock of a lower step while it holds one of a higher step, and within a
@@ -1381,6 +1381,10 @@ pub async fn lock_clinvar_turn(conn: &mut PgConnection, persons: &[Uuid]) -> Res
 /// archive batch's citation links). The locks are the last advisory locks of the review order, before
 /// only the saved record rows of step 9, and are held until the transaction ends. Outside a transaction the caller opens one: an advisory transaction lock taken
 /// there would end with its own statement.
+///
+/// For `observation` only two paths take it: an import of a printed report, before it locks the first result that it
+/// may cite or confirm, and the withdrawal of such a report (`retract.rs` in `ownhealth-ingest-structured`). Each locks
+/// several results in an order of its own. A correction, an accept and an entry by hand take no turn here.
 pub async fn lock_record_writers(conn: &mut PgConnection, profile: Uuid, tables: &[&str]) -> Result<()> {
     if tables.is_empty() {
         return Ok(());

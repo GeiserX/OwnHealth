@@ -69,7 +69,11 @@ const PATTERNS: [RegExp, string][] = [
 	[/^the FIT file holds no activity/i, 'err_fit_empty'],
 	[/^the FIT file is larger than/i, 'err_fit_too_big'],
 	// an import that waits for the monthly split of the wearable samples (server partition job, slice 65)
-	[/^some samples are dated on or after the day the wearable samples are being split by month/i, 'err_wearable_split_wait']
+	[/^some samples are dated on or after the day the wearable samples are being split by month/i, 'err_wearable_split_wait'],
+	// an import that found a report held by another change (ownhealth-core jobs.rs, BusyError)
+	[/^another change holds a document that this import needs/i, 'err_import_busy'],
+	// the same a day later: the run counts as a failed attempt (BusyWaitError)
+	[/^another change still holds a document that this import needs/i, 'err_import_busy_over']
 ];
 
 // The browser's WebAuthn refusals (a DOMException name), which it words in its own language.

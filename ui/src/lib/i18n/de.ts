@@ -977,6 +977,8 @@ export const de: Table = {
 	err_fit_empty: "Diese FIT-Datei enthält keine Aktivität: keine Herzfrequenz, keine Strecke, keine Energie (zum Beispiel eine Route oder eine Einstellungsdatei).",
 	err_fit_too_big: "Diese FIT-Datei ist zu groß für eine Aktivität (über 32 MB entpackt).",
 	err_wearable_split_wait: "Diese Datei enthält Messwerte, die nach einem Datum liegen, für das der Server gerade seine Wearable-Daten vorbereitet. Der Import wartet und läuft in einer Stunde erneut.",
+	err_import_busy: "Eine andere Änderung verwendet gerade einen Bericht, den dieser Import braucht. Der Import wartet und läuft in etwa einer Minute erneut, oder später, wenn andere Aufgaben warten.",
+	err_import_busy_over: "Mehr als einen Tag nach dem Anlegen dieses Imports verwendete eine andere Änderung immer noch einen Bericht, den er brauchte.",
 	i2_up_genome: "Genomergebnisse kommen von",
 	i2_up_sending: "Wird hochgeladen…",
 	i2_up_none: "Keine dieser Dateien kann importiert werden.",

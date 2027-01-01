@@ -118,7 +118,7 @@ Several profiles go on one line, such as `COMPOSE_PROFILES=ocr,imaging`: a secon
 |---|---|
 | Logs | `docker compose logs -f app` |
 | Stop | `docker compose down` (your data stays in the volumes) |
-| Update | set the new version in `compose.yaml`, then `docker compose pull && docker compose up -d` |
+| Update | set the new version in `compose.yaml`, then `docker compose stop && docker compose pull && docker compose up -d`. Read [UPGRADING.md](https://github.com/GeiserX/OwnHealth/blob/main/UPGRADING.md) first |
 | Back up | [deploy/README.md](https://github.com/GeiserX/OwnHealth/blob/main/deploy/README.md#backups) |
 | Delete everything | `docker compose down -v` (removes the volumes: all records and documents) |
 
