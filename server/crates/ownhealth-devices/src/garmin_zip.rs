@@ -1071,7 +1071,7 @@ async fn write(
 }
 
 /// The key of an export's raw archive file (its sha256) in the export's details.
-const ARCHIVE: &str = "archive_sha256";
+const ARCHIVE: &str = ownhealth_core::documents::ARCHIVE_DIGEST;
 
 /// When the archive of export `doc` was first uploaded: the earliest upload of a document of this kind
 /// and profile filed from the same archive file (`details[ARCHIVE]`), this one's included. The same

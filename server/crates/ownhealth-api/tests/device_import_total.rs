@@ -330,17 +330,24 @@ async fn i682_a_fitbit_import_tells_of_no_earlier_file() -> R {
     tells_of_no_earlier_file("import.fitbit_takeout").await
 }
 
-/// Who may open every file of the household reads what is stored, as it is stored.
+/// Who may open every file of the household reads what is stored, as it is stored. Only the digest of an activity
+/// export stays out of the job (#633).
 #[tokio::test]
 async fn i682_who_opens_every_file_reads_what_is_stored() -> R {
     ownhealth_devices::register();
-    for (kind, key, _) in KINDS {
+    for (kind, key, left_out) in KINDS {
         let a = app().await?;
         let (name, first, second) = exports(kind)?;
         import(&a, kind, name, &first).await?;
         let later = import(&a, kind, name, &second).await?;
         alex_opens_every_file(&a, true).await?;
-        let (result, flags) = stored(&a, later).await?;
+        let (mut result, flags) = stored(&a, later).await?;
+        if left_out.contains(&"archive_sha256") {
+            let digest = result[key]
+                .as_object_mut()
+                .and_then(|d| d.shift_remove("archive_sha256"));
+            assert!(digest.is_some_and(|digest| digest.is_string()), "{kind}: {result}");
+        }
         let [job, one, row] = told(&a, later).await?;
         assert_eq!(job["result"], result, "{kind}");
         for (place, answer) in [("the document", &one), ("the document list", &row)] {

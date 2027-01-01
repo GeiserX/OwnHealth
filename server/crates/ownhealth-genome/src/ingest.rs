@@ -457,11 +457,11 @@ async fn raw_files(
         listed.extend(s(f, "sha256"));
         listed.extend(s(f, "index_sha256").filter(|i| !i.is_empty()));
     }
+    // no message quotes a digest: whoever reads it may not be allowed to open the file (#599)
     for (name, sha) in attachments {
         if !listed.contains(&sha.as_str()) {
-            let head: String = sha.chars().take(12).collect();
             return Err(import_error(format!(
-                "{name}: its sha256 ({head}…) matches no file listed in the facts file, so it is not a file this \
+                "{name}: its sha256 matches no file listed in the facts file, so it is not a file this \
                  genome-facts.json describes. Nothing was imported."
             )));
         }
@@ -530,9 +530,8 @@ fn check_raw_file(
             r => Some(r?),
         };
         if got.as_deref() != Some(want.as_str()) {
-            let head: String = want.chars().take(12).collect();
             return Err(import_error(format!(
-                "{label}: stored bytes do not match sha256 {head}…"
+                "{label}: stored bytes do not match the sha256 in the facts file"
             )));
         }
     }
@@ -591,6 +590,38 @@ pub const MINOR_FACT_PROBLEM: &str = "Some facts in the file break the import ru
 
 fn invalid(filename: &str, errors: &[String]) -> Error {
     import_error(format!("{filename}{INVALID_FILE}{}", errors.join("\n- ")))
+}
+
+/// The words before a digest in the two errors that quoted one.
+const QUOTED_A_DIGEST: [&str; 2] = [": its sha256 (", ": stored bytes do not match sha256 "];
+
+/// The stored error of a failed import without the start of a digest, which an older version quoted: 12 digits
+/// and `…` (#599). A stored error keeps its first 500 characters, so a long file name can cut it inside the digits.
+pub fn error_without_digest(text: &str) -> String {
+    let parts: Vec<&str> = text.split('…').collect();
+    let (last, quoted) = parts.split_last().unwrap_or((&text, &[]));
+    let mut out = String::new();
+    for part in quoted {
+        let start = part.len().checked_sub(12).filter(|at| {
+            let digits = part.get(*at..);
+            digits.is_some_and(|digits| digits.chars().all(|c| c.is_ascii_hexdigit()))
+        });
+        out.push_str(&part[..start.unwrap_or(part.len())]);
+        out.push('…');
+    }
+    let cut = QUOTED_A_DIGEST.iter().find_map(|quote| {
+        let at = last.rfind(quote)? + quote.len();
+        let digits = &last[at..];
+        (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit())).then_some(at)
+    });
+    match cut {
+        Some(at) => {
+            out.push_str(&last[..at]);
+            out.push('…');
+        }
+        None => out.push_str(last),
+    }
+    out
 }
 
 /// The stored error of a failed import as a reader of a minor's data may have it (#561). A problem with a
@@ -1313,6 +1344,39 @@ mod tests {
         let normal = json!({"category": "pgx", "gene": "CYP2C19", "variants": []});
         let alone = FileFacts::new(&json!({}), &json!({}), vec![&normal]);
         assert_eq!(sensitivity_flags(&normal, &alone), (false, false, false));
+    }
+
+    #[test]
+    fn a_stored_import_error_shows_no_digest() {
+        for (stored, shown) in [
+            (
+                "ValueError: a.vcf.gz: its sha256 (0123456789ab…) matches no file",
+                "ValueError: a.vcf.gz: its sha256 (…) matches no file",
+            ),
+            (
+                "ValueError: é….vcf: stored bytes do not match sha256 0123456789ab…",
+                "ValueError: é….vcf: stored bytes do not match sha256 …",
+            ),
+            ("a much longer name…", "a much longer name…"),
+            ("no digest 0123456789ab", "no digest 0123456789ab"),
+            ("", ""),
+        ] {
+            assert_eq!(error_without_digest(stored), shown);
+        }
+        // a file name long enough that the stored text ends at each place in the digits
+        for quote in QUOTED_A_DIGEST {
+            for kept in 1..=12 {
+                let name = "n".repeat(500 - "ValueError: ".len() - quote.len() - kept);
+                let error = import_error(format!("{name}{quote}0123456789ab…) and so on"));
+                let stored = ownhealth_core::jobs::JobError::from(error).text();
+                assert!(stored.ends_with(&"0123456789ab"[..kept]), "{stored}");
+                assert_eq!(
+                    error_without_digest(&stored),
+                    format!("ValueError: {name}{quote}…"),
+                    "{kept} digits kept"
+                );
+            }
+        }
     }
 
     #[test]

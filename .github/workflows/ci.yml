@@ -204,7 +204,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: 60 # about 10 to build, then about 32 for the ClinVar tests, the longest program
+    timeout-minutes: 60 # about 10 to build, then an estimated 23–26 per shard with ClinVar split across 3 shards. Lower it once a full run is measured
     services:
       postgres:
         image: postgres:17.11

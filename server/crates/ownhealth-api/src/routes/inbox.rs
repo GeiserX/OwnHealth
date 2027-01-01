@@ -117,6 +117,13 @@ fn untrusted(text: Option<&str>, origin: &str) -> Value {
     }
 }
 
+/// Whether the sizes of the attachments show (#599). They do until the mail is released. Then an attachment can be a
+/// file that the caller may not open, and a release does not record which file came from which attachment. The document
+/// details show the size to who may open the file.
+fn shows_sizes(q: &QuarantineItem) -> bool {
+    q.status != "released"
+}
+
 fn item_out(q: &QuarantineItem) -> Value {
     let attachments: Vec<Value> = q
         .attachments
@@ -125,7 +132,7 @@ fn item_out(q: &QuarantineItem) -> Value {
             a.iter()
                 .map(|f| {
                     json!({"filename": untrusted(f.get("filename").and_then(Value::as_str), "filename"),
-                           "mime": f.get("mime"), "size": f.get("size")})
+                           "mime": f.get("mime"), "size": f.get("size").filter(|_| shows_sizes(q))})
                 })
                 .collect()
         })

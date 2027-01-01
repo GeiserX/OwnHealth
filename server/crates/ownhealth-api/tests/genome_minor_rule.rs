@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use http::{Request, StatusCode, header};
 use ownhealth_api::routes::genome::{self, events::events};
 use ownhealth_auth::sessions;
@@ -15,12 +17,18 @@ use ownhealth_auth::tokens::{TokenIn, create_token};
 use ownhealth_core::Runtime;
 use ownhealth_core::access::{Principal, all_scopes, create_user, set_grant};
 use ownhealth_core::audit::{AuditEvent, write_audit};
+use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo::{Family, create_rivera_family};
+use ownhealth_core::documents::{CYCLE_DOC_TYPE, DigestKey, NewDocument, create_document, import_transfer};
+use ownhealth_core::provenance::{SrcIn, create_src};
+use ownhealth_core::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{clinvar, fact_id, synthetic, withdrawal};
 use ownhealth_mcp::review_shown::SCAN_BATCH;
+use ownhealth_ops::export::{ExportReach, export_profile_for};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tower::ServiceExt;
@@ -2818,6 +2826,340 @@ async fn an_alert_of_a_person_of_age_stays_when_its_file_is_replaced_by_a_newer_
     Ok(())
 }
 
+impl Env {
+    /// Import these genome files, each with the results that both children have and maybe one more, and compare them with
+    /// two releases: the record of that result gets a higher class in the second one. With `shown_at_first`, an older
+    /// version of the app stored the hidden result as one that shows, and the next start of the app keeps it back.
+    async fn files_with_a_change(
+        &self,
+        files: &[(&str, Option<Value>)],
+        shown_at_first: bool,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let mut stored = Vec::new();
+        for (sample, result) in files {
+            let mut facts = synthetic::lucia_facts()["facts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            facts.retain(|f| f["gene"] == "TPMT");
+            facts.extend(result.clone());
+            stored.push(self.genome_file(sample, json!(facts)).await?);
+        }
+        if shown_at_first {
+            // the older version had no such rule, and no trigger that keeps the flag
+            sqlx::raw_sql(
+                "begin; set local session_replication_role = replica; update genome_finding set carrier = false; commit",
+            )
+            .execute(&self.db.pool)
+            .await?;
+        }
+        self.weekly(1, "Benign").await?;
+        self.weekly(8, "Pathogenic").await?;
+        if shown_at_first {
+            let first = files.iter().position(|(_, result)| result.is_some()).map(|n| stored[n]);
+            let (_, _, file) = self.alert_of(true).await?;
+            assert_eq!(file, first, "the alert of the guardians before the next start");
+            ownhealth_genome::ingest::recheck_stored_flags(&self.db.pool).await?;
+        }
+        Ok(stored)
+    }
+
+    /// The one alert on file of the guardians, or of the person: its id, its state and its file.
+    async fn alert_of(&self, guardians: bool) -> anyhow::Result<(Uuid, String, Option<Uuid>)> {
+        let sql = "select r.id, r.status, r.document_id from clinvar_alert a join review_item r on r.id = a.item_id \
+                   where a.minor = $1";
+        let alerts: Vec<(Uuid, String, Option<Uuid>)> =
+            sqlx::query_as(sql).bind(guardians).fetch_all(&self.db.pool).await?;
+        let [alert] = <[_; 1]>::try_from(alerts).map_err(|all| anyhow::anyhow!("not one alert: {all:?}"))?;
+        Ok(alert)
+    }
+
+    /// A guardian, or the person of age, retracts a file in the app. The answer of the app.
+    async fn retract(&self, file: Uuid) -> anyhow::Result<Value> {
+        let why = json!({"reason": "a made-up reason"});
+        let uri = format!("/api/documents/{file}/retract");
+        let (status, said) = self.app("alex", Some(why), &uri).await?;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        Ok(said)
+    }
+
+    /// The item with this id, as the app shows it.
+    async fn item(&self, id: Uuid) -> anyhow::Result<Value> {
+        let (status, item) = self.app("alex", None, &format!("/api/review/{id}")).await?;
+        assert_eq!(status, StatusCode::OK, "{item}");
+        Ok(item)
+    }
+
+    /// All items of the person that the app lists, decided ones too: without a status it lists the open ones only.
+    async fn history(&self) -> anyhow::Result<Value> {
+        let (status, list) = self.app("alex", None, "/api/review?status=&profile=lucia").await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        Ok(list)
+    }
+
+    /// The states of all ClinVar alerts that the app lists, decided ones too.
+    async fn listed(&self) -> anyhow::Result<Vec<Value>> {
+        let list = self.history().await?;
+        let items = list["items"].as_array().into_iter().flatten();
+        let alerts = items.filter(|item| item["kind"] == "genome_reinterpretation");
+        Ok(alerts.map(|item| item["status"].clone()).collect())
+    }
+
+    /// The history, and how many open items each of these files has, in this order: in the list of files, on its own page
+    /// and in the filter of the inbox.
+    async fn history_and_counts(&self, files: &[Uuid]) -> anyhow::Result<Vec<(String, Value)>> {
+        let ask = async |uri: String| -> anyhow::Result<Value> {
+            let (status, said) = self.app("alex", None, &uri).await?;
+            assert_eq!(status, StatusCode::OK, "{uri}: {said}");
+            Ok(said)
+        };
+        let list = ask("/api/profiles/lucia/documents".into()).await?;
+        let mut counts = Vec::new();
+        for file in files {
+            let items = list["items"].as_array().into_iter().flatten();
+            let row: Vec<&Value> = items.filter(|f| f["id"] == json!(file)).collect();
+            assert_eq!(row.len(), 1, "the file is in the list: {list}");
+            let alone = ask(format!("/api/documents/{file}")).await?;
+            let named = ask(format!("/api/review?status=open&profile=lucia&document_id={file}")).await?;
+            let named = named["items"].as_array().map(Vec::len);
+            counts.push(json!([row[0]["open_review"], alone["open_review"], named]));
+        }
+        Ok(vec![
+            ("the history".into(), self.history().await?),
+            // in an object, because a list is compared without its order
+            ("the open items of each file".into(), json!({"files": counts})),
+        ])
+    }
+
+    /// The genome file of the change that this item tells of.
+    async fn file_of_change(&self, item: &Value) -> anyhow::Result<Value> {
+        let sql =
+            "select d.document_id from genome_event e join genome_dataset d on d.id = e.dataset_id where e.id = $1";
+        let event: Uuid = serde_json::from_value(item["payload"]["event_id"].clone())?;
+        let file: Option<Uuid> = sqlx::query_scalar(sql).bind(event).fetch_one(&self.db.pool).await?;
+        Ok(json!(file))
+    }
+}
+
+/// A result at `B` that the minor rule keeps back. An adult gets no alert when it loses its class, as with every result
+/// that the page shows only on request, so it has one alert: the one of its higher class.
+fn kept_back() -> Value {
+    let mut fact = dpyd("carrier", B);
+    fact["hidden_by_default"] = json!(true);
+    fact
+}
+
+/// Each moment of two children reads the same.
+fn the_same_for_both(read: &[Vec<Vec<(String, Value)>>], what: &str) -> R {
+    let [with, without] = read else {
+        anyhow::bail!("{what}: two children")
+    };
+    assert_eq!(with.len(), without.len(), "{what}");
+    for (n, (one, other)) in with.iter().zip(without).enumerate() {
+        assert_eq!(one.len(), other.len(), "{what}, moment {n}");
+        let differ: Vec<String> = compared(one)
+            .iter()
+            .zip(&compared(other))
+            .flat_map(|(a, b)| only_in_one(a, b))
+            .collect();
+        assert!(differ.is_empty(), "{what}, moment {n}\n{}", differ.join("\n"));
+    }
+    Ok(())
+}
+
+/// Two children have a genome file with a change that shows. One of them has a second file with the same change, kept
+/// back from the start, or since the next start of the app. A guardian retracts the file that shows. For both children
+/// the alert is dismissed because the document is retracted, and the answer, the inbox, the counts, the lists, the
+/// history, the log and the archive are the same (#597). The person's own alert goes on with the second file, and shows
+/// once they are of age.
+#[tokio::test]
+async fn a_retracted_file_closes_its_alert_beside_a_file_that_is_kept_back() -> R {
+    for (shown_at_first, hidden_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("shown at first {shown_at_first}, the hidden one is the older file {hidden_first}");
+        let (mut read, mut archives) = (Vec::new(), Vec::new());
+        for hidden in [true, false] {
+            let what = format!("{what}, hidden {hidden}");
+            let e = env().await?;
+            let shows = ("SHOWS", Some(dpyd("pgx", A)));
+            let second = ("SECOND", hidden.then(kept_back));
+            let files = if hidden_first { [second, shows] } else { [shows, second] };
+            let files = e.files_with_a_change(&files, shown_at_first && hidden).await?;
+            let (first, second) = if hidden_first {
+                (files[1], files[0])
+            } else {
+                (files[0], files[1])
+            };
+            let (alert, state, file) = e.alert_of(true).await?;
+            assert_eq!((state.as_str(), file), ("open", Some(first)), "{what}: before");
+            let open = e.item(alert).await?;
+            assert_eq!(e.alerts("lucia").await?, [CHANGED], "{what}");
+            let mut seen = vec![e.told().await?];
+
+            let said = e.retract(first).await?;
+            assert_eq!(e.alerts("lucia").await?, Vec::<String>::new(), "{what}: no open alert");
+            assert_eq!(e.listed().await?, ["dismissed"], "{what}: the history");
+            let closed = e.item(alert).await?;
+            assert_eq!(closed["status"], "dismissed", "{what}: {closed}");
+            assert_eq!(closed["decision_reason"], "document retracted", "{what}: {closed}");
+            assert_eq!(closed["decided_by"], json!(e.fam.user("alex")), "{what}: {closed}");
+            for key in ["payload", "document_id", "created_at"] {
+                assert_eq!(closed[key], open[key], "{what}: {key} stays");
+            }
+            assert!(!closed.to_string().contains(&second.to_string()), "{what}: {closed}");
+            assert_eq!(e.file_of_change(&closed).await?, json!(first), "{what}: the change");
+            seen.push(e.told().await?);
+            seen.push(e.history_and_counts(&[first, second]).await?);
+            seen.push(vec![("the answer".into(), said), ("the item".into(), closed)]);
+            seen.push(e.log("lucia").await?);
+            read.push(seen);
+            // the rows of the archive that name each other
+            let lines = whole(&e.zip("lucia").await?, true)?;
+            archives.push(("archive".to_string(), json!(lines)));
+
+            // of age, the person has the alert of the file that stands, and none of the guardians
+            let (own, state, file) = e.alert_of(false).await?;
+            let expected = if hidden { ("open", second) } else { ("dismissed", first) };
+            assert_eq!((state.as_str(), file), (expected.0, Some(expected.1)), "{what}: stored");
+            e.born("lucia", 30).await?;
+            assert_eq!(e.listed().await?, [expected.0], "{what}: of age");
+            assert_eq!(e.item(own).await?["document_id"], json!(expected.1), "{what}: of age");
+            let inbox = e.inbox().await?;
+            let inbox: Vec<&Value> = inbox.iter().map(|[_, file, _]| file).collect();
+            let open: Vec<Value> = hidden.then(|| json!(second)).into_iter().collect();
+            assert_eq!(inbox, open.iter().collect::<Vec<_>>(), "{what}: the inbox of age");
+            let uri = format!("/api/review/{alert}");
+            assert_eq!(e.app("alex", None, &uri).await?.0, StatusCode::NOT_FOUND, "{what}");
+        }
+        the_same_for_both(&read, &what)?;
+        let differ = only_in_one(&archives[0], &archives[1]);
+        assert!(differ.is_empty(), "{what}, linked\n{}", differ.join("\n"));
+    }
+    Ok(())
+}
+
+/// A third file has the change too, and it shows. The alert of the guardians moves there, past the file that is kept
+/// back: it is the same alert, open, with its day and its words. When the third file is retracted too, the alert is
+/// dismissed. One child has the file that is kept back and the other one does not, and all reads the same (#597).
+#[tokio::test]
+async fn an_alert_moves_past_a_file_that_is_kept_back_to_one_that_shows() -> R {
+    let mut read = Vec::new();
+    for hidden in [true, false] {
+        let what = format!("hidden {hidden}");
+        let e = env().await?;
+        let files = [
+            ("FIRST", Some(dpyd("pgx", A))),
+            ("SECOND", hidden.then(kept_back)),
+            ("THIRD", Some(dpyd("pgx", A))),
+        ];
+        let files = e.files_with_a_change(&files, false).await?;
+        let [first, second, third] = files[..] else {
+            anyhow::bail!("{files:?}")
+        };
+        let (alert, state, file) = e.alert_of(true).await?;
+        assert_eq!((state.as_str(), file), ("open", Some(first)), "{what}: before");
+        let before = e.item(alert).await?;
+        let mut seen = vec![e.told().await?];
+
+        let said = e.retract(first).await?;
+        let moved = e.item(alert).await?;
+        assert_eq!(moved["document_id"], json!(third), "{what}: {moved}");
+        for key in ["status", "created_at", "decided_by", "decision_reason"] {
+            assert_eq!(moved[key], before[key], "{what}: {key} stays");
+        }
+        for key in ["summary", "withheld", "unconfirmed", "release_from", "release_to"] {
+            assert_eq!(moved["payload"][key], before["payload"][key], "{what}: {key} stays");
+        }
+        assert_eq!(e.file_of_change(&moved).await?, json!(third), "{what}: the change");
+        let inbox = e.inbox().await?;
+        let inbox: Vec<&Value> = inbox.iter().map(|[_, file, _]| file).collect();
+        assert_eq!(inbox, [&json!(third)], "{what}: the inbox");
+        assert_eq!(e.listed().await?, ["open"], "{what}: nothing is dismissed");
+        seen.push(e.told().await?);
+        seen.push(e.history_and_counts(&files).await?);
+        seen.push(vec![("the answer".into(), said), ("the item".into(), moved)]);
+
+        let said = e.retract(third).await?;
+        let closed = e.item(alert).await?;
+        assert_eq!(closed["status"], "dismissed", "{what}: {closed}");
+        assert_eq!(closed["decision_reason"], "document retracted", "{what}: {closed}");
+        assert_eq!(e.listed().await?, ["dismissed"], "{what}: the history");
+        seen.push(e.told().await?);
+        seen.push(e.history_and_counts(&files).await?);
+        seen.push(vec![("the answer".into(), said), ("the item".into(), closed)]);
+        read.push(seen);
+
+        let (_, state, file) = e.alert_of(false).await?;
+        let expected = if hidden { ("open", second) } else { ("dismissed", third) };
+        let expected = (expected.0, Some(expected.1));
+        assert_eq!((state.as_str(), file), expected, "{what}: the person's");
+    }
+    the_same_for_both(&read, "a third file")
+}
+
+/// A guardian retracts the second file, which has a change that is kept back, or no change at all. The alert of the file
+/// that shows stays as it is, and the answer, the lists, the log and the archive are the same for both children (#597).
+/// The person's own alert of the retracted file moves to the file that stands.
+#[tokio::test]
+async fn retracting_a_file_that_is_kept_back_tells_nothing() -> R {
+    let mut read = Vec::new();
+    for hidden in [true, false] {
+        let what = format!("hidden {hidden}");
+        let e = env().await?;
+        let files = [("SECOND", hidden.then(kept_back)), ("SHOWS", Some(dpyd("pgx", A)))];
+        let files = e.files_with_a_change(&files, false).await?;
+        let (second, shows) = (files[0], files[1]);
+        let (alert, ..) = e.alert_of(true).await?;
+        let (own, _, file) = e.alert_of(false).await?;
+        assert_eq!(file, Some(if hidden { second } else { shows }), "{what}: the person's");
+        let before = e.item(alert).await?;
+        assert_eq!(before["document_id"], json!(shows), "{what}: {before}");
+
+        let said = e.retract(second).await?;
+        assert_eq!(e.item(alert).await?, before, "{what}: the alert stays");
+        assert_eq!(e.listed().await?, ["open"], "{what}: nothing is dismissed");
+        let persons = e.alert_of(false).await?;
+        assert_eq!(persons, (own, "open".to_string(), Some(shows)), "{what}: the person's");
+        read.push(vec![
+            e.told().await?,
+            vec![("the answer".to_string(), said)],
+            e.history_and_counts(&[shows, second]).await?,
+            e.log("lucia").await?,
+        ]);
+    }
+    the_same_for_both(&read, "the second file")
+}
+
+/// A person of age has two files with the change, and no rule keeps one back. They retract the file of their alert: the
+/// alert moves to the other file, as before (#597). It is the same one, open, and nothing is dismissed. When the other
+/// file is retracted too, it is dismissed.
+#[tokio::test]
+async fn the_alert_of_a_person_of_age_moves_to_their_other_file() -> R {
+    let e = env().await?;
+    e.born("lucia", 30).await?;
+    let files = [("FIRST", Some(dpyd("pgx", A))), ("SECOND", Some(kept_back()))];
+    let files = e.files_with_a_change(&files, false).await?;
+    let (first, second) = (files[0], files[1]);
+    let (alert, state, file) = e.alert_of(false).await?;
+    assert_eq!((state.as_str(), file), ("open", Some(first)), "before");
+    let day = e.item(alert).await?["created_at"].clone();
+
+    e.retract(first).await?;
+    let moved = e.item(alert).await?;
+    assert_eq!(moved["status"], "open", "{moved}");
+    assert_eq!(moved["document_id"], json!(second), "{moved}");
+    assert_eq!(moved["created_at"], day, "{moved}");
+    assert_eq!(e.file_of_change(&moved).await?, json!(second), "{moved}");
+    assert_eq!(e.listed().await?, ["open"], "nothing is dismissed");
+    assert_eq!(e.inbox().await?.len(), 1, "the inbox");
+
+    e.retract(second).await?;
+    let closed = e.item(alert).await?;
+    assert_eq!(closed["status"], "dismissed", "{closed}");
+    assert_eq!(closed["decision_reason"], "document retracted", "{closed}");
+    assert_eq!(e.listed().await?, ["dismissed"], "the history");
+    Ok(())
+}
+
 /// A person counts as of age, then the household's age of majority goes up and they are a minor, and then they are of
 /// age again. Each reader has the change and its alert at once. The person of age has the present class of the result
 /// too. DPYD is a gene of the carrier panel, so a guardian gets no class there (#600).
@@ -3249,5 +3591,1089 @@ async fn a_page_costs_the_same_with_a_thousand_alerts_of_the_other_reader() -> R
         (queries + 2 * 2 * batches, alone),
         "a thousand alerts of the guardians that do not show"
     );
+    Ok(())
+}
+
+impl Env {
+    /// One more genome file of the person with the same results: its dataset.
+    async fn one_more_file(&self, slug: &str, mut doc: Value) -> anyhow::Result<Uuid> {
+        doc["subject"]["sample_id"] = json!("ANOTHER");
+        let mut c = self.db.pool.acquire().await?;
+        let (house, person) = (self.fam.household_id, self.fam.profile(slug));
+        let (file, _) =
+            synthetic::seed_genome(&mut c, &self.rt.blobs, house, person, &doc, &[], "another.json", None).await?;
+        Ok(
+            sqlx::query_scalar("select id from genome_dataset where document_id = $1")
+                .bind(file)
+                .fetch_one(&mut *c)
+                .await?,
+        )
+    }
+
+    /// The withdrawals of the archive (the finding, the reason, whether it was restored), and the findings that the
+    /// app lists as withdrawn to the same reader.
+    async fn withdrawals(&self, slug: &str) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+        let (status, page) = self
+            .app("alex", None, &format!("/api/profiles/{slug}/genome/withdrawn"))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let listed = page["items"].as_array().into_iter().flatten();
+        let name = "ownhealth/genome_finding_withdrawal.ndjson";
+        let files = self.archive(slug).await?;
+        let rows = files.iter().filter(|(n, _)| n == name).flat_map(|(_, rows)| rows);
+        Ok((
+            rows.map(|r| json!([r["fact_id"], r["reason"], !r["restored_at"].is_null()]))
+                .collect(),
+            listed.map(|f| f["fact_id"].clone()).collect(),
+        ))
+    }
+
+    /// The finding of `gene` in the synthetic file, and the datasets that hold it, the oldest first.
+    async fn copies(&self, slug: &str, gene: &str) -> anyhow::Result<(String, Vec<Uuid>)> {
+        let rows: Vec<(String, Uuid)> = sqlx::query_as(
+            "select f.fact_id, f.dataset_id from genome_finding f join genome_dataset d on d.id = f.dataset_id \
+             where f.profile_id = $1 and f.gene = $2 order by d.imported_at",
+        )
+        .bind(self.fam.profile(slug))
+        .bind(gene)
+        .fetch_all(&self.db.pool)
+        .await?;
+        let fact = rows.first().map(|r| r.0.clone()).unwrap_or_default();
+        assert!(!fact.is_empty() && rows.iter().all(|r| r.0 == fact), "{rows:?}");
+        Ok((fact, rows.into_iter().map(|r| r.1).collect()))
+    }
+
+    async fn flag(&self, column: &str, fact: &str, dataset: Uuid) -> R {
+        let sql = format!("update genome_finding set {column} = true where fact_id = $1 and dataset_id = $2");
+        let mut tx = self.db.pool.begin().await?;
+        // the row guard lets no writer change `adult_onset`: this stands for a file that came with the flag
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await?;
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(fact)
+            .bind(dataset)
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(done.rows_affected(), 1);
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// Issue 598: a finding that shows is in a second file too, and that copy is kept back. The archive holds its
+/// withdrawal as it does without the second file, before and after the finding is restored.
+#[tokio::test]
+async fn a_withdrawal_is_in_the_archive_whatever_copy_another_file_keeps_back() -> R {
+    // the copy that is kept back (none: one file; 0 is the older) and by which flag: a restore lowers `carrier` when
+    // the rule for it does not hold, and never lowers `adult_onset`
+    for (hidden, flag) in [
+        (None, "adult_onset"),
+        (Some(0), "adult_onset"),
+        (Some(1), "adult_onset"),
+        (Some(0), "carrier"),
+        (Some(1), "carrier"),
+    ] {
+        let e = env().await?;
+        e.child(false).await?;
+        if hidden.is_some() {
+            let mut doc = synthetic::lucia_facts();
+            if let Some(facts) = doc["facts"].as_array_mut() {
+                facts.retain(|f| f["gene"] == "TPMT");
+            }
+            e.one_more_file("lucia", doc).await?;
+        }
+        let (fact, copies) = e.copies("lucia", "TPMT").await?;
+        assert_eq!(copies.len(), if hidden.is_some() { 2 } else { 1 });
+        if let Some(i) = hidden {
+            e.flag(flag, &fact, copies[i]).await?;
+        }
+        let lucia = e.fam.profile("lucia");
+        let mut c = e.db.pool.acquire().await?;
+        withdrawal::withdraw(&mut c, lucia, &fact, "a made-up reason", None).await?;
+        let (archive, listed) = e.withdrawals("lucia").await?;
+        assert_eq!(listed, [json!(fact)], "the app, copy kept back: {hidden:?} by {flag}");
+        assert_eq!(
+            archive,
+            [json!([fact, "a made-up reason", false])],
+            "the archive, copy kept back: {hidden:?} by {flag}"
+        );
+
+        let open: Uuid = sqlx::query_scalar("select id from genome_finding_withdrawal where fact_id = $1")
+            .bind(&fact)
+            .fetch_one(&mut *c)
+            .await?;
+        withdrawal::restore(&mut c, lucia, &fact, open, None).await?;
+        let kept_back: i64 = sqlx::query_scalar(
+            "select count(*) from genome_finding where fact_id = $1 and (sensitive or adult_onset or carrier)",
+        )
+        .bind(&fact)
+        .fetch_one(&mut *c)
+        .await?;
+        assert_eq!(
+            kept_back == 1,
+            hidden.is_some() && flag == "adult_onset",
+            "after the restore, copy kept back: {hidden:?} by {flag}"
+        );
+        let (archive, listed) = e.withdrawals("lucia").await?;
+        assert!(listed.is_empty(), "restored: {listed:?}");
+        assert_eq!(
+            archive,
+            [json!([fact, "a made-up reason", true])],
+            "restored, copy kept back: {hidden:?} by {flag}"
+        );
+
+        // kept back in every file: the withdrawal stays out
+        for dataset in &copies {
+            e.flag("adult_onset", &fact, *dataset).await?;
+        }
+        withdrawal::withdraw(&mut c, lucia, &fact, "a made-up reason", None).await?;
+        let (archive, listed) = e.withdrawals("lucia").await?;
+        assert!(listed.is_empty() && archive.is_empty(), "{listed:?} {archive:?}");
+    }
+    Ok(())
+}
+
+/// An adult whose switch for sensitive results is off: the newer copy of a finding speaks for it in the app, so it
+/// decides about the archive too.
+#[tokio::test]
+async fn the_archive_of_an_adult_holds_the_withdrawals_that_the_app_lists() -> R {
+    // how many files hold the finding, the copy that is sensitive (0 is the older), and whether the app lists it
+    for (files, sensitive, shows) in [
+        (1, None, true),
+        (1, Some(0), false),
+        (2, None, true),
+        (2, Some(0), true),
+        (2, Some(1), false),
+    ] {
+        let case = format!("{files} files, sensitive copy {sensitive:?}");
+        let e = env().await?;
+        let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+        let doc = synthetic::alex_facts();
+        let mut c = e.db.pool.acquire().await?;
+        synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &doc, &[], "first.json", None).await?;
+        if files == 2 {
+            e.one_more_file("alex", doc).await?;
+        }
+        e.switch("alex", false).await?;
+        let (fact, copies) = e.copies("alex", "CYP2C19").await?;
+        assert_eq!(copies.len(), files, "{case}");
+        if let Some(i) = sensitive {
+            e.flag("sensitive", &fact, copies[i]).await?;
+        }
+        withdrawal::withdraw(&mut c, alex, &fact, "a made-up reason", None).await?;
+        let (archive, listed) = e.withdrawals("alex").await?;
+        let archived: Vec<Value> = archive.iter().map(|r| r[0].clone()).collect();
+        let expected = if shows { vec![json!(fact)] } else { vec![] };
+        assert_eq!(listed, expected, "the app: {case}");
+        assert_eq!(archived, expected, "the archive: {case}");
+    }
+    Ok(())
+}
+
+impl Env {
+    /// The digests in the person's log of uploads. The app and the archive say the same.
+    async fn uploads(&self, slug: &str) -> anyhow::Result<Vec<Value>> {
+        let of = |rows: &[Value]| -> Vec<Value> {
+            let rows = rows.iter().filter(|r| r["resource_type"] == "upload");
+            rows.map(|r| r["resource_ids"].clone()).collect()
+        };
+        let (status, log) = self.app("alex", None, &format!("/api/audit?profile={slug}")).await?;
+        assert_eq!(status, StatusCode::OK, "{log}");
+        let app = of(log["items"].as_array().map_or(&[][..], Vec::as_slice));
+        let archive = self.archive(slug).await?;
+        let stored = archive.iter().find(|(file, _)| file == "ownhealth/audit_event.ndjson");
+        assert_eq!(
+            of(stored.map_or(&[][..], |(_, rows)| rows)),
+            app,
+            "the archive of {slug}"
+        );
+        Ok(app)
+    }
+
+    /// The log entry that an upload of these files for the person writes.
+    async fn upload(&self, slug: &str, digests: &[String]) -> R {
+        let mut entry = AuditEvent::new("user", "ui", "import");
+        entry.actor_id = Some(self.fam.user("alex"));
+        entry.profile_id = Some(self.fam.profile(slug));
+        entry.resource_type = Some("upload".into());
+        entry.resource_ids = Some(digests.to_vec());
+        let mut c = self.db.pool.acquire().await?;
+        write_audit(&mut c, &entry).await?;
+        Ok(())
+    }
+
+    /// An upload of an assistant for alex: accepted when it became a document, at once or through a job. Its item.
+    async fn sent(&self, bytes: i64, document: Option<Uuid>, through_job: Option<Uuid>) -> anyhow::Result<Uuid> {
+        let (house, alex) = (self.fam.household_id, self.fam.profile("alex"));
+        let mut c = self.db.pool.acquire().await?;
+        let token: Uuid = sqlx::query_scalar("select id from api_token limit 1")
+            .fetch_one(&mut *c)
+            .await?;
+        let transfer = Uuid::new_v4();
+        let change = McpChange {
+            draft: ChangeDraft {
+                record_kind: import_transfer::REVIEW_RECORD_KIND.into(),
+                op: ChangeOp::Add,
+                target: None,
+                reason: None,
+                fields: Some(Map::from_iter([
+                    ("kind".into(), json!("document")),
+                    ("format".into(), json!("pdf")),
+                    ("bytes".into(), json!(bytes)),
+                ])),
+                based_on: Vec::new(),
+            },
+            category: "read:records".into(),
+            sensitive: false,
+            manage: false,
+            checks: Vec::new(),
+            previous_fields: Map::new(),
+            next_fields: None,
+            required_documents: Vec::new(),
+            replaces_note: None,
+            unassessed_checks: None,
+        };
+        let item = ReviewItemIn {
+            kind: MCP_CHANGE_KIND.into(),
+            household_id: Some(house),
+            profile_id: Some(alex),
+            proposed_by_token: Some(token),
+            ref_table: Some(import_transfer::REF_TABLE.into()),
+            ref_id: Some(transfer),
+            payload: serde_json::to_value(change)?,
+            ..ReviewItemIn::default()
+        };
+        let item = create_item(&mut c, &item).await?;
+        let job: Option<i64> = match through_job {
+            Some(document) => Some(
+                sqlx::query_scalar(
+                    "insert into job (kind, payload, state, result) values ('test.import', '{}', 'done', $1) \
+                     returning id",
+                )
+                .bind(json!({"document_id": document}))
+                .fetch_one(&mut *c)
+                .await?,
+            ),
+            None => None,
+        };
+        sqlx::query(
+            "insert into import_transfer (id, token_id, household_id, profile_id, kind, metadata, expected_bytes, \
+             expires_at, proposal_id, document_id, job_id) \
+             values ($1, $2, $3, $4, 'document', '', $5, now() + interval '1 day', $6, $7, $8)",
+        )
+        .bind(transfer)
+        .bind(token)
+        .bind(house)
+        .bind(alex)
+        .bind(bytes)
+        .bind(item)
+        .bind(document)
+        .bind(job)
+        .execute(&mut *c)
+        .await?;
+        if document.or(through_job).is_some() {
+            sqlx::query("update review_item set status = 'accepted', decided_at = now() where id = $1")
+                .bind(item)
+                .execute(&mut *c)
+                .await?;
+        }
+        Ok(item)
+    }
+
+    /// A failed genome import of alex with this error: its job and its review item.
+    async fn failed_job(&self, error: &str) -> R {
+        let alex = self.fam.profile("alex");
+        let job: i64 = sqlx::query_scalar(
+            "insert into job (kind, payload, state, last_error) values ('import.genome_facts', \
+             jsonb_build_object('profile_id', $1::text, 'filename', 'a.json'), 'dead', $2) returning id",
+        )
+        .bind(alex.to_string())
+        .bind(error)
+        .fetch_one(&self.db.pool)
+        .await?;
+        sqlx::query(
+            "insert into review_item (household_id, profile_id, kind, payload) values ($1, $2, 'job_failed', $3)",
+        )
+        .bind(self.fam.household_id)
+        .bind(alex)
+        .bind(json!({"job_id": job, "kind": "import.genome_facts", "attempts": 1, "error": error}))
+        .execute(&self.db.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// The log hides the files of a genome import from the moment they are sent, also when the import fails, by the rule
+/// of the file route. A file that is not stored here, as when the import waits or was refused, shows no digest to anyone
+/// (#633).
+#[tokio::test]
+async fn the_log_hides_the_files_of_a_genome_import_at_every_stage() -> R {
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let doc = synthetic::alex_facts();
+    // the bytes of the facts file, before any import
+    let mut tx = e.db.pool.begin().await?;
+    let (file, _) = synthetic::seed_genome(&mut tx, &e.rt.blobs, house, alex, &doc, &[], "facts.json", None).await?;
+    let facts: String = sqlx::query_scalar("select encode(blob_sha256, 'hex') from document where id = $1")
+        .bind(file)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+    // the calls file is an open document of alex too: the import closes it
+    let calls = e.rt.blobs.put_bytes(BlobOwner::Profile(alex), b"made-up calls")?;
+    let mut c = e.db.pool.acquire().await?;
+    let report = NewDocument {
+        filename: Some("report.txt"),
+        doc_type: Some("lab_report"),
+        ..NewDocument::upload(house, Some(alex), &calls, "text/plain", 13)
+    };
+    create_document(&mut c, &report).await?;
+    // lucia has a report with the same bytes
+    let hers =
+        e.rt.blobs
+            .put_bytes(BlobOwner::Profile(e.fam.profile("lucia")), b"made-up calls")?;
+    assert_eq!(hers, calls);
+    let report = NewDocument {
+        filename: Some("report.txt"),
+        doc_type: Some("lab_report"),
+        ..NewDocument::upload(house, Some(e.fam.profile("lucia")), &hers, "text/plain", 13)
+    };
+    create_document(&mut c, &report).await?;
+    let uploaded = [facts, calls, "5e".repeat(32)];
+    let [facts, calls, _] = uploaded.each_ref().map(String::as_str);
+    e.upload("alex", &uploaded).await?;
+    e.upload("lucia", &uploaded).await?;
+    assert_eq!(e.uploads("alex").await?, [json!(["", calls, ""])], "no import yet");
+
+    let job: i64 = sqlx::query_scalar(
+        "insert into job (kind, payload) values ('import.genome_facts', jsonb_build_object('profile_id', $1::text, \
+         'blob_sha256', $2::text, 'files', jsonb_build_object('a.vcf.gz', $3::text))) returning id",
+    )
+    .bind(alex.to_string())
+    .bind(facts)
+    .bind(calls)
+    .fetch_one(&mut *c)
+    .await?;
+    let all = all_scopes();
+    let without = |scope: &str| {
+        let mut scopes = all.clone();
+        scopes.remove(scope);
+        scopes
+    };
+    for state in ["queued", "dead", "done"] {
+        sqlx::query("update job set state = $2 where id = $1")
+            .bind(job)
+            .bind(state)
+            .execute(&mut *c)
+            .await?;
+        if state == "done" {
+            synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &doc, &[], "facts.json", None).await?;
+        }
+        // the facts file is a document of alex only once its import is done
+        let stored = if state == "done" { facts } else { "" };
+        for (scopes, on, expected) in [
+            (all.clone(), true, [stored, calls, ""]),
+            (all.clone(), false, ["", "", ""]),
+            // may open a genome file, but not every other file
+            (without("read:wearables"), true, [stored, calls, ""]),
+            // may open neither
+            (without("read:sensitive"), true, ["", "", ""]),
+        ] {
+            set_grant(&mut c, e.fam.user("alex"), alex, "owner", Some(&scopes), None, None).await?;
+            sqlx::query("update profile set genome_sensitive_ui = $2 where id = $1")
+                .bind(alex)
+                .bind(on)
+                .execute(&mut *c)
+                .await?;
+            let what = format!("import {state}, switch {on}, {} scopes", scopes.len());
+            assert_eq!(e.uploads("alex").await?, [json!(expected)], "{what}");
+        }
+        // the import of one person says nothing of the same bytes sent for another
+        assert_eq!(e.uploads("lucia").await?, [json!(["", calls, ""])], "import {state}");
+    }
+    Ok(())
+}
+
+/// Without the cycle history a reader still sees the digest of every document they may open, in the log and in the
+/// archive. The original of the cycle import stays hidden.
+#[tokio::test]
+async fn the_log_shows_an_open_file_to_a_reader_without_the_cycle_history() -> R {
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let mut c = e.db.pool.acquire().await?;
+    let mut uploaded = Vec::new();
+    for (name, doc_type) in [("report.txt", "lab_report"), ("days.csv", CYCLE_DOC_TYPE)] {
+        let sha = e.rt.blobs.put_bytes(BlobOwner::Profile(alex), name.as_bytes())?;
+        let document = NewDocument {
+            filename: Some(name),
+            doc_type: Some(doc_type),
+            ..NewDocument::upload(house, Some(alex), &sha, "text/plain", 10)
+        };
+        create_document(&mut c, &document).await?;
+        uploaded.push(sha);
+    }
+    uploaded.push("5e".repeat(32)); // a file that became no document
+    e.upload("alex", &uploaded).await?;
+    assert_eq!(
+        e.uploads("alex").await?,
+        [json!([uploaded[0], uploaded[1], ""])],
+        "every scope"
+    );
+
+    let only_report = [json!([uploaded[0], "", ""])];
+    let mut scopes = all_scopes();
+    scopes.remove("read:sensitive");
+    set_grant(&mut c, e.fam.user("alex"), alex, "owner", Some(&scopes), None, None).await?;
+    assert_eq!(
+        e.uploads("alex").await?,
+        only_report,
+        "a grant without the cycle history"
+    );
+
+    // No grant opens everything but the cycle history, since the key of the history is the one of sensitive records.
+    // The exporter takes any reach, so it must not depend on that.
+    let reach = ExportReach {
+        cycle: false,
+        cycle_cgm: false,
+        ..ExportReach::FULL
+    };
+    let mut zip = std::io::Cursor::new(Vec::new());
+    export_profile_for(&mut c, &e.rt.blobs, alex, &mut zip, "zip", reach).await?;
+    let mut logged = Vec::new();
+    for (name, body) in ownhealth_auth::testing::unzip(&zip.into_inner())? {
+        if name == "ownhealth/audit_event.ndjson" {
+            for line in String::from_utf8(body)?.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                if row["resource_type"] == "upload" {
+                    logged.push(row["resource_ids"].clone());
+                }
+            }
+        }
+    }
+    assert_eq!(logged, only_report, "an archive of everything but the cycle history");
+    Ok(())
+}
+
+/// Issue 599: a reader who may not open a genome file gets neither its size nor a digest of it, in any place that
+/// tells of the file. One who may open it gets them all. The switch for sensitive results decides here.
+#[tokio::test]
+async fn a_file_the_reader_may_not_open_shows_no_size_and_no_digest() -> R {
+    const INPUT_BYTES: i64 = 7_654_321;
+    const SENT_BYTES: i64 = 8_765_432;
+    const WAITING_BYTES: i64 = 6_543_217;
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let mut doc = synthetic::alex_facts();
+    doc["inputs"] = json!([{"kind": "cram", "path": "/made/up/sample.cram", "bytes": INPUT_BYTES}]);
+    let mut c = e.db.pool.acquire().await?;
+    let (file, _) = synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &doc, &[], "facts.json", None).await?;
+    let (digest, size): (String, i64) =
+        sqlx::query_as("select encode(blob_sha256, 'hex'), size_bytes from document where id = $1")
+            .bind(file)
+            .fetch_one(&mut *c)
+            .await?;
+    let src: String =
+        sqlx::query_scalar("select src_id from genome_finding where profile_id = $1 and gene = 'CYP2C19'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+    // a source that names its import by the digest, as an import without an id of its own does
+    let key = format!("doc-{}", &digest[..12]);
+    let cited = format!("{key}/Observation/1");
+    sqlx::query("update src set import_ref = $2, fhir_bundle_key = $3 where id = $1")
+        .bind(&src)
+        .bind(&cited)
+        .bind(&key)
+        .execute(&mut *c)
+        .await?;
+    drop(c);
+    // the second file became no document
+    let uploaded = [digest.clone(), "5e".repeat(32)];
+    e.upload("alex", &uploaded).await?;
+    // two uploads of an assistant that became this file, one of them through a job, and one that waits
+    let sent = [
+        (e.sent(SENT_BYTES, Some(file), None).await?, SENT_BYTES),
+        (e.sent(SENT_BYTES, None, Some(file)).await?, SENT_BYTES),
+        (e.sent(WAITING_BYTES, None, None).await?, WAITING_BYTES),
+    ];
+    // a resource of this file that an import held
+    let held: Uuid = sqlx::query_scalar(
+        "insert into review_item (household_id, profile_id, kind, document_id, payload) \
+         values ($1, $2, 'fhir_unmapped', $3, $4) returning id",
+    )
+    .bind(house)
+    .bind(alex)
+    .bind(file)
+    .bind(json!({
+        "projection": null, "note": "not-done", "resource_type": "Immunization", "json_pointer": "/entry/0/resource",
+        "src": {"import_ref": cited, "fhir_bundle_key": key},
+        "observation": {"report_key": format!("{key}/DiagnosticReport/1")},
+        "resource": {"resourceType": "Immunization", "status": "not-done", "vaccineCode": {"text": "Influenza"}},
+    }))
+    .fetch_one(&e.db.pool)
+    .await?;
+    // the error of a failed import as an older version stored it
+    e.failed_job(&format!(
+        "ValueError: a.vcf.gz: its sha256 ({}…) matches no file",
+        &digest[..12]
+    ))
+    .await?;
+
+    for opens in [true, false] {
+        sqlx::query("update profile set genome_sensitive_ui = $2, genome_sensitive_agents = $2 where id = $1")
+            .bind(alex)
+            .bind(opens)
+            .execute(&e.db.pool)
+            .await?;
+        let (status, details) = e.app("alex", None, &format!("/api/documents/{file}")).await?;
+        assert_eq!(status, StatusCode::OK, "{details}");
+        let (_, list) = e.app("alex", None, "/api/profiles/alex/documents").await?;
+        let (_, files) = e.app("alex", None, "/api/profiles/alex/genome/files").await?;
+        let (_, log) = e.app("alex", None, "/api/audit?profile=alex").await?;
+        let source = e.tool("get_source", json!({"src_id": src})).await?;
+        let (status, route) = e.app("alex", None, &format!("/api/sources/{src}")).await?;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        let archive = e.archive("alex").await?;
+        let rows = |name: &str| {
+            let name = format!("ownhealth/{name}.ndjson");
+            let of_table = archive.iter().filter(|(n, _)| *n == name);
+            of_table.flat_map(|(_, rows)| rows.clone()).collect::<Vec<_>>()
+        };
+        let uploads = |entries: &[Value]| {
+            let upload = entries.iter().filter(|r| r["resource_type"] == "upload");
+            upload.map(|r| r["resource_ids"].clone()).collect::<Vec<_>>()
+        };
+        let shown = |v: Value| if opens { v } else { Value::Null };
+        let logged = if opens { json!([digest, ""]) } else { json!(["", ""]) };
+
+        assert_eq!(details["id"], json!(file));
+        assert_eq!(details["size_bytes"], shown(json!(size)), "details, opens {opens}");
+        assert_eq!(
+            source["data"]["document"]["sha256"],
+            shown(json!(digest)),
+            "source: {source}"
+        );
+        assert_eq!(route["document"]["id"], json!(file));
+        assert_eq!(route["document"]["sha256"], shown(json!(digest)), "route: {route}");
+        assert_eq!(route["import_ref"], shown(json!(cited)), "route: {route}");
+        let kept = rows("review_item");
+        let mut proposals = Vec::new();
+        for (id, bytes) in sent {
+            // the size leaves an accepted upload for everyone, whatever became of it
+            let (status, expected) = if bytes == WAITING_BYTES {
+                ("open", json!(bytes))
+            } else {
+                ("accepted", Value::Null)
+            };
+            let (_, list) = e
+                .app("alex", None, &format!("/api/review?profile=alex&status={status}"))
+                .await?;
+            let (_, one) = e.app("alex", None, &format!("/api/review/{id}")).await?;
+            let listed = list["items"].as_array().cloned().unwrap_or_default();
+            let one_only = std::slice::from_ref(&one);
+            for (place, items) in [("list", &listed[..]), ("item", one_only), ("archive", &kept[..])] {
+                let item = items.iter().find(|i| i["id"] == json!(id));
+                let item = item.ok_or_else(|| anyhow::anyhow!("{place}: no item, opens {opens}"))?;
+                let fields = &item["payload"]["draft"]["fields"];
+                assert_eq!(fields["format"], "pdf", "{place}: {item}");
+                assert_eq!(fields["bytes"], expected, "{place}, opens {opens}: {item}");
+            }
+            proposals.extend([list, one]);
+        }
+        let uri = "/api/review?profile=alex&status=open&kind=fhir_unmapped";
+        let (_, held_list) = e.app("alex", None, uri).await?;
+        let (_, held_one) = e.app("alex", None, &format!("/api/review/{held}")).await?;
+        let in_archive = kept.iter().find(|i| i["id"] == json!(held));
+        assert_eq!(in_archive.is_some(), opens, "the held resource in the archive");
+        let cards = [("list", &held_list["items"][0]), ("item", &held_one)];
+        for (place, item) in cards.into_iter().chain(in_archive.map(|item| ("archive", item))) {
+            assert_eq!(item["id"], json!(held), "{place}, opens {opens}: {item}");
+            assert_eq!(item["document_id"], json!(file), "{place}: {item}");
+            for name in ["/src/import_ref", "/src/fhir_bundle_key", "/observation/report_key"] {
+                let name = item["payload"].pointer(name).unwrap_or(&Value::Null);
+                assert_eq!(*name, Value::Null, "{place}, opens {opens}: {item}");
+            }
+        }
+        proposals.extend([held_list, held_one]);
+        // the digits of a digest leave a stored error for everyone
+        for error in e.import_errors("alex").await? {
+            assert_eq!(error, "ValueError: a.vcf.gz: its sha256 (…) matches no file");
+        }
+        let stored = rows("src");
+        let stored = stored.iter().find(|r| r["id"] == json!(src));
+        let refs = ["import_ref", "fhir_bundle_key"].map(|k| stored.map(|r| r[k].clone()));
+        assert_eq!(
+            refs,
+            [&cited, &key].map(|v| Some(shown(json!(v)))),
+            "src of the archive, opens {opens}"
+        );
+        let provenance = archive.iter().filter(|(n, _)| n == "fhir/Provenance.ndjson");
+        let provenance = format!("{:?}", provenance.collect::<Vec<_>>());
+        assert!(provenance.contains(&src), "{provenance}");
+        assert_eq!(provenance.contains(&cited), opens, "provenance, opens {opens}");
+        let input = &files["datasets"][0]["inputs"][0];
+        assert_eq!(input["path"], "/made/up/sample.cram", "{files}");
+        assert_eq!(input["bytes"], shown(json!(INPUT_BYTES)), "files, opens {opens}");
+        let entries = log["items"].as_array().cloned().unwrap_or_default();
+        assert_eq!(uploads(&entries), std::slice::from_ref(&logged), "log, opens {opens}");
+        assert_eq!(
+            uploads(&rows("audit_event")),
+            [logged],
+            "log of the archive, opens {opens}"
+        );
+        let datasets = rows("genome_dataset");
+        assert_eq!(datasets.len(), 1);
+        let digests = ["facts_sha256", "facts_blob", "vcf_blob"].map(|k| datasets[0].get(k).is_some());
+        assert_eq!(digests, [opens; 3], "dataset, opens {opens}: {}", datasets[0]);
+        assert_eq!(datasets[0]["inputs"][0]["path"], "/made/up/sample.cram");
+        assert_eq!(datasets[0]["inputs"][0]["bytes"], shown(json!(INPUT_BYTES)));
+
+        // and nowhere else in these answers
+        if !opens {
+            for (name, answer) in [
+                ("details", details.to_string()),
+                ("list", list.to_string()),
+                ("files", files.to_string()),
+                ("log", log.to_string()),
+                ("source", source.to_string()),
+                ("route", route.to_string()),
+                ("review", json!(proposals).to_string()),
+                ("archive", format!("{archive:?}")),
+            ] {
+                assert!(!answer.contains(&digest[..12]), "a digest in: {name}");
+                assert!(!answer.contains(&INPUT_BYTES.to_string()), "a size in: {name}");
+                assert!(!answer.contains(&SENT_BYTES.to_string()), "an upload's size in: {name}");
+            }
+        }
+    }
+    // the answers leave digests out, the stored log does not: its chain still verifies
+    let mut c = e.db.pool.acquire().await?;
+    let stored: Vec<Vec<String>> =
+        sqlx::query_scalar("select resource_ids from audit_event where resource_type = 'upload'")
+            .fetch_all(&mut *c)
+            .await?;
+    assert_eq!(stored, [uploaded]);
+    let chain = ownhealth_core::audit::verify_chain(&mut c).await?;
+    assert!(chain.ok() && chain.verified > 0, "{chain:?}");
+    Ok(())
+}
+
+/// The rows of one table in an archive.
+fn rows_of(archive: &[(String, Vec<Value>)], file: &str) -> Vec<Value> {
+    let of_table = archive.iter().filter(|(name, _)| name == file);
+    of_table.flat_map(|(_, rows)| rows.clone()).collect()
+}
+
+/// Issue 633: a file moved to another person. The log and the sources of the person it left name it by no digest any
+/// more, to a reader with every right. Nothing tells that the other person has the file. The digest is back once the
+/// file is sent again.
+#[tokio::test]
+async fn a_file_that_moved_away_shows_no_digest() -> R {
+    let e = env().await?;
+    let (house, alex, lucia) = (e.fam.household_id, e.fam.profile("alex"), e.fam.profile("lucia"));
+    let mut c = e.db.pool.acquire().await?;
+    let mut sent = Vec::new();
+    for (name, bytes) in [
+        ("moved.txt", &b"made-up report"[..]),
+        ("kept.txt", &b"another report"[..]),
+    ] {
+        let sha = e.rt.blobs.put_bytes(BlobOwner::Profile(alex), bytes)?;
+        let document = NewDocument {
+            filename: Some(name),
+            doc_type: Some("lab_report"),
+            ..NewDocument::upload(house, Some(alex), &sha, "text/plain", 14)
+        };
+        let id = create_document(&mut c, &document).await?.id;
+        sent.push((id, sha));
+    }
+    let [(moved, digest), (kept, other)] = &sent[..] else {
+        anyhow::bail!("two files");
+    };
+    // the third file never was one of alex
+    let uploaded = [digest.clone(), other.clone(), "5e".repeat(32)];
+    e.upload("alex", &uploaded).await?;
+
+    // sources of alex: of the file that moves, of no file but named by it, of a page of the other file that a manifest
+    // cites (`archive::manifest_citation`), of the other file, and an ordinary name that has hex digits
+    let key = DigestKey::File.of(digest);
+    let mut sources = Vec::new();
+    for (document, reference) in [
+        (Some(*moved), format!("{key}/Observation/1")),
+        (None, format!("{key}/Observation/2")),
+        (None, format!("archive:{digest}#L4")),
+        (Some(*kept), format!("archive:{digest}#L5")),
+        (Some(*kept), format!("{}/Observation/1", DigestKey::File.of(other))),
+        (None, "bundle-0123456789abcdef/Observation/1".to_string()),
+    ] {
+        let src = SrcIn {
+            profile_id: Some(alex),
+            document_id: document,
+            import_ref: Some(reference.clone()),
+            ..SrcIn::new("fhir_import")
+        };
+        sources.push((create_src(&mut c, &src).await?, reference));
+    }
+
+    let mut away = Vec::new();
+    for stage in ["here", "moved", "deleted", "sent again"] {
+        match stage {
+            "moved" => {
+                sqlx::query("update document set profile_id = $1 where id = $2")
+                    .bind(lucia)
+                    .bind(moved)
+                    .execute(&mut *c)
+                    .await?;
+            }
+            // nobody has the file: alex gets the same answers as when lucia has it
+            "deleted" => {
+                sqlx::query("update document set profile_id = null where id = $1")
+                    .bind(moved)
+                    .execute(&mut *c)
+                    .await?;
+            }
+            "sent again" => {
+                let document = NewDocument {
+                    filename: Some("again.txt"),
+                    doc_type: Some("lab_report"),
+                    ..NewDocument::upload(house, Some(alex), digest, "text/plain", 14)
+                };
+                create_document(&mut c, &document).await?;
+            }
+            _ => {}
+        }
+        let has = matches!(stage, "here" | "sent again");
+        let first = if has { digest.as_str() } else { "" };
+        assert_eq!(e.uploads("alex").await?, [json!([first, other, ""])], "{stage}");
+
+        let archive = e.archive("alex").await?;
+        let stored = rows_of(&archive, "ownhealth/src.ndjson");
+        let provenance = json!(rows_of(&archive, "fhir/Provenance.ndjson")).to_string();
+        let mut answers = Vec::new();
+        for (i, (src, reference)) in sources.iter().enumerate() {
+            // the source of the file that moved stays with that file, also when the same bytes come again
+            let shows = match i {
+                0 => stage == "here",
+                1..=3 => has,
+                _ => true,
+            };
+            let expected = if shows { json!(reference) } else { Value::Null };
+            let (status, route) = e.app("alex", None, &format!("/api/sources/{src}")).await?;
+            // the source of a file that is not on this profile is closed as a whole
+            let answer = if i == 0 && !shows {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, answer, "{stage}, {reference}: {route}");
+            if status == StatusCode::OK {
+                assert_eq!(route["import_ref"], expected, "{stage}, {reference}: {route}");
+            }
+            let row = stored.iter().find(|r| r["id"] == json!(src));
+            assert_eq!(
+                row.map(|r| r["import_ref"].clone()),
+                Some(expected.clone()),
+                "{stage}, {reference}: archive"
+            );
+            assert_eq!(
+                provenance.contains(reference),
+                shows,
+                "{stage}, {reference}: provenance"
+            );
+            answers.push((status, route["import_ref"].clone(), expected));
+        }
+        if !has {
+            let all = format!("{:?}", e.uploads("alex").await?);
+            assert!(!all.contains(&digest[..12]), "{stage}: {all}");
+            assert!(!format!("{archive:?}").contains(&digest[..12]), "{stage}: archive");
+            away.push(answers);
+        }
+    }
+    assert_eq!(away[0], away[1], "lucia's copy tells nothing");
+    Ok(())
+}
+
+/// Issue 633: a citation names the manifest of an archive by its whole digest. An open file whose digest only starts
+/// with the same 12 digits is another file.
+#[tokio::test]
+async fn a_manifest_is_known_by_its_whole_digest() -> R {
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let mut c = e.db.pool.acquire().await?;
+    let gone = "ab".repeat(32);
+    let near = format!("{}{}", &gone[..12], "5e".repeat(26));
+    let document = NewDocument {
+        filename: Some("near.txt"),
+        doc_type: Some("lab_report"),
+        ..NewDocument::upload(house, Some(alex), &near, "text/plain", 14)
+    };
+    let file = create_document(&mut c, &document).await?.id;
+    let mut sources = Vec::new();
+    for (digest, shows) in [(&gone, false), (&near, true)] {
+        for document in [None, Some(file)] {
+            let reference = format!("archive:{digest}#L4");
+            let src = SrcIn {
+                profile_id: Some(alex),
+                document_id: document,
+                import_ref: Some(reference.clone()),
+                ..SrcIn::new("fhir_import")
+            };
+            let expected = if shows { json!(reference) } else { Value::Null };
+            sources.push((create_src(&mut c, &src).await?, document, expected));
+        }
+    }
+    let stored = rows_of(&e.archive("alex").await?, "ownhealth/src.ndjson");
+    for (src, document, expected) in sources {
+        let (status, route) = e.app("alex", None, &format!("/api/sources/{src}")).await?;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        assert_eq!(route["import_ref"], expected, "the panel, beside {document:?}: {route}");
+        let row = stored.iter().find(|r| r["id"] == json!(src));
+        let kept = row.map(|r| r["import_ref"].clone());
+        assert_eq!(kept, Some(expected), "the archive, beside {document:?}");
+    }
+    Ok(())
+}
+
+/// Issue 633: a device archive is deleted once its readings are filed. Its digest shows only to who manages the
+/// profile and may open the readings, while the person still has them. The result of the import job tells it to
+/// nobody.
+#[tokio::test]
+async fn the_digest_of_a_device_archive_shows_to_who_manages_the_profile() -> R {
+    for (flag, job) in [
+        ("garmin", "import.garmin_zip"),
+        ("strava", "import.strava_zip"),
+        ("fitbit_takeout", "import.fitbit_takeout"),
+    ] {
+        let e = env().await?;
+        let (house, alex, lucia) = (e.fam.household_id, e.fam.profile("alex"), e.fam.profile("lucia"));
+        let user = e.fam.user("alex");
+        let mut c = e.db.pool.acquire().await?;
+        let archive = "a5".repeat(32);
+        let readings = e.rt.blobs.put_bytes(BlobOwner::Profile(lucia), flag.as_bytes())?;
+        let document = NewDocument {
+            filename: Some("readings.jsonl"),
+            doc_type: Some("wearables"),
+            ..NewDocument::upload(house, Some(lucia), &readings, "application/x-ndjson", 6)
+        };
+        let id = create_document(&mut c, &document).await?.id;
+        let details = json!({flag: {"archive_sha256": archive, "files": 3}});
+        sqlx::query("update document set flags = $2 where id = $1")
+            .bind(id)
+            .bind(&details)
+            .execute(&mut *c)
+            .await?;
+        let job: i64 = sqlx::query_scalar(
+            "insert into job (kind, payload, state, result) values ($1, jsonb_build_object('profile_id', $2::text), \
+             'done', $3) returning id",
+        )
+        .bind(job)
+        .bind(lucia.to_string())
+        .bind(&details)
+        .fetch_one(&mut *c)
+        .await?;
+        e.upload("lucia", std::slice::from_ref(&archive)).await?;
+
+        let all = all_scopes();
+        let mut no_wearables = all.clone();
+        no_wearables.remove("read:wearables");
+        // the details of an archive go only to who may open every file of the household (#682), the log asks for less
+        for (household, role, scopes, sees_file, shows) in [
+            (false, "guardian", &all, true, true),
+            (true, "guardian", &all, true, true),
+            // may open the readings, and does not manage the profile
+            (true, "caregiver", &all, true, false),
+            (true, "guardian", &no_wearables, false, false),
+        ] {
+            set_grant(&mut c, user, lucia, role, Some(scopes), None, None).await?;
+            if household {
+                for (slug, role) in [("sam", "viewer"), ("carmen", "caregiver")] {
+                    set_grant(&mut c, user, e.fam.profile(slug), role, Some(&all), None, None).await?;
+                }
+            }
+            let what = format!("{flag}, {role}, {} scopes, every file {household}", scopes.len());
+            let digest = if shows { archive.as_str() } else { "" };
+            if role == "guardian" {
+                // the app and the archive, which only a manager makes
+                assert_eq!(e.uploads("lucia").await?, [json!([digest])], "{what}");
+            } else {
+                let (status, log) = e.app("alex", None, "/api/audit?profile=lucia").await?;
+                assert_eq!(status, StatusCode::OK, "{what}: {log}");
+                let entries = log["items"].as_array().cloned().unwrap_or_default();
+                let logged: Vec<_> = entries.iter().filter(|r| r["resource_type"] == "upload").collect();
+                assert_eq!(logged.len(), 1, "{what}: {log}");
+                assert_eq!(logged[0]["resource_ids"], json!([digest]), "{what}");
+            }
+
+            let (status, one) = e.app("alex", None, &format!("/api/documents/{id}")).await?;
+            let (_, list) = e.app("alex", None, "/api/profiles/lucia/documents").await?;
+            let listed = list["items"].as_array().cloned().unwrap_or_default();
+            let listed = listed.into_iter().find(|d| d["id"] == json!(id));
+            assert_eq!(
+                (status == StatusCode::OK, listed.is_some()),
+                (sees_file, sees_file),
+                "{what}"
+            );
+            let mut expected = details[flag].clone();
+            if !shows && let Some(expected) = expected.as_object_mut() {
+                expected.shift_remove("archive_sha256");
+            }
+            if !household {
+                expected = json!({});
+            }
+            for (place, document) in [("details", sees_file.then_some(one)), ("list", listed)] {
+                if let Some(document) = document {
+                    assert_eq!(document["flags"][flag], expected, "{what}, {place}: {document}");
+                }
+            }
+
+            let (status, jobs) = e.app("alex", None, &format!("/api/jobs?ids={job}")).await?;
+            assert_eq!(status, StatusCode::OK, "{what}: {jobs}");
+            let result = match (sees_file, household) {
+                (false, _) => Value::Null,
+                (true, true) => json!({flag: {"files": 3}}),
+                (true, false) => json!({"reasons": {}, flag: {}}),
+            };
+            assert_eq!(jobs["jobs"][0]["result"], result, "{what}: {jobs}");
+        }
+
+        // the readings go to alex, and the digest with them
+        set_grant(&mut c, user, lucia, "guardian", Some(&all), None, None).await?;
+        sqlx::query("update document set profile_id = $1 where id = $2")
+            .bind(alex)
+            .bind(id)
+            .execute(&mut *c)
+            .await?;
+        e.upload("alex", std::slice::from_ref(&archive)).await?;
+        assert_eq!(e.uploads("lucia").await?, [json!([""])], "{flag}, moved");
+        assert_eq!(e.uploads("alex").await?, [json!([archive])], "{flag}, moved");
+        // the stored flag keeps it: the order of repeated archives reads it
+        let stored: Value = sqlx::query_scalar("select flags from document where id = $1")
+            .bind(id)
+            .fetch_one(&mut *c)
+            .await?;
+        assert_eq!(stored, details);
+    }
+    Ok(())
+}
+
+/// The name of an import can come from the digest of a part of its file, as that of a health card does. The source of a
+/// file that a reader may not open shows no such name, in the app and in the archive (#599).
+#[tokio::test]
+async fn a_source_of_a_closed_file_shows_no_name_made_of_a_digest() -> R {
+    let e = env().await?;
+    let (house, alex) = (e.fam.household_id, e.fam.profile("alex"));
+    let mut c = e.db.pool.acquire().await?;
+    let facts = synthetic::alex_facts();
+    synthetic::seed_genome(&mut c, &e.rt.blobs, house, alex, &facts, &[], "facts.json", None).await?;
+    let src: String =
+        sqlx::query_scalar("select src_id from genome_finding where profile_id = $1 and gene = 'CYP2C19'")
+            .bind(alex)
+            .fetch_one(&mut *c)
+            .await?;
+    drop(c);
+    let part = "0123456789abcdef".repeat(4);
+    for opens in [true, false] {
+        sqlx::query("update profile set genome_sensitive_ui = $2, genome_sensitive_agents = $2 where id = $1")
+            .bind(alex)
+            .bind(opens)
+            .execute(&e.db.pool)
+            .await?;
+        for key in DigestKey::ALL {
+            let name = key.of(&part);
+            let cited = format!("{name}/Observation/1");
+            sqlx::query("update src set import_ref = $2, fhir_bundle_key = $3 where id = $1")
+                .bind(&src)
+                .bind(&cited)
+                .bind(&name)
+                .execute(&e.db.pool)
+                .await?;
+            let (status, route) = e.app("alex", None, &format!("/api/sources/{src}")).await?;
+            assert_eq!(status, StatusCode::OK, "{route}");
+            let shown = if opens { json!(cited) } else { Value::Null };
+            assert_eq!(route["import_ref"], shown, "opens {opens}: {route}");
+            let archive = format!("{:?}", e.archive("alex").await?);
+            assert!(archive.contains(&src));
+            assert_eq!(archive.contains(&cited), opens, "archive, opens {opens}: {name}");
+            assert_eq!(
+                archive.contains("0123456789ab"),
+                opens,
+                "archive, opens {opens}: {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// With the session report on, the log keeps how long the arguments of each call of an agent were. For the parts of a
+/// file they add up to its size, so no view shows them (#599).
+#[tokio::test]
+async fn the_parts_of_an_upload_add_up_to_no_size() -> R {
+    let e = env().await?;
+    sqlx::query("insert into household_setting (household_id, key, value) values ($1, 'mcp_session_report', 'true')")
+        .bind(e.fam.household_id)
+        .execute(&e.db.pool)
+        .await?;
+    let mut file = b"%PDF-1.7 synthetic staged upload".to_vec();
+    file.resize(3000, b' ');
+    let digest: String = Sha256::digest(&file).iter().map(|b| format!("{b:02x}")).collect();
+    let begun = e
+        .tool(
+            "begin_import",
+            json!({
+                "profile": "alex", "purpose": "document", "format": "pdf", "filename": "synthetic.pdf",
+                "bytes": file.len(), "sha256": digest, "request_id": Uuid::new_v4(),
+            }),
+        )
+        .await?;
+    let mut offset = 0;
+    for part in file.chunks(1000) {
+        let sent = json!({
+            "profile": "alex", "transfer_id": begun["data"]["transfer_id"], "request_id": Uuid::new_v4(),
+            "offset": offset, "bytes_base64": STANDARD.encode(part),
+        });
+        e.tool("append_import_chunk", sent).await?;
+        offset += part.len();
+    }
+    // the stored entries hold a length each, so the views below leave something out
+    let stored: Vec<Option<i32>> =
+        sqlx::query_scalar("select arg_bytes from audit_event where tool = 'append_import_chunk' order by id")
+            .fetch_all(&e.db.pool)
+            .await?;
+    assert_eq!(stored.len(), 3);
+    assert!(stored.iter().all(|n| n.is_some_and(|n| n > 1000)), "{stored:?}");
+
+    let (status, log) = e.app("alex", None, "/api/audit?profile=alex&limit=500").await?;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let (status, report) = e.app("alex", None, "/api/mcp/session-report").await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let archive = e.archive("alex").await?;
+    let in_zip = archive
+        .iter()
+        .filter(|(name, _)| name == "ownhealth/audit_event.ndjson");
+    let sessions = report["sessions"].as_array().cloned().unwrap_or_default();
+    let totals = sessions
+        .iter()
+        .flat_map(|s| s["tools"].as_array().cloned().unwrap_or_default());
+    for (view, rows, entries) in [
+        ("log", log["items"].as_array().cloned().unwrap_or_default(), 3),
+        ("archive", in_zip.flat_map(|(_, rows)| rows.clone()).collect(), 3),
+        ("report", totals.collect::<Vec<_>>(), 1),
+    ] {
+        let parts: Vec<_> = rows.iter().filter(|r| r["tool"] == "append_import_chunk").collect();
+        assert_eq!(parts.len(), entries, "{view}");
+        for part in parts {
+            assert!(part["arg_bytes"].is_null(), "{view}: {part}");
+            let said = part["args_summary"].as_str().unwrap_or_default();
+            assert!(!said.contains("offset") && !said.contains("bytes"), "{view}: {part}");
+        }
+        // the other tools keep theirs, where the view has it
+        if view != "log" {
+            let begun = rows.iter().find(|r| r["tool"] == "begin_import");
+            assert!(
+                begun.is_some_and(|r| r["arg_bytes"].as_i64() > Some(0)),
+                "{view}: {begun:?}"
+            );
+        }
+    }
     Ok(())
 }

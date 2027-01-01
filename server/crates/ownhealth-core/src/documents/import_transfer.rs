@@ -46,6 +46,11 @@ pub const REF_TABLE: &str = "import_transfer";
 
 /// The log action of an upload that a person accepted.
 const APPLIED: &str = "mcp_change_apply";
+/// The log action of a part of an upload. Its arguments hold the size of the part.
+const APPENDED: &str = "import_append";
+/// The agent tool that sends a part of an upload. The length of its arguments is the size of the part, so neither the
+/// ZIP nor the session report shows it (#599). The stored entry keeps it.
+pub const APPEND_TOOL: &str = "append_import_chunk";
 const CLEANUP_JOB: &str = "blobs.settle_reviewed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,15 +599,7 @@ pub async fn append(
         .bind(next_offset)
         .execute(&mut *conn)
         .await?;
-    audit(
-        conn,
-        access,
-        id,
-        "import_append",
-        &format!("bytes={}", bytes.len()),
-        None,
-    )
-    .await?;
+    audit(conn, access, id, APPENDED, &format!("bytes={}", bytes.len()), None).await?;
     Ok(Progress {
         upload_id: id,
         next_offset,
@@ -1716,6 +1713,26 @@ async fn audit(
 pub fn without_landed_ids<T>(action: Option<&str>, resource_type: Option<&str>, ids: &mut Vec<T>) {
     if action == Some(APPLIED) && resource_type == Some(REF_TABLE) {
         ids.truncate(2);
+    }
+}
+
+/// Whether a log entry says how many bytes a part of an upload had. The parts add up to the size of a file that the
+/// reader may not be able to open, so no view of the log shows it (#599). The stored entry keeps it.
+pub fn logs_a_size(action: Option<&str>, resource_type: Option<&str>) -> bool {
+    action == Some(APPENDED) && resource_type == Some(REF_TABLE)
+}
+
+/// Whether a review item is an upload that a person accepted. Its draft holds the size of the file, which no reader
+/// sees any more (#599): an upload that repeats a file the proposer may not see becomes no document, so a size that
+/// showed only for some of them would tell which. The document details show it to who may open the file.
+pub fn is_accepted_upload(status: &str, ref_table: Option<&str>) -> bool {
+    status == "accepted" && ref_table == Some(REF_TABLE)
+}
+
+/// Take the size of the file out of an item's payload. The stored draft keeps it.
+pub fn without_size(payload: &mut Value) {
+    if let Some(bytes) = payload.pointer_mut("/draft/fields/bytes") {
+        *bytes = Value::Null;
     }
 }
 

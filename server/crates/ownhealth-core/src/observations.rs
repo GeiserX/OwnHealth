@@ -1615,6 +1615,34 @@ pub async fn closed_observations(
     Ok(closed)
 }
 
+/// Those of these results that left the profile with their file: it was deleted or belongs to another profile now.
+/// A correction by a person cites a source of its own, so the file that the result names counts too. A deletion
+/// clears that name, and then the versions before the correction tell where the result came from. A correction that
+/// cites another file of the profile keeps the result when the first file is deleted: the file it cites holds the value.
+pub async fn left_with_file(conn: &mut PgConnection, profile_id: Uuid, ids: &[Uuid]) -> Result<HashSet<Uuid>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "with recursive version as ( \
+           select id as named, id, supersedes, src_id, document_id from observation where id = any($1) \
+           union select v.named, p.id, p.supersedes, p.src_id, p.document_id from version v \
+           join src s on s.id = v.src_id cross join lateral ( \
+             select id, supersedes, src_id, document_id from observation where id = v.supersedes offset 0) p \
+           where v.supersedes is not null and v.document_id is null and s.document_id is null and not s.document_detached) \
+         select distinct v.named from version v join src s on s.id = v.src_id \
+         left join document cited on cited.id = s.document_id left join document own on own.id = v.document_id \
+         where s.document_detached or s.profile_id <> $2 \
+           or (s.document_id is not null and cited.profile_id is distinct from $2) \
+           or (v.document_id is not null and own.profile_id is distinct from $2)",
+    )
+    .bind(ids)
+    .bind(profile_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(left.into_iter().collect())
+}
+
 /// Approved observation versions in recorded order. Callers apply any additional provider and
 /// source visibility before filtering by date or paging.
 pub async fn list_observation_versions(

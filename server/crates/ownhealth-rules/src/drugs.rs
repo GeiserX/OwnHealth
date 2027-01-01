@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
-use chrono::NaiveDate;
-use ownhealth_core::access::{Scopes, today_utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use ownhealth_core::access::Scopes;
 use ownhealth_core::records::active_medications;
 use ownhealth_core::{Error, Result};
 use ownhealth_genome::forms::{is_guidance_level, is_guideline_url};
@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::engine::{Finding, casefold, drug_key, evaluate, iso, med_drug, phen, str_of};
+use crate::engine::{Finding, casefold, drug_key, evaluate_lab, iso, lab_sources, med_drug, phen, str_of};
 use crate::genome;
 use crate::num::{self, dec, num};
 use crate::pack::{P, Pack, cpic_snapshot, load_pack, shipped_files, text};
@@ -547,6 +547,82 @@ struct Answer<'a> {
     rows: Vec<&'a Map<String, Value>>,
 }
 
+/// The day a drug check answers for, and the state of the record it reads.
+#[derive(Debug, Clone, Copy)]
+pub enum DrugDay<'a> {
+    /// The record as it is.
+    Now(NaiveDate),
+    /// The record as it was at the end of a past day, read only from these sources: of those that [`past_sources`]
+    /// names, the ones that the reader may see.
+    Past(NaiveDate, &'a HashSet<String>),
+}
+
+impl DrugDay<'_> {
+    pub fn day(self) -> NaiveDate {
+        match self {
+            Self::Now(day) | Self::Past(day, _) => day,
+        }
+    }
+
+    fn known_at(self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Now(_) => None,
+            Self::Past(day, _) => ownhealth_genome::findings::as_of_bound(Some(day)),
+        }
+    }
+}
+
+/// The medicines and supplements taken on that day.
+async fn medicines(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    scopes: &Scopes,
+    on: DrugDay<'_>,
+) -> Result<Vec<Map<String, Value>>> {
+    if !scopes.contains("read:records") {
+        return Ok(Vec::new());
+    }
+    let sensitive = scopes.contains("read:sensitive");
+    active_medications(conn, profile_id, Some(on.day()), on.known_at(), None, sensitive).await
+}
+
+/// The labs that a prescriber of the drug looks at: the group of each, and its entry in the pack.
+fn labs_of<'a>(pack: &'a Pack, key: &str) -> Vec<(String, &'a Value)> {
+    let mut labs = Vec::new();
+    for item in pack.drug_labs.get(key).and_then(Value::as_array).into_iter().flatten() {
+        let group = item.get("lab").map(text).unwrap_or_default();
+        labs.push((group, item));
+    }
+    labs
+}
+
+/// The sources of every medicine and lab result on file at the end of a past day. The caller asks which of them the
+/// reader may see, before anything is calculated. An unknown drug has no labs; the check itself refuses it.
+pub async fn past_sources(
+    conn: &mut PgConnection,
+    profile_id: Uuid,
+    drug: &str,
+    scopes: &Scopes,
+    day: NaiveDate,
+) -> Result<Vec<String>> {
+    let pack = load_pack()?;
+    let none = HashSet::new();
+    let on = DrugDay::Past(day, &none);
+    let mut sources: Vec<String> = medicines(&mut *conn, profile_id, scopes, on)
+        .await?
+        .iter()
+        .filter_map(|m| str_of(m, "src_id").map(str::to_string))
+        .collect();
+    if scopes.contains("read:labs")
+        && let Some(resolved) = resolve(&pack, cpic_snapshot()?, drug)
+    {
+        for (group, _) in labs_of(&pack, resolved["name"].as_str().unwrap_or_default()) {
+            sources.extend(lab_sources(&mut *conn, profile_id, day, &pack, on.known_at(), &group).await?);
+        }
+    }
+    Ok(sources)
+}
+
 /// mcp.md 5.6 `data`: drug, pgx[], phenoconversion[], current_medications_relevant[],
 /// relevant_labs[], guidance[] (quoted, cited), not_assessed[], withheld.by_scope. An unknown drug is
 /// `Error::NotFound` (never "no interaction").
@@ -556,7 +632,7 @@ pub async fn check_drug(
     drug: &str,
     scopes: &Scopes,
     lang: &str,
-    as_of: Option<NaiveDate>,
+    on: DrugDay<'_>,
 ) -> Result<Value> {
     let pack = load_pack()?;
     let snap = cpic_snapshot()?;
@@ -564,7 +640,7 @@ pub async fn check_drug(
     let resolved = resolve(&pack, snap, drug).ok_or_else(|| Error::NotFound(format!("Unknown drug '{drug}'.")))?;
     let key = resolved["name"].as_str().unwrap_or_default().to_string();
     let drug_id = resolved["cpic_drug_id"].as_str().map(str::to_string);
-    let as_of = as_of.unwrap_or_else(today_utc);
+    let as_of = on.day();
     let t = |k: &str, params: &[(&str, P)]| pack.text(k, lang, params);
     let has_genome = scopes.contains("read:genome");
     let has_records = scopes.contains("read:records");
@@ -606,19 +682,14 @@ pub async fn check_drug(
             .unwrap_or(Value::Null),
     };
 
-    let rows = if has_records {
-        active_medications(
-            &mut *conn,
-            profile_id,
-            Some(as_of),
-            None,
-            None,
-            scopes.contains("read:sensitive"),
-        )
-        .await?
-    } else {
-        Vec::new()
+    let seen = match on {
+        DrugDay::Now(_) => None,
+        DrugDay::Past(_, seen) => Some(seen),
     };
+    let mut rows = medicines(&mut *conn, profile_id, scopes, on).await?;
+    if let Some(seen) = seen {
+        rows.retain(|m| str_of(m, "src_id").is_some_and(|src| seen.contains(src)));
+    }
     // medicines and supplements alike (v0.3); each row below says which kind it is
     let meds: Vec<&Map<String, Value>> = rows.iter().collect();
     let currently_taking = if has_records {
@@ -1259,15 +1330,8 @@ pub async fn check_drug(
 
     let mut labs = Vec::new();
     if has_labs {
-        let items: Vec<Value> = pack
-            .drug_labs
-            .get(&key)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for item in items {
-            let group = item.get("lab").map(text).unwrap_or_default();
-            let ev = evaluate(&mut *conn, profile_id, as_of, &pack, None, Some(&group)).await?;
+        for (group, item) in labs_of(&pack, &key) {
+            let ev = evaluate_lab(&mut *conn, profile_id, as_of, &pack, on.known_at(), &group, seen).await?;
             let marker = ev.marker(&group);
             let p = marker.and_then(|m| m.latest());
             let reason = match item.get("reason") {
@@ -1293,6 +1357,10 @@ pub async fn check_drug(
     not_assessed.push(t("drug.na.ddi", &[])?);
     let retrieved = snap.get("retrieved").map(text).unwrap_or_default();
     let mut limitations = vec![t("drug.lim.snapshot", &[("date", P::from(&retrieved))])?];
+    // said for every past day, whether or not something changed since
+    if matches!(on, DrugDay::Past(..)) {
+        limitations.push(own_text("drug.lim.past_day", lang)?);
+    }
     if !phenoconversion.is_empty() {
         limitations.push(t("drug.lim.phenoconversion", &[])?);
     }
@@ -1453,6 +1521,7 @@ mod tests {
             "drug.lim.pgx_same_text",
             "drug.lim.cyp_conflict",
             "drug.lim.hla_visibility",
+            "drug.lim.past_day",
             "drug.na.cyp_score",
             "drug.na.hla_unknown",
             "drug.na.hla_low_confidence",

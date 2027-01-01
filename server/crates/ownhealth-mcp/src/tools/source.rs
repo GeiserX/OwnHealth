@@ -373,6 +373,10 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
             Some(Value::String(p)) if !p.is_empty() => untrusted(Some(p), "pdf_text_layer")?,
             _ => Value::Null,
         };
+        // The digest shows only with the file (#599). A document of another profile opens, or the source was refused.
+        let opens =
+            uuid_of(d.get("profile_id")) != Some(perm.profile.id) || file_opens(&mut *call.conn, &perm, did).await?;
+        let digest = d.get("sha256").filter(|_| opens).cloned().unwrap_or(Value::Null);
         data.insert(
             "document".into(),
             json!({
@@ -380,7 +384,7 @@ pub async fn source_data(call: &mut Call<'_>, src_id: &str, include_text: bool) 
                 "kind": d.get("doc_type").cloned().unwrap_or(Value::Null),
                 "provider": provider,
                 "received_via": via,
-                "sha256": d.get("sha256").cloned().unwrap_or(Value::Null),
+                "sha256": digest,
                 "pages": d.get("pages").cloned().unwrap_or(Value::Null),
                 "status": d.get("status").cloned().unwrap_or(Value::Null),
             }),

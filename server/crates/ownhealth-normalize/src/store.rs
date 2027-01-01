@@ -4708,10 +4708,10 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
 }
 
 /// The lock under which a repair is looked for and queued, until the transaction ends: a start and the
-/// reaper that see one lost job at the same time queue one repair.
+/// reaper that see one lost job at the same time queue one repair. Its key names no version, so servers
+/// with different rules on one database wait for each other too (issue 630).
 async fn lock_repairs(conn: &mut PgConnection) -> sqlx::Result<()> {
-    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:' || $1))")
-        .bind(derivation_version())
+    sqlx::query("select pg_advisory_xact_lock(hashtext('normalize.rederive:repair'))")
         .execute(conn)
         .await?;
     Ok(())

@@ -18,6 +18,7 @@ use ownhealth_core::observations::{CATEGORIES, category_scope};
 use ownhealth_core::review::MCP_CHANGE_KIND;
 use ownhealth_core::{Result, documents, family, health_log};
 use ownhealth_genome::clinvar::other_reader_sql;
+use ownhealth_genome::withdrawal;
 use ownhealth_ingest_structured::fhir::mapping;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -60,10 +61,19 @@ type HiddenRow = (Uuid, Option<String>, Option<String>, Option<String>);
 pub(super) struct Withheld {
     rows: HashSet<String>,
     documents: HashSet<Uuid>,
+    /// The digests of uploads that the log may show.
+    digests: documents::UploadDigests,
+    /// The digests of the closed files, and how each starts: a source may name its import by them.
+    closed_digests: HashSet<String>,
+    /// The person's files that the caller may open, their digests, and how each starts.
+    open_documents: HashSet<Uuid>,
+    open_digests: HashSet<String>,
     /// `<type>/<id>` of the hidden rows' resources as received: a reference may name either id.
     references: HashSet<String>,
     /// The genome fact ids (`f_…`) of the hidden findings.
     facts: HashSet<String>,
+    /// Those of `facts` whose withdrawal stays out: no other copy of the finding speaks for it to this reader.
+    withdrawals: HashSet<String>,
     /// The row ids of the hidden findings and ClinVar changes, and the sources that only findings cite.
     genome: HashSet<String>,
     reach: Option<ExportReach>,
@@ -162,6 +172,20 @@ pub(super) fn shown_for_a_minor(table: &str, mut row: Value) -> Value {
     row
 }
 
+/// A dataset row for a caller who may not open the genome files: without their digests and sizes (#599).
+fn without_digests(row: &mut Value) {
+    if let Some(columns) = row.as_object_mut() {
+        columns.retain(|name, _| !name.ends_with("_sha256") && !name.ends_with("_blob"));
+    }
+    for list in ["files", "inputs"] {
+        for file in row.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(file) = file.as_object_mut() {
+                file.shift_remove("bytes");
+            }
+        }
+    }
+}
+
 /// Whether a health log kind whose records are always sensitive has this name.
 fn always_sensitive(kind: &str) -> bool {
     health_log::kind(kind).is_some_and(|spec| !spec.forced_labels.is_empty())
@@ -186,7 +210,25 @@ impl Withheld {
         hidden: &mut ProfileIds,
     ) -> Result<Withheld> {
         let mut out = Withheld::default();
+        // The rule of the file route. `reach.genome_files` also says yes when the person has no genome data yet,
+        // and an import can still wait or have failed.
+        let opens_genome = reach.genome_switch && reach.genome_files_granted && !reach.minor;
+        let files: Vec<(Uuid, String)> =
+            sqlx::query_as("select id, encode(blob_sha256, 'hex') from document where profile_id = $1")
+                .bind(profile)
+                .fetch_all(&mut *conn)
+                .await?;
+        // Only who manages the profile makes an archive. The log shows the digest of a device archive by the rule of
+        // the app, which asks for the wearables too.
+        let archives = if reach.wearables.0 {
+            documents::archive_digests(&mut *conn, profile).await?
+        } else {
+            Vec::new()
+        };
         if reach.reads_all_sensitive() && reach.genome_files {
+            // only the originals of the cycle history can be closed here, and a genome import that brought no data
+            out.load_digests(&mut *conn, profile, files, archives, opens_genome, hidden)
+                .await?;
             return Ok(out);
         }
         out.reach = Some(reach);
@@ -241,6 +283,10 @@ impl Withheld {
             .fetch_all(&mut *conn)
             .await?;
             out.facts = facts.into_iter().collect();
+            // a finding can be in two files and be kept back in one only (#598)
+            let shown =
+                withdrawal::shown_facts(&mut *conn, profile, reach.minor, |row| reach.hides_finding(row)).await?;
+            out.withdrawals = out.facts.difference(&shown).cloned().collect();
         }
         // a family link says a relative exists
         let links: Vec<(Uuid, String)> = sqlx::query_as(
@@ -308,6 +354,8 @@ impl Withheld {
             hidden.hide(id.clone());
         }
         out.documents = Self::closed_documents(&mut *conn, profile, reach).await?;
+        out.load_digests(&mut *conn, profile, files, archives, opens_genome, hidden)
+            .await?;
         // the review items that hold a sensitive fact, are about a closed file, or say which hidden row they
         // were about, once the caller's form of them leaves out the checks that only quote one
         let mut items: Vec<String> = Vec::new();
@@ -388,6 +436,41 @@ impl Withheld {
             }
         }
         self.rows.extend(sources);
+        Ok(())
+    }
+
+    /// Which digests the archive may show. `files` are the person's documents, and `archives` the device archives with
+    /// the documents of their readings.
+    async fn load_digests(
+        &mut self,
+        conn: &mut PgConnection,
+        profile: Uuid,
+        files: Vec<(Uuid, String)>,
+        archives: Vec<(Uuid, String)>,
+        opens_genome: bool,
+        hidden: &ProfileIds,
+    ) -> Result<()> {
+        let mut digests = Vec::new();
+        for (id, digest) in files {
+            let opens = !self.documents.contains(&id) && !hidden.contains(&id.to_string());
+            // a source names a manifest by the whole digest, and any other file by its start
+            let names = documents::digest_starts(&digest)
+                .chain([digest.as_str()])
+                .map(str::to_string);
+            if opens {
+                self.open_documents.insert(id);
+                self.open_digests.extend(names);
+            } else {
+                self.closed_digests.extend(names);
+            }
+            digests.push((digest, opens));
+        }
+        digests.extend(
+            archives
+                .into_iter()
+                .map(|(id, digest)| (digest, self.open_documents.contains(&id))),
+        );
+        self.digests = documents::UploadDigests::load(conn, profile, digests, opens_genome).await?;
         Ok(())
     }
 
@@ -490,6 +573,23 @@ impl Withheld {
 
     pub(super) fn document(&self, id: Uuid) -> bool {
         self.documents.contains(&id)
+    }
+
+    /// Whether a source's reference holds the digest of a file that does not open here, or its start. Such a source
+    /// names its file by any digest: that of a part of the file too, such as a health card's. The file is closed, or it
+    /// moved to another profile. A source without a file of its own names one that is gone, unless an open file has the
+    /// digest, and so does any source that names a manifest (#633).
+    pub(super) fn names_digest(&self, reference: &str, document: Option<Uuid>) -> bool {
+        let named = documents::named_digests(reference);
+        let by_digest = || named.iter().any(|name| self.open_digests.contains(*name));
+        let backed = || match document {
+            Some(id) => {
+                self.open_documents.contains(&id) && (documents::manifest_digest(reference).is_none() || by_digest())
+            }
+            None => by_digest(),
+        };
+        (documents::names_file_digest(reference) && !backed())
+            || named.iter().any(|name| self.closed_digests.contains(*name))
     }
 
     fn closed(&self, id: &Value) -> bool {
@@ -652,12 +752,41 @@ impl Withheld {
         if table == "audit_event" {
             without_landed(&mut row);
         }
+        if table == "audit_event"
+            && documents::import_transfer::logs_a_size(row["action"].as_str(), row["resource_type"].as_str())
+        {
+            row["args_summary"] = Value::Null;
+        }
+        if table == "audit_event" && row["tool"] == documents::import_transfer::APPEND_TOOL {
+            row["arg_bytes"] = Value::Null;
+        }
+        if table == "audit_event"
+            && row["resource_type"] == "upload"
+            && let Some(digests) = row.get_mut("resource_ids").and_then(Value::as_array_mut)
+        {
+            for digest in digests {
+                if !digest.as_str().is_some_and(|d| self.digests.shows(d)) {
+                    *digest = json!("");
+                }
+            }
+        }
+        if table == "src" {
+            let file = row["document_id"].as_str().and_then(|id| id.parse().ok());
+            for key in ["import_ref", "fhir_bundle_key"] {
+                if row[key].as_str().is_some_and(|r| self.names_digest(r, file)) {
+                    row[key] = Value::Null;
+                }
+            }
+        }
         let Some(reach) = self.reach else {
             return Some(row);
         };
+        if table == "genome_dataset" && !reach.genome_files {
+            without_digests(&mut row);
+        }
         match table {
             "audit_event" if self.audit_traces(&row, reach) => return None,
-            "genome_finding_withdrawal" if row["fact_id"].as_str().is_some_and(|id| self.facts.contains(id)) => {
+            "genome_finding_withdrawal" if row["fact_id"].as_str().is_some_and(|id| self.withdrawals.contains(id)) => {
                 return None;
             }
             // how many facts the rules left out as sensitive

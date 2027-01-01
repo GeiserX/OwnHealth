@@ -39,6 +39,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
+pub use drugs::DrugDay;
 pub use engine::{
     DaysLeftOut, comparable_unit, effective_group, has_prior_comparable_exact, is_point_unassessed, normalized_flag,
 };
@@ -379,7 +380,8 @@ pub async fn check_drug(
     lang: &str,
     as_of: Option<NaiveDate>,
 ) -> Result<Value> {
-    drugs::check_drug(conn, profile_id, drug, scopes, lang, as_of).await
+    let on = DrugDay::Now(as_of.unwrap_or_else(today_utc));
+    drugs::check_drug(conn, profile_id, drug, scopes, lang, on).await
 }
 
 /// es/en generic or brand name, or a CPIC drug id, to `{cpic_drug_id, name}`; None when unknown.

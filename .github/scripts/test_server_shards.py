@@ -620,6 +620,394 @@ class ServerShardsTests(unittest.TestCase):
             self.assertEqual(res_fail.returncode, 1)
             self.assertIn("failed programs", res_fail.stderr)
 
+    def test_parse_libtest_list_and_executed_tests(self) -> None:
+        listed = server_shards.parse_libtest_list(
+            [
+                "beta: test\n",
+                "alpha: test\n",
+                "sub::nested: test\n",
+                "ignored_perf: test\n",
+                "\n",
+                "4 tests, 0 benchmarks\n",
+            ]
+        )
+        self.assertEqual(listed, ["alpha", "beta", "ignored_perf", "sub::nested"])
+
+        with self.assertRaisesRegex(ValueError, "duplicate test name"):
+            server_shards.parse_libtest_list(["alpha: test\n", "alpha: test\n", "2 tests, 0 benchmarks\n"])
+        with self.assertRaisesRegex(ValueError, "summary reported 3 tests, parsed 2"):
+            server_shards.parse_libtest_list(["alpha: test\n", "beta: test\n", "3 tests, 0 benchmarks\n"])
+        with self.assertRaisesRegex(ValueError, "benchmark"):
+            server_shards.parse_libtest_list(["alpha: test\n", "b1: benchmark\n", "1 test, 1 benchmark\n"])
+        with self.assertRaisesRegex(ValueError, "no tests"):
+            server_shards.parse_libtest_list(["0 tests, 0 benchmarks\n"])
+        # a list that was cut off
+        with self.assertRaisesRegex(ValueError, "without its summary line, after 2 tests"):
+            server_shards.parse_libtest_list(["alpha: test\n", "beta: test\n"])
+
+        # Executed test parser handles ANSI, should_panic, ignored with reason, FAILED, and ignores failures: dumps.
+        executed = server_shards.parse_libtest_executed_tests(
+            [
+                "running 5 tests\n",
+                "test alpha ... \x1b[32mok\x1b[0m\n",
+                "test panics_ok - should panic ... ok\n",
+                "test ignored_plain ... ignored\n",
+                "test ignored_perf ... ignored, perf: writes about 300 MB of synthetic files\n",
+                "test sub::fails ... FAILED\n",
+                "\n",
+                "failures:\n",
+                "---- sub::fails stdout ----\n",
+                "test spoofed_inside_stdout ... ok\n",
+                "test result: FAILED. 2 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+            ]
+        )
+        self.assertEqual(executed, ["alpha", "panics_ok", "ignored_plain", "ignored_perf", "sub::fails"])
+
+    def test_partition_split_tests_balances_weights_and_places_unknown_tests(self) -> None:
+        # Use a realistic mix of heavy weighted tests plus brand-new unlisted tests.
+        known = list(server_shards.CLINVAR_TEST_DB_WEIGHTS.keys())
+        unlisted = ["brand_new_unweighted_test_a", "brand_new_unweighted_test_b"]
+        all_tests = sorted(known + unlisted)
+
+        parts = server_shards.partition_split_tests(
+            all_tests,
+            num_parts=3,
+            test_weights=server_shards.CLINVAR_TEST_DB_WEIGHTS,
+        )
+        self.assertEqual(len(parts), 3)
+        flat = [t for p in parts for t in p]
+        self.assertEqual(sorted(flat), all_tests)
+        self.assertEqual(len(flat), len(set(flat)))
+        # Every brand-new unlisted test landed in a part automatically.
+        for new_t in unlisted:
+            self.assertEqual(sum(new_t in p for p in parts), 1)
+        # Deterministic regardless of input order.
+        parts_rev = server_shards.partition_split_tests(
+            list(reversed(all_tests)),
+            num_parts=3,
+            test_weights=server_shards.CLINVAR_TEST_DB_WEIGHTS,
+        )
+        self.assertEqual(parts, parts_rev)
+        # Well balanced by DB count (within 2 DBs across all 3 parts).
+        db_loads = [
+            sum(max(server_shards.CLINVAR_TEST_DB_WEIGHTS.get(t, 1), 1) for t in p)
+            for p in parts
+        ]
+        self.assertLessEqual(max(db_loads) - min(db_loads), 2, db_loads)
+
+    def test_assign_shards_keeps_split_parts_on_different_shards(self) -> None:
+        # Even when split parts have tiny weights compared to another binary, separate_groups puts them on distinct shards.
+        progs = ["huge:test:a", "clinvar:part-1", "clinvar:part-2", "clinvar:part-3"]
+        weights = {"huge:test:a": 500.0, "clinvar:part-1": 1.0, "clinvar:part-2": 1.0, "clinvar:part-3": 1.0}
+        shards = server_shards.assign_shards(
+            progs,
+            num_shards=4,
+            weights=weights,
+            shard_1_extra=0.0,
+            separate_groups=[["clinvar:part-1", "clinvar:part-2", "clinvar:part-3"]],
+        )
+        shard_of = {p: s for s, plist in shards.items() for p in plist}
+        part_shards = {shard_of["clinvar:part-1"], shard_of["clinvar:part-2"], shard_of["clinvar:part-3"]}
+        self.assertEqual(len(part_shards), 3, shards)
+
+    def test_verify_split_tests_green_missing_and_doubled(self) -> None:
+        def make_split_reports() -> list[dict]:
+            base = "ownhealth-genome:test:clinvar"
+            all_cv = ["cv_1", "cv_2", "cv_3", "cv_4", "cv_5", "cv_6"]
+            expected_progs = sorted(
+                [
+                    "ownhealth:test:wording_all",
+                    "ownhealth:test:deploy",
+                    "ownhealth:lib:ownhealth",
+                    "ownhealth-mcp:test:audit_chain",
+                    "ownhealth-mcp:test:audit_chain:ignored",
+                    f"{base}:part-1",
+                    f"{base}:part-2",
+                    f"{base}:part-3",
+                ]
+            )
+            exp_split = {base: all_cv}
+
+            def split_ran(part_num: int, tests: list[str], ignored: int = 0) -> dict:
+                entry = make_ran(f"{base}:part-{part_num}", passed=len(tests) - ignored, ignored=ignored)
+                entry["split_of"] = base
+                entry["tests_ran"] = list(tests)
+                return entry
+
+            return [
+                {"name": "lint", "job_ok": True, "duration_secs": 5.0, "ran": [make_ran("ownhealth:test:wording_all", passed=1)]},
+                {"name": "deploy", "job_ok": True, "duration_secs": 5.0, "ran": [make_ran("ownhealth:test:deploy", passed=1)]},
+                {"name": "mcp-latency", "job_ok": True, "duration_secs": 1.0, "ran": [make_ran("ownhealth-mcp:test:audit_chain:ignored", passed=1)]},
+                {
+                    "name": "shard-1",
+                    "expected_programs": expected_progs,
+                    "expected_split_tests": {base: list(all_cv)},
+                    "job_ok": True,
+                    "duration_secs": 5.0,
+                    "ran": [make_ran("ownhealth:lib:ownhealth", passed=2), make_ran("ownhealth-mcp:test:audit_chain", passed=1)],
+                },
+                {
+                    "name": "shard-2",
+                    "expected_programs": expected_progs,
+                    "expected_split_tests": {base: list(all_cv)},
+                    "job_ok": True,
+                    "duration_secs": 5.0,
+                    "ran": [split_ran(1, ["cv_1", "cv_2"])],
+                },
+                {
+                    "name": "shard-3",
+                    "expected_programs": expected_progs,
+                    "expected_split_tests": {base: list(all_cv)},
+                    "job_ok": True,
+                    "duration_secs": 5.0,
+                    "ran": [split_ran(2, ["cv_3", "cv_4"])],
+                },
+                {
+                    "name": "shard-4",
+                    "expected_programs": expected_progs,
+                    "expected_split_tests": {base: list(all_cv)},
+                    "job_ok": True,
+                    "duration_secs": 5.0,
+                    "ran": [split_ran(3, ["cv_5", "cv_6"], ignored=1)],
+                },
+            ]
+
+        jrs = {"server-lint": "success", "server-deploy": "success", "server-test": "success"}
+
+        # Green: all 6 listed tests ran once across 3 parts on 3 shards.
+        ok, errors, totals = server_shards.verify_reports(make_split_reports(), num_shards=4, job_results=jrs)
+        self.assertTrue(ok, errors)
+        self.assertEqual(totals["split_tests"]["ownhealth-genome:test:clinvar"], {"expected": 6, "executed": 6, "unique": 6})
+
+        # Red 1: missing test (cv_4 omitted from part-2).
+        rep_miss = make_split_reports()
+        rep_miss[5]["ran"][0]["tests_ran"] = ["cv_3"]
+        rep_miss[5]["ran"][0]["passed"] = 1
+        ok, errors, _ = server_shards.verify_reports(rep_miss, num_shards=4, job_results=jrs)
+        self.assertFalse(ok)
+        self.assertTrue(any("missing tests" in e and "cv_4" in e for e in errors), errors)
+
+        # Red 2: doubled test across two parts (cv_2 ran in both part-1 and part-2).
+        rep_dup = make_split_reports()
+        rep_dup[5]["ran"][0]["tests_ran"] = ["cv_2", "cv_3", "cv_4"]
+        rep_dup[5]["ran"][0]["passed"] = 3
+        ok, errors, _ = server_shards.verify_reports(rep_dup, num_shards=4, job_results=jrs)
+        self.assertFalse(ok)
+        self.assertTrue(any("tests run more than once" in e and "cv_2" in e for e in errors), errors)
+
+        # Red 3: doubled test within one part.
+        rep_self_dup = make_split_reports()
+        rep_self_dup[4]["ran"][0]["tests_ran"] = ["cv_1", "cv_1", "cv_2"]
+        rep_self_dup[4]["ran"][0]["passed"] = 3
+        ok, errors, _ = server_shards.verify_reports(rep_self_dup, num_shards=4, job_results=jrs)
+        self.assertFalse(ok)
+        self.assertTrue(any("tests run more than once" in e and "cv_1" in e for e in errors), errors)
+
+        # Red 4: unexpected test not named by --list.
+        rep_extra = make_split_reports()
+        rep_extra[4]["ran"][0]["tests_ran"] = ["cv_1", "cv_2", "cv_ghost"]
+        rep_extra[4]["ran"][0]["passed"] = 3
+        ok, errors, _ = server_shards.verify_reports(rep_extra, num_shards=4, job_results=jrs)
+        self.assertFalse(ok)
+        self.assertTrue(any("unexpected tests" in e and "cv_ghost" in e for e in errors), errors)
+
+        # Red 5: expected_split_tests disagrees between shards.
+        rep_mismatch = make_split_reports()
+        rep_mismatch[4]["expected_split_tests"]["ownhealth-genome:test:clinvar"] = ["cv_1", "cv_2", "cv_3"]
+        ok, errors, _ = server_shards.verify_reports(rep_mismatch, num_shards=4, job_results=jrs)
+        self.assertFalse(ok)
+        self.assertTrue(any("expected_split_tests mismatch" in e for e in errors), errors)
+
+        # Red 6: tests_ran length disagrees with libtest passed+failed+ignored count.
+        rep_count = make_split_reports()
+        rep_count[4]["ran"][0]["passed"] = 1  # tests_ran still has 2 entries
+        ok, errors, _ = server_shards.verify_reports(rep_count, num_shards=4, job_results=jrs)
+        self.assertFalse(ok)
+        self.assertTrue(any("summary reported" in e for e in errors), errors)
+
+    def test_split_binary_plan_run_and_verify_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Fake libtest-compatible ClinVar binary supporting --list and --exact <names...>.
+            # Includes weighted tests, a 1-DB test, a brand-new unlisted test, and an ignored test with reason.
+            cv_tests = [
+                "a_guardian_reads_only_a_change_that_a_finding_that_shows_supports",
+                "the_first_comparison_after_an_upgrade_does_not_depend_on_a_hidden_finding",
+                "a_record_with_two_rows_reads_the_same_in_every_order",
+                "a_broken_release_stops_the_run_and_blames_no_genome",
+                "brand_new_unweighted_clinvar_test",
+                "household_of_four_genomes_against_a_3m_record_release",
+            ]
+            cv_bin = root / "clinvar_bin"
+            cv_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                f"TESTS = {cv_tests!r}\n"
+                "IGNORED = {'household_of_four_genomes_against_a_3m_record_release': 'perf: synthetic'}\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--list']:\n"
+                "    for t in sorted(TESTS): print(f'{t}: test')\n"
+                "    print(f'\\n{len(TESTS)} tests, 0 benchmarks')\n"
+                "    sys.exit(0)\n"
+                "assert args and args[0] == '--exact', f'expected --exact, got {args}'\n"
+                "want = set(args[1:])\n"
+                "drop = os.environ.get('FAKE_DROP_TEST', '')\n"
+                "ran = [t for t in sorted(TESTS) if t in want and t != drop]\n"
+                "print(f'\\nrunning {len(ran)} tests')\n"
+                "passed = ignored = 0\n"
+                "for t in ran:\n"
+                "    if t in IGNORED:\n"
+                "        print(f'test {t} ... ignored, {IGNORED[t]}')\n"
+                "        ignored += 1\n"
+                "    else:\n"
+                "        print(f'test {t} ... ok')\n"
+                "        passed += 1\n"
+                "filtered = len(TESTS) - len(ran)\n"
+                "print(f'\\ntest result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; {filtered} filtered out; finished in 0.01s')\n",
+                encoding="utf-8",
+            )
+            cv_bin.chmod(0o755)
+
+            simple_bin = root / "simple_bin"
+            simple_bin.write_text(
+                "#!/bin/sh\n"
+                'echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"\n',
+                encoding="utf-8",
+            )
+            simple_bin.chmod(0o755)
+
+            targets = [
+                ("ownhealth", "wording_all", simple_bin),
+                ("ownhealth", "deploy", simple_bin),
+                ("ownhealth-mcp", "audit_chain", simple_bin),
+                ("ownhealth-genome", "clinvar", cv_bin),
+            ]
+            packages = []
+            for pkg in ("ownhealth", "ownhealth-mcp", "ownhealth-genome"):
+                packages.append(
+                    {
+                        "id": pkg,
+                        "name": pkg,
+                        "version": "1.0.0",
+                        "manifest_path": str(root / "Cargo.toml"),
+                        "targets": [{"name": t, "kind": ["test"], "test": True} for p, t, _ in targets if p == pkg],
+                    }
+                )
+            metadata = {
+                "workspace_root": tmp,
+                "target_directory": str(root / "target"),
+                "workspace_members": ["ownhealth", "ownhealth-mcp", "ownhealth-genome"],
+                "packages": packages,
+            }
+            (root / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+            msgs = [
+                json.dumps(
+                    {
+                        "reason": "compiler-artifact",
+                        "package_id": pkg,
+                        "profile": {"test": True},
+                        "target": {"name": t, "kind": ["test"]},
+                        "executable": str(exe),
+                    }
+                )
+                for pkg, t, exe in targets
+            ]
+            msgs.append(json.dumps({"reason": "build-finished", "success": True}))
+            (root / "messages").write_text("\n".join(msgs) + "\n", encoding="utf-8")
+
+            cargo = root / "bin" / "cargo"
+            cargo.parent.mkdir()
+            cargo.write_text(
+                f'#!/bin/sh\n[ "$1" = metadata ] && exec cat "{root}/metadata.json"\ncat "{root}/messages"\n',
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
+            env["PATH"] = f"{cargo.parent}{os.pathsep}{env['PATH']}"
+
+            plan_path = root / "plan.json"
+            p_plan = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "plan", "--shards", "4", "--workspace", tmp, "--output", str(plan_path)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(p_plan.returncode, 0, p_plan.stderr)
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertEqual(plan["expected_split_tests"]["ownhealth-genome:test:clinvar"], sorted(cv_tests))
+
+            # The 3 clinvar parts must sit on 3 distinct shards and include the brand-new unlisted test.
+            part_shards = {
+                s for s, pids in plan["shards"].items() if any(p.startswith("ownhealth-genome:test:clinvar:part-") for p in pids)
+            }
+            self.assertEqual(len(part_shards), 3, plan["shards"])
+            assigned = [
+                t
+                for pid, b in plan["bins"].items()
+                if b.get("split_of") == "ownhealth-genome:test:clinvar"
+                for t in b["expected_tests"]
+            ]
+            self.assertEqual(sorted(assigned), sorted(cv_tests))
+            self.assertIn("brand_new_unweighted_clinvar_test", assigned)
+
+            # Run all 4 shards + dedicated + latency reports, then verify green.
+            reports_dir = root / "reports"
+            reports_dir.mkdir()
+            for s in range(1, 5):
+                p_run = subprocess.run(
+                    [
+                        sys.executable, str(SCRIPT_PATH), "run-shard",
+                        "--plan", str(plan_path), "--shard", str(s),
+                        "--workspace", tmp, "--report", str(reports_dir / f"shard-{s}.json"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(p_run.returncode, 0, p_run.stderr)
+
+            (reports_dir / "lint.json").write_text(
+                json.dumps({"name": "lint", "job_ok": True, "duration_secs": 1.0, "ran": [make_ran("ownhealth:test:wording_all", passed=1)]}),
+                encoding="utf-8",
+            )
+            (reports_dir / "deploy.json").write_text(
+                json.dumps({"name": "deploy", "job_ok": True, "duration_secs": 1.0, "ran": [make_ran("ownhealth:test:deploy", passed=1)]}),
+                encoding="utf-8",
+            )
+            (reports_dir / "mcp-latency.json").write_text(
+                json.dumps({"name": "mcp-latency", "job_ok": True, "duration_secs": 1.0, "ran": [make_ran("ownhealth-mcp:test:audit_chain:ignored", passed=1)]}),
+                encoding="utf-8",
+            )
+
+            verify_cmd = [
+                sys.executable, str(SCRIPT_PATH), "verify",
+                "--reports-dir", str(reports_dir), "--shards", "4",
+                "--job-result", "server-lint=success",
+                "--job-result", "server-deploy=success",
+                "--job-result", "server-test=success",
+            ]
+            p_ok = subprocess.run(verify_cmd, capture_output=True, text=True, env=env)
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            self.assertIn("Split tests (ownhealth-genome:test:clinvar): 6 / 6 unique", p_ok.stdout)
+
+            # Runtime red control: if the binary silently skips one assigned test, run-shard itself fails!
+            drop_shard = next(
+                s for s, pids in plan["shards"].items()
+                if any("brand_new_unweighted_clinvar_test" in plan["bins"][p].get("expected_tests", []) for p in pids)
+            )
+            p_drop = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_PATH), "run-shard",
+                    "--plan", str(plan_path), "--shard", drop_shard,
+                    "--workspace", tmp, "--report", str(root / "drop.json"),
+                ],
+                capture_output=True,
+                text=True,
+                env={**env, "FAKE_DROP_TEST": "brand_new_unweighted_clinvar_test"},
+            )
+            self.assertEqual(p_drop.returncode, 1)
+            self.assertIn("executed test set mismatch", p_drop.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

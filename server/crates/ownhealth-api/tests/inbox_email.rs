@@ -312,6 +312,81 @@ async fn quarantine_routes_list_release_and_delete() -> R {
     Ok(())
 }
 
+impl support::Client {
+    /// What the list of mail says of the sizes of the attachments of `q`.
+    async fn sizes(&mut self, q: Uuid) -> anyhow::Result<Vec<Value>> {
+        let all = self.get("/api/inboxes/quarantine?status=all").await?.json;
+        let item = all.as_array().into_iter().flatten().find(|i| i["id"] == json!(q));
+        let item = item.ok_or_else(|| anyhow::anyhow!("not listed: {all}"))?;
+        let attachments = item["attachments"].as_array().into_iter().flatten();
+        Ok(attachments.map(|a| a["size"].clone()).collect())
+    }
+
+    /// The files that the release of `q` into `profile` created.
+    async fn release(&mut self, q: Uuid, profile: Uuid) -> anyhow::Result<Vec<Value>> {
+        let path = format!("/api/inboxes/quarantine/{q}/release");
+        let r = self.post(&path, &json!({"profile_id": profile})).await?;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+        Ok(r.json["document_ids"].as_array().cloned().unwrap_or_default())
+    }
+
+    async fn opens(&mut self, file: &Value) -> anyhow::Result<bool> {
+        let path = format!("/api/documents/{}/file", file.as_str().unwrap_or_default());
+        Ok(self.get(&path).await?.status == StatusCode::OK)
+    }
+}
+
+/// A held mail with these attachments.
+async fn hold_files(env: &Env, source: Uuid, id: &str, files: &[&Vec<u8>]) -> anyhow::Result<Uuid> {
+    let id = format!("{id}@clinica-norte.example");
+    let mut mail = Mail::new(&id, "citas@clinica-norte.example");
+    for file in files {
+        mail = mail.attach("informe.pdf", "application/pdf", file.to_vec());
+    }
+    hold(env, source, &mail.build()).await
+}
+
+/// Issue 599: a mail that waits shows the sizes of its attachments to everyone who manages the inbox. Once it is
+/// released it shows none: an attachment can be a file that the reader may not open, or one that was already stored.
+#[tokio::test]
+async fn a_released_mail_shows_no_size() -> R {
+    let env = env().await?;
+    let source = mailbox(&env, 1).await?;
+    let pdf = fixture("labslips/injection/inj-metadata.pdf")?;
+    let size = json!(pdf.len());
+    let first = hold_files(&env, source, "first", &[&pdf]).await?;
+    let again = hold_files(&env, source, "again", &[&pdf]).await?;
+    let waiting = hold_files(&env, source, "waiting", &[&pdf]).await?;
+    // both manage the inbox; Alex may not open the files of Sam
+    let mut sam = env.as_user(env.user("sam")).await?;
+    let mut alex = env.as_user(env.user("alex")).await?;
+    assert_eq!(
+        alex.sizes(first).await?,
+        std::slice::from_ref(&size),
+        "before the release"
+    );
+    let created = sam.release(first, env.profile("sam")).await?;
+    assert_eq!(created.len(), 1);
+    let known = sam.release(again, env.profile("sam")).await?;
+    assert!(known.is_empty(), "the file was already stored: {known:?}");
+
+    for (reader, opens) in [(&mut sam, true), (&mut alex, false)] {
+        assert_eq!(reader.opens(&created[0]).await?, opens, "the file route");
+        assert_eq!(reader.sizes(first).await?, [Value::Null], "created, opens {opens}");
+        assert_eq!(
+            reader.sizes(again).await?,
+            [Value::Null],
+            "already stored, opens {opens}"
+        );
+        let sizes = reader.sizes(waiting).await?;
+        assert_eq!(sizes, std::slice::from_ref(&size), "waits, opens {opens}");
+    }
+    // who may open the file still finds its size in the details
+    let path = format!("/api/documents/{}", created[0].as_str().unwrap_or_default());
+    assert_eq!(sam.get(&path).await?.json["size_bytes"], size);
+    Ok(())
+}
+
 #[tokio::test]
 async fn sender_and_password_routes_never_return_a_password() -> R {
     let env = env().await?;

@@ -96,3 +96,11 @@ templates:
     ca: "Els diferents resultats de {genes} porten al mateix text de CPIC."
     it: "I diversi risultati per {genes} portano allo stesso testo CPIC."
     pt: "Os diferentes resultados de {genes} levam ao mesmo texto do CPIC."
+  drug.lim.past_day:
+    en: "This answer shows what the record held at the end of that day. Medicines and lab results entered later are not included, and later corrections are not applied."
+    es: "Esta respuesta muestra lo que contenía el registro al final de ese día. No incluye los medicamentos ni los resultados de laboratorio registrados después, y no aplica las correcciones posteriores."
+    de: "Diese Antwort zeigt, was die Akte am Ende dieses Tages enthielt. Später eingetragene Medikamente und Laborwerte sind nicht enthalten, und spätere Korrekturen sind nicht berücksichtigt."
+    fr: "Cette réponse montre ce que le dossier contenait à la fin de ce jour-là. Les médicaments et les résultats de laboratoire saisis plus tard n'y figurent pas, et les corrections ultérieures ne sont pas appliquées."
+    ca: "Aquesta resposta mostra el que contenia el registre al final d'aquell dia. No inclou els medicaments ni els resultats de laboratori registrats després, i no aplica les correccions posteriors."
+    it: "Questa risposta mostra ciò che il registro conteneva alla fine di quel giorno. Non include i farmaci e i risultati di laboratorio registrati in seguito e non applica le correzioni successive."
+    pt: "Esta resposta mostra o que o registo continha no fim desse dia. Não inclui os medicamentos nem os resultados laboratoriais registados depois e não aplica as correções posteriores."

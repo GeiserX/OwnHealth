@@ -216,7 +216,7 @@ dispatch_upload(conn, &BlobStore, household, profile, &[StoredFile], actor) -> V
 dispatch_upload_in_zone(conn, &BlobStore, household, profile, &[StoredFile], actor, zone) -> Value   // the browser's zone, carried by a CGM job (`timezone`)
 sensitive_document_sql(doc) -> String; document_is_sensitive(conn, id) -> bool
 // audit
-write_audit(conn, &AuditEvent) -> i64; hash_arg(value) -> "h:<12 hex>"; list_audit(conn, profiles, actor, limit, before)
+write_audit(conn, &AuditEvent) -> i64; write_audit_row(conn, &AuditEvent) -> AuditRow; is_stored(conn, AuditRow, token_id, tool) -> bool; hash_arg(value) -> "h:<12 hex>"; list_audit(conn, profiles, actor, limit, before)
 // jobs
 enqueue(conn, kind, &payload, EnqueueOptions { queue, dedupe_key, priority, run_after, max_attempts }) -> Option<i64>
 register_handler(kind, Handler); claim / complete / fail / reap_expired / run_one / drain / start_workers

@@ -764,6 +764,9 @@ const EXEMPT_DOCUMENTS_LITERALS: &[&str] = &[
     // `store_document` uses targetless `on conflict do nothing` right after `find_by_blob`
     // (matching `document_profile_blob`, the only non-PK unique index on `document`).
     "insert into document (household_id, profile_id, blob_sha256, filename, mime, size_bytes, pages, doc_type, source_id, derived_from) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict do nothing returning id",
+    // `upload_digests` asks for every file with one of these digests, of each family, and `files_open`
+    // then decides for each file by its own scope. It answers with digests only.
+    "select id, encode(blob_sha256, 'hex') from document where profile_id = $1 and encode(blob_sha256, 'hex') = any($2)",
 ];
 
 fn is_exempt_helper_literal(rel: &str, sql: &str) -> bool {

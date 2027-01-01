@@ -38,12 +38,12 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use ownhealth_core::access::{self, Permission, Principal, ProfileRef, Scopes};
-use ownhealth_core::audit::{AuditEvent, hash_arg, write_audit};
+use ownhealth_core::audit::{AuditEvent, AuditRow, hash_arg, is_stored, write_audit_row};
 use ownhealth_core::mcp_receipts::lock_token;
 use ownhealth_core::{Error, Runtime};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::egress::{Admission, Egress, Sealed};
@@ -863,6 +863,33 @@ fn internal() -> ToolError {
     )
 }
 
+/// A call that writes whose last commit got no answer, and nobody can be asked whether it is stored. It names
+/// nothing of the call. A receipt belongs to the token, the tool, the profile and the request_id, so the same call
+/// finds it only when it names its profile itself. A transfer can be cancelled twice. Every other call could queue
+/// its proposal again.
+fn outcome_unknown(name: &str, args: &Map<String, Value>) -> ToolError {
+    let has_receipt = args.get("request_id").is_some_and(Value::is_string) && names_its_profile(args);
+    let repeatable = name == imports::CANCEL.name || has_receipt;
+    ToolError::fix(
+        "outcome_unknown",
+        "The database stopped answering, so OwnHealth does not know whether this call was saved.",
+        if repeatable {
+            "Send the same call again with the same token, profile and arguments: it is not saved twice. Before any \
+             other try, ask the person to check Import & review."
+        } else {
+            "Ask the person to check Import & review before you send it again."
+        },
+    )
+}
+
+/// Whether the call means the same person each time. Without a profile, and with `me`, the token's own or default
+/// profile decides, and that can be another person by the next call.
+fn names_its_profile(args: &Map<String, Value>) -> bool {
+    args.get("profile")
+        .and_then(Value::as_str)
+        .is_some_and(|profile| !matches!(profile, "" | "me"))
+}
+
 pub const SESSION_REPORT_SETTING: &str = "mcp_session_report";
 
 /// Missing consent is off. When a row exists, keep a concurrent consent change ordered with the
@@ -910,6 +937,7 @@ pub(crate) fn v2_call(spec: Option<&ToolSpec>, args: &Map<String, Value>) -> boo
     })
 }
 
+/// Write the audit row of a call and return it.
 async fn write_tool_audit(
     conn: &mut PgConnection,
     mut event: AuditEvent,
@@ -917,7 +945,7 @@ async fn write_tool_audit(
     spec: Option<&ToolSpec>,
     args: &Map<String, Value>,
     not_assessed: usize,
-) -> Result<(), Error> {
+) -> Result<AuditRow, Error> {
     let report = session_report_enabled(conn, principal.household_id).await?;
     if report {
         event.not_assessed_n = Some(i32::try_from(not_assessed).unwrap_or(i32::MAX));
@@ -941,11 +969,43 @@ async fn write_tool_audit(
     } else {
         event.args_summary = Some(args_summary(args));
     }
-    write_audit(conn, &event).await?;
-    Ok(())
+    write_audit_row(conn, &event).await
 }
 
 // ---------------------------------------------------------------- pipeline ----
+
+/// How long a call whose last commit failed waits for its own transaction to end. A commit that the database still
+/// carries out ends well within this time. A transaction that stays open longer has lost its server, and the database
+/// can take hours to notice.
+const LOST_COMMIT_WAIT: &str = "set local lock_timeout = '10s'";
+
+/// Count a call that gave no answer. `row` is the audit row of a call whose last commit failed: the last value
+/// tells whether that row is stored, and with it the whole call. The one before it is false when the token is gone.
+async fn count_or_find(
+    rt: &Runtime,
+    token_id: Uuid,
+    day: NaiveDate,
+    name: &str,
+    row: Option<AuditRow>,
+) -> Result<(Transaction<'static, Postgres>, bool, bool), Error> {
+    let mut tx = rt.pool.begin().await?;
+    // Count first, then ask. The call's own transaction may still run in the database, and it holds the usage
+    // row of this token and day. The count waits for that row, so it returns only when that transaction is over,
+    // and the answer cannot change any more. A deleted token is no exception: its usage row goes with it, so the
+    // deletion waited too. When the wait runs out, nothing is known of the call.
+    if row.is_some() {
+        sqlx::query(LOST_COMMIT_WAIT).execute(&mut *tx).await?;
+    }
+    let counted = limits::count_refused(&mut tx, token_id, day).await?;
+    if row.is_some() {
+        sqlx::query("reset lock_timeout").execute(&mut *tx).await?;
+    }
+    let stored = match row {
+        Some(row) => is_stored(&mut tx, row, token_id, name).await?,
+        None => false,
+    };
+    Ok((tx, counted, stored))
+}
 
 /// Run one tools/call and return the CallToolResult as JSON.
 pub async fn execute(
@@ -965,6 +1025,9 @@ pub async fn execute(
         egress,
     } = Admission::take(rt, principal, false).await?;
     let spec = spec(name);
+    // the audit row, the answer and the error of a call whose last commit was not confirmed: the database may have
+    // carried it out
+    let mut unheard: Option<(AuditRow, Sealed, Fail)> = None;
     let outcome: Result<Sealed, ToolError> = async {
         if gone {
             return Err(v2_contract::scope_missing());
@@ -1014,10 +1077,15 @@ pub async fn execute(
         )
         .await
         {
-            Ok(v) => {
-                tx.commit().await.map_err(|e| tool_error_of(Fail::from(e), name))?;
-                Ok(v)
-            }
+            Ok((v, row)) => match tx.commit().await {
+                Ok(()) => Ok(v),
+                Err(e) => {
+                    tracing::warn!(error = %e, "tool {name}: its last commit was not confirmed");
+                    unheard = Some((row, v, Fail::from(e)));
+                    // what the call failed with is told only once its row is known to be missing
+                    Err(internal())
+                }
+            },
             Err(f) => Err(tool_error_of(f, name)),
         }
     }
@@ -1025,8 +1093,22 @@ pub async fn execute(
     match outcome {
         Ok(v) => Ok(v),
         Err(mut err) => {
-            let mut tx = rt.pool.begin().await?;
-            if !limits::count_refused(&mut tx, token_id, day).await? {
+            let row = unheard.as_ref().map(|(row, ..)| *row);
+            let (mut tx, counted, stored) = match count_or_find(rt, token_id, day, name, row).await {
+                Ok(found) => found,
+                Err(e) if row.is_some() && spec.is_some_and(|s| !s.read_only) => {
+                    tracing::error!(error = %e, "tool {name}: nothing tells whether its last commit is stored");
+                    return Ok(egress.tool_error(&outcome_unknown(name, &args), v2_call(spec, &args)));
+                }
+                Err(e) => return Err(e),
+            };
+            match unheard {
+                // the call is stored with its count and its audit row, and the second count goes with `tx`
+                Some((_, answer, _)) if stored => return Ok(answer),
+                Some((.., failed)) => err = tool_error_of(failed, name),
+                None => {}
+            }
+            if !counted {
                 // the token is gone, so the refusal no longer names what it reached
                 err = v2_contract::scope_missing();
             }
@@ -1175,6 +1257,7 @@ fn validate_args(spec: &ToolSpec, args: &Map<String, Value>) -> ToolResult<()> {
     Ok(())
 }
 
+/// The answer of a call and its audit row, both written in the transaction of `conn`.
 #[allow(clippy::too_many_arguments)]
 async fn run(
     conn: &mut PgConnection,
@@ -1188,7 +1271,7 @@ async fn run(
     day: NaiveDate,
     verification: imports::Verification,
     egress: &Egress,
-) -> ToolResult<Sealed> {
+) -> ToolResult<(Sealed, AuditRow)> {
     let v2 = spec.is_v2();
     if !v2 || !spec.profile_bound {
         let profiles = access::accessible_profiles(&mut *conn, principal).await?;
@@ -1549,16 +1632,17 @@ async fn run(
         e.resource_ids = Some(ids);
     }
     let not_assessed = env.get("not_assessed").and_then(Value::as_array).map_or(0, Vec::len);
-    write_tool_audit(conn, e, principal, Some(spec), args, not_assessed).await?;
+    let row = write_tool_audit(conn, e, principal, Some(spec), args, not_assessed).await?;
     let mut content = vec![json!({"type": "text", "text": body_text})];
     content.extend(extra_content);
-    Ok(sealed.frame(|env| {
+    let answer = sealed.frame(|env| {
         json!({
             "content": content,
             "structuredContent": env,
             "isError": false,
         })
-    }))
+    });
+    Ok((answer, row))
 }
 
 /// Call before filtering, counting, sorting or limiting a domain collection.
@@ -1941,6 +2025,35 @@ mod tests {
         sorted.sort();
         assert_eq!(names, sorted);
         assert_eq!(VALIDATORS.len(), REGISTRY.len());
+    }
+
+    /// Issue 640: only a call that means the same person again, or a second cancellation, is safe to send again.
+    #[test]
+    fn a_lost_call_is_safe_to_repeat_only_when_it_names_its_profile() {
+        let id = "3f2c9a4e-8b1d-4c7a-9e2f-5a6b7c8d9e0f";
+        let cases = [
+            ("propose", json!({"profile": "alex", "request_id": id}), true),
+            ("propose", json!({"profile": id, "request_id": id}), true),
+            ("propose", json!({"request_id": id}), false),
+            ("propose", json!({"profile": null, "request_id": id}), false),
+            ("propose", json!({"profile": "", "request_id": id}), false),
+            ("propose", json!({"profile": "me", "request_id": id}), false),
+            ("propose_change", json!({"profile": "me", "request_id": id}), false),
+            ("propose", json!({"profile": "alex"}), false),
+            ("propose", json!({"profile": "alex", "request_id": null}), false),
+            ("cancel_import", json!({"profile": "me"}), true),
+        ];
+        for (tool, args, safe) in cases {
+            let told = outcome_unknown(tool, args.as_object().expect("an object"))
+                .fix
+                .unwrap_or_default();
+            assert_eq!(
+                told.starts_with("Send the same call again"),
+                safe,
+                "{tool} {args}: {told}"
+            );
+            assert_eq!(told.starts_with("Ask the person"), !safe, "{tool} {args}: {told}");
+        }
     }
 
     #[test]

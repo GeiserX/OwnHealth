@@ -42,3 +42,4 @@ zip.workspace = true
 ownhealth-auth.workspace = true
 ownhealth-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true

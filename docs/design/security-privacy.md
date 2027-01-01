@@ -485,7 +485,7 @@ Every release, before the tag:
 - [ ] Injection fixtures (section 4.3) pass, and each was shown failing on a broken build.
 - [ ] `read:documents_text` off by default on new tokens; `read:genome_raw` cap enforced.
 - [ ] Every `propose` lands in the review queue; grounding gate active (v0.2+).
-- [ ] Audit table rejects UPDATE and DELETE; every MCP call writes one event; no payloads in the log (grep the log for fixture marker strings).
+- [ ] Audit table rejects UPDATE and DELETE; every MCP call writes one event for the call (at most one when the database stops answering during it); no payloads in the log (grep the log for fixture marker strings).
 - [ ] App logs contain no health values, names or document text (same marker grep over app logs).
 - [ ] Backup and restore test passes on a fresh instance; broken-snapshot fixture fails it.
 - [ ] Full export round-trip (designed, not built yet) gives the same `state_hash` per profile.

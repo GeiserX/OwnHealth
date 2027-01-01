@@ -16,7 +16,7 @@ use ownhealth_core::Runtime;
 use ownhealth_core::access::{accessible_profiles, get_profile, majority, today};
 use ownhealth_core::audit::show_for_a_minor;
 use ownhealth_core::cycle_reach::{audit_rows_sql, readers};
-use ownhealth_core::documents::import_transfer;
+use ownhealth_core::documents::{import_transfer, upload_digests};
 use ownhealth_core::pyjson::pydantic_datetime_utc;
 use ownhealth_genome::clinvar::{events_not_read_of_age, without_events};
 use serde_json::{Value, json};
@@ -27,6 +27,9 @@ use super::auth::{R, detail, ok};
 use super::summary_check;
 use crate::extract::{Caller, SessionCaller};
 use crate::validate;
+
+/// The `resource_type` of an upload.
+const UPLOAD: &str = "upload";
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -139,6 +142,19 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
     }
     // an event that only a guardian read has no reader any more: the entry stays, without its id
     let gone = events_not_read_of_age(&mut tx, &of_age).await?;
+    // an upload is logged by the digests of its files: one of a file the reader may not open shows empty (#599)
+    let mut uploads: HashMap<Uuid, Vec<String>> = HashMap::new();
+    for r in rows.iter().filter(|r| r.resource_type.as_deref() == Some(UPLOAD)) {
+        if let (Some(profile), Some(digests)) = (r.profile_id, &r.resource_ids) {
+            uploads.entry(profile).or_default().extend(digests.iter().cloned());
+        }
+    }
+    let mut open = HashMap::new();
+    for perm in &perms {
+        if let Some(digests) = uploads.get(&perm.profile.id) {
+            open.insert(perm.profile.id, upload_digests(&mut tx, perm, digests).await?);
+        }
+    }
     tx.commit().await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -152,6 +168,15 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
             let mut resource_ids = r.resource_ids.unwrap_or_default();
             import_transfer::without_landed_ids(Some(&r.action), r.resource_type.as_deref(), &mut resource_ids);
             summary_check::without_printed_records(r.tool.as_deref(), &mut resource_ids);
+            if r.resource_type.as_deref() == Some(UPLOAD) {
+                let open = r.profile_id.and_then(|id| open.get(&id));
+                for digest in &mut resource_ids {
+                    if !open.is_some_and(|open| open.shows(digest)) {
+                        digest.clear();
+                    }
+                }
+            }
+            let sized = import_transfer::logs_a_size(Some(&r.action), r.resource_type.as_deref());
             let mut entry = json!({
                 "id": r.id,
                 "ts": pydantic_datetime_utc(&r.ts),
@@ -164,7 +189,7 @@ async fn audit_log(State(rt): State<Runtime>, SessionCaller(p): SessionCaller, Q
                 "resource_type": &r.resource_type,
                 "resource_ids": resource_ids,
                 "src_ids": r.src_ids.unwrap_or_default(),
-                "args_summary": r.args_summary,
+                "args_summary": r.args_summary.filter(|_| !sized),
                 "rows_out": r.rows_out,
                 "bytes_out": r.bytes_out,
                 "result_kind": r.result_kind,

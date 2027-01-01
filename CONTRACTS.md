@@ -112,8 +112,10 @@ and `tools`. A tool row contains `tool`, `calls`, `not_assessed_calls`, `not_ass
 `budget_cuts`, `denied`, `errors`, and `arg_bytes`. The two assessment counts are calls
 with at least one unassessed item and the total number of those items. `budget_cuts` counts answers
 cut to fit the token budget; a call refused because a daily limit ran out counts as `denied`.
-`arg_bytes` sums the UTF-8 byte lengths of the compact JSON argument objects. A session is an estimate. It groups recorded
-calls from the same token until a gap of at least 30 minutes or an unrecorded call.
+`arg_bytes` sums the UTF-8 byte lengths of the compact JSON argument objects. It is null for
+`append_import_chunk`, because the length of those calls tells the size of the file. A session is
+an estimate. It groups recorded calls from the same token until a gap of at least 30 minutes or an
+unrecorded call.
 
 `PUT /api/mcp/session-report/consent` takes and returns `{enabled: boolean}`. Turning collection
 on needs a fresh step-up (403 `step_up_required`); turning it off does not. Each change writes
@@ -217,11 +219,14 @@ Rules every tool follows (mcp.md 3, 9):
 - Free text is `{"trust": "untrusted_text", "origin": <pdf_text_layer|ocr|email_subject|fhir_note|
   agent_note|person_note>, "text": ...}` via `core::text::untrusted`.
 - Tool errors are `isError: true` with `code`, `message`, `fix` (`profile_not_granted`, `scope_missing`,
-  `rate_limited`, `egress_budget_exhausted`, `genome_lookup_cap`, `propose_cap`, `bad_input`).
+  `rate_limited`, `egress_budget_exhausted`, `genome_lookup_cap`, `propose_cap`, `bad_input`,
+  `outcome_unknown` when the database stops answering while a call that writes is being saved, or the
+  transaction of that call is still open ten seconds later).
 - Limits per token (mcp.md 9.4): 60 calls/min burst 20; 2 000 facts and 2 MB per day; 200 lookups per
   day; 50 proposals per day, 200 rows per call. Counters live in Postgres.
-- Every call writes one `audit_event` (`via = "mcp"`, `tool`, codes and ids only, free-text args
-  hashed with `hash_arg`).
+- Every call writes one `audit_event` for the call (`via = "mcp"`, `tool`, codes and ids only, free-text args
+  hashed with `hash_arg`). While the database does not answer there is at most one: the call ends in
+  `outcome_unknown` or an internal error, and its event is stored only if its last commit arrived.
 - `propose` never auto-accepts; failed rows are queued and marked, never dropped.
 
 Derived wearable series (1600):
