@@ -15,16 +15,18 @@ use ownhealth_auth::sessions;
 use ownhealth_auth::testing::sha256_hex;
 use ownhealth_auth::tokens::{TokenIn, create_token};
 use ownhealth_core::Runtime;
-use ownhealth_core::access::{Principal, all_scopes, create_user, set_grant};
+use ownhealth_core::access::{Principal, all_scopes, create_user, effective_permission, set_grant};
 use ownhealth_core::audit::{AuditEvent, write_audit};
 use ownhealth_core::blobs::BlobOwner;
 use ownhealth_core::demo::{Family, create_rivera_family};
 use ownhealth_core::documents::{CYCLE_DOC_TYPE, DigestKey, NewDocument, create_document, import_transfer};
 use ownhealth_core::provenance::{SrcIn, create_src};
-use ownhealth_core::review::{ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItemIn, create_item};
+use ownhealth_core::review::{
+    ChangeDraft, ChangeOp, MCP_CHANGE_KIND, McpChange, ReviewItem, ReviewItemIn, create_item,
+};
 use ownhealth_core::testing::TestDb;
 use ownhealth_genome::{clinvar, fact_id, synthetic, withdrawal};
-use ownhealth_mcp::review_shown::SCAN_BATCH;
+use ownhealth_mcp::review_shown::{SCAN_BATCH, shown_per_document};
 use ownhealth_ops::export::{ExportReach, export_profile_for};
 use regex::{Captures, Regex};
 use serde_json::{Map, Value, json};
@@ -3526,72 +3528,217 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountQueries {
     }
 }
 
+impl Env {
+    /// From now on every query of the app is logged, so [`CountQueries`] counts it.
+    async fn log_queries(&mut self) -> R {
+        let options = self.db.url.parse::<PgConnectOptions>()?.log_statements("warn".parse()?);
+        self.rt.pool = PgPoolOptions::new().connect_with(options).await?;
+        self.app = Router::new()
+            .nest("/api", ownhealth_api::router())
+            .with_state(self.rt.clone());
+        Ok(())
+    }
+
+    /// `n` open alerts of Lucía, one second apart, for her guardians or for her. The ones with the higher `first` are
+    /// older. A sensitive change is hidden from the guardians, and the words of her own alert withhold it.
+    async fn store_alerts(&self, first: i64, n: i32, minor: bool, sensitive: bool) -> R {
+        let alerts = "with e as (insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
+             adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) select d.profile_id, d.id, $2 + n, \
+             'significance_changed', 'TPMT', $5, false, false, '{}', '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', \
+             '2026-10-12', true, (select f.fact_id from genome_finding f where f.dataset_id = d.id \
+             and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) \
+             from genome_dataset d, generate_series(1, $3) n where d.profile_id = $1 returning id, variation_id, dataset_id), \
+             reader as (insert into genome_event_reader (event_id) select id from e), \
+             item as (insert into review_item (household_id, profile_id, kind, ref_table, ref_id, document_id, reasons, payload, \
+             created_at) select p.household_id, p.id, 'genome_reinterpretation', 'genome_event', e.id, d.document_id, '{clinvar_change}', \
+             jsonb_build_object('event_id', e.id, 'withheld', $5 and not $4, 'unconfirmed', false, 'release_from', '2026-10-05', \
+             'release_to', '2026-10-12'), now() - make_interval(secs => e.variation_id) \
+             from e join genome_dataset d on d.id = e.dataset_id join profile p on p.id = d.profile_id returning id, ref_id) \
+             insert into clinvar_alert (item_id, profile_id, variation_id, release_to, minor) \
+             select item.id, $1, e.variation_id, '2026-10-12', $4 from item join e on e.id = item.ref_id";
+        let made = sqlx::query(alerts)
+            .bind(self.fam.profile("lucia"))
+            .bind(first)
+            .bind(n)
+            .bind(minor)
+            .bind(sensitive)
+            .execute(&self.db.pool)
+            .await?;
+        assert_eq!(made.rows_affected(), u64::try_from(n)?);
+        Ok(())
+    }
+
+    /// 50 items of Lucía's inbox after the first `offset`, and how many queries they cost.
+    async fn page_of_alerts(&self, offset: usize) -> anyhow::Result<(usize, Value)> {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountQueries(queries.clone()));
+        let uri = format!("/api/review?status=open&profile=lucia&limit=50&offset={offset}");
+        let (status, page) = self.app("alex", None, &uri).with_subscriber(subscriber).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(50), "a full page: {page}");
+        Ok((queries.load(Ordering::Relaxed), page))
+    }
+}
+
 /// The guardians open a full page of the inbox. A thousand older alerts of the person cost no query more, because the
-/// query of the list leaves them out. Alerts of the guardians whose change is hidden now cost five logged queries for
-/// 200 of them, in the list and in the count: the next batch, one question for the whole batch, and three around that
-/// question, which open its savepoint with JIT off and end it.
+/// query of the list leaves them out. Alerts of the guardians whose change is hidden now cost seven logged queries for
+/// 200 of them, in the list and in the count: the next batch, two for whether she is a minor still, one question for the
+/// whole batch, and three around that question, which open its savepoint with JIT off and end it.
 #[tokio::test]
 async fn a_page_costs_the_same_with_a_thousand_alerts_of_the_other_reader() -> R {
     let mut e = env().await?;
     e.child(false).await?;
-    let options = e.db.url.parse::<PgConnectOptions>()?.log_statements("warn".parse()?);
-    e.rt.pool = PgPoolOptions::new().connect_with(options).await?;
-    e.app = Router::new()
-        .nest("/api", ownhealth_api::router())
-        .with_state(e.rt.clone());
-    let alerts = "with e as (insert into genome_event (profile_id, dataset_id, variation_id, kind, gene, sensitive, \
-         adult_onset, carrier, old, new, release_from, release_to, alerted, fact_id) select d.profile_id, d.id, $2 + n, \
-         'significance_changed', 'TPMT', $5, false, false, '{}', '{\"class\": \"plp\", \"stars\": 2}', '2026-10-05', \
-         '2026-10-12', true, (select f.fact_id from genome_finding f where f.dataset_id = d.id \
-         and not (f.sensitive or f.adult_onset or f.carrier) order by f.fact_id limit 1) \
-         from genome_dataset d, generate_series(1, $3) n where d.profile_id = $1 returning id, variation_id, dataset_id), \
-         reader as (insert into genome_event_reader (event_id) select id from e), \
-         item as (insert into review_item (household_id, profile_id, kind, ref_table, ref_id, document_id, reasons, payload, \
-         created_at) select p.household_id, p.id, 'genome_reinterpretation', 'genome_event', e.id, d.document_id, '{clinvar_change}', \
-         jsonb_build_object('event_id', e.id, 'withheld', false, 'unconfirmed', false, 'release_from', '2026-10-05', \
-         'release_to', '2026-10-12'), now() - make_interval(secs => e.variation_id) \
-         from e join genome_dataset d on d.id = e.dataset_id join profile p on p.id = d.profile_id returning id, ref_id) \
-         insert into clinvar_alert (item_id, profile_id, variation_id, release_to, minor) \
-         select item.id, $1, e.variation_id, '2026-10-12', $4 from item join e on e.id = item.ref_id";
-    let store = async |first: i64, n: i32, minor: bool, hidden: bool| -> R {
-        let made = sqlx::query(alerts)
-            .bind(e.fam.profile("lucia"))
-            .bind(first)
-            .bind(n)
-            .bind(minor)
-            .bind(hidden)
-            .execute(&e.db.pool)
-            .await?;
-        assert_eq!(made.rows_affected(), u64::try_from(n)?);
-        Ok(())
-    };
-    let page = async || -> anyhow::Result<(usize, Value)> {
-        let queries = Arc::new(AtomicUsize::new(0));
-        let subscriber = tracing_subscriber::registry().with(CountQueries(queries.clone()));
-        let uri = "/api/review?status=open&profile=lucia&limit=50";
-        let (status, page) = e.app("alex", None, uri).with_subscriber(subscriber).await?;
-        assert_eq!(status, StatusCode::OK, "{page}");
-        assert_eq!(page["items"].as_array().map(Vec::len), Some(50), "a full page: {page}");
-        Ok((queries.load(Ordering::Relaxed), page))
-    };
-    store(2_000_000, 60, true, false).await?;
+    e.log_queries().await?;
+    e.store_alerts(2_000_000, 60, true, false).await?;
     // the first request also asks for what the app keeps
-    page().await?;
-    let (queries, alone) = page().await?;
+    e.page_of_alerts(0).await?;
+    let (queries, alone) = e.page_of_alerts(0).await?;
     assert!(queries > 0, "the statements are counted");
-    store(3_000_000, 1000, false, false).await?;
+    e.store_alerts(3_000_000, 1000, false, false).await?;
     assert_eq!(
-        page().await?,
+        e.page_of_alerts(0).await?,
         (queries, alone.clone()),
         "a thousand alerts of the person"
     );
-    store(4_000_000, 1000, true, true).await?;
+    e.store_alerts(4_000_000, 1000, true, true).await?;
     let batches = 1000 / usize::try_from(SCAN_BATCH)?;
     assert_eq!(
-        page().await?,
-        (queries + 2 * 5 * batches, alone),
+        e.page_of_alerts(0).await?,
+        (queries + 2 * 7 * batches, alone),
         "a thousand alerts of the guardians that do not show"
     );
+    Ok(())
+}
+
+/// Alerts that show are decided a batch at a time too, in the counts and on the way to a later page. A thousand more of
+/// them cost what their batches ask, and nothing for each alert (#602).
+#[tokio::test]
+async fn a_thousand_more_alerts_that_show_ask_nothing_each() -> R {
+    for (years, sensitive) in [(8, false), (30, false), (30, true)] {
+        let case = format!("{years} years old, sensitive {sensitive}");
+        let mut e = env().await?;
+        e.child(false).await?;
+        e.born("lucia", years).await?;
+        e.log_queries().await?;
+        let minor = years < 18;
+        e.store_alerts(3_000_000, 60, minor, sensitive).await?;
+        // the first request also asks for what the app keeps
+        e.page_of_alerts(0).await?;
+        let (few, first) = e.page_of_alerts(0).await?;
+        e.store_alerts(2_000_000, 1000, minor, sensitive).await?;
+        let (many, page) = e.page_of_alerts(0).await?;
+        assert_eq!(page["items"], first["items"], "the oldest alerts, {case}");
+        let open = [&first, &page].map(|p| p["open_by_kind"]["genome_reinterpretation"].as_u64());
+        assert_eq!(open, [Some(60), Some(1060)], "{case}");
+        let batches = 1000 / usize::try_from(SCAN_BATCH)?;
+        assert!(many <= few + 10 * batches, "{few} queries, then {many}, {case}");
+        let (later, _) = e.page_of_alerts(1000).await?;
+        assert!(
+            later <= many + 10 * batches,
+            "{many} queries, {later} for a later page, {case}"
+        );
+    }
+    Ok(())
+}
+
+/// The inbox and its counts have the alerts that [`clinvar::alert_shown`] shows one by one, in the order they were made
+/// on every page size: of a minor and of a person of age, with a change that is withheld, one that is not on file any
+/// more, and an alert of an older app, which has no row of its own (#602).
+#[tokio::test]
+async fn the_inbox_has_the_alerts_that_show_one_by_one() -> R {
+    // the guardians have neither the three that are kept back nor the one without its change
+    for (years, shown) in [(8, 2), (30, 6)] {
+        let e = env().await?;
+        e.child(false).await?;
+        e.born("lucia", years).await?;
+        for (first, minor) in [(2_000_000, true), (3_000_000, false)] {
+            e.store_alerts(first, 3, minor, false).await?;
+            e.store_alerts(first + 100, 3, minor, true).await?;
+            let gone = "update review_item set ref_id = gen_random_uuid() \
+                 where id = (select item_id from clinvar_alert where variation_id = $1)";
+            let gone = sqlx::query(gone).bind(first + 1).execute(&e.db.pool).await?;
+            assert_eq!(gone.rows_affected(), 1);
+        }
+        let older = sqlx::query("delete from clinvar_alert where variation_id = 3000002")
+            .execute(&e.db.pool)
+            .await?;
+        assert_eq!(older.rows_affected(), 1);
+
+        let person = e.fam.profile("lucia");
+        let mut c = e.db.pool.acquire().await?;
+        let perm = effective_permission(&mut c, &e.guardian(), person).await?;
+        let stored: Vec<ReviewItem> = sqlx::query_as(
+            "select * from review_item where profile_id = $1 and kind = 'genome_reinterpretation' order by created_at, id",
+        )
+        .bind(person)
+        .fetch_all(&mut *c)
+        .await?;
+        assert_eq!(stored.len(), 12);
+        let mut one_by_one = Vec::new();
+        for item in &stored {
+            if let Some(payload) = clinvar::alert_shown(&mut c, item, &perm.profile).await? {
+                one_by_one.push(json!([item.id, payload]));
+            }
+        }
+        assert_eq!(one_by_one.len(), shown, "{years} years old");
+
+        for limit in [1, 2, 100] {
+            let mut inbox = Vec::new();
+            loop {
+                let uri = format!(
+                    "/api/review?profile=lucia&kind=genome_reinterpretation&limit={limit}&offset={}",
+                    inbox.len()
+                );
+                let (status, page) = e.app("alex", None, &uri).await?;
+                assert_eq!(status, StatusCode::OK, "{page}");
+                assert_eq!(page["open_by_kind"]["genome_reinterpretation"], json!(shown), "{page}");
+                let items = page["items"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    break;
+                }
+                inbox.extend(items.iter().map(|i| json!([i["id"], i["payload"]])));
+            }
+            assert_eq!(inbox, one_by_one, "{years} years old, {limit} on a page");
+        }
+        let file = stored[0]
+            .document_id
+            .ok_or_else(|| anyhow::anyhow!("an alert without its file"))?;
+        let of_file = shown_per_document(&mut c, &perm, &[file]).await?;
+        assert_eq!(of_file.get(&file), Some(&i64::try_from(shown)?), "{years} years old");
+    }
+    Ok(())
+}
+
+/// The list of minors is read once for each scan of the queue, and the household can change its age of majority after that. An alert
+/// whose reader changed is in no later batch (#602).
+#[tokio::test]
+async fn an_alert_whose_reader_changed_since_the_list_of_minors_is_left_out() -> R {
+    for (age, later) in [(18, 16), (16, 18)] {
+        let e = env().await?;
+        e.child(false).await?;
+        e.born("lucia", 17).await?;
+        e.majority(age).await?;
+        e.store_alerts(2_000_000, 3, age == 18, false).await?;
+        let person = e.fam.profile("lucia");
+        let mut c = e.db.pool.acquire().await?;
+        let minors = clinvar::minors_among(&mut c, &[person]).await?;
+        assert_eq!(minors.len(), usize::from(age == 18));
+        let mut alerts: Vec<ReviewItem> =
+            sqlx::query_as("select * from review_item where profile_id = $1 and kind = 'genome_reinterpretation'")
+                .bind(person)
+                .fetch_all(&mut *c)
+                .await?;
+        clinvar::leave_out_hidden_alerts(&mut c, &mut alerts, &minors).await?;
+        assert_eq!(alerts.len(), 3, "of age at {age}");
+
+        let changed = sqlx::query("update household_setting set value = $1 where key = 'age_of_majority'")
+            .bind(json!(later))
+            .execute(&mut *c)
+            .await?;
+        assert_eq!(changed.rows_affected(), 1);
+        clinvar::leave_out_hidden_alerts(&mut c, &mut alerts, &minors).await?;
+        assert_eq!(alerts.len(), 0, "of age at {age}, then at {later}");
+    }
     Ok(())
 }
 

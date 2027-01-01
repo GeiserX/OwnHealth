@@ -2508,34 +2508,45 @@ pub async fn minors_among(conn: &mut PgConnection, persons: &[Uuid]) -> Result<V
     Ok(minors)
 }
 
-/// Leave out the alerts whose change the guardians of a minor cannot read now, with one query for all of `items`.
-/// `minors`: the profiles that the minor rule applies to. Whose an alert is, the list itself asks.
+/// Leave out the alerts whose change the guardians of a minor cannot read now, or is not on file, with one query for all
+/// of `items`. `minors`: the profiles that the minor rule applied to when the list was asked. Whose an alert is, the list
+/// itself asks by them. The household can change its age of majority after that: an alert whose reader changed is left
+/// out too. Together they leave out what [`alert_shown`] does not show, so nobody has to ask it for each alert that stays.
 pub async fn leave_out_hidden_alerts(
     conn: &mut PgConnection,
     items: &mut Vec<ReviewItem>,
     minors: &[Uuid],
 ) -> Result<()> {
-    let of_a_minor = |i: &ReviewItem| i.kind == ALERT_KIND && i.profile_id.is_some_and(|id| minors.contains(&id));
-    let events: Vec<Uuid> = items
+    let person = |i: &ReviewItem| i.profile_id.filter(|_| i.kind == ALERT_KIND);
+    let persons: Vec<Uuid> = items
         .iter()
-        .filter(|i| of_a_minor(i))
-        .filter_map(|i| i.ref_id)
+        .filter_map(person)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    if events.is_empty() {
-        return Ok(());
+    let of_a_minor = |i: &ReviewItem| person(i).is_some_and(|id| minors.contains(&id));
+    if items.iter().any(of_a_minor) {
+        let events: Vec<Uuid> = items
+            .iter()
+            .filter(|i| of_a_minor(i))
+            .filter_map(|i| i.ref_id)
+            .collect();
+        let mut ask = crate::withdrawal::without_jit(&mut *conn).await?;
+        let read: HashSet<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select e.id, e.profile_id from genome_event e where e.id = any($1) and not {}",
+            hidden_from_guardians_sql("e", "null")
+        )))
+        .bind(&events)
+        .fetch_all(&mut *ask)
+        .await?
+        .into_iter()
+        .collect();
+        crate::withdrawal::jit_as_before(ask).await?;
+        items.retain(|i| !of_a_minor(i) || i.ref_id.zip(i.profile_id).is_some_and(|of| read.contains(&of)));
     }
-    let mut ask = crate::withdrawal::without_jit(conn).await?;
-    let hidden: HashSet<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select e.id from genome_event e where e.id = any($1) and {}",
-        hidden_from_guardians_sql("e", "null")
-    )))
-    .bind(&events)
-    .fetch_all(&mut *ask)
-    .await?
-    .into_iter()
-    .collect();
-    crate::withdrawal::jit_as_before(ask).await?;
-    items.retain(|i| !(of_a_minor(i) && i.ref_id.is_some_and(|id| hidden.contains(&id))));
+    // last, so that it is as late as the single check of an alert
+    let now = minors_among(&mut *conn, &persons).await?;
+    items.retain(|i| person(i).is_none_or(|id| now.contains(&id) == minors.contains(&id)));
     Ok(())
 }
 
