@@ -3503,8 +3503,8 @@ const FAR: (&str, i64, &str, &str) = ("9", 600_100, "C", "T");
 /// The findings that are always kept back.
 const HIDDEN: [&str; 4] = ["B", "H", "J", "K"];
 
-/// The findings by name. A and E show. B is kept back, and so are H, at the variant of A, and J and K, at [`FAR`]. The
-/// file says P/LP of B, H and J, and not of K. C and D show each other.
+/// The findings by name. A, E and M show, and M is another result at the variant of A. B is kept back, and so are H, at
+/// the variant of A, and J and K, at [`FAR`]. The file says P/LP of B, H and J, and not of K. C and D show each other.
 fn cast(names: &[&'static str], w: World) -> Vec<(&'static str, Value)> {
     let pair = |at: (&str, i64, &str, &str)| {
         let mut fact = synth("HFE", at, None);
@@ -3521,6 +3521,7 @@ fn cast(names: &[&'static str], w: World) -> Vec<(&'static str, Value)> {
                 "B" if w.unlisted => synth("DPYD", w.at(DPYD_OTHER), None),
                 "B" => made_up("carrier", w.at(DPYD_OTHER), None),
                 "H" => made_up("carrier", w.at(DPYD_REF), None),
+                "M" => made_up("monogenic_pathogenic", w.at(DPYD_REF), None),
                 "J" => made_up("carrier", FAR, None),
                 "K" => {
                     let mut fact = made_up("trait", FAR, None);
@@ -7753,5 +7754,264 @@ async fn the_line_that_the_person_has_gets_the_alert_of_the_guardians() -> R {
         "of age"
     );
     assert_eq!(days(&person), [("2026-10-01", "open")], "of age");
+    Ok(())
+}
+
+/// An alert on file: whether it is the guardians', its release, the genome file of its change, its state and whether it
+/// counts.
+type OnFile = (bool, String, i64, String, bool);
+
+async fn alerts_on_file(c: &mut PgConnection) -> anyhow::Result<Vec<OnFile>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select a.minor, a.release_to, {FILE_OF_DATASET}, r.status, a.counts from clinvar_alert a \
+         join review_item r on r.id = a.item_id join genome_event e on e.id = r.ref_id \
+         order by a.minor desc, a.release_to, a.item_id"
+    )))
+    .fetch_all(c)
+    .await?)
+}
+
+/// An open alert of the guardians (true) or of the person (false) that counts.
+fn open_alert(guardians: bool, release: &str, file: i64) -> OnFile {
+    (guardians, release.into(), file, "open".into(), true)
+}
+
+/// What a reader has of each alert: its release, its genome file and its state.
+fn files(read: &Read) -> Vec<(&str, i64, &str)> {
+    let with_file = |(a, (to, status)): (&Value, (_, _))| (to, a["file"].as_i64().unwrap_or_default(), status);
+    read.alerts.iter().zip(days(read)).map(with_file).collect()
+}
+
+/// Two genome files of a child tell the same upgrade, each of a finding of its own, A and M. The second one alone tells
+/// the downgrade before it.
+const TWO_RESULTS: [Step; 3] = [File("SECOND", &["M"]), Release(ONE, BLB), Release(ONE, PLP)];
+
+/// The finding that the guardians' alert is about is withdrawn: the alert names the other file in the same step. The
+/// person's own alert stays where it is (#600).
+#[tokio::test]
+async fn a_withdrawal_hands_the_alert_over_at_once() -> R {
+    the_second_file_has_the_alerts(&[Away("A")]).await
+}
+
+/// The same when the other finding was withdrawn and restored before (#600).
+#[tokio::test]
+async fn a_second_withdrawal_hands_the_alert_over_at_once() -> R {
+    the_second_file_has_the_alerts(&[Away("M"), Back("M"), Away("A")]).await
+}
+
+async fn the_second_file_has_the_alerts(after: &[Step]) -> R {
+    let e = env().await?;
+    let read = live_on(&e, World::default(), &["A"], &[&TWO_RESULTS[..], after].concat()).await?;
+    let now = read.last().map(files);
+    let both = vec![("2026-10-01", 2, "open"), ("2026-10-02", 2, "open")];
+    assert_eq!(now, Some(both), "the guardians");
+    let stored = [
+        open_alert(true, "2026-10-01", 2),
+        open_alert(true, "2026-10-02", 2),
+        open_alert(false, "2026-10-01", 2),
+        open_alert(false, "2026-10-02", 1),
+    ];
+    assert_eq!(alerts_on_file(&mut *e.conn().await?).await?, stored, "on file");
+    Ok(())
+}
+
+/// A person of age withdraws a finding that they have an alert about. The change leaves their list and the alert stays.
+/// They can close it then, and it stays closed after a restore and a start of the app (#600).
+#[tokio::test]
+async fn a_person_of_age_can_close_the_alert_of_a_finding_they_withdrew() -> R {
+    let steps = [Grown, Release(ONE, PLP), Away("A"), DismissShown, Back("A"), Start];
+    let e = env().await?;
+    let read = live_on(&e, World::default(), &["A"], &steps).await?;
+    let [_, _, away, closed, rest @ ..] = &read[..] else {
+        anyhow::bail!("{read:?}");
+    };
+    assert!(
+        away.entries.is_empty() && closed.entries.is_empty(),
+        "the list: {away:?}"
+    );
+    assert_eq!(files(away), [("2026-10-01", 1, "open")], "withdrawn");
+    for later in std::iter::once(closed).chain(rest) {
+        assert_eq!(files(later), [("2026-10-01", 1, "dismissed")]);
+    }
+    let guardians = open_alert(true, "2026-10-01", 1);
+    let person = (false, "2026-10-01".to_string(), 1, "dismissed".to_string(), true);
+    assert_eq!(
+        alerts_on_file(&mut *e.conn().await?).await?,
+        [guardians, person],
+        "on file"
+    );
+    Ok(())
+}
+
+/// The finding of two genome files is withdrawn, and the first file is retracted, which closes the alert of the
+/// guardians. The restore opens it for the second file in the same step (#600).
+#[tokio::test]
+async fn a_restore_opens_the_alert_of_the_other_file_at_once() -> R {
+    let e = env().await?;
+    let steps = [
+        File("SECOND", &["A"]),
+        Release(ONE, PLP),
+        Away("A"),
+        Retract(1),
+        Back("A"),
+    ];
+    let read = live_on(&e, World::default(), &["A"], &steps).await?;
+    let now = read.last().map(files);
+    assert_eq!(now, Some(vec![("2026-10-01", 2, "open")]), "the guardians");
+    let stored = [open_alert(true, "2026-10-01", 2), open_alert(false, "2026-10-01", 2)];
+    assert_eq!(alerts_on_file(&mut *e.conn().await?).await?, stored, "on file");
+    Ok(())
+}
+
+/// A chip and a genome file tell the same change. While the finding of the genome file is withdrawn, the alert says that
+/// a chip has it. The restore makes it the confirmed one in the same step, and it stays so when the guardians dismiss it
+/// (#600).
+#[tokio::test]
+async fn a_restore_confirms_the_alert_of_a_chip_at_once() -> R {
+    let steps = [
+        Chip("SECOND", &["M"]),
+        Release(ONE, BLB),
+        Release(ONE, PLP),
+        Away("A"),
+        Back("A"),
+        DismissShown,
+        Start,
+    ];
+    let of = |read: &Read| {
+        let alert = read.alerts.iter().find(|a| a["to"] == "2026-10-02");
+        alert.map(|a| (a["file"].clone(), a["unconfirmed"].clone(), a["status"].clone()))
+    };
+    let e = env().await?;
+    let read = live_on(&e, World::default(), &["A"], &steps[..5]).await?;
+    let confirmed = |status: &str| Some((json!(1), json!(false), json!(status)));
+    assert_eq!(read.last().and_then(of), confirmed("open"), "restored");
+    assert_eq!(read.last().map(|r| r.alerts.len()), Some(2), "restored");
+    let stored = [
+        open_alert(true, "2026-10-01", 2),
+        open_alert(true, "2026-10-02", 1),
+        open_alert(false, "2026-10-01", 2),
+        open_alert(false, "2026-10-02", 1),
+    ];
+    assert_eq!(alerts_on_file(&mut *e.conn().await?).await?, stored, "on file");
+    let read = live(&["A"], &steps).await?;
+    let chip = Some((json!(2), json!(true), json!("open")));
+    assert_eq!(read.get(3).and_then(of), chip, "withdrawn");
+    for after in &read[5..] {
+        assert_eq!(of(after), confirmed("dismissed"));
+    }
+    Ok(())
+}
+
+/// For a person with a second finding at the same variant that is kept back: a release that changes the stars of the
+/// record. That is no alert for somebody of age, and one for guardians.
+const STARS: Step = Reviewed(&[(ONE, PLP)], SINGLE);
+
+/// Somebody of age counts as a minor again while the finding is withdrawn. The restore gives them the alert
+/// that their guardians have, before the day they come of age (#600).
+#[tokio::test]
+async fn a_restore_gives_the_person_their_own_alert_before_they_come_of_age() -> R {
+    let steps = [Grown, STARS, Away("A"), Child, Back("A")];
+    let e = env().await?;
+    let read = live_on(&e, World::default(), &["A", "H"], &steps).await?;
+    let now = read.last().map(files);
+    assert_eq!(now, Some(vec![("2026-10-01", 1, "open")]), "the guardians");
+    let stored = [open_alert(true, "2026-10-01", 1), open_alert(false, "2026-10-01", 1)];
+    assert_eq!(alerts_on_file(&mut *e.conn().await?).await?, stored, "on file");
+    for of_age in [Grown, Majority(5)] {
+        let read = live(&["A", "H"], &[&steps[..], &[of_age]].concat()).await?;
+        let person = read.last();
+        let told = short(&[("2026-10-01", "stars_changed", true)]);
+        assert_eq!(person.map(in_short), Some(told), "{of_age:?}");
+        assert_eq!(person.map(days), Some(vec![("2026-10-01", "open")]), "{of_age:?}");
+    }
+    Ok(())
+}
+
+/// The same with a withdrawal while they count as a minor again. The guardians no longer read the change then, so the
+/// withdrawal gives the person no alert of it (#600).
+#[tokio::test]
+async fn a_withdrawal_gives_the_person_no_alert_of_what_it_hides() -> R {
+    let steps = [Grown, STARS, Child, Away("A")];
+    let e = env().await?;
+    let read = live_on(&e, World::default(), &["A", "H"], &steps).await?;
+    assert_eq!(read.last().map(|r| r.alerts.len()), Some(0), "the guardians");
+    let stored = [open_alert(true, "2026-10-01", 1)];
+    assert_eq!(alerts_on_file(&mut *e.conn().await?).await?, stored, "on file");
+    let read = live(&["A", "H"], &[&steps[..], &[Grown]].concat()).await?;
+    let person = read.last();
+    let told = short(&[("2026-10-01", "stars_changed", false)]);
+    assert_eq!(person.map(in_short), Some(told));
+    assert_eq!(person.map(|p| p.alerts.len()), Some(0));
+    Ok(())
+}
+
+/// A finding is restored without what follows from it, as an earlier build did it: the person's own alert is missing.
+/// While they are a minor, the next start of the app gives it to them. A second start adds none (#600).
+#[tokio::test]
+async fn a_start_gives_a_minor_the_alert_that_a_restore_left_out() -> R {
+    let e = env().await?;
+    let steps = [Grown, STARS, Away("A"), Child];
+    live_on(&e, World::default(), &["A", "H"], &steps).await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let done = sqlx::query(
+        "update genome_finding_withdrawal set restored_at = clock_timestamp() where profile_id = $1 \
+         and restored_at is null",
+    )
+    .bind(lucia)
+    .execute(&mut *c)
+    .await?;
+    assert_eq!(done.rows_affected(), 1, "the restore");
+    let (guardians, person) = (open_alert(true, "2026-10-01", 1), open_alert(false, "2026-10-01", 1));
+    assert_eq!(
+        alerts_on_file(&mut c).await?,
+        std::slice::from_ref(&guardians),
+        "before a start"
+    );
+    let both = [guardians, person];
+    for start in 1..=2 {
+        ownhealth_genome::ingest::recheck_stored_flags(&e.db.pool).await?;
+        assert_eq!(alerts_on_file(&mut c).await?, both, "after start {start}");
+    }
+    set_age(&mut c, lucia, 30).await?;
+    let person = read(&mut c, lucia).await?;
+    assert_eq!(in_short(&person), short(&[("2026-10-01", "stars_changed", true)]));
+    assert_eq!(days(&person), [("2026-10-01", "open")]);
+    Ok(())
+}
+
+/// The finding of the first file waits while two other files tell an upgrade and a downgrade. One of these is retracted
+/// during a withdrawal, and the restore brings the alerts to the last one. The first file then tells the same downgrade
+/// in the next release. The guardians have its alert already, so the change is in the list without one (#600).
+#[tokio::test]
+async fn a_restore_keeps_the_next_release_from_telling_a_change_again() -> R {
+    let steps = [
+        File("SECOND", &["A"]),
+        File("THIRD", &["A"]),
+        Away("M"),
+        Release(ONE, PLP),
+        Release(ONE, BLB),
+        Away("A"),
+        Retract(2),
+        Back("M"),
+        Back("A"),
+        Release(ONE, BLB),
+    ];
+    let e = env().await?;
+    let read = live_on(&e, World::default(), &["M"], &steps).await?;
+    let now = read.last();
+    let alerts = vec![("2026-10-01", 3, "open"), ("2026-10-02", 3, "open")];
+    assert_eq!(now.map(files), Some(alerts), "the guardians");
+    let last = now.and_then(|r| r.entries.iter().find(|e| e["to"] == "2026-10-03"));
+    let last = last.map(|e| (e["file"].clone(), e["kind"].clone(), e["alerted"].clone()));
+    assert_eq!(last, Some((json!(1), json!(DOWN), json!(false))));
+    let stored = [
+        open_alert(true, "2026-10-01", 3),
+        open_alert(true, "2026-10-02", 3),
+        open_alert(false, "2026-10-01", 3),
+        open_alert(false, "2026-10-02", 3),
+        open_alert(false, "2026-10-03", 1),
+    ];
+    assert_eq!(alerts_on_file(&mut *e.conn().await?).await?, stored, "on file");
     Ok(())
 }

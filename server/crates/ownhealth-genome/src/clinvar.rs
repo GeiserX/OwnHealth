@@ -1124,9 +1124,14 @@ impl<'a> Apart<'a> {
 /// A finding still counts after its file was retracted: a closed alert and a stored change of that file stay on file, and
 /// each reader decides whether it lists the changes of a retracted file.
 pub fn other_reader_sql(event: &str, minor: bool) -> String {
+    other_reader_at_sql(event, minor, "null")
+}
+
+/// [`other_reader_sql`] with the withdrawals that hold at the instant `param` (null: now).
+fn other_reader_at_sql(event: &str, minor: bool, param: &str) -> String {
     let marked = format!("exists (select 1 from genome_event_reader gr where gr.event_id = {event}.id");
     if minor {
-        let supported = crate::withdrawal::supported_until_retracted_sql(event);
+        let supported = crate::withdrawal::supported_until_retracted_sql(event, param);
         format!("(not {marked} and gr.minor is not false and not gr.older) or not {supported})")
     } else {
         format!("{marked} and gr.minor)")
@@ -1134,12 +1139,13 @@ pub fn other_reader_sql(event: &str, minor: bool) -> String {
 }
 
 /// SQL that is true when the guardians of a minor cannot read the ClinVar event `event` now, and so have no alert of it:
-/// it is not theirs ([`other_reader_sql`]), the minor rule keeps it back, or its finding is withdrawn.
-fn hidden_from_guardians_sql(event: &str) -> String {
+/// it is not theirs ([`other_reader_sql`]), the minor rule keeps it back, or its finding is withdrawn at the instant
+/// `param` (null: now).
+fn hidden_from_guardians_sql(event: &str, param: &str) -> String {
     format!(
         "({event}.sensitive or {event}.adult_onset or {event}.carrier or {} or {})",
-        other_reader_sql(event, true),
-        crate::withdrawal::withdrawn_event_sql(event, "null", true, true)
+        other_reader_at_sql(event, true, param),
+        crate::withdrawal::withdrawn_event_sql(event, param, true, true)
     )
 }
 
@@ -1392,7 +1398,7 @@ async fn guardians_know(conn: &mut PgConnection, profile: Uuid, record: i64, rel
          join genome_event e on e.id = r.ref_id join genome_dataset d on d.id = e.dataset_id \
          where a.minor and a.profile_id = $1 and a.variation_id = $2 and a.release_to < $3 and {FILE_STANDS} and not {} \
          order by a.release_to desc limit 1",
-        hidden_from_guardians_sql("e")
+        hidden_from_guardians_sql("e", "null")
     )))
     .bind(profile)
     .bind(record)
@@ -2216,10 +2222,15 @@ async fn settle(
     new: Vec<Uuid>,
     retracted: Option<Uuid>,
 ) -> Result<Vec<(bool, String, i64)>> {
+    // A withdrawal or a restore in this transaction is later than its start, so `now()` does not see it. One instant for
+    // all that is asked here.
+    let when: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
     let minor = is_minor_now(&mut *conn, profile).await?;
     let mut new: HashSet<Uuid> = new.into_iter().collect();
     if minor {
-        new.extend(pass_on(&mut *conn, profile.id).await?);
+        new.extend(pass_on(&mut *conn, profile.id, when).await?);
     }
     ownhealth_core::review_locks::lock_clinvar_alerts(&mut *conn, profile.id).await?;
     // a current file before a replaced one, a genome file before a chip, then the oldest
@@ -2229,11 +2240,12 @@ async fn settle(
          from genome_event e join genome_dataset d on d.id = e.dataset_id \
          where e.profile_id = $1 and e.alerted and {FILE_STANDS} and ($2::uuid is null or d.document_id is distinct from $2) \
          order by d.status <> 'current', d.assay in ('chip', 'chip_imputed'), e.created_at, e.fact_id, e.id",
-        hidden_from_guardians_sql("e"),
+        hidden_from_guardians_sql("e", "$3"),
         other_reader_sql("e", false)
     )))
     .bind(profile.id)
     .bind(retracted)
+    .bind(when)
     .fetch_all(&mut *conn)
     .await?;
     let mut alerts: Vec<StoredAlert> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -2244,10 +2256,11 @@ async fn settle(
          and not (a.minor and {}) as reads \
          from clinvar_alert a join review_item r on r.id = a.item_id join genome_event e on e.id = r.ref_id \
          join genome_dataset d on d.id = e.dataset_id where a.profile_id = $1 order by r.created_at, r.id",
-        hidden_from_guardians_sql("e")
+        hidden_from_guardians_sql("e", "$3")
     )))
     .bind(profile.id)
     .bind(retracted)
+    .bind(when)
     .fetch_all(&mut *conn)
     .await?;
     let of_changes = changes.iter().map(|c| (c.release_to.clone(), c.variation_id));
@@ -2367,8 +2380,9 @@ struct PassedOn {
 /// change of a release that the person has no line for, if it says another class than their last line or is news to them.
 /// News is a change with an alert whose class is not the one of their own last alert for the record and file. If they
 /// have a line for that release, that line gets the alert, but only of a change that the guardians can read: a line that
-/// both read must not follow a finding that is kept back. Returns the changes that are new to the person.
-async fn pass_on(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
+/// both read must not follow a finding that is kept back. `when`: the instant of the caller's [`settle`]. Returns the
+/// changes that are new to the person.
+async fn pass_on(conn: &mut PgConnection, profile: Uuid, when: DateTime<Utc>) -> Result<Vec<Uuid>> {
     // of one release, the line of all findings together is the person's last one
     let mut lines: Vec<PassedOn> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select e.id, e.dataset_id, e.variation_id, e.release_to, e.new ->> 'class' as class, e.alerted, \
@@ -2379,9 +2393,10 @@ async fn pass_on(conn: &mut PgConnection, profile: Uuid) -> Result<Vec<Uuid>> {
          where o.dataset_id = e.dataset_id and o.variation_id = e.variation_id and g.minor and not g.older) \
          order by e.dataset_id, e.variation_id, e.release_to, e.created_at, m.minor is not distinct from false, \
          e.fact_id, e.id",
-        hidden_from_guardians_sql("e")
+        hidden_from_guardians_sql("e", "$2")
     )))
     .bind(profile)
+    .bind(when)
     .fetch_all(&mut *conn)
     .await?;
     let mut new = Vec::new();
@@ -2505,7 +2520,7 @@ pub async fn leave_out_hidden_alerts(
     }
     let hidden: HashSet<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select e.id from genome_event e where e.id = any($1) and {}",
-        hidden_from_guardians_sql("e")
+        hidden_from_guardians_sql("e", "null")
     )))
     .bind(&events)
     .fetch_all(conn)
@@ -2540,7 +2555,7 @@ pub async fn alert_shown(conn: &mut PgConnection, item: &ReviewItem, profile: &P
         return Ok(Some(payload));
     }
     let hidden = if minor {
-        hidden_from_guardians_sql("e")
+        hidden_from_guardians_sql("e", "null")
     } else {
         "false".into()
     };
