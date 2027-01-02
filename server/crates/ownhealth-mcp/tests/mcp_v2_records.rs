@@ -1886,6 +1886,140 @@ async fn fresh_ldl(w: &World, unit: &str) -> anyhow::Result<(Option<String>, Opt
     Ok((r.loinc, r.method))
 }
 
+/// The code, the group, the specimen and the value in the standard unit of a white cell count or a filtration rate
+/// after a correction of `row` with `fields`.
+async fn measured_after(w: &World, row: Value, fields: Value) -> anyhow::Result<Value> {
+    let mcp = w.connect(&w.tok().await?).await?;
+    let mut stored = json!({"category": "laboratory", "source_kind": "clinical"});
+    for (key, value) in row.as_object().into_iter().flatten() {
+        stored[key] = value.clone();
+    }
+    let row = observation(w, stored, SrcIn::manual(Some(w.user("alex")))).await?;
+    let queued = propose_correction(&mcp, row.id, fields).await?.ok();
+    let id = accept_correction(w, queued).await?;
+    let now = ownhealth_core::observations::get_observation(&mut *w.conn().await?, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("corrected row"))?;
+    let canonical = now.value_canonical.map(|v| v.normalize().to_string());
+    Ok(json!([
+        now.loinc,
+        now.alias_group,
+        now.specimen,
+        canonical,
+        now.unit_canonical
+    ]))
+}
+
+/// Cells counted in urine sediment: a correction that clears the code reads the name again, and the result stays
+/// in the specimen it was measured in.
+#[tokio::test]
+async fn a_correction_that_clears_the_code_keeps_cells_counted_in_urine_sediment() -> R {
+    let w = world().await?;
+    let row = json!({
+        "printed_name": "Leucocitos", "printed_value": "12", "value_num": "12", "printed_unit": "/campo",
+        "unit_ucum": "/[HPF]", "loinc": "5821-4", "alias_group": "urine_wbc_hpf", "specimen": "Urine sed",
+        "value_canonical": "12", "unit_canonical": "/[HPF]",
+    });
+    let now = measured_after(&w, row, json!({"value": "15", "loinc": null})).await?;
+    assert_eq!(now, json!(["5821-4", "urine_wbc_hpf", "Urine sed", "15", "/[HPF]"]));
+    Ok(())
+}
+
+/// Another name for white cells, sent with a cleared code, does not say blood.
+#[tokio::test]
+async fn a_new_name_that_says_no_specimen_keeps_cells_counted_in_urine_sediment() -> R {
+    let w = world().await?;
+    let row = json!({
+        "printed_name": "Leucocitos", "printed_value": "12", "value_num": "12", "printed_unit": "/campo",
+        "unit_ucum": "/[HPF]", "loinc": "5821-4", "alias_group": "urine_wbc_hpf", "specimen": "Urine sed",
+        "value_canonical": "12", "unit_canonical": "/[HPF]",
+    });
+    let now = measured_after(&w, row, json!({"name": "WBC", "loinc": null})).await?;
+    assert_eq!(now, json!(["5821-4", "urine_wbc_hpf", "Urine sed", "12", "/[HPF]"]));
+    Ok(())
+}
+
+/// A correct blood count that an earlier version left with the specimen of a urine card stays a blood count.
+#[tokio::test]
+async fn a_correction_that_clears_the_code_keeps_a_blood_count_with_a_urine_specimen() -> R {
+    let w = world().await?;
+    let row = json!({
+        "printed_name": "Leucocitos", "printed_value": "15", "value_num": "15", "printed_unit": "x10^3/µL",
+        "unit_ucum": "10*3/uL", "loinc": "6690-2", "alias_group": "wbc", "specimen": "Urine sed",
+        "value_canonical": "15", "unit_canonical": "10*3/uL",
+    });
+    let now = measured_after(&w, row, json!({"value": "16", "loinc": null})).await?;
+    assert_eq!(now, json!(["6690-2", "wbc", "Bld", "16", "10*3/uL"]));
+    Ok(())
+}
+
+/// Nor does another name for white cells turn it into a urine test.
+#[tokio::test]
+async fn a_new_name_keeps_a_blood_count_with_a_urine_specimen() -> R {
+    let w = world().await?;
+    let row = json!({
+        "printed_name": "Leucocitos", "printed_value": "15", "value_num": "15", "printed_unit": "x10^3/µL",
+        "unit_ucum": "10*3/uL", "loinc": "6690-2", "alias_group": "wbc", "specimen": "Urine sed",
+        "value_canonical": "15", "unit_canonical": "10*3/uL",
+    });
+    let now = measured_after(&w, row, json!({"name": "WBC", "loinc": null})).await?;
+    assert_eq!(now, json!(["6690-2", "wbc", "Bld", "15", "10*3/uL"]));
+    Ok(())
+}
+
+/// A result of urine sediment with a code we do not know: when the code is cleared, the result has none, but it
+/// still says that it is urine.
+#[tokio::test]
+async fn a_correction_that_clears_an_unknown_code_keeps_the_specimen() -> R {
+    let w = world().await?;
+    let row = json!({
+        "printed_name": "Leucocitos", "printed_value": "12", "value_num": "12", "printed_unit": "/campo",
+        "unit_ucum": "/[HPF]", "loinc": "99999-9", "alias_group": "leucocitos:loinc:99999-9",
+        "specimen": "Urine sed",
+    });
+    let now = measured_after(&w, row, json!({"value": "13", "loinc": null})).await?;
+    assert_eq!((&now[0], &now[2]), (&Value::Null, &json!("Urine sed")));
+    Ok(())
+}
+
+/// An estimated filtration rate, whose name was saved for a urine test afterwards.
+async fn filtration_rate_after(basis: Value, fields: Value) -> anyhow::Result<Value> {
+    use ownhealth_normalize::{AliasIn, add_alias};
+
+    let w = world().await?;
+    let name = "Filtrado glomerular (CKD-EPI 2021)";
+    let alias = AliasIn {
+        household_id: w.family.household_id,
+        profile_id: Some(w.pid("alex")),
+        alias: name,
+        alias_group: "urine_wbc_hpf",
+        ..AliasIn::default()
+    };
+    add_alias(&mut *w.conn().await?, &alias).await?;
+    let row = json!({
+        "printed_name": name, "printed_value": "92", "value_num": "92", "loinc": "98979-8",
+        "method": "ckd-epi-2021", "alias_group": "egfr", "specimen": "Ser/Plas/Bld", "ref_basis": basis,
+    });
+    measured_after(&w, row, fields).await
+}
+
+/// A correction that clears the code does not move it to the urine test.
+#[tokio::test]
+async fn a_correction_that_clears_the_code_never_takes_a_result_out_of_its_specimen() -> R {
+    let now = filtration_rate_after(Value::Null, json!({"value": "93", "loinc": null})).await?;
+    assert_eq!(now, json!(["98979-8", "egfr", "Ser/Plas/Bld", null, null]));
+    Ok(())
+}
+
+/// Nor does one that leaves the code out, where the method came from the name: the code is derived again with it.
+#[tokio::test]
+async fn a_correction_that_leaves_the_code_out_never_takes_a_result_out_of_its_specimen() -> R {
+    let basis = json!({"source": "printed", "lang": "es", "method_derived": true});
+    let now = filtration_rate_after(basis, json!({"value": "93"})).await?;
+    assert_eq!(now, json!(["98979-8", "egfr", "Ser/Plas/Bld", null, null]));
+    Ok(())
+}
+
 /// A method the old unit's note implied (`mg/dL (calc)`) is not the source's. A correction that
 /// removes the note derives the row as a fresh import of the corrected fields would.
 #[tokio::test]

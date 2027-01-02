@@ -2,6 +2,7 @@
 //! test_norm_units.py, test_norm_tables.py, test_norm_molar.py and the table-only cases of
 //! test_norm_resolve.py), with the same cases and expectations. Hypothesis tests are proptest here.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use ownhealth_normalize::{
@@ -620,7 +621,7 @@ fn an_unclear_limit_is_not_a_value() {
 fn test_derivation_version_names_code_and_tables() {
     let v = n::derivation_version();
     assert!(
-        v.starts_with("norm-0.1.10+t") && v.split("+t").nth(1).map(str::len) == Some(8),
+        v.starts_with("norm-0.1.11+t") && v.split("+t").nth(1).map(str::len) == Some(8),
         "{v}"
     );
     // a table edit changes the version, so rederive runs
@@ -1944,4 +1945,233 @@ fn a_pregnancy_band_could_judge_only_what_the_row_and_the_sex_say() {
         n::pregnancy_band_could_judge(banded, Some(&assumed), Some("female")),
         n::pregnancy_band_could_judge(banded, Some(&printed), Some("female"))
     );
+}
+
+/// A specimen, a code, and the code a second reading gives.
+type Moved = BTreeSet<(String, String, String)>;
+
+/// Every curated name, read under each specimen heading and in each unit its codes are printed in: what a
+/// second reading makes of the row as it was stored. Gives how many rows each specimen had, and the codes that
+/// changed.
+async fn read_twice() -> (BTreeMap<String, usize>, Moved) {
+    let mut rows = BTreeMap::new();
+    let mut moved = BTreeSet::new();
+    for alias in tables::aliases().values().flatten() {
+        let mut units: BTreeSet<Option<&str>> = BTreeSet::from([None, Some("/campo"), Some("/µL")]);
+        for heading in [None, Some("Urine"), Some("Bld"), Some("Ser/Plas")] {
+            let group = n::resolve::twin(&alias.alias_group, heading, None, false);
+            for code in tables::codes_by_group().get(&group).into_iter().flatten() {
+                units.extend(code.example_ucum.split(';').filter(|u| !u.is_empty()).map(Some));
+            }
+        }
+        for heading in [None, Some("Urine"), Some("Bld"), Some("Ser/Plas")] {
+            for unit in &units {
+                let row = |specimen| n::DeriveIn {
+                    printed_name: &alias.alias,
+                    printed_unit: *unit,
+                    unit_ucum: None,
+                    value: Some(d("1")),
+                    comparator: None,
+                    text_code: None,
+                    printed_value: Some("1"),
+                    range: None,
+                    printed_flag: None,
+                    lang: &alias.lang,
+                    specimen,
+                    method: None,
+                    provider: None,
+                    loinc: None,
+                    household_id: None,
+                    profile_id: None,
+                };
+                let (first, res, _) = n::derive(None, &row(heading)).await.unwrap_or_else(|e| panic!("{e}"));
+                let wrong = |r: &String| r == "name_partial" || r == "unit_dimension_mismatch";
+                let (Some(specimen), Some(code)) = (first.specimen, first.loinc) else {
+                    continue;
+                };
+                if res.reasons.iter().any(wrong) {
+                    continue; // waits for a person
+                }
+                *rows.entry(specimen.clone()).or_insert(0) += 1;
+                let (again, _, _) = n::derive(None, &row(Some(specimen.as_str())))
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let again = again.loinc.unwrap_or_default();
+                if again != code && !n::resolve::leaves_specimen(Some(&specimen), Some(&code), Some(&again), None) {
+                    moved.insert((specimen, code, again));
+                }
+            }
+        }
+    }
+    (rows, moved)
+}
+
+/// A stored result is read again by the specimen of its code, which for a urine sediment is no specimen a
+/// report names. It keeps its code all the same.
+#[tokio::test]
+async fn a_second_reading_keeps_the_code_of_a_urine_sediment() {
+    let (rows, moved) = read_twice().await;
+    assert!(rows.get("Urine sed").is_some_and(|n| *n > 0), "{rows:?}");
+    let moved: Vec<_> = moved.iter().filter(|(s, _, _)| s == "Urine sed").collect();
+    assert!(moved.is_empty(), "{moved:?}");
+}
+
+/// The same for every other specimen of the code table.
+#[tokio::test]
+async fn a_second_reading_keeps_the_code_of_every_other_specimen() {
+    let (rows, moved) = read_twice().await;
+    let specimens: BTreeSet<&str> = tables::loinc_codes().values().map(|c| c.system.as_str()).collect();
+    let read: BTreeSet<&str> = rows.keys().map(String::as_str).collect();
+    assert_eq!(read, specimens, "a specimen no name was read for");
+    let moved: Vec<_> = moved.iter().filter(|(s, _, _)| s != "Urine sed").collect();
+    assert!(moved.is_empty(), "{moved:?}");
+}
+
+/// The specimens of the code table that no report names are listed here. A new one in the table has to be looked
+/// at: a result stored with it keeps its code.
+#[test]
+fn the_specimens_no_report_names_are_known() {
+    let specimens: BTreeSet<&str> = tables::loinc_codes().values().map(|c| c.system.as_str()).collect();
+    let unnamed: Vec<&str> = specimens
+        .into_iter()
+        .filter(|s| n::resolve::specimen_code(Some(s)).is_none())
+        .collect();
+    assert_eq!(
+        unnamed,
+        [
+            "Arterial system",
+            "BldA",
+            "RBC",
+            "Ser/Plas/Bld",
+            "Urine sed",
+            "Urine+Ser/Plas",
+            "^Patient"
+        ]
+    );
+}
+
+/// Such a result takes only a code whose specimen goes together with its own.
+#[test]
+fn a_result_whose_specimen_no_report_names_takes_no_code_of_another_specimen() {
+    let leaves = |stored, old, new| n::resolve::leaves_specimen(Some(stored), Some(old), Some(new), None);
+    assert!(leaves("Urine sed", "5821-4", "6690-2"));
+    assert!(!leaves("Urine sed", "5821-4", "13945-1"));
+    // a blood count that carries the specimen of a urine card: nothing here holds it back from urine
+    assert!(!leaves("Urine sed", "6690-2", "5821-4"));
+    // eGFR (98979-8) against a urine code, against creatinine in serum, and against another formula
+    assert!(leaves("Ser/Plas/Bld", "98979-8", "5821-4"));
+    assert!(!leaves("Ser/Plas/Bld", "98979-8", "2160-0"));
+    assert!(!leaves("Ser/Plas/Bld", "98979-8", "62238-1"));
+    assert!(leaves("Arterial system", "8480-6", "6690-2"));
+    assert!(!n::resolve::leaves_specimen(
+        None,
+        Some("98979-8"),
+        Some("5821-4"),
+        None
+    ));
+}
+
+/// A name a person gives to cells counted in urine sediment moves them only where it says blood, or where it is the
+/// name of another test.
+#[test]
+fn a_new_name_moves_a_urine_sediment_only_where_it_says_so() {
+    for (name, new, stays) in [
+        ("WBC", "6690-2", true),
+        ("Glóbulos blancos", "6690-2", true),
+        // the word is part of the name here
+        ("White blood cells", "6690-2", true),
+        ("Leucocitos en orina", "6690-2", true),
+        ("Leucocitos en sangre", "6690-2", false),
+        ("Leukozyten (Blut)", "6690-2", false),
+        ("White blood cells in blood", "6690-2", false),
+        ("Leucocitos en sangre total", "6690-2", false),
+        // another test than the white cells: the name decides
+        ("Glucosa", "2345-7", false),
+    ] {
+        let leaves = n::resolve::leaves_specimen(Some("Urine sed"), Some("5821-4"), Some(new), Some(name));
+        assert_eq!(leaves, stays, "{name}");
+    }
+}
+
+/// A word for blood counts wherever it stands in the new name, in each language, but not inside the name of a cell.
+#[tokio::test]
+async fn a_word_for_blood_in_a_new_name_says_blood() {
+    let leaves = |name| n::resolve::leaves_specimen(Some("Urine sed"), Some("5821-4"), Some("6690-2"), Some(name));
+    for (lang, name) in [
+        ("es", "Leucocitos en sangre"),
+        ("es", "Leucocitos, sangre"),
+        ("es", "Leucocitos (sangre)"),
+        ("es", "Leucocitos, (sangre)"),
+        ("en", "WBC, blood"),
+        ("en", "WBC - blood"),
+        ("en", "Blood WBC"),
+        ("de", "Leukozyten, Blut"),
+        ("de", "(Blut) Leukozyten"),
+        ("fr", "Leucocytes, sang"),
+    ] {
+        let row = n::DeriveIn {
+            printed_name: name,
+            printed_unit: Some("x10^3/µL"),
+            unit_ucum: None,
+            value: Some(d("15")),
+            comparator: None,
+            text_code: None,
+            printed_value: Some("15"),
+            range: None,
+            printed_flag: None,
+            lang,
+            specimen: Some("Urine sed"),
+            method: None,
+            provider: None,
+            loinc: None,
+            household_id: None,
+            profile_id: None,
+        };
+        let (found, _, _) = n::derive(None, &row).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(found.loinc.as_deref(), Some("6690-2"), "{name}: what the name finds");
+        assert!(!leaves(name), "{name}");
+    }
+    for name in [
+        "Leucocitos",
+        "Glóbulos blancos",
+        "WBC",
+        "White blood cells",
+        "White blood cell count",
+        "WBC (white-blood-cell count)",
+        "Blood cells",
+        "Leukozyten",
+        "Weisse Blutkörperchen",
+        "Leucocytes",
+        "Globules blancs",
+    ] {
+        assert!(leaves(name), "{name}");
+    }
+}
+
+/// A count that is wrongly stored as blood gets its urine code back by a name that says so, as before.
+#[tokio::test]
+async fn a_name_of_the_sediment_takes_a_wrong_blood_count_to_urine() {
+    let name = "Leucocitos (sedimento)";
+    let row = n::DeriveIn {
+        printed_name: name,
+        printed_unit: None,
+        unit_ucum: None,
+        value: Some(d("12")),
+        comparator: None,
+        text_code: None,
+        printed_value: Some("12"),
+        range: None,
+        printed_flag: None,
+        lang: "es",
+        specimen: Some("Urine sed"),
+        method: None,
+        provider: None,
+        loinc: None,
+        household_id: None,
+        profile_id: None,
+    };
+    let (found, _, _) = n::derive(None, &row).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(found.loinc.as_deref(), Some("5821-4"));
+    let leaves = n::resolve::leaves_specimen(Some("Urine sed"), Some("6690-2"), Some("5821-4"), Some(name));
+    assert!(!leaves);
 }

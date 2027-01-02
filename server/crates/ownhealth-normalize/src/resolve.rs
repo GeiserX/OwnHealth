@@ -108,6 +108,67 @@ pub fn specimen_code(hint: Option<&str>) -> Option<String> {
     systems(hint).map(|_| hint.to_string())
 }
 
+/// The specimen a LOINC code is measured in, for a code in the table.
+fn code_specimen(loinc: Option<&str>) -> Option<&'static str> {
+    t::loinc_codes().get(loinc?).map(|code| code.system.as_str())
+}
+
+/// The specimens a report names. Each covers the specimens [`systems`] lists.
+const NAMED_SPECIMENS: [&str; 3] = ["Urine", "Bld", "Ser/Plas"];
+
+/// The specimen a report names over a result with the code `loinc`: `Urine` for cells counted in its sediment.
+pub fn named_specimen(loinc: Option<&str>) -> Option<&'static str> {
+    let system = code_specimen(loinc)?;
+    NAMED_SPECIMENS
+        .into_iter()
+        .find(|named| system_fits(system, Some(named)))
+}
+
+/// Whether the code `new`, found by the name of a stored result, would take it out of the specimen it is stored
+/// with. That happens where no report names the stored specimen, so that the search did not use it. Such a result
+/// keeps the code `old`. Two specimens go together when one a report names covers both.
+///
+/// A name a person has just given (`new_name`) decides where it says the specimen of the new code, or where it is
+/// the name of another test.
+pub fn leaves_specimen(stored: Option<&str>, old: Option<&str>, new: Option<&str>, new_name: Option<&str>) -> bool {
+    let (Some(stored), Some(found)) = (
+        stored.filter(|s| !s.is_empty()),
+        new.and_then(|code| t::loinc_codes().get(code)),
+    ) else {
+        return false;
+    };
+    let together = stored == found.system
+        || NAMED_SPECIMENS
+            .iter()
+            .any(|named| system_fits(stored, Some(named)) && system_fits(&found.system, Some(named)));
+    if together || code_specimen(old) == Some(found.system.as_str()) || specimen_code(Some(stored)).is_some() {
+        return false;
+    }
+    new_name.is_none_or(|name| {
+        let same_test = old
+            .and_then(|code| t::loinc_codes().get(code))
+            .is_some_and(|code| twin(&found.alias_group, named_specimen(old), None, false) == code.alias_group);
+        same_test && !says_specimen(&fold(name), &found.system)
+    })
+}
+
+/// Whether a name says the specimen `system`.
+fn says_specimen(folded: &str, system: &str) -> bool {
+    match specimen_from_name(folded) {
+        Some(stated) => system_fits(system, Some(stated)),
+        None => !system_fits(system, Some("Urine")) && says_blood(folded),
+    }
+}
+
+re!(BLOOD_WORDS, r"\b(?:sangre|blood|blut|sang)\b");
+re!(BLOOD_CELLS, r"\b(?:white|red)[ -]blood\b|\bblood[ -]cells?\b");
+
+/// Whether a name has a word for blood that is not part of the name of a cell: "Leucocitos, sangre" and "Blood WBC",
+/// but not "White blood cells".
+pub fn says_blood(folded: &str) -> bool {
+    BLOOD_WORDS.is_match(&BLOOD_CELLS.replace_all(folded, " "))
+}
+
 // A name in the systematic (NPU) form some labs print: the specimen, a dash, the analyte, then the
 // kind of quantity after a semicolon (`Srm-Ferritina; c.masa`, `U-Creatinina; c.sust.`,
 // `P-Glucose; subst.c.`). The analyte alone is the name, and the specimen is a hint as a printed

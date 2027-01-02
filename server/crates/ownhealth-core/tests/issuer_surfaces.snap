@@ -4,6 +4,10 @@
 ## here, as written, under the reason it is safe. `== <file>` opens a file, `-- <why>` a reason.
 ## A new or changed line fails the test until it is shown through ownhealth_core::issuer or listed.
 
+== ownhealth-api/src/routes/review.rs
+-- finds a test's name in the catalog's own groups, for entries already shown to this reader; an issuer's group is not in it
+groups.extend(entry.get("alias_group").and_then(Value::as_str).map(String::from));
+
 == ownhealth-core/src/archive.rs
 -- allowed fields compare the submitter's encounter or appointment data to a record under its own clinical scope
 Self::Encounter => &["reason_text", "class", "provider_name", "period_start", "period_end"],
@@ -372,6 +376,8 @@ provider: row.provider_name.as_deref(),
 
 -- the timing comparison reads only src.kind; it reads and emits no source label or issuer
 "select id, value_canonical, unit_canonical, value_num, unit_ucum, printed_unit, value_code, value_cmp, \
+-- the proof that a re-derivation made a blood count reads the source's kind and import ref, never its label
+const SEDIMENT_PROOF: &str = "with recursive back as ( \
 -- the re-pick of a corrected row's range reads the observation row and the source's import ref, never its label
 "with recursive chain(id, supersedes, depth) as ( \
 

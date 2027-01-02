@@ -23,7 +23,7 @@ use ownhealth_core::review::{
     NO_COLLECTION_DATE, NUMBER_FORMATS, RouteFact, collected_precision, draw_key, route_fact,
 };
 use ownhealth_core::{Error, Result, lifecycle, review_locks};
-use ownhealth_normalize::resolve::{specimen_from_name, system_fits};
+use ownhealth_normalize::resolve::{named_specimen, says_blood, specimen_from_name, system_fits};
 use ownhealth_normalize::{Normalized, RowIn, normalize_pdf_row, printed_language, tables};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -64,6 +64,8 @@ struct Citation {
     sample_hash: Option<String>,
     /// The draw of the other results of the report, when they share one.
     own_key: Option<String>,
+    /// The code of the result that the row cites, when each version up to that one has the same code.
+    read_as: Option<String>,
 }
 
 impl Citation {
@@ -165,7 +167,13 @@ async fn citations(conn: &mut PgConnection, result: &Observation, leaving: &[Uui
            d.reported_at, d.report_status is not distinct from 'preliminary' as preliminary, \
            d.provider_fingerprint as template, d.flags->>'sample_hash' as sample_hash, \
            (select min(o.report_key) from observation o where o.document_id = d.id \
-              and o.status in ('current', 'provisional') having count(distinct o.report_key) = 1) as own_key \
+              and o.status in ('current', 'provisional') having count(distinct o.report_key) = 1) as own_key, \
+           (with recursive version as ( \
+              select o.id, o.supersedes, o.loinc from observation o \
+              where o.id = c.observation_id and o.profile_id = $2 \
+              union select o.id, o.supersedes, o.loinc from version v \
+              join observation o on o.id = v.supersedes and o.profile_id = $2) \
+            select min(loinc) from version having count(distinct coalesce(loinc, '')) = 1) as read_as \
          from observation_link l join src s on s.id = l.src_id join candidate_row c on c.id = s.candidate_row_id \
          join document d on d.id = l.document_id \
          where l.observation_id = $1 and c.state = 'confirmed' and d.status = 'active' and d.profile_id = $2 \
@@ -371,7 +379,16 @@ async fn ask(conn: &mut PgConnection, stored: &Observation, citation: &Citation,
     let printed = citation.timing();
     // as the import does: the check below tells that this is no printed date
     let timing = printed.unwrap_or_else(|| EffectiveTiming::unspecified(Utc::now().fixed_offset()));
-    let row = RowIn {
+    let name = tables::fold(citation.cell("name").unwrap_or_default());
+    let stated = specimen_from_name(&name);
+    // The heading that said urine is not kept with the row. The code of the cited result tells it, unless a version of
+    // that result had another code, or the name says another specimen itself.
+    let urine = |code: Option<&str>| named_specimen(code) == Some("Urine");
+    let read_as = citation
+        .read_as
+        .as_deref()
+        .filter(|code| urine(Some(*code)) && !says_blood(&name) && stated.is_none_or(|named| named == "Urine"));
+    let mut row = RowIn {
         profile_id: stored.profile_id,
         printed_name: citation.cell("name").unwrap_or_default(),
         printed_value: citation.cell("value").unwrap_or_default(),
@@ -389,7 +406,14 @@ async fn ask(conn: &mut PgConnection, stored: &Observation, citation: &Citation,
         method: None,
         document_id: Some(citation.document_id),
     };
-    let (read, unclear) = read_row(&mut *conn, &row, citation, known).await?;
+    let (mut read, mut unclear) = read_row(&mut *conn, &row, citation, known).await?;
+    // a urine test never comes back as a test of another specimen
+    if let Some(code) = read_as
+        && !urine(read.observation.loinc.as_deref())
+    {
+        row.loinc = Some(code);
+        (read, unclear) = read_row(&mut *conn, &row, citation, known).await?;
+    }
     let Normalized {
         mut observation,
         mut checks,

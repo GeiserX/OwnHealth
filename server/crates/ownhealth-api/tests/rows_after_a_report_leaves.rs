@@ -896,6 +896,302 @@ async fn i632_a_labelled_result_waits_with_its_label() -> R {
     Ok(())
 }
 
+/// The heading of a report says urine, and it is not kept with a repeated row. The card still shows the urine test, and
+/// accepting it stores no blood count.
+#[tokio::test]
+async fn i632_a_repeated_row_of_urine_sediment_waits_as_a_urine_test() -> R {
+    let a = app().await?;
+    alex_on_carmen(&a).await?;
+    let rows = || {
+        vec![
+            LabRow::new("ORINA", "", "", ""),
+            LabRow::new("Leucocitos", "12", "/campo", "0 - 5"),
+        ]
+    };
+    let mut more = rows();
+    more.push(row("Sodio", "141"));
+    let first = report(&a, "LN-632", more).await?;
+    let second = report(&a, "LN-632", rows()).await?;
+    let code = "select concat_ws(' ', loinc, specimen) from observation where id = $1";
+    let shared = only(&a, "Leucocitos").await?;
+    assert_eq!(told(&a, code, shared).await?.as_deref(), Some("5821-4 Urine sed"));
+    in_place(&a, LABEL, shared).await?;
+    leave(&a, Leaves::Retracted, first).await?;
+    let waiting = cards(&a, second).await?;
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    let shown: Option<String> =
+        sqlx::query_scalar("select payload #>> '{observation,loinc}' from review_item where id = $1")
+            .bind(waiting[0].0)
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(shown.as_deref(), Some("5821-4"));
+    let (status, body) = decide(&a, waiting[0].0, "accept").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let now = only(&a, "Leucocitos").await?;
+    assert_eq!(told(&a, code, now).await?.as_deref(), Some("5821-4 Urine sed"));
+    Ok(())
+}
+
+/// Two reports with one row each under `heading`, and the result they share.
+async fn shared_under(
+    a: &App,
+    heading: &str,
+    [name, value, unit, range]: [&str; 4],
+) -> anyhow::Result<(Uuid, Uuid, Uuid)> {
+    alex_on_carmen(a).await?;
+    let rows = || vec![LabRow::new(heading, "", "", ""), LabRow::new(name, value, unit, range)];
+    let mut more = rows();
+    more.push(row("Sodio", "141"));
+    let first = report(a, "LN-632", more).await?;
+    let second = report(a, "LN-632", rows()).await?;
+    Ok((first, second, only(a, name).await?))
+}
+
+/// The code and the specimen of a stored result.
+const CODE: &str = "select concat_ws(' ', loinc, specimen) from observation where id = $1";
+
+/// The code on the one card of `document`.
+async fn code_on_card(a: &App, document: Uuid) -> anyhow::Result<Option<String>> {
+    let waiting = cards(a, document).await?;
+    anyhow::ensure!(waiting.len() == 1, "one row waits: {waiting:?}");
+    told(
+        a,
+        "select payload #>> '{observation,loinc}' from review_item where id = $1",
+        waiting[0].0,
+    )
+    .await
+}
+
+/// A creatinine under the heading of urine waits as a urine test too. Its name alone gives the one of serum.
+#[tokio::test]
+async fn i632_a_repeated_row_of_urine_creatinine_waits_as_a_urine_test() -> R {
+    let a = app().await?;
+    let (first, second, shared) = shared_under(&a, "ORINA", ["Creatinina", "120", "mg/dL", "40 - 300"]).await?;
+    assert_eq!(told(&a, CODE, shared).await?.as_deref(), Some("2161-8 Urine"));
+    in_place(&a, LABEL, shared).await?;
+    leave(&a, Leaves::Retracted, first).await?;
+    assert_eq!(code_on_card(&a, second).await?.as_deref(), Some("2161-8"));
+    Ok(())
+}
+
+/// A person moved the shared result to whole blood. The card of the second report is read as its own import read the
+/// row, not as the person corrected the other one.
+#[tokio::test]
+async fn i632_a_corrected_specimen_does_not_reach_the_row_of_another_report() -> R {
+    let a = app().await?;
+    let (first, second, shared) = shared(&a).await?;
+    assert_eq!(told(&a, CODE, shared).await?.as_deref(), Some("2345-7 Ser/Plas"));
+    let fix = json!({"name": "Glucosa", "value": "92", "unit": "mg/dL", "date": "2026-05-05",
+                     "corrects": shared, "loinc": "2339-0", "reason": "whole blood"});
+    let (status, body) = a
+        .post("alex", "/profiles/carmen/manual-observations", Some(fix))
+        .await?;
+    assert!(status.is_success(), "{status}: {body}");
+    let code = "select loinc from observation where id = $1";
+    let corrected = only(&a, "Glucosa").await?;
+    assert_eq!(told(&a, code, corrected).await?.as_deref(), Some("2339-0"));
+    leave(&a, Leaves::Retracted, first).await?;
+    assert_eq!(code_on_card(&a, second).await?.as_deref(), Some("2345-7"));
+    Ok(())
+}
+
+/// Alex corrects the live result `name` of Carmen's, and the corrected one is given back.
+async fn corrected(a: &App, name: &str, mut fix: Value) -> anyhow::Result<Uuid> {
+    let read = only(a, name).await?;
+    fix["corrects"] = json!(read);
+    fix["date"] = json!("2026-05-05");
+    fix["reason"] = json!("as on the page");
+    let now = fix["name"].as_str().unwrap_or_default().to_string();
+    let (status, body) = a
+        .post("alex", "/profiles/carmen/manual-observations", Some(fix))
+        .await?;
+    anyhow::ensure!(status.is_success(), "{status}: {body}");
+    only(a, &now).await
+}
+
+/// The first report of `rows`, its result `name` corrected by `fix`, and then a second one: a report of `later`, or a
+/// copy of the first. The second one cites the corrected result. Then the first one leaves. The code on the card of the
+/// second one is given back.
+async fn card_after_a_correction(
+    rows: Vec<LabRow>,
+    (name, read_as): (&str, &str),
+    fix: Value,
+    later: Option<Vec<LabRow>>,
+) -> anyhow::Result<Option<String>> {
+    let a = app().await?;
+    alex_on_carmen(&a).await?;
+    let code = "select loinc from observation where id = $1";
+    let pdf = printed("LN-632", "Informe", "05/05/2026", rows);
+    let first = queued_file(&a, &pdf, json!({"filename": "original"})).await?;
+    run_imports(&a).await?;
+    assert_eq!(told(&a, code, only(&a, name).await?).await?.as_deref(), Some(read_as));
+    let given = fix["loinc"].as_str().unwrap_or(read_as).to_string();
+    let result = corrected(&a, name, fix).await?;
+    assert_eq!(told(&a, code, result).await?, Some(given));
+    let pdf = match later {
+        Some(rows) => printed("LN-632", "Informe", "05/05/2026", rows),
+        None => [&pdf[..], b"\n% copy\n"].concat(),
+    };
+    let second = queued_file(&a, &pdf, json!({"filename": "second"})).await?;
+    run_imports(&a).await?;
+    let cited = "select c.observation_id::text from candidate_row c join extraction_run r on r.id = c.extraction_run_id \
+                 where r.document_id = $1 and c.state = 'confirmed'";
+    assert_eq!(told(&a, cited, second).await?, Some(result.to_string()));
+    leave(&a, Leaves::Retracted, first).await?;
+    code_on_card(&a, second).await
+}
+
+/// One row under the heading of urine.
+fn under_urine(name: &str, value: &str, unit: &str, range: &str) -> Vec<LabRow> {
+    vec![LabRow::new("ORINA", "", "", ""), LabRow::new(name, value, unit, range)]
+}
+
+/// The copy of a report is uploaded after a person corrected the value only. Its card is still the urine test.
+#[tokio::test]
+async fn i632_a_copy_uploaded_after_a_corrected_value_waits_as_a_urine_test() -> R {
+    let rows = under_urine("Creatinina", "120", "mg/dL", "40 - 300");
+    let fix = json!({"name": "Creatinina", "value": "130", "unit": "mg/dL", "ref_text": "40 - 300"});
+    let card = card_after_a_correction(rows, ("Creatinina", "2161-8"), fix, None).await?;
+    assert_eq!(card.as_deref(), Some("2161-8"));
+    Ok(())
+}
+
+/// A person corrected a urine test to another test, of blood, and a later report prints that one.
+#[tokio::test]
+async fn i632_a_report_that_joins_a_result_corrected_to_glucose_waits_as_glucose() -> R {
+    let rows = under_urine("Creatinina", "25", "mg/dL", "20 - 40");
+    let fix = json!({"name": "Glucosa", "value": "92", "unit": "mg/dL", "ref_text": "70 - 110", "loinc": "2345-7"});
+    let later = vec![LabRow::new("Glucosa", "92", "mg/dL", "70 - 110")];
+    let card = card_after_a_correction(rows, ("Creatinina", "2161-8"), fix, Some(later)).await?;
+    assert_eq!(card.as_deref(), Some("2345-7"));
+    Ok(())
+}
+
+/// A person corrected a urine test to the same test of serum, and a later report prints it without a heading.
+#[tokio::test]
+async fn i632_a_report_that_joins_a_result_corrected_to_serum_waits_as_a_serum_test() -> R {
+    let rows = under_urine("Creatinina", "25", "mg/dL", "20 - 40");
+    let fix = json!({"name": "Creatinina", "value": "25", "unit": "mg/dL", "ref_text": "20 - 40", "loinc": "2160-0"});
+    let later = vec![LabRow::new("Creatinina", "25", "mg/dL", "20 - 40")];
+    let card = card_after_a_correction(rows, ("Creatinina", "2161-8"), fix, Some(later)).await?;
+    assert_eq!(card.as_deref(), Some("2160-0"));
+    Ok(())
+}
+
+/// A person corrected a blood test to a urine test. The card of a copy is read by the name that it prints.
+#[tokio::test]
+async fn i632_a_copy_of_glucose_corrected_to_a_urine_test_waits_as_glucose() -> R {
+    let rows = vec![LabRow::new("Glucosa", "92", "mg/dL", "70 - 110")];
+    let fix = json!({"name": "Creatinina", "value": "92", "unit": "mg/dL", "ref_text": "40 - 300", "loinc": "2161-8"});
+    let card = card_after_a_correction(rows, ("Glucosa", "2345-7"), fix, None).await?;
+    assert_eq!(card.as_deref(), Some("2345-7"));
+    Ok(())
+}
+
+/// The same with a blood count that a person corrected to cells counted in urine sediment.
+#[tokio::test]
+async fn i632_a_copy_of_a_blood_count_corrected_to_a_urine_sediment_waits_as_a_blood_count() -> R {
+    let rows = vec![LabRow::new("Leucocitos", "6,4", "x10^3/µL", "4,0 - 11,0")];
+    let fix = json!({"name": "Leucocitos", "value": "4", "unit": "/campo", "ref_text": "0 - 5", "loinc": "5821-4"});
+    let card = card_after_a_correction(rows, ("Leucocitos", "6690-2"), fix, None).await?;
+    assert_eq!(card.as_deref(), Some("6690-2"));
+    Ok(())
+}
+
+/// A heading of blood is not kept with the row either. Its card is read by the name alone, as before.
+#[tokio::test]
+async fn i632_a_repeated_row_under_a_heading_of_blood_is_read_by_its_name() -> R {
+    for name in ["Glucosa", "Blood sugar"] {
+        let a = app().await?;
+        let (first, second, shared) = shared_under(&a, "SANGRE", [name, "92", "mg/dL", "70 - 110"]).await?;
+        assert_eq!(told(&a, CODE, shared).await?.as_deref(), Some("2339-0 Bld"), "{name}");
+        in_place(&a, LABEL, shared).await?;
+        leave(&a, Leaves::Retracted, first).await?;
+        assert_eq!(code_on_card(&a, second).await?.as_deref(), Some("2345-7"), "{name}");
+    }
+    Ok(())
+}
+
+/// A name of Carmen's for the test `group` is saved, and its row under the heading of urine is stored as `code`. Then the
+/// name is saved for the test `later`. The card keeps `code`.
+async fn a_name_saved_later(group: &str, later: &str, [value, unit, range]: [&str; 3], code: &str) -> R {
+    use ownhealth_normalize::{AliasIn, add_alias};
+    let a = app().await?;
+    let name = "Prueba sintetica";
+    let saved = AliasIn {
+        household_id: a.family.household_id,
+        profile_id: Some(a.family.profile("carmen")),
+        alias: name,
+        alias_group: group,
+        lang: Some("es"),
+        ..AliasIn::default()
+    };
+    add_alias(&mut *a.rt.pool.acquire().await?, &saved).await?;
+    let (first, second, shared) = shared_under(&a, "ORINA", [name, value, unit, range]).await?;
+    let loinc = "select loinc from observation where id = $1";
+    assert_eq!(told(&a, loinc, shared).await?.as_deref(), Some(code));
+    in_place(&a, LABEL, shared).await?;
+    let again = AliasIn {
+        alias_group: later,
+        ..saved
+    };
+    add_alias(&mut *a.rt.pool.acquire().await?, &again).await?;
+    leave(&a, Leaves::Retracted, first).await?;
+    assert_eq!(code_on_card(&a, second).await?.as_deref(), Some(code));
+    Ok(())
+}
+
+/// A name saved after the import for a blood test puts no blood test on the card.
+#[tokio::test]
+async fn i632_a_name_saved_later_puts_no_blood_test_on_the_card_of_a_urine_sediment() -> R {
+    let row = ["12", "/campo", "0 - 5"];
+    a_name_saved_later("urine_wbc_hpf", "neutrophils_abs", row, "5821-4").await
+}
+
+/// The same for a creatinine and a glucose of whole blood.
+#[tokio::test]
+async fn i632_a_name_saved_later_puts_no_blood_test_on_the_card_of_a_urine_creatinine() -> R {
+    let row = ["120", "mg/dL", "40 - 300"];
+    a_name_saved_later("urine_creatinine", "glucose_blood", row, "2161-8").await
+}
+
+/// A name that says blood or serum decides, also where the import read the row under the heading of urine.
+#[tokio::test]
+async fn i632_a_name_that_says_blood_decides_over_the_heading_of_urine() -> R {
+    for (row, read, name, code) in [
+        (
+            ["Leucocitos", "12", "/campo", "0 - 5"],
+            "5821-4 Urine sed",
+            "Leucocitos en sangre",
+            "6690-2",
+        ),
+        (
+            ["Creatinina", "120", "mg/dL", "40 - 300"],
+            "2161-8 Urine",
+            "Creatinina en suero",
+            "2160-0",
+        ),
+    ] {
+        let a = app().await?;
+        let (first, second, shared) = shared_under(&a, "ORINA", row).await?;
+        assert_eq!(told(&a, CODE, shared).await?.as_deref(), Some(read));
+        let renamed = sqlx::query(
+            "update candidate_row c set cells = jsonb_set(c.cells, '{name,text}', to_jsonb($1::text)) \
+             from extraction_run r \
+             where r.id = c.extraction_run_id and c.cells->'name'->>'text' = $3 and r.document_id = $2",
+        )
+        .bind(name)
+        .bind(second)
+        .bind(row[0])
+        .execute(&a.rt.pool)
+        .await?;
+        assert_eq!(renamed.rows_affected(), 1, "{name}");
+        leave(&a, Leaves::Retracted, first).await?;
+        assert_eq!(code_on_card(&a, second).await?.as_deref(), Some(code), "{name}");
+    }
+    Ok(())
+}
+
 /// A report comes back and repeats a labelled result of a later one. Its card has the label too, and who may not read such
 /// results does not get it.
 #[tokio::test]

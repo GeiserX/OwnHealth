@@ -340,8 +340,11 @@ async fn prepare_judged(
         Some(prev) => Some((prev, normalize::stored_basis(&mut *conn, prev).await?)),
         None => None,
     };
+    let renamed = input
+        .previous
+        .is_some_and(|prev| !ownhealth_core::observations::same_printed_name(&prev.printed_name, input.name));
     let identity_changed = input.previous.is_some_and(|prev| {
-        !ownhealth_core::observations::same_printed_name(&prev.printed_name, input.name)
+        renamed
             || input.loinc.map(str::trim).is_some_and(|l| {
                 let next = (!l.is_empty()).then_some(l);
                 next != prev.loinc.as_deref()
@@ -431,31 +434,44 @@ async fn prepare_judged(
         Some(row) => normalize::row_received(&mut *conn, row).await?,
         None => false,
     };
-    let (derived, _res, derive_checks) = normalize::derive(
-        Some(&mut *conn),
-        &normalize::DeriveIn {
-            printed_name: input.name.trim(),
-            printed_unit: derive_printed_unit,
-            unit_ucum: derive_unit_ucum,
-            value: value_num,
-            comparator: value_cmp,
-            text_code,
-            printed_value: Some(&printed_value),
-            range: effective_range.as_ref(),
-            printed_flag: None,
-            lang: &lang,
-            specimen: input.previous.and_then(|row| row.specimen.as_deref()),
-            // a method the old unit's note implied goes with the note; a received code's method stays
-            method: input.previous.and_then(|row| {
-                normalize::units::source_method(row.method.as_deref(), row.printed_unit.as_deref(), received)
-            }),
-            provider: provider.as_deref(),
-            loinc: input.loinc.filter(|l| !l.is_empty()),
-            household_id,
-            profile_id: Some(input.profile_id),
-        },
-    )
-    .await?;
+    let stored_specimen = input.previous.and_then(|row| row.specimen.as_deref());
+    let mut derive_in = normalize::DeriveIn {
+        printed_name: input.name.trim(),
+        printed_unit: derive_printed_unit,
+        unit_ucum: derive_unit_ucum,
+        value: value_num,
+        comparator: value_cmp,
+        text_code,
+        printed_value: Some(&printed_value),
+        range: effective_range.as_ref(),
+        printed_flag: None,
+        lang: &lang,
+        specimen: stored_specimen,
+        // a method the old unit's note implied goes with the note; a received code's method stays
+        method: input.previous.and_then(|row| {
+            normalize::units::source_method(row.method.as_deref(), row.printed_unit.as_deref(), received)
+        }),
+        provider: provider.as_deref(),
+        loinc: input.loinc.filter(|l| !l.is_empty()),
+        household_id,
+        profile_id: Some(input.profile_id),
+    };
+    let (mut derived, _res, mut derive_checks) = normalize::derive(Some(&mut *conn), &derive_in).await?;
+    // a correction keeps the code the result has where the new one would take it to another specimen
+    if derive_in.loinc.is_none()
+        && let Some(kept) = input.previous.and_then(|old| old.loinc.as_deref())
+        && normalize::resolve::leaves_specimen(
+            stored_specimen,
+            Some(kept),
+            derived.loinc.as_deref(),
+            renamed.then_some(input.name),
+        )
+    {
+        derive_in.loinc = Some(kept);
+        (derived, _, derive_checks) = normalize::derive(Some(&mut *conn), &derive_in).await?;
+        // a code that is not in the table names no specimen, and the result keeps the one it has
+        derived.specimen = derived.specimen.or_else(|| stored_specimen.map(String::from));
+    }
     // a range the judgement needs a person for (a positive titre cutoff) warns too; never blocks
     for check in derive_checks {
         if !check.ok && check.reason.as_deref() == Some("range_parse") && !warnings.contains(&check) {

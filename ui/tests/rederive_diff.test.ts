@@ -3,8 +3,14 @@
 // and a link to each biomarker's trend.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { rederiveDiff } from '../src/lib/logic/rederiveDiff.ts';
 import { dict } from '../src/lib/i18n/dict.ts';
+import { ca } from '../src/lib/i18n/ca.ts';
+import { de } from '../src/lib/i18n/de.ts';
+import { fr } from '../src/lib/i18n/fr.ts';
+import { it } from '../src/lib/i18n/it.ts';
+import { pt } from '../src/lib/i18n/pt.ts';
 
 const item = (payload: Record<string, unknown>, kind = 'rederive_diff') => ({ kind, payload });
 
@@ -140,6 +146,84 @@ test('an item whose every proposal was held still opens, and shows the held rows
 	assert.ok(!mixed.groups.some((g) => g.rows.some((r) => r.id === 'obs-held-1')), 'a held row is never listed as a change');
 });
 
+test('tests are named in the language of the reader, and a result that may be of urine is kept apart', () => {
+	const names = {
+		wbc: { en: 'Leukocytes', es: 'Leucocitos' },
+		rbc: { en: 'Erythrocytes', es: 'Hematíes' },
+		urine_wbc_hpf: { en: 'Urine leukocytes per HPF', es: 'Leucocitos por campo' }
+	};
+	const kept = (old: string, reason: string, group: string, loinc: string) => ({
+		old,
+		reason,
+		printed_name: 'Synthetic cells',
+		alias_group: group,
+		loinc,
+		...(reason === 'implausible' ? { changed: { value_canonical: ['12', null] } } : {})
+	});
+	const payload = {
+		group_names: names,
+		rows: [
+			{
+				old: 'obs-1',
+				new: 'obs-2',
+				alias_group: 'urine_wbc_hpf',
+				loinc: '5821-4',
+				changed: { specimen: [null, 'Urine sed'], alias_group: ['wbc', 'urine_wbc_hpf'], loinc: ['6690-2', '5821-4'] }
+			}
+		],
+		held: [
+			kept('obs-3', 'implausible', 'rbc', '789-8'),
+			kept('obs-4', 'specimen', 'wbc', '6690-2'),
+			kept('obs-5', 'implausible', 'wbc', '6690-2'),
+			kept('obs-5', 'specimen', 'wbc', '6690-2')
+		]
+	};
+	const diff = rederiveDiff(item(payload), 'es');
+	assert.ok(diff);
+	assert.deepEqual(diff.rows[0].changes, [
+		{ field: 'loinc', before: '6690-2', after: '5821-4' },
+		{ field: 'alias_group', before: 'Leucocitos', after: 'Leucocitos por campo' },
+		{ field: 'specimen', before: null, after: 'Urine sed' }
+	]);
+	assert.equal(diff.rows[0].trendHref, '/biomarkers?code=urine_wbc_hpf');
+	assert.deepEqual(
+		diff.held.map((r) => [r.id, r.changes.length]),
+		[
+			['obs-3', 1],
+			['obs-5', 1]
+		]
+	);
+	assert.deepEqual(
+		diff.specimen.map((r) => [r.id, r.test, r.loinc, r.changes.length]),
+		[
+			['obs-4', 'Leucocitos', '6690-2', 0],
+			['obs-5', 'Leucocitos', '6690-2', 0]
+		]
+	);
+	// no list shows one result twice, and the line counts it once
+	for (const groups of [diff.heldGroups, diff.specimenGroups]) {
+		const ids = groups.flatMap((g) => g.rows.map((r) => r.id));
+		assert.equal(new Set(ids).size, ids.length);
+	}
+	assert.equal(diff.kept, 3);
+	// a language without a name, and a group without names
+	assert.equal(rederiveDiff(item(payload), 'xx')?.specimen[0].test, 'Leukocytes');
+	assert.equal(rederiveDiff(item({ ...payload, group_names: undefined }), 'es')?.specimen[0].test, 'wbc');
+	// a notice with such results alone still opens
+	assert.equal(rederiveDiff(item({ held: [payload.held[1]] }))?.specimen.length, 1);
+});
+
+test('the page puts each kept list under its own heading', () => {
+	const page = readFileSync(new URL('../src/routes/import-review/+page.svelte', import.meta.url), 'utf8');
+	assert.match(page, /heading: 'i2_rd_held_h', groups: rdiff\.heldGroups/);
+	assert.match(page, /heading: 'i2_rd_specimen_h', groups: rdiff\.specimenGroups/);
+	assert.match(page, /\{t\(kept\.heading\)\}/);
+	for (const words of [dict.en, dict.es, ca, de, fr, it, pt] as Record<string, string>[]) {
+		assert.ok(words.i2_rd_specimen_h && words.i2_rd_specimen_h !== words.i2_rd_held_h);
+		assert.ok(words.i2_rd_f_specimen);
+	}
+});
+
 test('a change of a range band or basis reads as text, never [object Object]', () => {
 	const diff = rederiveDiff(
 		item({
@@ -207,6 +291,8 @@ test('every rederive_diff UI label exists in en and es', () => {
 		'i2_rd_held_t',
 		'i2_rd_held_t_one',
 		'i2_rd_held_h',
+		'i2_rd_specimen_h',
+		'i2_rd_f_specimen',
 		'i2_rd_kept',
 		'i2_rd_refused'
 	]) {

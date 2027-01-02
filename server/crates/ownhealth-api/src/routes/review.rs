@@ -605,7 +605,35 @@ async fn enrich_rederive_diff(
     for (key, held) in [("rows", false), ("held", true)] {
         if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
             enrich_rederive_rows(&mut *conn, perms, profile_id, rows, held).await?;
+        } else if held && let Some(payload) = payload.as_object_mut() {
+            // no list: nothing checked whether this reader may see what it names
+            payload.shift_remove(key);
         }
+    }
+    // the test name of each group that the entries left show this reader, in every language
+    let mut groups = Vec::new();
+    for entry in ["rows", "held"]
+        .into_iter()
+        .filter_map(|key| payload.get(key).and_then(Value::as_array))
+        .flatten()
+    {
+        groups.extend(entry.get("alias_group").and_then(Value::as_str).map(String::from));
+        collect_group_pair(entry.pointer("/changed/alias_group"), &mut groups);
+    }
+    let names: Map<String, Value> = groups
+        .into_iter()
+        .filter_map(|group| {
+            let named = ownhealth_normalize::tables::groups().get(&group)?;
+            let names: Map<String, Value> = named
+                .names()
+                .into_iter()
+                .map(|(lang, name)| (lang.to_string(), json!(name)))
+                .collect();
+            Some((group, Value::Object(names)))
+        })
+        .collect();
+    if !names.is_empty() {
+        payload["group_names"] = Value::Object(names);
     }
     Ok(())
 }
@@ -702,7 +730,10 @@ async fn enrich_rederive_rows(
         let Some(obj) = row.as_object_mut() else {
             continue;
         };
-        if held {
+        if held && obj.get("reason").and_then(Value::as_str) == Some("specimen") {
+            // no value was refused: the row is named for the test it is stored as
+            obj.shift_remove("changed");
+        } else if held {
             // the value the row keeps, read now; the refused one is never saved (#378)
             let kept = obj
                 .get("old")

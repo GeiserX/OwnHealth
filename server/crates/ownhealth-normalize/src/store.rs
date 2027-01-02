@@ -30,7 +30,7 @@ use crate::text::{AGE_KEYS, Age, is_literal_result, looks_like_range, py_repr};
 use crate::units::UnitInput;
 use crate::{
     DeriveIn, Derived, Normalized, ParsedValue, RefRange, RowIn, derivation_version, derive, derive_measurement,
-    parse_range, parse_value, pick_range_at, tables,
+    parse_range, parse_value, pick_range_at, resolve, tables,
 };
 
 const LANE: &str = "lane A (ownhealth-normalize)";
@@ -1050,8 +1050,10 @@ async fn normalize_with_previous(
         Some(old) => Some(stored_basis(&mut *conn, old).await?),
         None => None,
     };
+    let renamed = previous
+        .is_some_and(|old| !ownhealth_core::observations::same_printed_name(&old.printed_name, row.printed_name));
     let identity_changed = previous.is_some_and(|old| {
-        !ownhealth_core::observations::same_printed_name(&old.printed_name, row.printed_name)
+        renamed
             || (loinc_edited && old.loinc.as_deref() != row.loinc)
             || row.loinc.is_some_and(|l| old.loinc.as_deref() != Some(l))
     });
@@ -1168,30 +1170,41 @@ async fn normalize_with_previous(
     .flatten()
     .map(str::trim)
     .find(|c| !c.is_empty());
-    let (derived, _res, dchecks) = derive_measurement(
-        Some(&mut *conn),
-        &DeriveIn {
-            printed_name: row.printed_name,
-            printed_unit: received.and_then(|rc| rc.printed_unit.as_deref()).or(row.printed_unit),
-            unit_ucum: explicit_unit,
-            value: pv.value,
-            comparator: pv.comparator.as_deref(),
-            text_code: pv.text_code.as_deref(),
-            printed_value: Some(row.printed_value),
-            range: range.as_ref(),
-            printed_flag: row.printed_flag,
-            lang: row.lang,
-            specimen: row.specimen,
-            method: source_method,
-            provider: row.provider,
-            // an inherited code an alias gave is derived again, as its method is (issue 397)
-            loinc: given_code,
-            household_id: prof.household_id,
-            profile_id: Some(row.profile_id),
-        },
-        pdf,
-    )
-    .await?;
+    let mut input = DeriveIn {
+        printed_name: row.printed_name,
+        printed_unit: received.and_then(|rc| rc.printed_unit.as_deref()).or(row.printed_unit),
+        unit_ucum: explicit_unit,
+        value: pv.value,
+        comparator: pv.comparator.as_deref(),
+        text_code: pv.text_code.as_deref(),
+        printed_value: Some(row.printed_value),
+        range: range.as_ref(),
+        printed_flag: row.printed_flag,
+        lang: row.lang,
+        specimen: row.specimen,
+        method: source_method,
+        provider: row.provider,
+        // an inherited code an alias gave is derived again, as its method is (issue 397)
+        loinc: given_code,
+        household_id: prof.household_id,
+        profile_id: Some(row.profile_id),
+    };
+    let (mut derived, _res, mut dchecks) = derive_measurement(Some(&mut *conn), &input, pdf).await?;
+    // a correction keeps the code the result has where the new one would take it to another specimen
+    if input.loinc.is_none()
+        && let Some(kept) = previous.and_then(|old| old.loinc.as_deref())
+        && resolve::leaves_specimen(
+            row.specimen,
+            Some(kept),
+            derived.loinc.as_deref(),
+            renamed.then_some(row.printed_name),
+        )
+    {
+        input.loinc = Some(kept);
+        (derived, _, dchecks) = derive_measurement(Some(&mut *conn), &input, pdf).await?;
+        // a code that is not in the table names no specimen, and the result keeps the one it has
+        derived.specimen = derived.specimen.or_else(|| row.specimen.map(String::from));
+    }
     checks.extend(dchecks);
     let value_text = if let Some(old) = unchanged_value {
         old.value_text.clone()
@@ -1223,7 +1236,6 @@ async fn normalize_with_previous(
             .then(|| row.printed_value.trim().to_string())
             .filter(|s| crate::text::is_meaningful_text(s))
     };
-    let mut derived = derived;
     if keep_prev_identity && let Some(old) = previous {
         derived.loinc.clone_from(&old.loinc);
         derived.alias_group.clone_from(&old.alias_group);
@@ -1605,6 +1617,83 @@ fn diff(o: &Observation, d: &Derived, r: &ResolvedRange, basis: &RefBasis) -> Ma
         );
     }
     out
+}
+
+/// [`diff`] of a result that is left to a person. It keeps the unit exactly as it is stored, and an older spelling of
+/// that unit is no change.
+fn diff_with_stored_unit(
+    stored: &Observation,
+    derived: &mut Derived,
+    r: &ResolvedRange,
+    basis: &RefBasis,
+) -> Map<String, Value> {
+    derived.unit_ucum = stored.unit_ucum.as_deref().map(crate::units::received_code);
+    let changed = diff(stored, derived, r, basis);
+    derived.unit_ucum = stored.unit_ucum.clone();
+    changed
+}
+
+/// The blood counts that may be cells counted in urine sediment: stored with that specimen, per field of a
+/// microscope, or after a version with the code of the urine test. `$1` names a profile, or none for all. `named`
+/// says that a notice lists the result for this reason already, under its id or that of a version it was derived
+/// from again.
+const SEDIMENT_ROWS: &str = "with recursive back(live, profile_id, src_id, urine, seen, id, supersedes, own) as ( \
+   select o.id, o.profile_id, o.src_id, case o.loinc when '6690-2' then '5821-4' else '13945-1' end, \
+     coalesce(o.specimen = 'Urine sed', false) or coalesce(o.unit_ucum = '/[HPF]', false), o.id, o.supersedes, true \
+   from observation o \
+   where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' \
+     and o.loinc in ('6690-2', '789-8') and ($1::uuid is null or o.profile_id = $1) \
+   union all \
+   select b.live, b.profile_id, b.src_id, b.urine, coalesce(p.loinc = b.urine, false), p.id, p.supersedes, \
+     b.own and p.src_id = b.src_id and coalesce(p.status_reason like 'rederive norm-%', false) \
+   from back b cross join lateral \
+     (select * from observation x where x.id = b.supersedes and x.profile_id = b.profile_id offset 0) p), \
+ named as materialized ( \
+   select distinct ri.profile_id, h->>'old' as id from review_item ri \
+   cross join lateral jsonb_array_elements( \
+     case when jsonb_typeof(ri.payload->'held') = 'array' then ri.payload->'held' else '[]'::jsonb end) h \
+   where ri.kind = 'rederive_diff' and ($1::uuid is null or ri.profile_id = $1) \
+     and h->>'reason' = 'specimen' and h->>'old' is not null) \
+ select b.live, b.profile_id, count(n.id) > 0 as named from back b \
+ left join named n on b.own and n.profile_id = b.profile_id and n.id = b.id::text \
+ group by b.live, b.profile_id having bool_or(b.seen)";
+
+/// Those of [`SEDIMENT_ROWS`] whose history proves that a re-derivation made the blood count, with the code of the
+/// urine test: an earlier version has it, per field, only re-derivations came after, and no person chose, accepted,
+/// matched or typed the result again since. A hand entry of a stored result leaves only a link, as a match with an
+/// archive does.
+const SEDIMENT_PROOF: &str = "with recursive back as ( \
+   select o.id as live, o.profile_id, case o.loinc when '6690-2' then '5821-4' else '13945-1' end as urine, \
+     o.id, o.supersedes, o.src_id, o.printed_name, o.printed_value, o.printed_unit, o.accepted_by, o.reviewed_by, \
+     false as found \
+   from observation o \
+   where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' \
+     and o.loinc in ('6690-2', '789-8') and ($1::uuid is null or o.profile_id = $1) \
+     and not coalesce((o.ref_basis->>'keep_identity')::boolean, false) \
+   union all \
+   select b.live, b.profile_id, b.urine, p.id, p.supersedes, b.src_id, b.printed_name, b.printed_value, \
+     b.printed_unit, b.accepted_by, b.reviewed_by, coalesce(p.loinc = b.urine and p.unit_ucum = '/[HPF]', false) \
+   from back b cross join lateral \
+     (select * from observation x where x.id = b.supersedes and x.profile_id = b.profile_id offset 0) p \
+   where not b.found and p.status_reason like 'rederive norm-%' \
+     and not coalesce((p.ref_basis->>'keep_identity')::boolean, false) \
+     and (p.src_id, p.printed_name, p.printed_value, p.printed_unit, p.accepted_by, p.reviewed_by) \
+       is not distinct from \
+       (b.src_id, b.printed_name, b.printed_value, b.printed_unit, b.accepted_by, b.reviewed_by)) \
+ select u.live, u.urine from back u \
+ where u.found \
+   and not exists (select 1 from back b join review_item ri on ri.status = 'accepted' \
+       and ri.profile_id = b.profile_id and b.id = any(ri.result_ids) \
+     where b.live = u.live and not b.found) \
+   and not exists (select 1 from back b join observation_link l on l.observation_id = b.id \
+       join src s on s.id = l.src_id \
+     where b.live = u.live and not b.found and s.actor_kind = 'user' \
+       and (s.kind = 'manual' or s.import_ref like 'archive:%') \
+       and not exists (select 1 from observation_link e where e.observation_id = u.id and e.src_id = l.src_id))";
+
+/// [`SEDIMENT_ROWS`] of `profile_id`, or of every profile: the result, its profile, and whether a notice names it.
+async fn sediment_rows(conn: &mut PgConnection, profile_id: Option<Uuid>) -> Result<Vec<(Uuid, Uuid, bool)>> {
+    Ok(sqlx::query_as(SEDIMENT_ROWS).bind(profile_id).fetch_all(conn).await?)
 }
 
 /// Single authoritative range resolution for a stored observation, shared by every writer and
@@ -2693,6 +2782,10 @@ fn stored_flag(derived: Option<String>, basis: &RefBasis, printed_flag: Option<&
 /// The columns of a lab row the derived layer is computed from.
 struct LayerIn<'a> {
     printed_name: &'a str,
+    /// A person has just given the row this name.
+    renamed: bool,
+    /// A person has just given the row a code or a group: whether it holds is decided by the name alone.
+    code_given: bool,
     unit: Option<UnitInput<'a>>,
     value_num: Option<Decimal>,
     value_cmp: Option<&'a str>,
@@ -2754,28 +2847,41 @@ async fn derived_layer(
             x.received,
         )
     };
-    let (mut derived, _res, checks) = derive(
-        Some(&mut *conn),
-        &DeriveIn {
-            printed_name: x.printed_name,
-            printed_unit,
-            unit_ucum,
-            value: x.value_num,
-            comparator: x.value_cmp,
-            text_code: x.value_code,
-            printed_value: Some(x.printed_value),
-            range: resolved.range(),
-            printed_flag: x.printed_flag,
-            lang: x.lang,
-            specimen: x.specimen,
-            method,
-            provider: x.provider,
-            loinc: keep_code,
-            household_id: Some(x.household_id),
-            profile_id: Some(x.profile_id),
-        },
-    )
-    .await?;
+    let mut input = DeriveIn {
+        printed_name: x.printed_name,
+        printed_unit,
+        unit_ucum,
+        value: x.value_num,
+        comparator: x.value_cmp,
+        text_code: x.value_code,
+        printed_value: Some(x.printed_value),
+        range: resolved.range(),
+        printed_flag: x.printed_flag,
+        lang: x.lang,
+        specimen: x.specimen,
+        method,
+        provider: x.provider,
+        loinc: keep_code,
+        household_id: Some(x.household_id),
+        profile_id: Some(x.profile_id),
+    };
+    let (mut derived, _res, mut checks) = derive(Some(&mut *conn), &input).await?;
+    if keep_code.is_none()
+        && !x.code_given
+        && resolve::leaves_specimen(
+            x.specimen,
+            x.loinc,
+            derived.loinc.as_deref(),
+            x.renamed.then_some(x.printed_name),
+        )
+    {
+        // no code of another specimen: the row keeps the one it has, and the rest is derived for that one
+        if x.loinc.is_none() {
+            return Ok(None);
+        }
+        input.loinc = x.loinc;
+        (derived, _, checks) = derive(Some(&mut *conn), &input).await?;
+    }
     if derived.loinc.is_none() && x.loinc.is_some() {
         return Ok(None);
     }
@@ -4010,6 +4116,8 @@ pub fn judge<'c>(
             &mut *conn,
             &LayerIn {
                 printed_name: &obs.printed_name,
+                renamed: edited.name,
+                code_given: edited.loinc || edited.alias_group,
                 unit: layer_unit,
                 value_num: obs.value_num,
                 value_cmp: obs.value_cmp.as_deref(),
@@ -4124,7 +4232,8 @@ pub fn judge<'c>(
 /// Observation rows are immutable, so a changed row is superseded by a copy with the new derived
 /// layer and the same source; truth columns never change, except that age/sex-banded `ref_low`,
 /// `ref_high`, and `ref_applies` may be re-picked when the profile or date matches a different band
-/// of `printed_ref_range`, or another of the ranges a FHIR source sent (never hand-typed bounds).
+/// of `printed_ref_range`, or another of the ranges a FHIR source sent (never hand-typed bounds), and that
+/// cells an earlier re-derivation took out of a urine sediment get that specimen back with their urine test.
 /// Only current rows are touched (a provisional row waits for its final report). One `rederive_diff`
 /// review item lists what changed, and each touched profile gets a `state.rebuild` job. Returns
 /// the changed count. Runs that touch the same profile take turns ([`lock_rederivation`]).
@@ -4222,6 +4331,21 @@ async fn rederive_results(
             .1
             .push(json!({"old": r.id.to_string(), "reason": "implausible"}));
     };
+    // blood counts that may be cells of a urine sediment, and the code of the urine test for those whose history
+    // proves it
+    let sediment: HashMap<Uuid, bool> = sediment_rows(&mut *conn, profile_id)
+        .await?
+        .into_iter()
+        .map(|(id, _, named)| (id, named))
+        .collect();
+    let proof: Vec<(Uuid, String)> = sqlx::query_as(SEDIMENT_PROOF)
+        .bind(profile_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let proved: HashMap<Uuid, String> = proof.into_iter().collect();
+    // each result under the id it has after the run, with its profile and household, and whether it is to be named
+    // although nothing may tell of urine any more: a pinned result can lose a unit that only its row stored
+    let mut live: Vec<(Uuid, Uuid, Uuid, bool)> = Vec::with_capacity(rows.len());
     for row in rows {
         let r = &row.o;
         let lang = known_lang(row.doc_lang.as_deref());
@@ -4268,20 +4392,39 @@ async fn rederive_results(
         let ranged = ranged.as_ref().unwrap_or(r);
         let resolved = resolve_stored_range(&RangeInput::stored(ranged, &basis, source.as_deref()), &ctx)?;
         let received = received(&r.accepted_by, row.src_kind.as_deref());
-        let (derived, method_derived) = if basis.keep_identity {
+        let suspicious = sediment.get(&r.id);
+        live.push((
+            r.id,
+            r.profile_id,
+            row.household_id,
+            basis.keep_identity && suspicious == Some(&false),
+        ));
+        // a count that a re-derivation took out of the urine sediment gets its urine test back
+        let urine = proved.get(&r.id).and_then(|code| tables::loinc_codes().get(code));
+        // one that may be of urine, without that proof, is left to a person: only its range and flag are read again
+        let untouched = suspicious.is_some() && urine.is_none() && !basis.keep_identity;
+        let (mut derived, method_derived) = if urine.is_some() || basis.keep_identity || untouched {
             // Reviewer-chosen analyte identity (e.g. archive approval or proposal accept): keep
             // `loinc` and `alias_group` intact and recompute canonical value + interpretation.
+            let alias_group = urine.map_or(&r.alias_group, |code| &code.alias_group);
             let unit_ucum =
                 UnitInput::from_pair(source.as_deref(), r.printed_unit.as_deref()).and_then(UnitInput::as_ucum);
-            let canonical = crate::canonical_unit(&r.alias_group).filter(|unit| !unit.is_empty());
-            let value_canonical = match (r.value_num, unit_ucum.as_deref(), canonical.as_deref()) {
-                (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, &r.alias_group)?,
-                _ => None,
+            let (value_canonical, canonical) = if untouched {
+                (r.value_canonical, r.unit_canonical.clone())
+            } else {
+                let canonical = crate::canonical_unit(alias_group).filter(|unit| !unit.is_empty());
+                let value = match (r.value_num, unit_ucum.as_deref(), canonical.as_deref()) {
+                    (Some(value), Some(from), Some(to)) => crate::convert(value, from, to, alias_group)?,
+                    _ => None,
+                };
+                (value, canonical)
             };
+            let implausible = !untouched && value_canonical.is_some_and(|v| crate::implausible_in(alias_group, v));
+            if urine.is_some() && implausible {
+                continue; // still a blood count: it is named after the loop
+            }
             // a pinned analyte keeps its identity, never an unchecked value (issue 378)
-            if value_canonical != r.value_canonical
-                && value_canonical.is_some_and(|v| crate::implausible_in(&r.alias_group, v))
-            {
+            if basis.keep_identity && implausible && value_canonical != r.value_canonical {
                 hold(&mut held, r, row.household_id);
                 continue;
             }
@@ -4293,9 +4436,9 @@ async fn rederive_results(
                 range: resolved.range(),
                 printed_flag: r.printed_flag.as_deref(),
             });
-            let derived = Derived {
+            let mut derived = Derived {
                 loinc: r.loinc.clone(),
-                alias_group: r.alias_group.clone(),
+                alias_group: alias_group.clone(),
                 method: r.method.clone(),
                 unit_ucum: unit_ucum.or_else(|| fhir_import.then(|| source.clone()).flatten()),
                 value_canonical,
@@ -4303,12 +4446,22 @@ async fn rederive_results(
                 interpretation: stored_flag(interpretation, resolved.basis(), r.printed_flag.as_deref()),
                 specimen: r.specimen.clone(),
             };
-            (derived, basis.method_derived)
+            if let Some(code) = urine {
+                derived.loinc = Some(code.code.clone());
+                derived.method = Some(code.method.clone()).filter(|m| !m.is_empty());
+                derived.specimen = Some(code.system.clone());
+                // as the next re-derivation reads it: no canonical unit without a canonical value
+                derived.unit_canonical = derived.unit_canonical.filter(|_| value_canonical.is_some());
+            }
+            // the method of the urine test is that of its code, so nothing derived it
+            (derived, urine.is_none() && basis.method_derived)
         } else {
             let Some((mut derived, implausible, method_derived)) = derived_layer(
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
+                    renamed: false,
+                    code_given: false,
                     unit: UnitInput::from_pair(source.as_deref(), r.printed_unit.as_deref()),
                     value_num: r.value_num,
                     value_cmp: r.value_cmp.as_deref(),
@@ -4346,12 +4499,24 @@ async fn rederive_results(
         };
         let mut basis_now = resolved.basis().clone();
         basis_now.method_derived = !basis_now.keep_method && method_derived;
-        let mut changed = diff(r, &derived, &resolved, &basis_now);
+        let mut changed = if untouched {
+            diff_with_stored_unit(r, &mut derived, &resolved, &basis_now)
+        } else {
+            diff(r, &derived, &resolved, &basis_now)
+        };
         if ranged.printed_ref_range != r.printed_ref_range {
             changed.insert(
                 "printed_ref_range".into(),
                 json!([r.printed_ref_range, ranged.printed_ref_range]),
             );
+        }
+        let specimen = if urine.is_some() {
+            derived.specimen.clone()
+        } else {
+            r.specimen.clone()
+        };
+        if specimen != r.specimen {
+            changed.insert("specimen".into(), json!([r.specimen, specimen]));
         }
         if changed.is_empty() {
             continue;
@@ -4379,7 +4544,7 @@ async fn rederive_results(
             ref_high: resolved.ref_high(),
             ref_applies: resolved.ref_applies(),
             ref_basis: Some(basis_now),
-            specimen: r.specimen.clone(),
+            specimen,
             loinc: derived.loinc,
             alias_group: derived.alias_group,
             unit_ucum: derived.unit_ucum,
@@ -4412,6 +4577,9 @@ async fn rederive_results(
             .with_timing(&ctx.timing()),
         )
         .await?;
+        if let Some(last) = live.last_mut() {
+            last.0 = committed.id;
+        }
         changes
             .entry(r.profile_id)
             .or_insert_with(|| (row.household_id, Vec::new()))
@@ -4423,6 +4591,20 @@ async fn rederive_results(
                 "changed": Value::Object(changed),
             }));
     }
+    // what may still be cells of a urine sediment is named to a person, once, whatever the loop did with it
+    let unnamed: HashSet<Uuid> = sediment_rows(&mut *conn, profile_id)
+        .await?
+        .into_iter()
+        .filter_map(|(id, _, named)| (!named).then_some(id))
+        .collect();
+    for (id, pid, household_id, was_suspicious) in live {
+        if was_suspicious || unnamed.contains(&id) {
+            held.entry(pid)
+                .or_insert_with(|| (household_id, Vec::new()))
+                .1
+                .push(json!({"old": id.to_string(), "reason": "specimen"}));
+        }
+    }
     let mut total = 0i64;
     // a profile whose only rows were refused still gets its item: the refusal waits for a person
     for (pid, (household_id, _)) in &held {
@@ -4433,17 +4615,21 @@ async fn rederive_results(
         let rewrote = !items.is_empty();
         let mut payload = json!({"derivation_version": version, "rows": items});
         if let Some((_, mut kept)) = held.shift_remove(&pid) {
-            // a job run again after a crash holds the same rows again: one notice per row and version
+            // a job run again after a crash holds the same rows again: one notice per row and version. A row
+            // named for its specimen is listed beside them, and was looked up already
             let noticed: Vec<String> = sqlx::query_scalar(
                 "select h->>'old' from review_item ri \
-                 cross join lateral jsonb_array_elements(coalesce(ri.payload->'held', '[]'::jsonb)) h \
-                 where ri.kind = 'rederive_diff' and ri.profile_id = $1 and ri.payload->>'derivation_version' = $2",
+                 cross join lateral jsonb_array_elements( \
+                   case when jsonb_typeof(ri.payload->'held') = 'array' then ri.payload->'held' \
+                     else '[]'::jsonb end) h \
+                 where ri.kind = 'rederive_diff' and ri.profile_id = $1 and ri.payload->>'derivation_version' = $2 \
+                   and h->>'reason' = 'implausible' and h->>'old' is not null",
             )
             .bind(pid)
             .bind(&version)
             .fetch_all(&mut *conn)
             .await?;
-            kept.retain(|h| h["old"].as_str().is_none_or(|old| !noticed.iter().any(|n| n == old)));
+            kept.retain(|h| h["reason"] != "implausible" || !noticed.iter().any(|n| h["old"] == n.as_str()));
             if !kept.is_empty() {
                 payload["held"] = Value::Array(kept);
             }
@@ -4473,6 +4659,11 @@ async fn rederive_results(
         .await?;
     }
     Ok(total)
+}
+
+/// Whether the unit of a queued card is "per field of the microscope", so that its number is a count of cells there.
+fn counted_per_field(card: &ObservationIn) -> bool {
+    card.unit_ucum.as_deref() == Some("/[HPF]")
 }
 
 /// Derive the open Clinical Archive PDF rows of `profile_id` (every profile when none) again, as
@@ -4510,12 +4701,32 @@ async fn refresh_archive_rows(conn: &mut PgConnection, profile_id: Option<Uuid>)
         }
         let precision = ownhealth_core::review::payload_precision(&payload)?;
         let timing = ownhealth_core::review::payload_timing(&payload, &obs, precision, false);
+        let (mut read, mut edited) = (obs.clone(), Edited::default());
+        // cells counted per field of urine sediment: only a re-derivation can have given the card a blood count
+        let urine = match obs.loinc.as_deref() {
+            Some("6690-2") => Some("5821-4"),
+            Some("789-8") => Some("13945-1"),
+            _ => None,
+        };
+        if obs.specimen.as_deref() == Some("Urine sed")
+            && counted_per_field(&obs)
+            && let Some(code) = urine.and_then(|code| tables::loinc_codes().get(code))
+        {
+            read.loinc = Some(code.code.clone());
+            read.alias_group.clone_from(&code.alias_group);
+            read.method = Some(code.method.clone()).filter(|m| !m.is_empty());
+            edited.keep_identity = true;
+        }
         // the row as an approval would store it; a row the judge refuses stays as it was queued
-        let fresh = match judge(&mut *conn, obs.clone(), timing, None, &Edited::default()).await {
+        let mut fresh = match judge(&mut *conn, read, timing, None, &edited).await {
             Ok(fresh) => fresh,
             Err(Error::Invalid(_)) => continue,
             Err(e) => return Err(e),
         };
+        // as for a stored result: no canonical unit without a canonical value
+        if edited.keep_identity && fresh.value_canonical.is_none() {
+            fresh.unit_canonical = None;
+        }
         if fresh == obs {
             continue;
         }
@@ -4614,6 +4825,8 @@ fn rederive_job(ctx: JobContext, job: Job) -> BoxFuture<'static, jobs::HandlerRe
 /// whose re-derivation for a corrected sex at birth or birth date ran out of retries is queued again
 /// too (issue 531), and so is one whose last attempt a stopped server left running (issue 584). One that
 /// loses its last worker while the service runs is queued again by the reaper ([`repair_reaped`]).
+/// A profile with a blood count that may be cells of a urine sediment ([`SEDIMENT_ROWS`]) is queued until each such
+/// result is repaired or named to a person, whatever version its last job ran.
 /// Returns how many jobs it queued.
 pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     let version = derivation_version();
@@ -4623,7 +4836,7 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     lock_repairs(&mut tx).await?;
     // A finished job counts only when a worker of this version ran it and says so: an older worker
     // that claimed it applied its own rules.
-    let profiles: Vec<Uuid> = sqlx::query_scalar(
+    let mut profiles: BTreeSet<Uuid> = sqlx::query_scalar(
         "select distinct o.profile_id from observation o \
          where o.status = 'current' and o.superseded_at is null and o.category = 'laboratory' \
          and o.derivation_version <> $1 \
@@ -4643,7 +4856,15 @@ pub async fn enqueue_outdated(conn: &mut PgConnection) -> Result<u64> {
     )
     .bind(&version)
     .fetch_all(&mut *tx)
-    .await?;
+    .await?
+    .into_iter()
+    .collect();
+    let sediment = sediment_rows(&mut tx, None).await?;
+    profiles.extend(
+        sediment
+            .into_iter()
+            .filter_map(|(_, pid, named)| (!named).then_some(pid)),
+    );
     let mut queued = 0;
     for pid in profiles {
         let key = format!("normalize.rederive:{version}:{pid}");

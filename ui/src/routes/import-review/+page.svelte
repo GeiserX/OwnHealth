@@ -814,14 +814,14 @@
 		if (i.kind === 'pending_document' && i.document_id && docName(i.document_id)) return docName(i.document_id);
 		const hold = birthDateHold(i, i18n.lang);
 		if (hold) return t(hold.confirmable ? 'i2_bd_t' : 'i2_bd_far_t');
-		const rdiff = rederiveDiff(i);
+		const rdiff = rederiveDiff(i, i18n.lang);
 		if (rdiff) {
 			const preview = rdiff.names.slice(0, 3).join(', ');
 			const extra = rdiff.names.length > 3 ? ` +${rdiff.names.length - 3}` : '';
 			// what the update changed, then what it kept for a person to check
 			const counts = [
 				rdiff.rows.length ? tp('i2_rd_t', rdiff.rows.length, { n: fmtNum(rdiff.rows.length) }) : '',
-				rdiff.held.length ? tp('i2_rd_held_t', rdiff.held.length, { n: fmtNum(rdiff.held.length) }) : ''
+				rdiff.kept ? tp('i2_rd_held_t', rdiff.kept, { n: fmtNum(rdiff.kept) }) : ''
 			].filter(Boolean);
 			const base = counts.join(' · ');
 			return preview ? `${base} · ${preview}${extra}` : base;
@@ -1261,7 +1261,7 @@
 					{@const transferFormat = isTransfer && change?.draft.record_kind === 'wearable_derived_import' ? t('wd_file') : transferFormats[String(change?.draft.fields?.format ?? '')]}
 					{@const transferFile = inspectingTransfer === it.id && transfer.data?.proposal_id === it.id && !transfer.error ? transfer.data : null}
 					{@const hold = birthDateHold(it, i18n.lang)}
-					{@const rdiff = rederiveDiff(it)}
+					{@const rdiff = rederiveDiff(it, i18n.lang)}
 					{@const amended = amendedValue(it, fmtNum)}
 					<tr class:agent={it.kind === 'agent_proposal' || !!change} id="oi-{it.id.slice(0, 8)}" data-row={it.id} tabindex={change || it.id === itemParam ? -1 : undefined}>
 						<td class="kindcol" style="width:1%"><span class="chip" title={it.kind} style={it.kind === 'agent_proposal' ? 'color:var(--accent);border-color:rgba(60,186,221,.5)' : ''}>{t('i2_kind_' + it.kind)}</span></td>
@@ -1470,11 +1470,11 @@
 										{/each}
 									</div>
 								{/each}
-								{#if rdiff.held.length}
-									<!-- kept rows: the stored value stands; the refused one was never applied, nor saved (#378) -->
+								{#each [{ heading: 'i2_rd_held_h', groups: rdiff.heldGroups }, { heading: 'i2_rd_specimen_h', groups: rdiff.specimenGroups }].filter((k) => k.groups.length) as kept (kept.heading)}
+									<!-- kept rows: the stored value stands; a refused one was never applied, nor saved (#378) -->
 									<div class="rdiff-held" data-held>
-										<div style="font-size:11.5px;color:var(--watch)">{t('i2_rd_held_h')}</div>
-										{#each rdiff.heldGroups as g (g.key)}
+										<div style="font-size:11.5px;color:var(--watch)">{t(kept.heading)}</div>
+										{#each kept.groups as g (g.key)}
 											<div class="rdiff-g">
 												<div class="rdiff-doc dim">
 													{#if g.document_name || (g.document_id && docName(g.document_id))}
@@ -1493,6 +1493,12 @@
 															{#if r.trendHref}<a class="btn sm" href={r.trendHref}>{t('i2_rd_trend')}</a>{/if}
 														</div>
 														<dl class="mcp-change-fields">
+																{#if kept.heading === 'i2_rd_specimen_h'}
+																	<dt>{t('i2_rd_f_alias_group')}</dt>
+																	<dd>{r.test ?? '—'}</dd>
+																	<dt>{t('i2_rd_f_loinc')}</dt>
+																	<dd>{r.loinc ?? '—'}</dd>
+																{/if}
 															{#each r.changes as c (c.field)}
 																<dt>{kindWord('i2_rd_f_', c.field)}</dt>
 																<dd>
@@ -1506,7 +1512,7 @@
 											</div>
 										{/each}
 									</div>
-								{/if}
+								{/each}
 							</div>
 						</td></tr>
 					{/if}
