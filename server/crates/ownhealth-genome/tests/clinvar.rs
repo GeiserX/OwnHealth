@@ -8015,3 +8015,283 @@ async fn a_restore_keeps_the_next_release_from_telling_a_change_again() -> R {
     assert_eq!(alerts_on_file(&mut *e.conn().await?).await?, stored, "on file");
     Ok(())
 }
+
+/// Every insert or update on `genome_finding_withdrawal` waits before evaluating `clock_timestamp()` until this
+/// transaction ends. Gives it with its backend.
+async fn pause_before_withdrawal(
+    pool: &sqlx::PgPool,
+) -> anyhow::Result<(sqlx::Transaction<'static, sqlx::Postgres>, i32)> {
+    sqlx::raw_sql(
+        "create function pause_withdrawal() returns trigger language plpgsql as $$ begin \
+         perform pg_advisory_xact_lock(704704); return null; end $$; \
+         create trigger pause_withdrawal before insert or update on genome_finding_withdrawal \
+         for each statement execute function pause_withdrawal()",
+    )
+    .execute(pool)
+    .await?;
+    let mut held = pool.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(704704)")
+        .execute(&mut *held)
+        .await?;
+    let backend = backend_of(&mut held).await?;
+    Ok((held, backend))
+}
+
+/// A check in the background of every genome file against the release of a day, with `rows`.
+fn check_beside_rows(
+    e: &Env,
+    day: u32,
+    rows: &[Cv<'_>],
+) -> anyhow::Result<tokio::task::JoinHandle<ownhealth_core::Result<clinvar::DiffReport>>> {
+    let date = format!("202610{day:02}");
+    let release = write_release(e.dir.path(), &format!("{date}.vcf"), &date, rows, false)?;
+    let (pool, blobs) = (e.db.pool.clone(), e.blobs.clone());
+    Ok(tokio::spawn(async move {
+        clinvar::diff_release(&pool, &blobs, &release).await
+    }))
+}
+
+/// A ClinVar check starts while a restore holds the person's lock, waits for it, and goes on after the restore is
+/// saved. The check sees the finding as restored, tells the change at once, and makes one alert for each reader (#704).
+#[tokio::test]
+async fn a_check_that_waits_for_a_restore_tells_the_change_at_once() -> R {
+    let e = env().await?;
+    live_on(&e, World::default(), &["A"], &[Away("A")]).await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let (fact_id, open): (String, Uuid) = sqlx::query_as(
+        "select fact_id, id from genome_finding_withdrawal where profile_id = $1 and restored_at is null",
+    )
+    .bind(lucia)
+    .fetch_one(&mut *c)
+    .await?;
+    let (held, pause) = pause_before_withdrawal(&e.db.pool).await?;
+    let pool = e.db.pool.clone();
+    let restore = tokio::spawn(async move {
+        let mut c = pool.acquire().await?;
+        ownhealth_genome::withdrawal::restore(&mut c, lucia, &fact_id, open, None).await
+    });
+    let (restore_backend, ..) = waiter(&e.db.pool, pause, &restore).await?;
+    let check = check_beside(&e, 1)?;
+    let (_, _, statement) = waiter(&e.db.pool, restore_backend, &check).await?;
+    assert!(statement.contains("from profile where id"), "it waits at: {statement}");
+    held.commit().await?;
+    restore.await??;
+    let done = check.await??;
+    assert_eq!(done.datasets.len(), 1, "{done:?}");
+    assert_eq!(
+        (done.datasets[0].events, done.datasets[0].alerts),
+        (1, 1),
+        "this check tells the change: {done:?}"
+    );
+    let guardians = read(&mut c, lucia).await?;
+    assert_eq!(files(&guardians), [("2026-10-01", 1, "open")], "the guardians");
+    let stored = [open_alert(true, "2026-10-01", 1), open_alert(false, "2026-10-01", 1)];
+    assert_eq!(alerts_on_file(&mut c).await?, stored, "on file");
+    Ok(())
+}
+
+/// Another genome file already has the alert for a release. A second file's finding is restored while a check for that
+/// release waits for the person's lock. Seeing the restore at once, the check records the change under that release
+/// instead of a later one, so no second alert is raised (#704).
+#[tokio::test]
+async fn a_check_that_waits_for_a_restore_makes_no_second_alert() -> R {
+    let e = env().await?;
+    let steps = [
+        Grown,
+        Release(ONE, PLP),
+        Release(ONE, BLB),
+        File("SECOND", &["M"]),
+        Away("M"),
+    ];
+    live_on(&e, World::default(), &["A"], &steps).await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    // A check takes the files by the time of their import. This one comes first, so it is the one that waits: a file after
+    // it starts its own transaction when the restore is saved already.
+    let moved = sqlx::query(
+        "update genome_dataset set imported_at = (select min(imported_at) from genome_dataset) - interval '1 day' \
+         where id = (select id from genome_dataset where profile_id = $1 order by imported_at desc, id desc limit 1)",
+    )
+    .bind(lucia)
+    .execute(&mut *c)
+    .await?;
+    assert_eq!(moved.rows_affected(), 1);
+    let (fact_id, open): (String, Uuid) = sqlx::query_as(
+        "select fact_id, id from genome_finding_withdrawal where profile_id = $1 and restored_at is null",
+    )
+    .bind(lucia)
+    .fetch_one(&mut *c)
+    .await?;
+    let (held, pause) = pause_before_withdrawal(&e.db.pool).await?;
+    let pool = e.db.pool.clone();
+    let restore = tokio::spawn(async move {
+        let mut c = pool.acquire().await?;
+        ownhealth_genome::withdrawal::restore(&mut c, lucia, &fact_id, open, None).await
+    });
+    let (restore_backend, ..) = waiter(&e.db.pool, pause, &restore).await?;
+    let check = check_beside_rows(&e, 2, &one_row(ONE, BLB))?;
+    let (_, _, statement) = waiter(&e.db.pool, restore_backend, &check).await?;
+    assert!(statement.contains("from profile where id"), "it waits at: {statement}");
+    held.commit().await?;
+    restore.await??;
+    check.await??;
+    compare(&e, 3, &one_row(ONE, BLB)).await?;
+    let person = read(&mut c, lucia).await?;
+    assert_eq!(
+        files(&person),
+        [("2026-10-01", 2, "open"), ("2026-10-02", 2, "open")],
+        "no second alert for the same change"
+    );
+    Ok(())
+}
+
+/// A finding whose earlier file holds the guardians' alert is restored while a check for a newer release waits on the
+/// person's lock. After the wait, `guardians_know` sees the restored alert and the waiting file raises no second alert
+/// for the guardians (#704).
+#[tokio::test]
+async fn a_check_that_waits_for_a_restore_sees_what_the_guardians_know() -> R {
+    let e = env().await?;
+    let steps = [
+        File("SECOND", &["A"]),
+        Away("M"),
+        Release(ONE, PLP),
+        Release(ONE, BLB),
+        Away("A"),
+        Back("M"),
+    ];
+    live_on(&e, World::default(), &["M"], &steps).await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let (fact_id, open): (String, Uuid) = sqlx::query_as(
+        "select fact_id, id from genome_finding_withdrawal where profile_id = $1 and restored_at is null",
+    )
+    .bind(lucia)
+    .fetch_one(&mut *c)
+    .await?;
+    let (held, pause) = pause_before_withdrawal(&e.db.pool).await?;
+    let pool = e.db.pool.clone();
+    let restore = tokio::spawn(async move {
+        let mut c = pool.acquire().await?;
+        ownhealth_genome::withdrawal::restore(&mut c, lucia, &fact_id, open, None).await
+    });
+    let (restore_backend, ..) = waiter(&e.db.pool, pause, &restore).await?;
+    let check = check_beside_rows(&e, 3, &one_row(ONE, BLB))?;
+    let (_, _, statement) = waiter(&e.db.pool, restore_backend, &check).await?;
+    assert!(statement.contains("from profile where id"), "it waits at: {statement}");
+    held.commit().await?;
+    restore.await??;
+    check.await??;
+    let guardians = read(&mut c, lucia).await?;
+    assert_eq!(
+        files(&guardians),
+        [("2026-10-01", 2, "open"), ("2026-10-02", 2, "open")],
+        "the guardians already have the downgrade"
+    );
+    let last = guardians.entries.iter().find(|entry| entry["to"] == "2026-10-03");
+    let last = last.map(|entry| (entry["file"].clone(), entry["kind"].clone(), entry["alerted"].clone()));
+    assert_eq!(last, Some((json!(1), json!(DOWN), json!(false))));
+    Ok(())
+}
+
+/// A ClinVar check starts while a person of age withdraws a finding, waits for the person's lock, and goes on after the
+/// withdrawal is saved. It sees the finding as withdrawn and makes no event or alert about it (#704).
+#[tokio::test]
+async fn a_check_that_waits_for_a_withdrawal_makes_no_alert_of_age() -> R {
+    let e = env().await?;
+    live_on(&e, World::default(), &["A"], &[Grown]).await?;
+    let mut c = e.conn().await?;
+    let lucia = e.profile("lucia");
+    let fact_id: String =
+        sqlx::query_scalar("select fact_id from genome_finding where profile_id = $1 and status = 'current'")
+            .bind(lucia)
+            .fetch_one(&mut *c)
+            .await?;
+    let (held, pause) = pause_before_withdrawal(&e.db.pool).await?;
+    let pool = e.db.pool.clone();
+    let withdraw = tokio::spawn(async move {
+        let mut c = pool.acquire().await?;
+        ownhealth_genome::withdrawal::withdraw(&mut c, lucia, &fact_id, "a lab artefact", None).await
+    });
+    let (withdraw_backend, ..) = waiter(&e.db.pool, pause, &withdraw).await?;
+    let check = check_beside(&e, 1)?;
+    let (_, _, statement) = waiter(&e.db.pool, withdraw_backend, &check).await?;
+    assert!(statement.contains("from profile where id"), "it waits at: {statement}");
+    held.commit().await?;
+    withdraw.await??;
+    let done = check.await??;
+    assert_eq!(done.datasets.len(), 1, "{done:?}");
+    assert_eq!(
+        (done.datasets[0].events, done.datasets[0].alerts),
+        (0, 0),
+        "withdrawn before the check ran: {done:?}"
+    );
+    let person = read(&mut c, lucia).await?;
+    assert!(
+        person.entries.is_empty() && person.alerts.is_empty(),
+        "no event or alert: {person:?}"
+    );
+    assert!(alerts_on_file(&mut c).await?.is_empty(), "no alert stored");
+    Ok(())
+}
+
+/// An older app stored `clinvar_carried` without a place and without `clinvar_finding_state` (`OldApp { places: false }`).
+/// On a genome without a calls VCF:
+/// - a record at the kept-back finding's variant before the upgrade does not hide an upgrade at the shown finding's
+///   variant after it: the guardian sees the same with and without B, in both variant orders;
+/// - when a P/LP finding's record stays at variant 1 in both releases, there is no false change;
+/// - for an adult, the comparison still uses the stored siteless row and matches a run without the upgrade (#601).
+#[tokio::test]
+async fn a_siteless_carried_row_does_not_hide_a_change_of_a_finding_that_shows() -> R {
+    for swapped in [false, true] {
+        let w = World {
+            swapped,
+            ..World::default()
+        };
+        let moved = [Release(TWO, PLP), OldApp { places: false }, Release(ONE, PLP)];
+        let with = live_in(w, &["A", "B"], &moved).await?;
+        let alone = live_in(w, &["A"], &moved).await?;
+        assert_eq!(with[1], alone[1], "swapped {swapped}, after upgrade");
+        assert_eq!(with[2], alone[2], "swapped {swapped}, with and without B");
+        assert_eq!(
+            in_short(&with[2]),
+            short(&[("2026-10-02", UP, true)]),
+            "swapped {swapped}"
+        );
+
+        let stays = [Release(ONE, PLP), OldApp { places: false }, Release(ONE, PLP)];
+        let with = live_in(w, &["M", "B"], &stays).await?;
+        let alone = live_in(w, &["M"], &stays).await?;
+        assert_eq!(with[2], alone[2], "swapped {swapped}, stays at variant 1");
+        assert!(
+            with[2].entries.is_empty() && with[2].alerts.is_empty(),
+            "swapped {swapped}, no false change: {:?}",
+            with[2]
+        );
+
+        for first in [TWO, ONE] {
+            let upgraded = live_in(
+                w,
+                &["A", "B"],
+                &[Grown, Release(first, PLP), OldApp { places: false }, Release(ONE, PLP)],
+            )
+            .await?
+            .pop();
+            let plain = live_in(w, &["A", "B"], &[Grown, Release(first, PLP), Release(ONE, PLP)])
+                .await?
+                .pop();
+            let expected = if first == ONE {
+                short(&[("2026-10-01", UP, true)])
+            } else {
+                Vec::new()
+            };
+            assert_eq!(upgraded, plain, "adult, swapped {swapped}, first {first:?}");
+            assert_eq!(
+                upgraded.as_ref().map(in_short),
+                Some(expected),
+                "adult, swapped {swapped}, first {first:?}"
+            );
+        }
+    }
+    Ok(())
+}

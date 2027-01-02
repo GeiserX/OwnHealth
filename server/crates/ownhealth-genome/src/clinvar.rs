@@ -1189,21 +1189,22 @@ pub fn without_events(entry: &mut Value, gone: &HashSet<String>) {
 /// (fact id, category, sensitive, adult onset, carrier, fact, withdrawn) of one finding row.
 type FactSiteRow = (String, String, bool, bool, bool, sqlx::types::Json<Value>, bool);
 
-/// The dataset's finding sites, withdrawn ones included and marked: a withdrawn finding still supplies
-/// its carried allele to a facts-only comparison, so the dataset's baseline stays whole while the
-/// finding is withdrawn and a restore does not read as a ClinVar change. The comparison holds back the
-/// events of a record only withdrawn findings name.
-async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid) -> Result<Vec<FactSite>> {
+/// The dataset's finding sites, withdrawn ones included and marked as of `at` (None: `now()`): a
+/// withdrawn finding still supplies its carried allele to a facts-only comparison, so the dataset's
+/// baseline stays whole while the finding is withdrawn and a restore does not read as a ClinVar
+/// change. The comparison holds back the events of a record only withdrawn findings name.
+async fn fact_sites(conn: &mut PgConnection, dataset_id: Uuid, at: Option<DateTime<Utc>>) -> Result<Vec<FactSite>> {
     let on_file = crate::withdrawal::on_file(&mut *conn).await?;
     let sql = format!(
         "select f.fact_id, f.category, f.sensitive, f.adult_onset, f.carrier, f.fact, {} from genome_finding f \
          where f.dataset_id = $1 and f.status in ('current', 'superseded') order by f.fact_id",
-        crate::withdrawal::withdrawn_sql("f", "null", on_file)
+        crate::withdrawal::withdrawn_sql("f", "$2", on_file)
     );
-    let rows: Vec<FactSiteRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(dataset_id)
-        .fetch_all(conn)
-        .await?;
+    let mut query = sqlx::query_as::<_, FactSiteRow>(sqlx::AssertSqlSafe(sql)).bind(dataset_id);
+    if on_file {
+        query = query.bind(at);
+    }
+    let rows = query.fetch_all(conn).await?;
     let mut out = Vec::new();
     for (fact_id, category, sensitive, adult_onset, carrier, fact, withdrawn) in rows {
         let fact = fact.0;
@@ -1391,19 +1392,26 @@ async fn starts(conn: &mut PgConnection, dataset: Uuid, prev: Option<NaiveDate>)
 }
 
 /// The class that the newest alert of the guardians tells of this record, open or closed, from before `release` and of a
-/// genome file that stands. None: they have none.
-async fn guardians_know(conn: &mut PgConnection, profile: Uuid, record: i64, release: &str) -> Result<Option<Value>> {
+/// genome file that stands, with withdrawals as they are at `when`. None: they have none.
+async fn guardians_know(
+    conn: &mut PgConnection,
+    profile: Uuid,
+    record: i64,
+    release: &str,
+    when: DateTime<Utc>,
+) -> Result<Option<Value>> {
     let mut ask = crate::withdrawal::without_jit(&mut *conn).await?;
     let class: Option<Option<Value>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select e.new -> 'class' from clinvar_alert a join review_item r on r.id = a.item_id \
          join genome_event e on e.id = r.ref_id join genome_dataset d on d.id = e.dataset_id \
          where a.minor and a.profile_id = $1 and a.variation_id = $2 and a.release_to < $3 and {FILE_STANDS} and not {} \
          order by a.release_to desc limit 1",
-        hidden_from_guardians_sql("e", "null")
+        hidden_from_guardians_sql("e", "$4")
     )))
     .bind(profile)
     .bind(record)
     .bind(release)
+    .bind(when)
     .fetch_optional(&mut *ask)
     .await?;
     crate::withdrawal::jit_as_before(ask).await?;
@@ -1581,7 +1589,12 @@ async fn diff_dataset(
         .ok_or_else(|| Error::NotFound(format!("profile {}", ds.profile_id)))?;
     let aom = majority(&mut tx, ds.household_id).await?;
     let minor = profile.is_minor(today(), aom);
-    let sites = fact_sites(&mut tx, ds.id).await?;
+    // A withdrawal or a restore saved while this check waited can have a stamp later than the transaction's start, and
+    // then `now()` does not see it. One instant for every withdrawal question in this check.
+    let when: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let sites = fact_sites(&mut tx, ds.id, Some(when)).await?;
     let label = format!("the calls VCF of dataset {}", ds.id);
     let (store, vcf, owner) = (blobs.clone(), ds.vcf.clone(), BlobOwner::Profile(ds.profile_id));
     let fact_alleles: Vec<(Key, String, String)> = sites
@@ -1828,7 +1841,7 @@ async fn diff_dataset(
             // A genome file whose comparison starts after another one's repeats no alert that the guardians have: the
             // change is in the list without one. A later change of the same file is news, whatever its class.
             if from_file && t.alerted {
-                let known = guardians_know(&mut tx, ds.profile_id, c.variation_id, &release_to).await?;
+                let known = guardians_know(&mut tx, ds.profile_id, c.variation_id, &release_to, when).await?;
                 t.alerted = known.as_ref() != Some(&t.new["class"]);
             }
             told.push((Some(true), row, t));
@@ -2051,7 +2064,7 @@ async fn diff_dataset(
     .execute(&mut *tx)
     .await?;
     // the report counts a new alert of the person's reader now, and for a minor each change with a new one
-    let made = settle(&mut tx, &profile, stored, None).await?;
+    let made = settle(&mut tx, &profile, stored, None, Some(when)).await?;
     let made = made.iter().filter(|(guardians, _, _)| minor || !guardians);
     report.alerts = made
         .map(|(_, release, record)| (release, record))
@@ -2223,12 +2236,18 @@ async fn settle(
     profile: &Profile,
     new: Vec<Uuid>,
     retracted: Option<Uuid>,
+    when: Option<DateTime<Utc>>,
 ) -> Result<Vec<(bool, String, i64)>> {
-    // A withdrawal or a restore in this transaction is later than its start, so `now()` does not see it. One instant for
-    // all that is asked here.
-    let when: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
-        .fetch_one(&mut *conn)
-        .await?;
+    // A withdrawal or a restore in this transaction, or saved while the caller waited, can have a stamp later than the
+    // transaction's start, and then `now()` does not see it. One instant for all that is asked here.
+    let when: DateTime<Utc> = match when {
+        Some(at) => at,
+        None => {
+            sqlx::query_scalar("select clock_timestamp()")
+                .fetch_one(&mut *conn)
+                .await?
+        }
+    };
     let minor = is_minor_now(&mut *conn, profile).await?;
     let mut new: HashSet<Uuid> = new.into_iter().collect();
     if minor {
@@ -2462,7 +2481,7 @@ async fn pass_on(conn: &mut PgConnection, profile: Uuid, when: DateTime<Utc>) ->
 /// the app, or a new age of majority. The caller holds the locks that [`settle`] names.
 pub async fn settle_alerts(conn: &mut PgConnection, person: Uuid) -> Result<()> {
     if let Some(profile) = get_profile(&mut *conn, person).await? {
-        settle(conn, &profile, Vec::new(), None).await?;
+        settle(conn, &profile, Vec::new(), None, None).await?;
     }
     Ok(())
 }
@@ -2479,7 +2498,7 @@ pub async fn hand_over_alerts(conn: &mut PgConnection, document_id: Uuid) -> Res
     if let Some(owner) = owner
         && let Some(profile) = get_profile(&mut *conn, owner).await?
     {
-        settle(conn, &profile, Vec::new(), Some(document_id)).await?;
+        settle(conn, &profile, Vec::new(), Some(document_id), None).await?;
     }
     Ok(())
 }
@@ -2717,7 +2736,7 @@ pub async fn attach_now(
             if shown_sites.contains_key(&r.dataset_id) {
                 continue;
             }
-            let sites = fact_sites(&mut *conn, r.dataset_id).await?;
+            let sites = fact_sites(&mut *conn, r.dataset_id, None).await?;
             let shown = sites.into_iter().filter(|s| s.alt_called && !s.kept_back());
             shown_sites.insert(r.dataset_id, shown.map(|s| (s.key, s.alleles)).collect());
         }
