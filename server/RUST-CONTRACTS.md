@@ -97,7 +97,9 @@ The Python rules (CONTRACTS.md section 3) hold, with these Rust names:
 - Every read a person or agent makes writes one `core::audit::write_audit` row in the same transaction. A read that
   runs in a REPEATABLE READ snapshot (the doctor summary, the IPS and zip exports, the pedigree) writes its row
   instead in its own READ COMMITTED transaction (`write_audit_at`), stamped with the start of the read, and that row
-  commits before the response goes out. Two routes follow a narrower rule, on purpose:
+  commits before the response goes out. An MCP tool or resource that reads in such a snapshot also writes its row in a
+  later transaction, but that row has the time when it is written, not the start of the read. Two routes follow a
+  narrower rule, on purpose:
   - `GET /api/jobs`: a job that shows only its state, kind and times (no `filename`, `last_error` or
     `result`) is not a read of health data, so it is named in no row, except a DICOM import, which is
     named for every caller with read:records on its profile, whatever it shows; a response that names no
