@@ -11,6 +11,9 @@ export interface RederiveDiffRow {
 	id: string;
 	name: string;
 	alias_group: string | null;
+	/** the test's name in the reader's language, and its code */
+	test: string | null;
+	loinc: string | null;
 	trendHref: string | null;
 	document_id: string | null;
 	document_name: string | null;
@@ -34,12 +37,18 @@ export interface RederiveDiff {
 	/** rows the update left unchanged for a person to check: `before` is kept, `after` was refused */
 	held: RederiveDiffRow[];
 	heldGroups: RederiveDiffGroup[];
+	/** blood counts that may be from urine: kept as they are, no value was refused */
+	specimen: RederiveDiffRow[];
+	specimenGroups: RederiveDiffGroup[];
+	/** how many results are kept for a person: one in both lists counts once */
+	kept: number;
 	names: string[];
 }
 
 const FIELD_ORDER = [
 	'loinc',
 	'alias_group',
+	'specimen',
 	'unit_ucum',
 	'unit_canonical',
 	'value_canonical',
@@ -116,7 +125,21 @@ function changeVal(changes: RederiveChange[], field: string, side: 'after' | 'be
 	return c ? c[side] : null;
 }
 
-function parseRows(list: unknown[], names: string[], seenNames: Set<string>): { rows: RederiveDiffRow[]; groups: RederiveDiffGroup[] } {
+/** The name of a test in `lang`, from the names the server sends for the groups an item shows. */
+function testName(groups: unknown, group: string | null, lang: string): string | null {
+	if (!group || !groups || typeof groups !== 'object') return null;
+	const byLang = (groups as Record<string, unknown>)[group];
+	if (!byLang || typeof byLang !== 'object') return null;
+	const names = byLang as Record<string, unknown>;
+	return str(names[lang]) ?? str(names.en);
+}
+
+function parseRows(
+	list: unknown[],
+	names: string[],
+	seenNames: Set<string>,
+	nameOf: (group: string | null) => string | null
+): { rows: RederiveDiffRow[]; groups: RederiveDiffGroup[] } {
 	const rows: RederiveDiffRow[] = [];
 	const groupsByKey = new Map<string, RederiveDiffGroup>();
 	for (let idx = 0; idx < list.length; idx++) {
@@ -143,12 +166,16 @@ function parseRows(list: unknown[], names: string[], seenNames: Set<string>): { 
 			id: str(r.new) ?? str(r.old) ?? String(idx),
 			name,
 			alias_group: aliasGroup,
+			test: nameOf(aliasGroup) ?? aliasGroup,
+			loinc: str(r.loinc),
 			trendHref: aliasGroup ? `/biomarkers?code=${encodeURIComponent(aliasGroup)}` : null,
 			document_id: documentId,
 			document_name: documentName,
 			effective_at: str(r.effective_at),
 			src,
-			changes
+			changes: changes.map((c) =>
+				c.field === 'alias_group' ? { ...c, before: nameOf(c.before) ?? c.before, after: nameOf(c.after) ?? c.after } : c
+			)
 		};
 		rows.push(row);
 
@@ -184,18 +211,23 @@ function parseRows(list: unknown[], names: string[], seenNames: Set<string>): { 
  * Parse a `rederive_diff` review item's payload into rows and per-document groups: the rows the
  * update rewrote (`rows`), and apart from them the rows it kept because the value it proposed
  * looked implausible (`held`), each with the value it keeps (read when the item opens; the refused
- * value is never saved, so its `after` is null).
+ * value is never saved, so its `after` is null). Blood counts that may be from urine come in the same
+ * list of the payload, with the reason `specimen`, and are kept apart (`specimen`). Tests are named in `lang`.
  * Returns null for any other kind or when the payload has neither.
  */
-export function rederiveDiff(item: { kind: string; payload: unknown }): RederiveDiff | null {
+export function rederiveDiff(item: { kind: string; payload: unknown }, lang = 'en'): RederiveDiff | null {
 	if (item.kind !== 'rederive_diff') return null;
 	if (!item.payload || typeof item.payload !== 'object' || Array.isArray(item.payload)) return null;
 	const payload = item.payload as Record<string, unknown>;
 	const names: string[] = [];
 	const seenNames = new Set<string>();
-	const changed = parseRows(Array.isArray(payload.rows) ? payload.rows : [], names, seenNames);
-	const held = parseRows(Array.isArray(payload.held) ? payload.held : [], names, seenNames);
-	if (changed.rows.length === 0 && held.rows.length === 0) return null;
+	const nameOf = (group: string | null) => testName(payload.group_names, group, lang);
+	const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+	const forSpecimen = (v: unknown) => !!v && typeof v === 'object' && (v as Record<string, unknown>).reason === 'specimen';
+	const changed = parseRows(list(payload.rows), names, seenNames, nameOf);
+	const held = parseRows(list(payload.held).filter((v) => !forSpecimen(v)), names, seenNames, nameOf);
+	const specimen = parseRows(list(payload.held).filter(forSpecimen), names, seenNames, nameOf);
+	if (changed.rows.length === 0 && held.rows.length === 0 && specimen.rows.length === 0) return null;
 
 	return {
 		derivation_version: str(payload.derivation_version),
@@ -203,6 +235,9 @@ export function rederiveDiff(item: { kind: string; payload: unknown }): Rederive
 		groups: changed.groups,
 		held: held.rows,
 		heldGroups: held.groups,
+		specimen: specimen.rows,
+		specimenGroups: specimen.groups,
+		kept: new Set([...held.rows, ...specimen.rows].map((r) => r.id)).size,
 		names
 	};
 }

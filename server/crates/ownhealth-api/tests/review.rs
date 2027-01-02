@@ -8332,6 +8332,126 @@ async fn rederive_held_rows_name_only_what_the_reader_may_read() -> R {
     Ok(())
 }
 
+/// Store a count of white or red cells for `who`, and give its id.
+async fn cells(a: &App, who: &str, code: &str, labels: Value) -> anyhow::Result<Uuid> {
+    let (name, group) = match code {
+        "6690-2" => ("Leucocitos", "wbc"),
+        "789-8" => ("Hematíes", "rbc"),
+        _ => ("Leucocitos", "urine_wbc_hpf"),
+    };
+    let row = json!({"printed_name": name, "loinc": code, "alias_group": group, "sensitivity": labels,
+                     "printed_unit": "/campo", "unit_ucum": "/[HPF]", "printed_ref_range": null, "ref_high": null,
+                     "unit_canonical": null});
+    let mut tx = a.rt.pool.begin().await?;
+    let stored = ownhealth_core::observations::commit_observation(
+        &mut tx,
+        &lane_i::obs(a.family.profile(who), "12", row),
+        &ownhealth_core::provenance::SrcRef::New(ownhealth_core::provenance::SrcIn::manual(None)),
+        ownhealth_core::observations::CommitOptions::new("person"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(stored.id)
+}
+
+/// A result named because it may be of urine shows to who may read it: another reader sees no id, no name and no
+/// group of it, and the test names tell of the other entry alone.
+#[tokio::test]
+async fn a_result_named_for_its_specimen_shows_only_to_who_may_read_it() -> R {
+    use anyhow::Context;
+    let a = app().await?;
+    let plain = cells(&a, "carmen", "6690-2", json!([])).await?;
+    let hidden = cells(&a, "carmen", "789-8", json!(["sexual_health"])).await?;
+    let held = json!([{"old": plain, "reason": "specimen"}, {"old": hidden, "reason": "specimen"}]);
+    let payload = json!({"rows": [], "held": held});
+    let id = item(&a, "carmen", "rederive_diff", Some(payload), json!({})).await?;
+    let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let held = v["payload"]["held"].as_array().context("held")?;
+    assert_eq!(held.len(), 1, "{v}");
+    assert_eq!(
+        (&held[0]["old"], &held[0]["loinc"]),
+        (&json!(plain), &json!("6690-2")),
+        "{v}"
+    );
+    let named: Vec<&String> = v["payload"]["group_names"]
+        .as_object()
+        .context("names")?
+        .keys()
+        .collect();
+    assert_eq!(named, ["wbc"], "{v}");
+    for trace in [hidden.to_string().as_str(), "Hematíes", "Erythrocytes"] {
+        assert!(!v.to_string().contains(trace), "{trace}: {v}");
+    }
+    Ok(())
+}
+
+/// One notice with a changed result, one whose new value was refused, one that may be of urine, and one that is both.
+/// Each has its own name, code and test. Only a refused value leaves a pair of values.
+#[tokio::test]
+async fn a_notice_keeps_the_reason_of_each_result() -> R {
+    use anyhow::Context;
+    let a = app().await?;
+    let mut ids = Vec::new();
+    for code in ["6690-2", "5821-4", "789-8", "6690-2", "6690-2"] {
+        ids.push(cells(&a, "alex", code, json!([])).await?);
+    }
+    let changed = json!({"loinc": ["6690-2", "5821-4"], "alias_group": ["wbc", "urine_wbc_hpf"]});
+    let payload = json!({
+        "rows": [{"old": ids[0], "new": ids[1], "changed": changed.clone()}],
+        "held": [{"old": ids[2], "reason": "implausible"}, {"old": ids[3], "reason": "specimen"},
+                 {"old": ids[4], "reason": "implausible"}, {"old": ids[4], "reason": "specimen"}]
+    });
+    let id = item(&a, "alex", "rederive_diff", Some(payload), json!({})).await?;
+    let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (rows, held) = (&v["payload"]["rows"], &v["payload"]["held"]);
+    assert_eq!(
+        (&rows[0]["changed"], &rows[0]["loinc"]),
+        (&changed, &json!("5821-4")),
+        "{v}"
+    );
+    let told: Vec<Value> = held
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            json!([
+                h["old"],
+                h["reason"],
+                h["loinc"],
+                h["alias_group"],
+                h["printed_name"],
+                h.get("changed").is_some()
+            ])
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            json!([ids[2], "implausible", "789-8", "rbc", "Hematíes", true]),
+            json!([ids[3], "specimen", "6690-2", "wbc", "Leucocitos", false]),
+            json!([ids[4], "implausible", "6690-2", "wbc", "Leucocitos", true]),
+            json!([ids[4], "specimen", "6690-2", "wbc", "Leucocitos", false]),
+        ],
+        "{v}"
+    );
+    let names = &v["payload"]["group_names"];
+    assert_eq!(names["urine_wbc_hpf"]["en"], "Urine leukocytes per HPF", "{v}");
+    for group in ["wbc", "rbc", "urine_wbc_hpf"] {
+        let langs = names[group].as_object().context("languages")?;
+        assert!(
+            langs.len() == 7 && langs.values().all(|n| n.as_str().is_some_and(|n| !n.is_empty())),
+            "{group}: {v}"
+        );
+    }
+    let no_list = json!({"rows": [], "held": {"old": ids[3], "reason": "specimen"}});
+    let id = item(&a, "alex", "rederive_diff", Some(no_list), json!({})).await?;
+    let (s, v) = a.get("alex", &format!("/review/{id}")).await?;
+    assert_eq!((s, v["payload"].get("held")), (StatusCode::OK, None), "{v}");
+    Ok(())
+}
+
 /// Issue 432: a re-derivation that replaced a result with a version a reader of lab values may not
 /// read (a recorded pregnancy left it unjudged and labelled) lists no entry for it: the link from
 /// the result the reader saw to the labelled version would tell that a sensitive fact changed it.

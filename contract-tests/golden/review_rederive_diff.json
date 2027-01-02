@@ -13,6 +13,17 @@
       "observation_id": "null",
       "payload": {
         "derivation_version": "string",
+        "group_names": {
+          "ldl_c": {
+            "ca": "string",
+            "de": "string",
+            "en": "string",
+            "es": "string",
+            "fr": "string",
+            "it": "string",
+            "pt": "string"
+          }
+        },
         "rows": {
           "[]": {
             "alias_group": "string",

@@ -300,6 +300,11 @@ const UNIT_UCUM_READ_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("ownhealth-normalize/src/store.rs", "accepted_matches", "r"),
     ("ownhealth-normalize/src/store.rs", "diff", "o"),
     ("ownhealth-normalize/src/store.rs", "diff", "d"),
+    // Keeps the stored unit of a result that is left to a person, and compares it with itself, so that an older
+    // spelling is no change. No value is converted or judged on it.
+    ("ownhealth-normalize/src/store.rs", "diff_with_stored_unit", "stored"),
+    // Answers only whether a queued card counts cells per field, which names its test. It gives the unit to nobody.
+    ("ownhealth-normalize/src/store.rs", "counted_per_field", "card"),
     ("ownhealth-normalize/src/store.rs", "derived_layer", "derived"),
     ("ownhealth-normalize/src/store.rs", "rederive_results", "derived"),
     // Struct conversion, edit payload, and SQL storage write in `ownhealth-core/src/observations.rs`.
@@ -563,6 +568,15 @@ fn derived_unit_ucum_guard_catches_disallowed_reads() {
         "fn prepare(prev: &Obs) { let _ = prev.unit_ucum.as_deref(); }",
     );
     assert_eq!(b4.len(), 1, "{b4:?}");
+    // the functions around `diff_with_stored_unit` and `counted_per_field` may not read the unit themselves
+    for source in [
+        "fn rederive_results(r: &Obs) { let _ = r.unit_ucum.as_deref(); }",
+        "fn rederive_results(changed: &mut Map) { changed.shift_remove(\"unit_ucum\"); }",
+        "fn refresh_archive_rows(obs: &Obs) { let _ = obs.unit_ucum.as_deref(); }",
+    ] {
+        let b = unit_ucum_breaks("ownhealth-normalize/src/store.rs", source);
+        assert_eq!(b.len(), 1, "{source}: {b:?}");
+    }
 }
 
 #[test]
