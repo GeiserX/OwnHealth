@@ -419,8 +419,8 @@ async fn shows_cycle_traces_in(
     Ok(batch.review_item(conn, reads, item).await?.is_some())
 }
 
-/// [`opens_document`] for an item of a scan batch whose cycle ids `batch` holds, so a list page
-/// decides its items without a query each.
+/// [`opens_document`] for an item of a [`Scan`] batch whose cycle ids `batch` holds, so a list page
+/// decides its items without a query each. A ClinVar alert in such a batch shows: [`Scan::next`] left out the others.
 pub async fn opens_document_in(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -429,6 +429,9 @@ pub async fn opens_document_in(
 ) -> Result<bool> {
     if !shows_cycle_traces_in(&mut *conn, item, perm, batch).await? {
         return Ok(false);
+    }
+    if item.kind == ALERT_KIND {
+        return Ok(true);
     }
     opens_documents_of(conn, item, perm, true).await
 }
@@ -441,6 +444,8 @@ struct Opens {
     batch: ReviewBatch,
 }
 
+/// [`opens_document`] for an item of a batch without the ClinVar alerts that do not show ([`leave_out_hidden_alerts`]):
+/// the alerts that are left ask nothing more, however many there are (#602).
 async fn opens_document_once(
     conn: &mut PgConnection,
     item: &ReviewItem,
@@ -453,7 +458,6 @@ async fn opens_document_once(
     if item.kind == ownhealth_core::review::MCP_CHANGE_KIND
         || item.kind == "fhir_unmapped"
         || item.kind == REDERIVE_DIFF
-        || item.kind == ALERT_KIND
         || item.kind == NEAR_DUPLICATE
         || item.payload["projection"] == "health_log"
         || replaced_result(item).is_some()
@@ -587,8 +591,8 @@ impl<'k> Scan<'k> {
     }
 
     /// The next batch; empty once the queue has no more rows. A ClinVar alert that this reader does not have is not in
-    /// it: the query leaves out the ones of the other reader, and one more query for the batch the ones whose change
-    /// does not show to a minor's guardians now.
+    /// it: the query leaves out the ones of the other reader, and [`leave_out_hidden_alerts`] the ones whose change does
+    /// not show to a minor's guardians now and the ones whose reader changed since the first batch.
     pub async fn next(&mut self, conn: &mut PgConnection) -> Result<Vec<ReviewItem>> {
         if self.query.minors.is_none() {
             let persons = self.query.profile_ids.as_deref().unwrap_or_default();

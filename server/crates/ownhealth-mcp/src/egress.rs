@@ -12,9 +12,10 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use ownhealth_core::access::{self, Principal};
+use ownhealth_core::access::{self, Permission, Principal};
 use ownhealth_core::{Error, Runtime};
 use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::envelope::{ToolError, dumps};
@@ -51,13 +52,14 @@ impl Sealed {
 }
 
 /// Rate admission precedes household queries. Usage and audit remain in the tool/read pipeline,
-/// so a denied call is counted, but a failure to load the identity boundary is never charged.
+/// so a denied call is counted, but a failure to load the identity boundary here is never charged.
 pub(crate) struct Admission {
     pub limits: Limits,
     pub day: NaiveDate,
     pub wait: Option<f64>,
     /// The token was deleted after its check: the call is refused.
     pub gone: bool,
+    /// For a refusal or an error, and the first half of what an answer leaves through ([`Egress::after`]).
     pub egress: Egress,
 }
 
@@ -99,27 +101,55 @@ impl Admission {
     }
 }
 
-/// The caller's identity mode, read once per request.
+/// The caller's identity mode, and the names and handles it replaces.
 pub struct Egress {
     mode: String,
-    /// Household names, scrubbed from untrusted text outside full mode.
-    names: Vec<String>,
+    /// Lists of household names, scrubbed from untrusted text outside full mode. An answer can have two
+    /// ([`Egress::after`]), and each looks at the text by itself.
+    names: Vec<Vec<String>>,
     /// minimal mode: each granted profile's slug and its opaque handle.
     profiles: Vec<(String, String)>,
 }
 
 impl Egress {
     pub async fn of(rt: &Runtime, principal: &Principal) -> Result<Egress, Error> {
-        let mode = redact::stricter(&principal.identity_mode, None);
-        if mode == "full" {
-            return Ok(Egress {
-                mode,
-                names: Vec::new(),
-                profiles: Vec::new(),
-            });
+        if redact::stricter(&principal.identity_mode, None) == "full" {
+            return Ok(Egress::reference_only(principal));
         }
         let mut conn = rt.pool.acquire().await?;
-        let perms = access::accessible_profiles(&mut conn, principal).await?;
+        Egress::read(&mut conn, &rt.settings.secret_key, principal).await
+    }
+
+    /// The boundary for an answer, read after its data and on the same connection. It replaces the names that this
+    /// list or the one from `before` the call has, because a person can get another name while the call runs. The
+    /// handles are the ones from before, and the one of `asked`, the profile that the call was let in for: in two
+    /// households a profile can have the same slug, and then only the permission tells whose data goes out.
+    pub(crate) async fn after(
+        conn: &mut PgConnection,
+        secret: &str,
+        principal: &Principal,
+        before: &Egress,
+        asked: Option<&Permission>,
+    ) -> Result<Egress, Error> {
+        let mut both = Egress::read(conn, secret, principal).await?;
+        both.names.extend(before.names.iter().cloned());
+        both.names.dedup();
+        both.profiles.clone_from(&before.profiles);
+        if let Some(perm) = asked.filter(|_| both.mode == "minimal") {
+            let slug = &perm.profile.slug;
+            both.profiles.retain(|(known, _)| known != slug);
+            let handle = v2_contract::minimal_profile_handle(secret, principal, perm);
+            both.profiles.push((slug.clone(), handle));
+        }
+        Ok(both)
+    }
+
+    async fn read(conn: &mut PgConnection, secret: &str, principal: &Principal) -> Result<Egress, Error> {
+        let mode = redact::stricter(&principal.identity_mode, None);
+        if mode == "full" {
+            return Ok(Egress::reference_only(principal));
+        }
+        let perms = access::accessible_profiles(&mut *conn, principal).await?;
         let households: BTreeSet<Uuid> = perms
             .iter()
             .map(|p| p.profile.household_id)
@@ -127,7 +157,7 @@ impl Egress {
             .collect();
         let mut names = Vec::new();
         for household in households {
-            names.extend(tools::household_names(&mut conn, Some(household)).await?);
+            names.extend(tools::household_names(&mut *conn, Some(household)).await?);
         }
         names.sort();
         names.dedup();
@@ -138,18 +168,19 @@ impl Egress {
                 .map(|p| {
                     (
                         p.profile.slug.clone(),
-                        v2_contract::minimal_profile_handle(&rt.settings.secret_key, principal, p),
+                        v2_contract::minimal_profile_handle(secret, principal, p),
                     )
                 })
                 .collect()
         } else {
             Vec::new()
         };
+        let names = vec![names];
         Ok(Egress { mode, names, profiles })
     }
 
-    /// The boundary for a read of shipped reference data only (the rule pack): it loads no
-    /// household names or handles, so a read that holds no fact about a person needs no database.
+    /// The boundary with no household names or handles: for a read of shipped reference data only (the rule
+    /// pack), which then needs no database, and for full mode, which replaces none.
     pub fn reference_only(principal: &Principal) -> Egress {
         Egress {
             mode: redact::stricter(&principal.identity_mode, None),

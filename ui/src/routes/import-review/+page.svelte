@@ -259,10 +259,13 @@
 			enter(it.id);
 		}
 	});
-	// The two-click "reject as duplicate" and the offer to answer again belong to one document: another document starts without them.
+	// The two-click "reject as duplicate", the form to withdraw the document with its reason, and the offer to answer again
+	// belong to one document: another document starts without them.
 	$effect(() => {
 		void docId;
 		confirmDup = false;
+		rejectingDoc = false;
+		docReason = '';
 		answerAgain = null;
 	});
 	$effect(() => {
@@ -697,8 +700,9 @@
 		const id = docId;
 		if (!id) return;
 		const name = docName(id) || (doc.data ? plain(doc.data.filename) : '');
-		await act(async () => {
+		await act(async (here) => {
 			await retractDocument(id, docReason.trim());
+			if (!here()) return; // the form and its reason are those of another document by now
 			rejectingDoc = false;
 			docReason = '';
 			await goto('?');
@@ -1127,7 +1131,7 @@
 						{#if nearOf}<a class="btn sm" href="?doc={nearOf.id}">{t('fu_dup_compare')}</a>{/if}
 						<button class="btn sm" disabled={busy} onclick={() => near && act(() => dismissReview(near.id, 'kept both'))}>{t('fu_dup_keep')}</button>
 						{#if confirmDup}
-							<button class="btn sm no" disabled={busy} onclick={() => act(async () => { confirmDup = false; await retractDocument(docId, `duplicate of ${nearOf?.id ?? 'an earlier document'}`); if (near) await dismissReview(near.id, 'duplicate retracted'); })}>{t('fu_dup_reject_yes')}</button>
+							<button class="btn sm no" disabled={busy} onclick={() => act(async () => { const dup = near; confirmDup = false; await retractDocument(docId, `duplicate of ${nearOf?.id ?? 'an earlier document'}`); if (dup) await dismissReview(dup.id, 'duplicate retracted'); })}>{t('fu_dup_reject_yes')}</button>
 							<button class="btn sm" onclick={() => (confirmDup = false)}>{t('i2_cancel')}</button>
 						{:else}
 							<button class="btn sm no" disabled={busy} onclick={() => (confirmDup = true)}>{t('fu_dup_reject')}</button>

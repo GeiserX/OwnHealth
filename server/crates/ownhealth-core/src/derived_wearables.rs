@@ -738,10 +738,27 @@ pub async fn series(
     to: NaiveDate,
     snapshot: Option<DateTime<Utc>>,
 ) -> Result<Vec<StoredDay>> {
-    // Wait for a correction of this series still in progress: it stamps its revision under the
-    // exclusive side of this lock and commits before letting go, so a revision a cutoff admits was
-    // visible to every read made at that cutoff ([`correct`]).
-    lock_revisions(&mut *conn, id, false).await?;
+    wait_for_correction(&mut *conn, id).await?;
+    read_series(conn, id, metric, statistic, from, to, snapshot).await
+}
+
+/// Wait for a correction of this series still in progress: it stamps its revision under the exclusive side
+/// of this lock and commits before letting go, so a revision a cutoff admits was visible to every read made
+/// at that cutoff ([`correct`]).
+pub async fn wait_for_correction(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    lock_revisions(conn, id, false).await
+}
+
+/// [`series`] for a caller that waited for the corrections before it took its snapshot.
+pub async fn read_series(
+    conn: &mut PgConnection,
+    id: Uuid,
+    metric: &str,
+    statistic: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+    snapshot: Option<DateTime<Utc>>,
+) -> Result<Vec<StoredDay>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{DAYS_QUERY} where derivation_id = $1 and metric = $2 and statistic = $3 and local_date between $4 and $5
          and case when $6::timestamptz is null then status = 'current'

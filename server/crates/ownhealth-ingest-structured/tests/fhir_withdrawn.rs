@@ -751,11 +751,11 @@ fn sensitive_condition() -> anyhow::Result<Value> {
     Ok(condition)
 }
 
-/// A relative without a label can be restricted. A person withdrew it, and its file moved. An approval by a reviewer
-/// without the right to sensitive records stores a new relative, as if there was no earlier one. With the right the new
-/// one comes after it and stays restricted.
+/// A relative without a label can be restricted. A person withdrew it, and its file moved. The one that a reviewer
+/// approves comes after it and stays restricted, also without the right to sensitive records (#644): the other way, this
+/// reviewer would open what was closed to them.
 #[tokio::test]
-async fn an_approval_tells_of_a_restricted_relative_only_who_may_read_it() -> R {
+async fn an_approved_relative_stays_restricted_whoever_approves_it() -> R {
     let env = Env::new().await?;
     let mother = entries()?
         .into_iter()
@@ -782,7 +782,7 @@ async fn an_approval_tells_of_a_restricted_relative_only_who_may_read_it() -> R 
             .await?;
         assert_eq!(
             (now, labels, restricted),
-            (vec![(stored, sensitive.then_some(withdrawn))], Vec::new(), sensitive),
+            (vec![(stored, Some(withdrawn))], Vec::new(), true),
             "may read it {sensitive}"
         );
         tx.rollback().await?;
@@ -790,7 +790,8 @@ async fn an_approval_tells_of_a_restricted_relative_only_who_may_read_it() -> R 
     Ok(())
 }
 
-/// The same for an entry without a label whose file is sensitive because of another entry in it.
+/// An entry without a label, whose file is sensitive because of another entry in it. It was withdrawn, and its file moved.
+/// Without the right to sensitive records the new entry is stored as if there was no earlier one.
 #[tokio::test]
 async fn an_approval_tells_of_an_entry_of_a_sensitive_file_only_who_may_read_it() -> R {
     let env = Env::new().await?;
@@ -822,8 +823,45 @@ async fn an_approval_tells_of_an_entry_of_a_sensitive_file_only_who_may_read_it(
     Ok(())
 }
 
-/// The same for an update of a visit from a sensitive file. Without the right the refusal is the one of a visit that
-/// does not exist.
+/// A labelled entry that a person withdrew, and its file moved. Sam may read the label, but not open a file of this
+/// type. The new entry comes after the withdrawn one all the same, and keeps its label.
+#[tokio::test]
+async fn an_approved_entry_comes_after_a_labelled_one_whose_file_is_closed() -> R {
+    let env = Env::new().await?;
+    let correction = Correction::Record("allergy", "substance", "Penicillin, corrected");
+    let table = correction.table()?;
+    let sent = resource("alex-rivera-pen")?;
+    let mut tx = env.tx().await?;
+    let fam = family(&mut tx).await?;
+    let (file, withdrawn) = imported_and_withdrawn(&mut tx, &env, &fam, from_ref(&sent), &correction).await?;
+    assert_eq!(
+        state(&mut tx, table, withdrawn).await?.1,
+        [LABEL],
+        "the entry has a label"
+    );
+    tx.commit().await?;
+    moved_to_lucia(&env, &fam, file).await?;
+    let mut tx = env.tx().await?;
+    sqlx::query("update document set doc_type = 'lab_report' where id = $1")
+        .bind(file)
+        .execute(&mut *tx)
+        .await?;
+    let (sam, alex, by) = (fam.user("sam"), fam.profile("alex"), Some(fam.user("alex")));
+    let mut scopes = all_scopes();
+    scopes.remove("read:labs");
+    set_grant(&mut tx, sam, alex, "caregiver", Some(&scopes), by, None).await?;
+    let stored = approved(&mut tx, &env, &fam, table, &sent, sam).await?;
+    assert_eq!(
+        (
+            shown(&mut tx, &fam, table).await?,
+            state(&mut tx, table, stored).await?.1
+        ),
+        (vec![(stored, Some(withdrawn))], vec![LABEL.to_string()])
+    );
+    Ok(())
+}
+
+/// An update of a visit from a sensitive file. Without the right the refusal is the one of a visit that does not exist.
 #[tokio::test]
 async fn an_update_of_a_visit_of_a_sensitive_file_is_refused_as_if_there_was_none() -> R {
     let env = Env::new().await?;
